@@ -1,0 +1,131 @@
+/*
+ * runtime/rage_fixes/rage_fixes.h
+ *
+ * Native C++ PC Bug Fixes (60 FPS CTimer decoupling, Helicopter QTE 30Hz anchor,
+ * automatic 30 FPS CLoadingScreens guard), Console+ visual presets (Xbox 360
+ * Auto-Exposure, 4-tap/16-tap PCF cascaded shadows with 5 shadow killers off,
+ * Raindrop fix, TreeAlphaConsole=4.0, Corona reflection, 16x AF, FXAA/SMAA),
+ * and non-destructive VFS HUD/frontend/RadioLogo/fonts.dat scaler.
+ */
+#ifndef GTA4_RAGE_FIXES_H
+#define GTA4_RAGE_FIXES_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#ifndef GTA4_UI_SCALE_MODE_DEFINED
+#define GTA4_UI_SCALE_MODE_DEFINED
+typedef enum {
+    GTA4_UI_SCALE_ORIGINAL    = 0, /* 1.0x */
+    GTA4_UI_SCALE_RP6_DEFAULT = 1, /* 1.25x RP6 Default */
+    GTA4_UI_SCALE_LARGE       = 2  /* 1.40x Large (1.12x over RP6 Default, [0.045..0.955]) */
+} gta4_ui_scale_mode_t;
+#endif
+
+typedef enum {
+    GTA4_SHADOW_FILTER_OFF    = 0,
+    GTA4_SHADOW_FILTER_4TAP   = 1, /* Default: 4-tap rotated PCF (softness=1.5, bias=5.0) */
+    GTA4_SHADOW_FILTER_16TAP  = 2  /* Optional: 16-tap PCF (softness=3.0, bias=8.0) */
+} gta4_shadow_filter_t;
+
+typedef enum {
+    GTA4_AA_OFF  = 0,
+    GTA4_AA_FXAA = 1, /* FXAA 3.11 Quality 25 (< 0.7 ms) */
+    GTA4_AA_SMAA = 2  /* Lightweight SMAA 1x */
+} gta4_aa_mode_t;
+
+typedef struct {
+    /* UI & Typography */
+    int   ui_scale_mode;               /* gta4_ui_scale_mode_t */
+    int   pill_backdrop;               /* 1 = enabled */
+    int   phone_enlarged;              /* 1 = 1.40x / 1.55x enlarged phone viewport */
+
+    /* 60 FPS CTimer decoupling & loading guard */
+    int   target_fps;                  /* 60 default */
+    int   loading_fps_limit;           /* 30 during CLoadingScreens::IsActive() */
+    int   cutscene_fps_limit;          /* 60 */
+    float script_cutscene_fov_limit;   /* 30.0f */
+    int   motorcycle_grip_fix;         /* 1 -> sqrt(30 * dt) */
+    int   helicopter_qte_fix;          /* 1 -> 30Hz decay anchor */
+    int   recoil_fix;                  /* 1 -> 30 * dt */
+    int   aiming_zoom_fix;             /* 1 -> 30 * dt */
+    int   ped_death_anim_fix_tbogt;    /* 1 */
+
+    /* Console+ visual restoration & Adreno 740 @ 1080p60 budget */
+    int   fix_auto_exposure;           /* 1 = Xbox 360 smooth adaptation */
+    int   override_cascade_ranges;     /* 1 */
+    float shadow_blend_range;          /* 0.3f */
+    int   force_shadow_filter;         /* gta4_shadow_filter_t (1 default) */
+    float shadow_softness;             /* 1.5f (4-tap) / 3.0f (16-tap) */
+    float shadow_bias;                 /* 5.0f (4-tap) / 8.0f (16-tap) */
+
+    /* Five high-cost shadow killers explicitly disabled for 1080p60 lock */
+    int   extra_dynamic_shadows;       /* 0 */
+    int   dynamic_shadow_for_trees;    /* 0 */
+    int   high_resolution_shadows;     /* 0 */
+    int   high_resolution_night_shadows;/* 0 */
+    int   vehicle_night_shadows;       /* 0 */
+
+    int   fix_rain_drops;              /* 1 */
+    float tree_alpha_console;          /* 4.0f (replaces PC 0.625f) */
+    float corona_reflection_intensity; /* 1.0f */
+    int   sun_shafts;                  /* 1 */
+    float ss_weight;                   /* 1.5f */
+    float ss_density;                  /* 0.95f */
+    float ss_exposure;                 /* 0.01f */
+    float ss_decay;                    /* 0.975f */
+    int   anisotropic_filter;          /* 16 */
+    int   aa_mode;                     /* gta4_aa_mode_t */
+} gta4_rage_fixes_config_t;
+
+/* Master subsystem hook registration (declared in runtime/core/dispatch.h) */
+void gta4_register_rage_fixes(void);
+
+/* Configuration accessors */
+void gta4_fixes_init_defaults(gta4_rage_fixes_config_t *cfg);
+void gta4_fixes_set_config(const gta4_rage_fixes_config_t *cfg);
+void gta4_fixes_get_config(gta4_rage_fixes_config_t *out_cfg);
+void gta4_fixes_set_ui_scale_mode(int mode);
+int  gta4_fixes_get_ui_scale_mode(void);
+void gta4_fixes_set_rp6_preset_mode(int preset_mode);
+int  gta4_fixes_get_rp6_preset_mode(void);
+void gta4_fixes_apply_guest_engine_preset(void);
+
+/* Frame-pacing, CLoadingScreens 30 FPS guard & pause freeze (called from sc_Present) */
+void gta4_fixes_set_loading_active(int active);
+int  gta4_fixes_is_loading_active(void);
+void gta4_fixes_set_paused(int paused);
+int  gta4_fixes_is_paused(void);
+void gta4_fixes_on_frame_present(void);
+int  gta4_fixes_get_active_fps_limit(void);
+float gta4_fixes_get_last_frame_dt(void);
+
+/* 60 FPS CTimer normalization helpers */
+float gta4_fixes_motorcycle_grip_scale(float dt);
+float gta4_fixes_dt_scale_30hz(float dt);
+float gta4_fixes_heli_qte_decay(float base_decay_30hz, float dt);
+float gta4_fixes_clamp_cutscene_fov(float fov_deg);
+
+/* Console+ shader/sampler query helpers (for d3d9_shim.c) */
+void  gta4_fixes_get_shadow_params(int *out_filter_taps, float *out_softness,
+                                   float *out_bias, float *out_blend_range);
+float gta4_fixes_get_tree_alpha_multiplier(void);
+int   gta4_fixes_get_forced_anisotropy(void);
+int   gta4_fixes_get_aa_mode(void);
+
+/* Non-destructive VFS virtual overlay generator for hud.dat/frontend_360.dat/RadioLogo.dat/fonts.dat */
+int  gta4_vfs_generate_overlay(const char *rel_path,
+                               const void *orig_data, size_t orig_len,
+                               int scale_mode,
+                               char **out_buf, size_t *out_len);
+void gta4_vfs_free_overlay(char *buf);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* GTA4_RAGE_FIXES_H */

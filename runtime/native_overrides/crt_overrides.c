@@ -1,0 +1,265 @@
+/*
+ * runtime/native_overrides/crt_overrides.c
+ *
+ * Native ARM64 NEON / x86_64 SIMD CRT string/sort overrides (strlen, strcmp,
+ * qsort) and master gta4_register_native_overrides() dispatcher registration.
+ */
+#include "native_overrides.h"
+#include "../core/dispatch.h"
+#include "../core/mem.h"
+
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
+#pragma weak gta4_native_CFont_Initialise
+#pragma weak gta4_native_CFont_ReloadFonts
+#pragma weak gta4_native_CFont_IsAsianCodepoint
+#pragma weak gta4_native_CFont_MapChar
+#pragma weak gta4_native_CFont_GetCharSize
+#pragma weak gta4_native_CFont_GetCharSizeNormal
+#pragma weak gta4_native_CFont_GetStringWidth
+#pragma weak gta4_native_CFont_GetNextWord
+#pragma weak gta4_native_CFont_RenderChar
+
+size_t gta4_fast_strlen(const char *s) {
+    if (!s) return 0u;
+#if defined(__aarch64__)
+    const char *p = s;
+    while (((uintptr_t)p & 15u) != 0u) {
+        if (*p == '\0') return (size_t)(p - s);
+        ++p;
+    }
+    for (;;) {
+        uint8x16_t v = vld1q_u8((const uint8_t *)p);
+        if (vminvq_u8(v) == 0u) {
+            for (size_t i = 0u; i < 16u; ++i) {
+                if (p[i] == '\0') return (size_t)(p - s) + i;
+            }
+        }
+        p += 16;
+    }
+#else
+    return strlen(s);
+#endif
+}
+
+int gta4_fast_strcmp(const char *a, const char *b) {
+    if (a == b) return 0;
+    if (!a) return -1;
+    if (!b) return 1;
+#if defined(__aarch64__)
+    const uint8_t *pa = (const uint8_t *)a;
+    const uint8_t *pb = (const uint8_t *)b;
+    while ((((uintptr_t)pa | (uintptr_t)pb) & 15u) != 0u) {
+        uint8_t ca = *pa++;
+        uint8_t cb = *pb++;
+        if (ca != cb || ca == 0u) return (int)ca - (int)cb;
+    }
+    const uint8x16_t zero = vdupq_n_u8(0u);
+    for (;;) {
+        uint8x16_t va = vld1q_u8(pa);
+        uint8x16_t vb = vld1q_u8(pb);
+        uint8x16_t eq = vceqq_u8(va, vb);
+        uint8x16_t nz = vcgtq_u8(va, zero);
+        uint8x16_t ok = vandq_u8(eq, nz);
+        if (vminvq_u8(ok) == 0u) {
+            for (size_t i = 0u; i < 16u; ++i) {
+                if (pa[i] != pb[i] || pa[i] == 0u) {
+                    return (int)pa[i] - (int)pb[i];
+                }
+            }
+        }
+        pa += 16;
+        pb += 16;
+    }
+#else
+    const uint8_t *pa = (const uint8_t *)a;
+    const uint8_t *pb = (const uint8_t *)b;
+    while (*pa && (*pa == *pb)) {
+        ++pa;
+        ++pb;
+    }
+    return (int)*pa - (int)*pb;
+#endif
+}
+
+static inline int guest_cmp(CPU *c, uint32_t cmp_va, uint32_t a_va, uint32_t b_va) {
+    uint32_t saved_esp = c->esp;
+    push32(c, b_va);
+    push32(c, a_va);
+    push32(c, 0x01789000u); /* synthetic return address popped by callee ret */
+    dispatch(c, cmp_va);
+    c->esp = saved_esp;
+    return (int32_t)c->eax;
+}
+
+static inline void guest_swap(uint8_t *a, uint8_t *b, uint32_t size) {
+    if (a == b) return;
+    uint8_t tmp[256];
+    while (size > 0u) {
+        uint32_t chunk = (size > sizeof(tmp)) ? (uint32_t)sizeof(tmp) : size;
+        memcpy(tmp, a, chunk);
+        memcpy(a, b, chunk);
+        memcpy(b, tmp, chunk);
+        a += chunk;
+        b += chunk;
+        size -= chunk;
+    }
+}
+
+static void qsort_range(CPU *c, uint32_t base_va, uint8_t *base_ptr,
+                        uint32_t lo, uint32_t hi, uint32_t size, uint32_t cmp_va) {
+    while (lo < hi) {
+        if (hi - lo <= 16u) {
+            for (uint32_t i = lo + 1u; i <= hi; ++i) {
+                for (uint32_t j = i; j > lo; --j) {
+                    uint32_t va_a = base_va + (j - 1u) * size;
+                    uint32_t va_b = base_va + j * size;
+                    if (guest_cmp(c, cmp_va, va_a, va_b) <= 0) break;
+                    guest_swap(base_ptr + (j - 1u) * size, base_ptr + j * size, size);
+                }
+            }
+            return;
+        }
+
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        if (guest_cmp(c, cmp_va, base_va + mid * size, base_va + lo * size) < 0) {
+            guest_swap(base_ptr + mid * size, base_ptr + lo * size, size);
+        }
+        if (guest_cmp(c, cmp_va, base_va + hi * size, base_va + lo * size) < 0) {
+            guest_swap(base_ptr + hi * size, base_ptr + lo * size, size);
+        }
+        if (guest_cmp(c, cmp_va, base_va + hi * size, base_va + mid * size) < 0) {
+            guest_swap(base_ptr + hi * size, base_ptr + mid * size, size);
+        }
+
+        guest_swap(base_ptr + mid * size, base_ptr + (hi - 1u) * size, size);
+        uint32_t pivot_idx = hi - 1u;
+        uint32_t i = lo;
+        uint32_t j = pivot_idx;
+        for (;;) {
+            do {
+                ++i;
+            } while (guest_cmp(c, cmp_va, base_va + i * size, base_va + pivot_idx * size) < 0);
+            do {
+                --j;
+            } while (guest_cmp(c, cmp_va, base_va + j * size, base_va + pivot_idx * size) > 0);
+            if (i >= j) break;
+            guest_swap(base_ptr + i * size, base_ptr + j * size, size);
+        }
+        guest_swap(base_ptr + i * size, base_ptr + pivot_idx * size, size);
+
+        if (i > lo) {
+            if (i - lo < hi - i) {
+                qsort_range(c, base_va, base_ptr, lo, i - 1u, size, cmp_va);
+                lo = i + 1u;
+            } else {
+                qsort_range(c, base_va, base_ptr, i + 1u, hi, size, cmp_va);
+                hi = i - 1u;
+            }
+        } else {
+            lo = i + 1u;
+        }
+    }
+}
+
+void gta4_fast_qsort_guest(CPU *c, uint32_t base_va, uint32_t nmemb,
+                           uint32_t size, uint32_t cmp_va) {
+    if (!c || !base_va || nmemb <= 1u || size == 0u || !cmp_va) return;
+    uint8_t *base_ptr = (uint8_t *)GTA4_PTR(base_va);
+    qsort_range(c, base_va, base_ptr, 0u, nmemb - 1u, size, cmp_va);
+}
+
+void gta4_crt_strlen_override(CPU *c) {
+    uint32_t s_va = rd32(c->esp + 4u);
+    c->eax = s_va ? (uint32_t)gta4_fast_strlen((const char *)GTA4_PTR(s_va)) : 0u;
+    c->esp += 4u;
+}
+
+void gta4_crt_strcmp_override(CPU *c) {
+    uint32_t a_va = rd32(c->esp + 4u);
+    uint32_t b_va = rd32(c->esp + 8u);
+    const char *pa = a_va ? (const char *)GTA4_PTR(a_va) : "";
+    const char *pb = b_va ? (const char *)GTA4_PTR(b_va) : "";
+    c->eax = (uint32_t)gta4_fast_strcmp(pa, pb);
+    c->esp += 4u;
+}
+
+void gta4_crt_qsort_override(CPU *c) {
+    uint32_t base_va = rd32(c->esp + 4u);
+    uint32_t nmemb   = rd32(c->esp + 8u);
+    uint32_t size    = rd32(c->esp + 12u);
+    uint32_t cmp_va  = rd32(c->esp + 16u);
+    gta4_fast_qsort_guest(c, base_va, nmemb, size, cmp_va);
+    c->esp += 4u;
+}
+
+void gta4_register_native_overrides(void) {
+    extern void gta4_rage_hash_math_link_anchor(void);
+    gta4_rage_hash_math_link_anchor();
+    /* MSVC 2012 CRT hot-path overrides (memmove/memset symbols live in dispatch.c) */
+    gta4_dispatch_register_override(0x01789670u, gta4_crt_native_memmove);
+    gta4_dispatch_register_override(0x01789CC0u, gta4_crt_native_memset);
+    gta4_dispatch_register_override(0x01789F90u, gta4_crt_strlen_override);
+    gta4_dispatch_register_override(0x0178DF10u, gta4_crt_strcmp_override);
+
+    /* zlib-ng bridge (both 0x010086C0..9B0 lifted slots and real RAGE inflate at 0x00DAA*) */
+    gta4_dispatch_register_override(0x010086C0u, gta4_native_inflateInit_);
+    gta4_dispatch_register_override(0x010086E0u, gta4_native_inflateInit2_);
+    gta4_dispatch_register_override(0x010088A0u, gta4_native_inflateEnd);
+    gta4_dispatch_register_override(0x010089B0u, gta4_native_inflate);
+    gta4_dispatch_register_override(0x00DAA2F0u, gta4_native_real_inflateReset);
+    gta4_dispatch_register_override(0x00DAA380u, gta4_native_real_inflateInit2_);
+    gta4_dispatch_register_override(0x00DAA540u, gta4_native_real_inflate);
+    gta4_dispatch_register_override(0x00DABA40u, gta4_native_real_inflateEnd);
+
+    /* RAGE hash, Matrix34 & Quaternion math overrides */
+    gta4_dispatch_register_override(0x00D9BA60u, gta4_native_atStringHash);
+    gta4_dispatch_register_override(0x00DC2AF0u, gta4_native_Matrix34_Set);
+    gta4_dispatch_register_override(0x00DC2A83u, gta4_native_Matrix34_Transform);
+    gta4_dispatch_register_override(0x00DC2A40u, gta4_native_Matrix34_Transform);
+    gta4_dispatch_register_override(0x00DC2820u, gta4_native_Matrix34_Dot);
+    gta4_dispatch_register_override(0x010008D0u, gta4_native_Matrix34_FromQuat);
+    gta4_dispatch_register_override(0x010012E0u, gta4_native_Quat_Slerp);
+    gta4_dispatch_register_override(0x01740220u, gta4_native_quat_unpack_comp);
+    gta4_dispatch_register_override(0x01740450u, gta4_native_quat_unpack_1010102);
+    gta4_dispatch_register_override(0x01216B50u, gta4_native_lut_lerp4);
+    gta4_dispatch_register_override(0x00DBC6A0u, gta4_native_grc_set_vs_const_f);
+    gta4_dispatch_register_override(0x00DBC480u, gta4_native_grc_set_ps_const_f);
+    gta4_dispatch_register_override(0x00DB20D0u, gta4_native_grc_push_vs_const_f);
+    gta4_dispatch_register_override(0x00DB25B0u, gta4_native_grc_push_ps_const_f);
+    gta4_dispatch_register_override(0x0178A7D5u, gta4_native_libm_sse2_pow);
+    gta4_dispatch_register_override(0x00D9F5D0u, gta4_native_rage_rsqrt_fpu);
+    gta4_dispatch_register_override(0x00DC1E40u, gta4_native_grc_frustum_cull_sphere);
+    gta4_dispatch_register_override(0x01213F30u, gta4_native_rage_wave_accum);
+    gta4_dispatch_register_override(0x01238120u, gta4_native_ped_bone_xform_15);
+    gta4_dispatch_register_override(0x01238230u, gta4_native_ped_bone_xform_10);
+    gta4_dispatch_register_override(0x00DB1970u, gta4_native_grc_set_render_state);
+    gta4_dispatch_register_override(0x00FC7000u, gta4_native_cr_anim_blend_add);
+    gta4_dispatch_register_override(0x00FC71F0u, gta4_native_cr_anim_blend_avg);
+    gta4_dispatch_register_override(0x00FC7660u, gta4_native_cr_anim_blend_max);
+    gta4_dispatch_register_override(0x00DC07F0u, gta4_native_Matrix44_Multiply);
+    gta4_dispatch_register_override(0x00DC0CD0u, gta4_native_grc_set_wvp_consts);
+    gta4_dispatch_register_override(0x00DC7C40u, gta4_native_grc_set_texture_and_samplers);
+    gta4_dispatch_register_override(0x00DC7170u, gta4_native_grc_effect_set_vs);
+    gta4_dispatch_register_override(0x00DC72B0u, gta4_native_grc_effect_set_ps);
+    gta4_dispatch_register_override(0x00DC73E0u, gta4_native_grc_effect_apply_pass);
+    gta4_dispatch_register_override(0x00DB55C0u, gta4_native_grc_replay_cmdbuf_single);
+    gta4_dispatch_register_override(0x010334F0u, gta4_native_grc_replay_cmdbuf_multi);
+
+    /* Simplified Chinese (MiSans) native CFont overrides */
+    if (gta4_native_CFont_Initialise)     gta4_dispatch_register_override(0x012AF0F0u, gta4_native_CFont_Initialise);
+    if (gta4_native_CFont_ReloadFonts)    gta4_dispatch_register_override(0x012B2BB0u, gta4_native_CFont_ReloadFonts);
+    if (gta4_native_CFont_IsAsianCodepoint) gta4_dispatch_register_override(0x012AF920u, gta4_native_CFont_IsAsianCodepoint);
+    if (gta4_native_CFont_MapChar)        gta4_dispatch_register_override(0x012A00A0u, gta4_native_CFont_MapChar);
+    if (gta4_native_CFont_GetCharSize)    gta4_dispatch_register_override(0x012AC7C0u, gta4_native_CFont_GetCharSize);
+    if (gta4_native_CFont_GetCharSizeNormal) gta4_dispatch_register_override(0x012ABDE0u, gta4_native_CFont_GetCharSizeNormal);
+    if (gta4_native_CFont_GetStringWidth) gta4_dispatch_register_override(0x012AC1E0u, gta4_native_CFont_GetStringWidth);
+    if (gta4_native_CFont_GetNextWord)    gta4_dispatch_register_override(0x012AC6C0u, gta4_native_CFont_GetNextWord);
+    if (gta4_native_CFont_RenderChar)     gta4_dispatch_register_override(0x012B1140u, gta4_native_CFont_RenderChar);
+}

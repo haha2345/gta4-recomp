@@ -1,0 +1,159 @@
+{
+  "pe_image_base": "0x00D90000",
+  "pe_image_size": "0x01AEB000",
+  "text_start_va": "0x00D91000",
+  "text_end_va": "0x01802EFA",
+  "crt_entry_va": "0x0178922B",
+  "dll_imports": 21,
+  "iat_slots": 329,
+  "relocs_highlow": 291922,
+  "non_text_reloc_code_seeds": 46211,
+  "safeseh_handlers": [
+    "0x01794440",
+    "0x0179DC80",
+    "0x017A3CB0"
+  ],
+  "tls": {
+    "start_va": "0x0262C000",
+    "end_va": "0x0262C8F0",
+    "size": 2288,
+    "index_va": "0x0213BA14",
+    "callbacks_va": "0x01805614"
+  },
+  "tls_callbacks": [],
+  "rtti_type_descriptors": 3727,
+  "rtti_rage_type_descriptors": 2483,
+  "rtti_cols": 3247,
+  "rtti_virtual_methods": 12522,
+  "cfg_functions": 47330,
+  "cfg_unique_instructions": 2826979,
+  "cfg_distinct_mnemonics": 265,
+  "cfg_jump_tables": 2615,
+  "cfg_direct_calls": 153220,
+  "cfg_indirect_calls": 33713,
+  "cfg_fs_2c_refs": 3145,
+  "cfg_fs_0_refs": 26,
+  "elapsed_sec": 44.48,
+  "top_mnemonics": [
+    [
+      "mov",
+      693056
+    ],
+    [
+      "push",
+      331399
+    ],
+    [
+      "movss",
+      245352
+    ],
+    [
+      "call",
+      186933
+    ],
+    [
+      "je",
+      113399
+    ],
+    [
+      "cmp",
+      110168
+    ],
+    [
+      "pop",
+      108916
+    ],
+    [
+      "test",
+      108203
+    ],
+    [
+      "lea",
+      89235
+    ],
+    [
+      "add",
+      87565
+    ],
+    [
+      "mulss",
+      78510
+    ],
+    [
+      "ret",
+      75061
+    ],
+    [
+      "jne",
+      57170
+    ],
+    [
+      "xor",
+      51890
+    ],
+    [
+      "addss",
+      48579
+    ],
+    [
+      "jmp",
+      48107
+    ],
+    [
+      "movaps",
+      36927
+    ],
+    [
+      "sub",
+      27997
+    ],
+    [
+      "subss",
+      24988
+    ],
+    [
+      "movzx",
+      24474
+    ],
+    [
+      "and",
+      23128
+    ],
+    [
+      "comiss",
+      19209
+    ],
+    [
+      "inc",
+      19192
+    ],
+    [
+      "or",
+      17614
+    ],
+    [
+      "movq",
+      13202
+    ],
+    [
+      "jbe",
+      13052
+    ],
+    [
+      "xorps",
+      10944
+    ],
+    [
+      "dec",
+      10045
+    ],
+    [
+      "ja",
+      9754
+    ],
+    [
+      "jl",
+      9540
+    ]
+  ]
+}
