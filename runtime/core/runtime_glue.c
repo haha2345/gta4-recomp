@@ -33,7 +33,11 @@
 #include <string.h>
 
 /* Weak check so headless builds without GTA4_ENABLE_DXVK_NATIVE link cleanly */
+#ifdef __APPLE__
+extern void gta4_d3d9_set_window_hooks(const gta4_d3d9_window_hooks_t *hooks) __attribute__((weak_import));
+#else
 __attribute__((weak)) extern void gta4_d3d9_set_window_hooks(const gta4_d3d9_window_hooks_t *hooks);
+#endif
 
 /* ---- USER32 <-> SDL2/RP6 window hooks ---- */
 static void *glue_create_window(uint32_t hwnd, int w, int h, const char *title) {
@@ -61,6 +65,12 @@ static int glue_consume_quit(int remove_msg) {
 }
 
 static void glue_get_display_size(uint32_t *out_w, uint32_t *out_h) {
+    uint32_t w = 0u, h = 0u;
+    if (gta4_sdl_get_desktop_pixel_size(&w, &h) == 0 && w > 0u && h > 0u) {
+        if (out_w) *out_w = w;
+        if (out_h) *out_h = h;
+        return;
+    }
     if (out_w) *out_w = 1920u;
     if (out_h) *out_h = 1080u;
 }
@@ -120,12 +130,17 @@ static int glue_vfs_overlay(const char *norm_rel_path,
     }
     const char *base = strrchr(norm_rel_path, '/');
     base = base ? (base + 1) : norm_rel_path;
+    int is_gxt = (strcmp(base, "american.gxt") == 0);
     if (strcmp(base, "hud.dat") != 0 &&
         strcmp(base, "frontend_360.dat") != 0 &&
         strcmp(base, "radiologo.dat") != 0 &&
-        strcmp(base, "fonts.dat") != 0 &&
-        strcmp(base, "visualsettings.dat") != 0) {
+        strcmp(base, "visualsettings.dat") != 0 &&
+        !is_gxt) {
         return 0;
+    }
+    if (is_gxt) {
+        int pm = gta4_fixes_get_rp6_preset_mode();
+        if (pm == 0 || pm == 1) return 0; /* Preserve RP6 labels in RP6 handheld modes */
     }
 
     FILE *fp = fopen(host_path, "rb");
@@ -135,7 +150,7 @@ static int glue_vfs_overlay(const char *norm_rel_path,
         return 0;
     }
     long sz = ftell(fp);
-    if (sz <= 0 || sz > (4L * 1024L * 1024L) || fseek(fp, 0, SEEK_SET) != 0) {
+    if (sz <= 0 || sz > (8L * 1024L * 1024L) || fseek(fp, 0, SEEK_SET) != 0) {
         fclose(fp);
         return 0;
     }
@@ -192,9 +207,12 @@ void gta4_wire_subsystem_hooks(void) {
     u32_hooks.destroy_window    = glue_destroy_window;
     u32_hooks.resize_window     = glue_resize_window;
     u32_hooks.get_native_window = glue_get_native_window;
-    u32_hooks.pump_events       = glue_pump_events;
-    u32_hooks.consume_quit      = glue_consume_quit;
-    u32_hooks.get_display_size  = glue_get_display_size;
+    u32_hooks.pump_events            = glue_pump_events;
+    u32_hooks.consume_quit           = glue_consume_quit;
+    u32_hooks.get_display_size       = glue_get_display_size;
+    u32_hooks.get_window_client_size = gta4_sdl_get_window_logical_size;
+    u32_hooks.on_show_cursor         = gta4_sdl_set_guest_cursor_visible;
+    u32_hooks.get_vk_keyboard_state  = gta4_sdl_get_vk_keyboard_state;
     gta4_user32_set_window_hooks(&u32_hooks);
 
     /* 2. D3D9 window hooks (when DXVK backend is compiled in) */

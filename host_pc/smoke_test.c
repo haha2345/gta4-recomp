@@ -17,8 +17,12 @@
 #include "../runtime/native_overrides/native_overrides.h"
 #include "../runtime/rage_fixes/rage_fixes.h"
 #include "../runtime/d3d9_bridge/d3d9_ctab.h"
+#include "../runtime/d3d9_bridge/d3d9_backend.h"
 #include "../runtime/d3d9_bridge/dxvk_backend.h"
 #include "../runtime/d3d9_bridge/rp6_glyphs.h"
+#ifdef GTA4_ENABLE_METAL_BACKEND
+#include "../runtime/d3d9_bridge/metal_shader.h"
+#endif
 #include "../runtime/win32/win32_common.h"
 #include "../runtime/audio/audio_backend.h"
 #include "../runtime/video/binkw32_shim.h"
@@ -68,16 +72,21 @@ const gta4_func_entry_t g_gta4_lifted_funcs[] = {
 };
 const uint32_t g_gta4_lifted_count = 3u;
 
-/* ---- Check bookkeeping (exact 84 checks) ---- */
+/* ---- Check bookkeeping (86 checks with Metal backend, 85 cross-platform) ---- */
+#ifdef GTA4_ENABLE_METAL_BACKEND
+#define GTA4_SMOKE_TOTAL_CHECKS 86
+#else
+#define GTA4_SMOKE_TOTAL_CHECKS 85
+#endif
 static int g_pass_count = 0;
 
 #define CHECK(cond, msg) do { \
     if (!(cond)) { \
-        fprintf(stderr, "[FAIL] (%d/84) %s (line %d)\n", g_pass_count + 1, (msg), __LINE__); \
+        fprintf(stderr, "[FAIL] (%d/%d) %s (line %d)\n", g_pass_count + 1, GTA4_SMOKE_TOTAL_CHECKS, (msg), __LINE__); \
         return 1; \
     } else { \
         g_pass_count++; \
-        printf("[PASS] [%02d/84] %s\n", g_pass_count, (msg)); \
+        printf("[PASS] [%02d/%d] %s\n", g_pass_count, GTA4_SMOKE_TOTAL_CHECKS, (msg)); \
     } \
 } while (0)
 
@@ -208,7 +217,7 @@ int main(int argc, char **argv) {
     setenv("ALSOFT_DRIVERS", "null", 0);
     setenv("GTA4_VCOMP_THREADS", "4", 0);
 
-    printf("=== gta4-recomp 84-Check Dual-Arch Smoke Test ===\n");
+    printf("=== gta4-recomp %d-Check Dual-Arch Smoke Test ===\n", GTA4_SMOKE_TOTAL_CHECKS);
 
     /* ========================================================================
      * GROUP 1: 4 GiB LAA Memory Window & Guard Pages (6 checks)
@@ -334,7 +343,11 @@ int main(int argc, char **argv) {
         ta.parent_tib = tib_va;
         ta.tls_slot   = slot;
         pthread_t th;
-        pthread_create(&th, NULL, tls_isolation_worker, &ta);
+        pthread_attr_t th_attr;
+        pthread_attr_init(&th_attr);
+        pthread_attr_setstacksize(&th_attr, 2u * 1024u * 1024u);
+        pthread_create(&th, &th_attr, tls_isolation_worker, &ta);
+        pthread_attr_destroy(&th_attr);
         pthread_join(th, NULL);
 
         uint32_t parent_after = gta4_tls_get_value(&cpu, slot, &err);
@@ -886,6 +899,9 @@ int main(int argc, char **argv) {
      * ======================================================================== */
     uint32_t g7_hwnd = 0u;
     {
+        gta4_sdl_set_test_window_mode(1, 320, 180);
+        gta4_sdl_set_use_metal_window((gta4_d3d9_get_backend_mode() == GTA4_BACKEND_METAL) ? 1 : 0);
+
         /* Create a Win32 window first so SDL2 video/WSI is ready before Direct3DCreate9 */
         uint32_t cls_name = gta4_guest_strdup("GTA4SmokeWnd");
         uint32_t wc = gta4_heap_alloc(40u, 1);
@@ -1482,6 +1498,245 @@ int main(int argc, char **argv) {
               "9.12 Offline Trilogy HLE unlocks IV, TLAD & TBoGT");
     }
 
+    {
+        const char *ovr_dir = "/tmp/gta4_smoke_rgsc_saves";
+        gta4_win32_set_save_override_dir(ovr_dir);
+
+        uint32_t p_ord1 = gta4_lookup_proc_address("rgsc.dll", "Ordinal_1");
+        uint32_t irgsc = p_ord1 ? call_cdecl_va(&cpu, p_ord1, NULL, 0u) : 0u;
+        uint32_t raw_prof = irgsc ? call_com_slot(&cpu, irgsc, 5u, NULL, 0u) : 0u;
+        uint32_t raw_fs   = irgsc ? call_com_slot(&cpu, irgsc, 6u, NULL, 0u) : 0u;
+
+        uint32_t iid_prof_va = gta4_heap_alloc(16u, 1);
+        wr32(iid_prof_va + 0u, 0x61A90B24u);
+        wr16(iid_prof_va + 4u, 0x4BDBu);
+        wr16(iid_prof_va + 6u, 0x4D0Eu);
+        {
+            static const uint8_t d4[8] = {0x9Cu, 0x41u, 0x7Fu, 0x55u, 0x79u, 0x11u, 0xB2u, 0x22u};
+            memcpy(GTA4_PTR(iid_prof_va + 8u), d4, 8u);
+        }
+        uint32_t pp_prof_va = gta4_heap_alloc(4u, 1);
+        uint32_t qi_p_args[2] = { iid_prof_va, pp_prof_va };
+        uint32_t qi_p_hr = raw_prof ? call_com_slot(&cpu, raw_prof, 0u, qi_p_args, 2u) : 1u;
+        uint32_t prof_mgr = rd32(pp_prof_va);
+
+        uint32_t iid_fs_va = gta4_heap_alloc(16u, 1);
+        wr32(iid_fs_va + 0u, 0xCD1812ADu);
+        wr16(iid_fs_va + 4u, 0x182Bu);
+        wr16(iid_fs_va + 6u, 0x4253u);
+        {
+            static const uint8_t d4[8] = {0xAAu, 0xF3u, 0xA5u, 0x84u, 0xF2u, 0x2Au, 0xE8u, 0xE3u};
+            memcpy(GTA4_PTR(iid_fs_va + 8u), d4, 8u);
+        }
+        uint32_t pp_fs_va = gta4_heap_alloc(4u, 1);
+        uint32_t qi_f_args[2] = { iid_fs_va, pp_fs_va };
+        uint32_t qi_f_hr = raw_fs ? call_com_slot(&cpu, raw_fs, 0u, qi_f_args, 2u) : 1u;
+        uint32_t fs_mgr = rd32(pp_fs_va);
+
+        uint32_t signed_in = prof_mgr ? call_com_slot(&cpu, prof_mgr, 1u, NULL, 0u) : 0u;
+        uint32_t online    = prof_mgr ? call_com_slot(&cpu, prof_mgr, 2u, NULL, 0u) : 1u;
+        uint32_t prof_struct_va = gta4_heap_alloc(0x4E8u, 1);
+        wr32(prof_struct_va + 0u, 0x019748F8u);
+        uint32_t info_args[1] = { prof_struct_va };
+        uint32_t info_hr = prof_mgr ? call_com_slot(&cpu, prof_mgr, 3u, info_args, 1u) : 1u;
+        uint32_t saved_vtbl = rd32(prof_struct_va + 0u);
+        uint64_t rstar_id   = rd64(prof_struct_va + 0x08u);
+        const char *nick    = (const char *)GTA4_PTR(prof_struct_va + 0x10u);
+        uint8_t offline_flg = rd8(prof_struct_va + 0x2E7u);
+
+        uint32_t pdir_va = gta4_heap_alloc(260u, 1);
+        uint32_t pdir_args[2] = { pdir_va, 1u };
+        uint32_t pdir_hr = fs_mgr ? call_com_slot(&cpu, fs_mgr, 2u, pdir_args, 2u) : 1u;
+        const char *pdir_str = (const char *)GTA4_PTR(pdir_va);
+        size_t pdir_len = strlen(pdir_str);
+        int ends_bs = (pdir_len > 0u && pdir_str[pdir_len - 1u] == '\\');
+
+        char s0[512], s0bak[512], s0tmp[512], resolved[1024];
+        snprintf(s0, sizeof(s0), "%s/SGTA400", ovr_dir);
+        snprintf(s0bak, sizeof(s0bak), "%s/SGTA400.bak", ovr_dir);
+        snprintf(s0tmp, sizeof(s0tmp), "%s/SGTA400.tmp", ovr_dir);
+        (void)gta4_atomic_write_file(s0, "SGTA4DUMMY", 10u);
+        (void)gta4_atomic_write_file(s0bak, "BAK", 3u);
+        (void)gta4_atomic_write_file(s0tmp, "TMP", 3u);
+
+        char win_glob[300];
+        snprintf(win_glob, sizeof(win_glob), "%s*", pdir_str);
+        char s0_win[300];
+        snprintf(s0_win, sizeof(s0_win), "%sSGTA400", pdir_str);
+        (void)gta4_win32_resolve_path(s0_win, resolved, sizeof(resolved), 0);
+        int resolved_match = (strcmp(resolved, s0) == 0);
+
+        uint32_t glob_va = gta4_guest_strdup(win_glob);
+        uint32_t fd_va   = gta4_heap_alloc(320u, 1);
+        uint32_t ff_args[2] = { glob_va, fd_va };
+        uint32_t fh = call_iat_stdcall(&cpu, "KERNEL32.dll", "FindFirstFileA", ff_args, 2u);
+        int saw_sgta400 = 0, saw_sidecar = 0;
+        if (fh != 0xFFFFFFFFu) {
+            for (;;) {
+                const char *fname = (const char *)GTA4_PTR(fd_va + 44u);
+                if (strcasecmp(fname, "SGTA400") == 0) saw_sgta400 = 1;
+                if (strstr(fname, ".bak") || strstr(fname, ".tmp")) saw_sidecar = 1;
+                uint32_t fn_args[2] = { fh, fd_va };
+                if (!call_iat_stdcall(&cpu, "KERNEL32.dll", "FindNextFileA", fn_args, 2u)) break;
+            }
+            (void)call_iat_stdcall(&cpu, "KERNEL32.dll", "FindClose", &fh, 1u);
+        }
+
+        unlink(s0);
+        unlink(s0bak);
+        unlink(s0tmp);
+        rmdir(ovr_dir);
+        gta4_win32_set_save_override_dir(NULL);
+        gta4_heap_free(iid_prof_va); gta4_heap_free(pp_prof_va);
+        gta4_heap_free(iid_fs_va);   gta4_heap_free(pp_fs_va);
+        gta4_heap_free(prof_struct_va); gta4_heap_free(pdir_va);
+        gta4_heap_free(glob_va); gta4_heap_free(fd_va);
+
+        CHECK(qi_p_hr == 0u && qi_f_hr == 0u &&
+              signed_in == 1u && online == 0u && info_hr == 0u &&
+              saved_vtbl == 0x019748F8u && rstar_id != 0ull &&
+              strcmp(nick, "Player") == 0 && offline_flg == 1u &&
+              pdir_hr == 0u && ends_bs && resolved_match &&
+              saw_sgta400 && !saw_sidecar,
+              "9.13 Offline RGSC profile, save dir, --save-dir & sidecar filter verified");
+    }
+
+#ifdef GTA4_ENABLE_METAL_BACKEND
+    {
+        static const uint32_t kVs3[] = {
+            0xFFFE0300u,
+            0x0200001Fu, 0x80000000u, 0x900F0000u, /* dcl_position v0 */
+            0x0200001Fu, 0x80000000u, 0xE00F0000u, /* dcl_position o0 */
+            0x02000001u, 0xE00F0000u, 0x90E40000u, /* mov o0, v0 */
+            0x0000FFFFu
+        };
+        static const uint32_t kPs3[] = {
+            0xFFFF0300u,
+            0x02000001u, 0x800F0800u, 0xA0E40000u, /* mov oC0, c0 */
+            0x0000FFFFu
+        };
+        char err_buf[256] = "";
+        gta4_mtl_shader_info_t vs_info;
+        gta4_mtl_shader_info_t ps_info;
+        memset(&vs_info, 0, sizeof(vs_info));
+        memset(&ps_info, 0, sizeof(ps_info));
+        int tr_vs = gta4_mtl_translate_sm3(kVs3, (uint32_t)(sizeof(kVs3) / sizeof(kVs3[0])), 0, 0u, &vs_info, err_buf, sizeof(err_buf));
+        int tr_ps = gta4_mtl_translate_sm3(kPs3, (uint32_t)(sizeof(kPs3) / sizeof(kPs3[0])), 1, 0u, &ps_info, err_buf, sizeof(err_buf));
+        int msl_ok = (tr_vs == 0 && tr_ps == 0 &&
+                      vs_info.msl_source != NULL && ps_info.msl_source != NULL &&
+                      strstr(vs_info.msl_source, "vsSys.inv_vp") != NULL &&
+                      gta4_mtl_get_builtin_helper_msl() != NULL);
+        gta4_mtl_free_shader_info(&vs_info);
+        gta4_mtl_free_shader_info(&ps_info);
+
+        const char *hd = getenv("GTA4_HEADLESS_D3D9");
+        int is_headless = (hd && hd[0] == '1');
+        int runtime_ok = 1;
+        if (!is_headless) {
+            if (gta4_d3d9_get_backend_mode() == GTA4_BACKEND_DXVK) {
+                runtime_ok = (strcmp(gta4_d3d9_get_active_backend_name(), "dxvk") == 0);
+            } else {
+                uint32_t d3d_arg = 32u;
+                uint32_t d3d_obj = call_iat_stdcall(&cpu, "d3d9.dll", "Direct3DCreate9", &d3d_arg, 1u);
+                uint32_t pp_va = gta4_heap_alloc(64u, 1);
+                wr32(pp_va + 0u,  320u);
+                wr32(pp_va + 4u,  180u);
+                wr32(pp_va + 8u,  22u);
+                wr32(pp_va + 12u, 1u);
+                wr32(pp_va + 24u, 1u);
+                wr32(pp_va + 28u, g7_hwnd);
+                wr32(pp_va + 32u, 1u);
+                wr32(pp_va + 36u, 1u);
+                wr32(pp_va + 40u, 75u);
+                uint32_t dev_out = gta4_heap_alloc(4u, 1);
+                uint32_t cd_a[6] = { 0u, 1u, g7_hwnd, 0x40u, pp_va, dev_out };
+                uint32_t hr_cd = d3d_obj ? call_com_slot(&cpu, d3d_obj, 16u, cd_a, 6u) : GTA4_E_FAIL;
+                uint32_t dev_obj = rd32(dev_out);
+
+                uint32_t vdecl_va = gta4_heap_alloc(16u, 1);
+                wr16(vdecl_va + 0u, 0u); wr16(vdecl_va + 2u, 0u);
+                wr8(vdecl_va + 4u, 3u); wr8(vdecl_va + 5u, 0u); wr8(vdecl_va + 6u, 0u); wr8(vdecl_va + 7u, 0u);
+                wr16(vdecl_va + 8u, 0x00FFu); wr16(vdecl_va + 10u, 0u);
+                wr8(vdecl_va + 12u, 17u); wr8(vdecl_va + 13u, 0u); wr8(vdecl_va + 14u, 0u); wr8(vdecl_va + 15u, 0u);
+                uint32_t decl_out = gta4_heap_alloc(4u, 1);
+                uint32_t cvd_a[2] = { vdecl_va, decl_out };
+                (void)call_com_slot(&cpu, dev_obj, 86u, cvd_a, 2u);
+                uint32_t decl_obj = rd32(decl_out);
+
+                uint32_t vs_bc_va = gta4_heap_alloc(sizeof(kVs3), 1);
+                uint32_t ps_bc_va = gta4_heap_alloc(sizeof(kPs3), 1);
+                memcpy(GTA4_PTR(vs_bc_va), kVs3, sizeof(kVs3));
+                memcpy(GTA4_PTR(ps_bc_va), kPs3, sizeof(kPs3));
+                uint32_t vs_out = gta4_heap_alloc(4u, 1), ps_out = gta4_heap_alloc(4u, 1);
+                uint32_t cvs_a[2] = { vs_bc_va, vs_out };
+                uint32_t cps_a[2] = { ps_bc_va, ps_out };
+                uint32_t hr_vs = call_com_slot(&cpu, dev_obj, 91u, cvs_a, 2u);
+                uint32_t hr_ps = call_com_slot(&cpu, dev_obj, 106u, cps_a, 2u);
+                uint32_t vs_obj = rd32(vs_out);
+                uint32_t ps_obj = rd32(ps_out);
+
+                uint32_t vb_out = gta4_heap_alloc(4u, 1);
+                uint32_t cvb_a[5] = { 4096u, 0x200u /* D3DUSAGE_DYNAMIC */, 0u, 0u, vb_out };
+                uint32_t hr_vb = call_com_slot(&cpu, dev_obj, 26u, cvb_a, 5u);
+                uint32_t vb_obj = rd32(vb_out);
+
+                uint32_t pdata_va = gta4_heap_alloc(4u, 1);
+                uint32_t lock_a[4] = { 0u, 192u, pdata_va, 0x2000u /* D3DLOCK_DISCARD */ };
+                uint32_t hr_lk = vb_obj ? call_com_slot(&cpu, vb_obj, 11u, lock_a, 4u) : GTA4_E_FAIL;
+                uint32_t vb_ptr = rd32(pdata_va);
+                if (vb_ptr) {
+                    static const float kTri[12] = {
+                        0.0f,  0.5f, 0.5f, 1.0f,
+                        0.5f, -0.5f, 0.5f, 1.0f,
+                       -0.5f, -0.5f, 0.5f, 1.0f
+                    };
+                    memcpy(GTA4_PTR(vb_ptr), kTri, sizeof(kTri));
+                }
+                if (vb_obj) (void)call_com_slot(&cpu, vb_obj, 12u, NULL, 0u);
+
+                uint32_t psc_va = gta4_heap_alloc(16u, 1);
+                wrf32(psc_va + 0u, 0.2f); wrf32(psc_va + 4u, 0.8f); wrf32(psc_va + 8u, 0.4f); wrf32(psc_va + 12u, 1.0f);
+                uint32_t spsc_a[3] = { 0u, psc_va, 1u };
+                uint32_t sss_a[4] = { 0u, vb_obj, 0u, 16u };
+                uint32_t dp_a[3]  = { 4u /* TRIANGLELIST */, 0u, 1u };
+                uint32_t pr_a[4]  = { 0u, 0u, 0u, 0u };
+                (void)call_com_slot(&cpu, dev_obj, 41u, NULL, 0u);
+                (void)call_com_slot(&cpu, dev_obj, 87u, &decl_obj, 1u);
+                (void)call_com_slot(&cpu, dev_obj, 92u, &vs_obj, 1u);
+                (void)call_com_slot(&cpu, dev_obj, 107u, &ps_obj, 1u);
+                (void)call_com_slot(&cpu, dev_obj, 109u, spsc_a, 3u);
+                (void)call_com_slot(&cpu, dev_obj, 100u, sss_a, 4u);
+                uint32_t hr_dp = call_com_slot(&cpu, dev_obj, 81u, dp_a, 3u);
+                (void)call_com_slot(&cpu, dev_obj, 42u, NULL, 0u);
+                uint32_t hr_pr = call_com_slot(&cpu, dev_obj, 17u, pr_a, 4u);
+
+                uint64_t def_cnt = 0ull, fl_cnt = 0ull, dyn_bytes = 0ull;
+                gta4_metal_get_dyn_staging_stats(&def_cnt, &fl_cnt, &dyn_bytes);
+                runtime_ok = (hr_cd == GTA4_S_OK && dev_obj >= GTA4_COM_ARENA_BASE &&
+                              gta4_metal_is_active() == 1 &&
+                              strcmp(gta4_d3d9_get_active_backend_name(), "metal") == 0 &&
+                              hr_vs == GTA4_S_OK && hr_ps == GTA4_S_OK &&
+                              hr_vb == GTA4_S_OK && hr_lk == GTA4_S_OK &&
+                              hr_dp == GTA4_S_OK && hr_pr == GTA4_S_OK &&
+                              dyn_bytes >= 192ull);
+
+                if (vb_obj)   (void)call_com_slot(&cpu, vb_obj, 2u, NULL, 0u);
+                if (ps_obj)   (void)call_com_slot(&cpu, ps_obj, 2u, NULL, 0u);
+                if (vs_obj)   (void)call_com_slot(&cpu, vs_obj, 2u, NULL, 0u);
+                if (decl_obj) (void)call_com_slot(&cpu, decl_obj, 2u, NULL, 0u);
+                if (dev_obj)  (void)call_com_slot(&cpu, dev_obj, 2u, NULL, 0u);
+                if (d3d_obj)  (void)call_com_slot(&cpu, d3d_obj, 2u, NULL, 0u);
+                gta4_heap_free(pp_va); gta4_heap_free(dev_out); gta4_heap_free(vdecl_va);
+                gta4_heap_free(decl_out); gta4_heap_free(vs_bc_va); gta4_heap_free(ps_bc_va);
+                gta4_heap_free(vs_out); gta4_heap_free(ps_out); gta4_heap_free(vb_out);
+                gta4_heap_free(pdata_va); gta4_heap_free(psc_va);
+            }
+        }
+        CHECK(msl_ok && runtime_ok,
+              "9.14 Direct Metal D3D9 backend, SM3.0->MSL PSO & FrameRing zero-copy");
+    }
+#endif
+
     /* Teardown (release COM/DXVK before SDL window, free guest stack before mem_shutdown) */
     gta4_bink_shutdown();
     gta4_wmvcore_shutdown();
@@ -1500,5 +1755,5 @@ int main(int argc, char **argv) {
     gta4_mem_shutdown();
 
     printf("=== ALL %d SMOKE TESTS PASSED ===\n", g_pass_count);
-    return (g_pass_count == 84) ? 0 : 1;
+    return (g_pass_count == GTA4_SMOKE_TOTAL_CHECKS) ? 0 : 1;
 }

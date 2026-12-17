@@ -15,6 +15,7 @@
 #include "win32_common.h"
 #include "../core/dispatch.h"
 #include "../core/mem.h"
+#include "../d3d9_bridge/dxvk_backend.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -525,26 +526,66 @@ static void st_SteamFriends(CPU *c)   { ensure_steam_objects(); GTA4_RET_CDECL(c
 static uint32_t g_rgsc_profile_name_va = 0u;
 static uint32_t g_rgsc_objs[RGSC_NUM_IFACES];
 static uint32_t g_rgsc_vtbls[RGSC_NUM_IFACES];
+static uint32_t g_rgsc_empty_list_obj  = 0u;
+static uint32_t g_rgsc_empty_list_vtbl = 0u;
 static uint8_t  g_rgsc_slot_logged[RGSC_NUM_IFACES][RGSC_MAX_SLOTS];
+static uint32_t g_rgsc_qa_last_auto = 0u;
+static uint32_t g_rgsc_qa_last_menu = 0u;
+static int      g_rgsc_prof_logged = 0;
+static int      g_rgsc_fs_logged = 0;
 
 static const char *g_rgsc_iface_names[RGSC_NUM_IFACES] = {
     "IRgsc",            /* 0  -> 0x0238262C */
-    "IRgscProfileMgr",  /* 1  -> 0x02382638 */
-    "IRgscAchMgr",      /* 2  -> 0x02382630 */
-    "IRgscCommerceMgr", /* 3  -> 0x02382650 */
-    "IRgscUI",          /* 4  -> 0x02382654 */
-    "IRgscPlayerMgr",   /* 5  -> 0x0238263C */
-    "IRgscPresenceMgr", /* 6  -> 0x02382658 */
-    "IRgscTaskMgr",     /* 7  -> 0x02382640 */
-    "IRgscTitleId",     /* 8  -> 0x02382644 */
-    "IRgscSub3",        /* 9  -> 0x0238265C */
-    "IRgscFileSystem",  /* 10 -> 0x02382634 */
-    "IRgscNetwork",     /* 11 -> 0x02382660 */
-    "IRgscTelemetry",   /* 12 -> 0x02382664 */
-    "IRgscSub4",        /* 13 -> 0x02382668 */
-    "IRgscUISub1",      /* 14 -> 0x02382648 */
-    "IRgscUISub2"       /* 15 -> 0x0238264C */
+    "IRgscAchMgr",      /* 1  -> slot 4  (+0x10) -> 0x02382638 ({B2C6916C-...}) */
+    "IRgscProfileMgr",  /* 2  -> slot 5  (+0x14) -> 0x02382630 ({61A90B24-...}) */
+    "IRgscFileSystem",  /* 3  -> slot 6  (+0x18) -> 0x02382650 ({CD1812AD-...}) */
+    "IRgscUI",          /* 4  -> slot 7  (+0x1C) -> 0x02382654 */
+    "IRgscPlayerMgr",   /* 5  -> slot 9  (+0x24) -> 0x0238263C */
+    "IRgscPresenceMgr", /* 6  -> slot 10 (+0x28) -> 0x02382658 */
+    "IRgscTaskMgr",     /* 7  -> slot 11 (+0x2C) -> 0x02382640 */
+    "IRgscTitleId",     /* 8  -> slot 12 (+0x30) -> 0x02382644 */
+    "IRgscCommerceMgr", /* 9  -> slot 15 (+0x3C) -> 0x0238265C */
+    "IRgscGamepadMgr",  /* 10 -> slot 18 (+0x48) -> 0x02382634 ({58B572EF-...}) */
+    "IRgscNetwork",     /* 11 -> slot 19 (+0x4C) -> 0x02382660 */
+    "IRgscTelemetry",   /* 12 -> slot 20 (+0x50) -> 0x02382664 */
+    "IRgscSub4",        /* 13 -> slot 21 (+0x54) -> 0x02382668 */
+    "IRgscUISub1",      /* 14 -> UISub1          -> 0x02382648 */
+    "IRgscUISub2"       /* 15 -> UISub2          -> 0x0238264C */
 };
+
+static const gta4_guid_t k_rgsc_iid_root = {
+    0x97F7A667u, 0x70F7u, 0x4249u, { 0x85u, 0x9Cu, 0xDBu, 0x4Du, 0x97u, 0x71u, 0x98u, 0x5Bu }
+};
+static const gta4_guid_t k_rgsc_iid_ach_mgr = {
+    0xB2C6916Cu, 0x5A0Bu, 0x4BDDu, { 0x91u, 0x11u, 0x8Cu, 0x7Au, 0x8Bu, 0xDFu, 0xF4u, 0xB8u }
+};
+static const gta4_guid_t k_rgsc_iid_prof_mgr = {
+    0x61A90B24u, 0x4BDBu, 0x4D0Eu, { 0x9Cu, 0x41u, 0x7Fu, 0x55u, 0x79u, 0x11u, 0xB2u, 0x22u }
+};
+static const gta4_guid_t k_rgsc_iid_fs = {
+    0xCD1812ADu, 0x182Bu, 0x4253u, { 0xAAu, 0xF3u, 0xA5u, 0x84u, 0xF2u, 0x2Au, 0xE8u, 0xE3u }
+};
+static const gta4_guid_t k_rgsc_iid_gamepad = {
+    0x58B572EFu, 0x01A4u, 0x42EFu, { 0x86u, 0xACu, 0x98u, 0xADu, 0x79u, 0x3Eu, 0x2Du, 0x50u }
+};
+
+static void rgsc_com_qi(CPU *c) {
+    uint32_t this_va = GTA4_ARG(c, 0);
+    uint32_t riid_va = GTA4_ARG(c, 1);
+    uint32_t ppv_va  = GTA4_ARG(c, 2);
+    uint32_t target  = this_va;
+    if (riid_va >= 0x10000u) {
+        gta4_guid_t iid;
+        gta4_read_guid(riid_va, &iid);
+        if (gta4_guid_eq(&iid, &k_rgsc_iid_root))          target = g_rgsc_objs[0];
+        else if (gta4_guid_eq(&iid, &k_rgsc_iid_ach_mgr))  target = g_rgsc_objs[1];
+        else if (gta4_guid_eq(&iid, &k_rgsc_iid_prof_mgr)) target = g_rgsc_objs[2];
+        else if (gta4_guid_eq(&iid, &k_rgsc_iid_fs))       target = g_rgsc_objs[3];
+        else if (gta4_guid_eq(&iid, &k_rgsc_iid_gamepad))  target = g_rgsc_objs[10];
+    }
+    if (ppv_va) wr32(ppv_va, target);
+    GTA4_RET_STDCALL(c, 3, GTA4_S_OK);
+}
 
 static int rgsc_iface_index_from_this(uint32_t this_va) {
     for (uint32_t i = 0; i < RGSC_NUM_IFACES; ++i) {
@@ -577,10 +618,8 @@ DEF_RGSC_SLOT(29) DEF_RGSC_SLOT(30) DEF_RGSC_SLOT(31) DEF_RGSC_SLOT(32)
 DEF_RGSC_SLOT(33) DEF_RGSC_SLOT(34) DEF_RGSC_SLOT(35) DEF_RGSC_SLOT(36)
 DEF_RGSC_SLOT(37) DEF_RGSC_SLOT(38) DEF_RGSC_SLOT(39)
 
-static void com_qi(CPU *c);
-
 static gta4_shim_fn g_rgsc_default_slots[RGSC_MAX_SLOTS] = {
-    com_qi,       rgsc_slot_1,  rgsc_slot_2,  rgsc_slot_3,
+    rgsc_com_qi,  rgsc_slot_1,  rgsc_slot_2,  rgsc_slot_3,
     rgsc_slot_4,  rgsc_slot_5,  rgsc_slot_6,  rgsc_slot_7,
     rgsc_slot_8,  rgsc_slot_9,  rgsc_slot_10, rgsc_slot_11,
     rgsc_slot_12, rgsc_slot_13, rgsc_slot_14, rgsc_slot_15,
@@ -592,6 +631,74 @@ static gta4_shim_fn g_rgsc_default_slots[RGSC_MAX_SLOTS] = {
     rgsc_slot_36, rgsc_slot_37, rgsc_slot_38, rgsc_slot_39,
 };
 
+static int gta4_is_real_guest_mapped(void) {
+    int prot = 0;
+    if (gta4_mem_query(GVA(0x01933688u), NULL, NULL, &prot) != 1 || (prot & GTA4_PROT_READ) == 0) {
+        return 0;
+    }
+    return rd32(GVA(0x01933688u)) == 0x61A90B24u;
+}
+
+static int rgsc_qa_should_fire_frame(uint32_t cur_frame, const char *env_name,
+                                     uint32_t *io_last_target) {
+    const char *csv = getenv(env_name);
+    if (!csv || !csv[0] || cur_frame == 0u) return 0;
+    uint32_t best = 0u;
+    const char *p = csv;
+    while (*p) {
+        char *end = NULL;
+        unsigned long val = strtoul(p, &end, 10);
+        if (end == p) {
+            ++p;
+            continue;
+        }
+        uint32_t target = (uint32_t)val;
+        if (target > *io_last_target && cur_frame >= target) {
+            if (best == 0u || target < best) best = target;
+        }
+        p = (*end == ',') ? (end + 1) : end;
+    }
+    if (best > 0u) {
+        *io_last_target = best;
+        return 1;
+    }
+    return 0;
+}
+
+static void rgsc_qa_invoke_save(CPU *c, uint32_t slot_arg) {
+    gta4_lifted_fn save_fn = gta4_dispatch_lookup(0x01257700u);
+    if (!save_fn) return;
+    /* Clear CTheScripts::OnAMissionFlag (0x01B6923C) for opt-in QA save triggers in Mission 1 free roam */
+    int prot = 0;
+    if (gta4_mem_query(GVA(0x01B6923Cu), NULL, NULL, &prot) == 1 && (prot & GTA4_PROT_WRITE) != 0) {
+        wr8(GVA(0x01B6923Cu), 0u);
+    }
+    /* Ensure at least Safehouse 0 is unlocked so L_01258CE0 does not serialize safehouse_index = -1 */
+    if (gta4_mem_query(GVA(0x01C6D738u), NULL, NULL, &prot) == 1 && (prot & GTA4_PROT_READ) != 0 &&
+        gta4_mem_query(GVA(0x01C6DB38u), NULL, NULL, &prot) == 1 && (prot & GTA4_PROT_WRITE) != 0) {
+        uint32_t sh_count = rd32(GVA(0x01C6D738u));
+        if (sh_count > 0u && sh_count <= 32u) {
+            int any_unlocked = 0;
+            for (uint32_t i = 0u; i < sh_count; ++i) {
+                uint32_t flag_va = GVA(0x01C6DB00u + i * 0x40u + 0x38u);
+                if (gta4_mem_query(flag_va, NULL, NULL, &prot) == 1 && (prot & GTA4_PROT_READ) != 0 &&
+                    rd8(flag_va) != 0u) {
+                    any_unlocked = 1;
+                    break;
+                }
+            }
+            if (!any_unlocked) {
+                wr8(GVA(0x01C6DB38u), 1u);
+            }
+        }
+    }
+    CPU saved = *c;
+    push32(c, slot_arg);
+    push32(c, 0x0EFFFFFAu);
+    save_fn(c);
+    *c = saved;
+}
+
 static void rgsc_com_init_5(CPU *c) {
     pthread_mutex_lock(&g_stats_mtx);
     stats_load_locked();
@@ -600,20 +707,22 @@ static void rgsc_com_init_5(CPU *c) {
     GTA4_RET_STDCALL(c, 5, 0u);
 }
 static void rgsc_com_update_1(CPU *c)         { GTA4_RET_STDCALL(c, 1, 0u); }
-static void rgsc_com_get_prof_1(CPU *c)       { GTA4_RET_STDCALL(c, 1, g_rgsc_objs[1]); }
-static void rgsc_com_get_ach_1(CPU *c)        { GTA4_RET_STDCALL(c, 1, g_rgsc_objs[2]); }
-static void rgsc_com_get_comm_1(CPU *c)       { GTA4_RET_STDCALL(c, 1, g_rgsc_objs[3]); }
+static void rgsc_com_get_ach_1(CPU *c)        { GTA4_RET_STDCALL(c, 1, g_rgsc_objs[1]); }
+static void rgsc_com_get_prof_1(CPU *c)       { GTA4_RET_STDCALL(c, 1, g_rgsc_objs[2]); }
+static void rgsc_com_get_fs_1(CPU *c)         { GTA4_RET_STDCALL(c, 1, g_rgsc_objs[3]); }
 static void rgsc_com_get_ui_1(CPU *c)         { GTA4_RET_STDCALL(c, 1, g_rgsc_objs[4]); }
 static void rgsc_com_get_player_1(CPU *c)     { GTA4_RET_STDCALL(c, 1, g_rgsc_objs[5]); }
 static void rgsc_com_get_pres_1(CPU *c)       { GTA4_RET_STDCALL(c, 1, g_rgsc_objs[6]); }
 static void rgsc_com_get_task_1(CPU *c)       { GTA4_RET_STDCALL(c, 1, g_rgsc_objs[7]); }
 static void rgsc_com_get_title_1(CPU *c)      { GTA4_RET_STDCALL(c, 1, g_rgsc_objs[8]); }
-static void rgsc_com_get_sub3_1(CPU *c)       { GTA4_RET_STDCALL(c, 1, g_rgsc_objs[9]); }
-static void rgsc_com_get_fs_1(CPU *c)         { GTA4_RET_STDCALL(c, 1, g_rgsc_objs[10]); }
+static void rgsc_com_get_comm_1(CPU *c)       { GTA4_RET_STDCALL(c, 1, g_rgsc_objs[9]); }
+static void rgsc_com_get_gamepad_1(CPU *c)    { GTA4_RET_STDCALL(c, 1, g_rgsc_objs[10]); }
 static void rgsc_com_get_net_1(CPU *c)        { GTA4_RET_STDCALL(c, 1, g_rgsc_objs[11]); }
 static void rgsc_com_get_telem_1(CPU *c)      { GTA4_RET_STDCALL(c, 1, g_rgsc_objs[12]); }
 static void rgsc_com_get_sub4_1(CPU *c)       { GTA4_RET_STDCALL(c, 1, g_rgsc_objs[13]); }
 
+static void rgsc_ui_nop_1(CPU *c)          { GTA4_RET_STDCALL(c, 1, 0u); }
+static void rgsc_ui_is_ready_1(CPU *c)     { GTA4_RET_STDCALL(c, 1, 0u); }
 static void rgsc_ui_on_create_dev_3(CPU *c)  { GTA4_RET_STDCALL(c, 3, 0u); }
 static void rgsc_ui_get_sub1_1(CPU *c)        { GTA4_RET_STDCALL(c, 1, g_rgsc_objs[14]); }
 static void rgsc_ui_get_sub2_1(CPU *c)        { GTA4_RET_STDCALL(c, 1, g_rgsc_objs[15]); }
@@ -623,47 +732,159 @@ static void rgsc_ui_on_msg_4(CPU *c)          { GTA4_RET_STDCALL(c, 4, 0u); }
 static void rgsc_ui_is_visible_1(CPU *c)      { GTA4_RET_STDCALL(c, 1, 0u); }
 static void rgsc_ui_set_flag_2(CPU *c)        { GTA4_RET_STDCALL(c, 2, 0u); }
 
-static void rgsc_ach_is_ready_1(CPU *c)       { GTA4_RET_STDCALL(c, 1, 0u); }
-static void rgsc_ach_read_2(CPU *c)           { GTA4_RET_STDCALL(c, 2, 0x80004005u); }
+static void rgsc_ret0_thiscall0(CPU *c)       { GTA4_RET_THISCALL(c, 0, 0u); }
+static void rgsc_ret0_std1(CPU *c)            { GTA4_RET_STDCALL(c, 1, 0u); }
+static void rgsc_ret0_std2(CPU *c)            { GTA4_RET_STDCALL(c, 2, 0u); }
+static void rgsc_ret0_std3(CPU *c)            { GTA4_RET_STDCALL(c, 3, 0u); }
+static void rgsc_ret0_std4(CPU *c)            { GTA4_RET_STDCALL(c, 4, 0u); }
+static void rgsc_ret0_std5(CPU *c)            { GTA4_RET_STDCALL(c, 5, 0u); }
+static void rgsc_ret0_std6(CPU *c)            { GTA4_RET_STDCALL(c, 6, 0u); }
+static void rgsc_ret0_std7(CPU *c)            { GTA4_RET_STDCALL(c, 7, 0u); }
+static void rgsc_ret0_std11(CPU *c)           { GTA4_RET_STDCALL(c, 11, 0u); }
+static void rgsc_fail_std2(CPU *c)            { GTA4_RET_STDCALL(c, 2, GTA4_E_FAIL); }
+static void rgsc_fail_std6(CPU *c)            { GTA4_RET_STDCALL(c, 6, GTA4_E_FAIL); }
+static void rgsc_fail_std8(CPU *c)            { GTA4_RET_STDCALL(c, 8, GTA4_E_FAIL); }
+static void rgsc_fail_std10(CPU *c)           { GTA4_RET_STDCALL(c, 10, GTA4_E_FAIL); }
+
+static void rgsc_ach_read_5(CPU *c) {
+    uint32_t out_pp = GTA4_ARG(c, 4);
+    if (out_pp >= 0x10000u) wr32(out_pp, g_rgsc_empty_list_obj);
+    GTA4_RET_STDCALL(c, 5, GTA4_S_OK);
+}
 static void rgsc_telem_create_2(CPU *c)       { GTA4_RET_STDCALL(c, 2, g_rgsc_objs[12]); }
 
-static void rgsc_fs_mount_3(CPU *c)           { GTA4_RET_STDCALL(c, 3, 0u); }
-static void rgsc_task_dispatch_4(CPU *c)      { GTA4_RET_STDCALL(c, 4, 0u); }
-static void rgsc_prof_is_signed_in_2(CPU *c)  { GTA4_RET_STDCALL(c, 2, 0u); } /* 0 -> sete=1 */
-static void rgsc_prof_enum_10(CPU *c)         { GTA4_RET_STDCALL(c, 10, 0x80004005u); }
-static void rgsc_prof_read_5(CPU *c)          { GTA4_RET_STDCALL(c, 5, 0x80004005u); }
+static uint64_t rgsc_get_active_profile_id64(char out_id8[16]) {
+    char host_dir[1024];
+    out_id8[0] = '\0';
+    (void)gta4_win32_get_profile_save_dir(host_dir, sizeof(host_dir), out_id8, 16u, 1);
+    if (!out_id8[0]) snprintf(out_id8, 16u, "F0000001");
+    unsigned long long parsed = strtoull(out_id8, NULL, 16);
+    if (parsed == 0ull || parsed == ~0ull) parsed = 0xF0000001ull;
+    return (uint64_t)parsed;
+}
+
+/* IRgscProfileManager ({61A90B24-4BDB-4D0E-9C41-7F557911B222} -> 0x02382630) */
+static void rgsc_prof_mgr_is_signed_in_1(CPU *c) {
+    if (gta4_is_real_guest_mapped()) {
+        /* Keep bPromptBeforeAutosaveOverwrite cleared on the main loop as well */
+        int prot = 0;
+        if (gta4_mem_query(GVA(0x019C1BA7u), NULL, NULL, &prot) == 1 && (prot & GTA4_PROT_WRITE) != 0) {
+            wr8(GVA(0x019C1BA7u), 0u);
+        }
+        if (c->fs_base >= 0x10000u && rd32(c->fs_base + 0x24u) == 1000u) {
+            uint32_t cur_frame = gta4_d3d9_get_frame_count();
+            if (rgsc_qa_should_fire_frame(cur_frame, "GTA4_QA_AUTOSAVE_FRAMES", &g_rgsc_qa_last_auto)) {
+                fprintf(stderr, "[rgsc/QA] Triggering silent autosave L_01257700(-1) at frame #%u\n", cur_frame);
+                rgsc_qa_invoke_save(c, 0xFFFFFFFFu);
+            } else if (rgsc_qa_should_fire_frame(cur_frame, "GTA4_QA_SAVEMENU_FRAME", &g_rgsc_qa_last_menu)) {
+                fprintf(stderr, "[rgsc/QA] Triggering manual save menu L_01257700(0) at frame #%u\n", cur_frame);
+                rgsc_qa_invoke_save(c, 0u);
+            }
+        }
+    }
+    GTA4_RET_STDCALL(c, 1, 1u); /* TRUE */
+}
+static void rgsc_prof_mgr_is_online_1(CPU *c)     { GTA4_RET_STDCALL(c, 1, 0u); } /* FALSE (offline) */
+static void rgsc_prof_mgr_get_sign_in_info_2(CPU *c) {
+    uint32_t profile_va = GTA4_ARG(c, 1);
+    if (profile_va >= 0x10000u) {
+        char id8[16];
+        uint64_t rockstar_id = rgsc_get_active_profile_id64(id8);
+        /* Keep [profile_va + 0x00] (RgscProfile vtable 0x019748F8) intact! */
+        wr64(profile_va + 0x08u, rockstar_id);
+        memset(GTA4_PTR(profile_va + 0x10u), 0, 0x33u);
+        snprintf((char *)GTA4_PTR(profile_va + 0x10u), 0x33u, "Player");
+        wr8(profile_va + 0x2E7u, 1u); /* offline profile flag */
+        if (!g_rgsc_prof_logged) {
+            g_rgsc_prof_logged = 1;
+            fprintf(stderr, "[rgsc/COM] Offline profile signed in: name='Player' id=%s (0x%llX)\n",
+                    id8, (unsigned long long)rockstar_id);
+        }
+    }
+    GTA4_RET_STDCALL(c, 2, GTA4_S_OK);
+}
+static void rgsc_prof_mgr_is_signing_in_1(CPU *c) { GTA4_RET_STDCALL(c, 1, 0u); }
+static void rgsc_prof_mgr_action_4(CPU *c)        { GTA4_RET_STDCALL(c, 4, 0u); }
+
+/* IRgscFileSystem ({CD1812AD-182B-4253-AAF3-A584F22AE8E3} -> 0x02382650) */
+static void rgsc_fs_get_profile_dir_3(CPU *c) {
+    uint32_t out_buf_va = GTA4_ARG(c, 1);
+    uint32_t create_dir = GTA4_ARG(c, 2);
+    char host_dir[1024];
+    char prof_id8[16];
+    host_dir[0] = '\0';
+    prof_id8[0] = '\0';
+    (void)gta4_win32_get_profile_save_dir(host_dir, sizeof(host_dir), prof_id8, sizeof(prof_id8), create_dir != 0u);
+    if (!prof_id8[0]) snprintf(prof_id8, sizeof(prof_id8), "F0000001");
+    if (out_buf_va >= 0x10000u) {
+        char win_dir[260];
+        /* MUST end with trailing backslash: L_010029B0 concatenates "SGTA400" directly. */
+        snprintf(win_dir, sizeof(win_dir),
+                 "C:\\Users\\Player\\Documents\\Rockstar Games\\GTA IV\\Profiles\\%s\\", prof_id8);
+        snprintf((char *)GTA4_PTR(out_buf_va), 260u, "%s", win_dir);
+        if (!g_rgsc_fs_logged) {
+            g_rgsc_fs_logged = 1;
+            fprintf(stderr, "[rgsc/COM] IRgscFileSystem::GetProfileDirectory -> '%s' (host: '%s')\n",
+                    win_dir, host_dir);
+        }
+    }
+    GTA4_RET_STDCALL(c, 3, GTA4_S_OK);
+}
 
 static void ensure_rgsc_objects(void) {
     if (g_rgsc_objs[0]) return;
+    if (!g_rgsc_empty_list_obj) {
+        gta4_shim_fn lfns[8];
+        memcpy(lfns, g_rgsc_default_slots, sizeof(lfns));
+        lfns[1] = rgsc_ret0_thiscall0; /* GetCount() (__thiscall) -> 0 */
+        lfns[2] = rgsc_ret0_thiscall0;
+        g_rgsc_empty_list_vtbl = gta4_com_build_vtable("IRgscEmptyList", NULL, lfns, 8u);
+        g_rgsc_empty_list_obj  = gta4_com_alloc(16u);
+        if (g_rgsc_empty_list_obj) {
+            wr32(g_rgsc_empty_list_obj, g_rgsc_empty_list_vtbl);
+            wr32(g_rgsc_empty_list_obj + 4u, 1u);
+        }
+    }
     for (uint32_t i = 0; i < RGSC_NUM_IFACES; ++i) {
         gta4_shim_fn fns[RGSC_MAX_SLOTS];
         memcpy(fns, g_rgsc_default_slots, sizeof(fns));
         if (i == 0u) {
             fns[3]  = rgsc_com_update_1;
-            fns[4]  = rgsc_com_get_prof_1;
-            fns[5]  = rgsc_com_get_ach_1;
-            fns[6]  = rgsc_com_get_comm_1;
+            fns[4]  = rgsc_com_get_ach_1;
+            fns[5]  = rgsc_com_get_prof_1;
+            fns[6]  = rgsc_com_get_fs_1;
             fns[7]  = rgsc_com_get_ui_1;
             fns[8]  = rgsc_com_init_5;
             fns[9]  = rgsc_com_get_player_1;
             fns[10] = rgsc_com_get_pres_1;
             fns[11] = rgsc_com_get_task_1;
             fns[12] = rgsc_com_get_title_1;
-            fns[15] = rgsc_com_get_sub3_1;
-            fns[18] = rgsc_com_get_fs_1;
+            fns[15] = rgsc_com_get_comm_1;
+            fns[18] = rgsc_com_get_gamepad_1;
             fns[19] = rgsc_com_get_net_1;
             fns[20] = rgsc_com_get_telem_1;
             fns[21] = rgsc_com_get_sub4_1;
         } else if (i == 1u) {
-            fns[1]  = rgsc_prof_enum_10;
-            fns[2]  = rgsc_prof_read_5;
-            fns[3]  = rgsc_prof_is_signed_in_2;
+            fns[1]  = rgsc_fail_std10;
+            fns[2]  = rgsc_ach_read_5;
+            fns[3]  = rgsc_ret0_std2;
         } else if (i == 2u) {
-            fns[1]  = rgsc_ach_is_ready_1;
-            fns[2]  = rgsc_ach_is_ready_1;
-            fns[3]  = rgsc_ach_read_2;
+            fns[1]  = rgsc_prof_mgr_is_signed_in_1;
+            fns[2]  = rgsc_prof_mgr_is_online_1;
+            fns[3]  = rgsc_prof_mgr_get_sign_in_info_2;
+            fns[4]  = rgsc_ret0_std1;
+            fns[5]  = rgsc_ret0_std2;
+            fns[6]  = rgsc_prof_mgr_is_signing_in_1;
+            fns[7]  = rgsc_ret0_std2;
+            fns[8]  = rgsc_prof_mgr_action_4;
+        } else if (i == 3u) {
+            fns[1]  = rgsc_ret0_std2;
+            fns[2]  = rgsc_fs_get_profile_dir_3;
         } else if (i == 4u) {
+            fns[1]  = rgsc_ui_nop_1;
+            fns[2]  = rgsc_ui_is_ready_1;
             fns[4]  = rgsc_ui_on_create_dev_3;
+            fns[8]  = rgsc_ui_set_flag_2;
             fns[12] = rgsc_ui_get_sub1_1;
             fns[13] = rgsc_ui_get_sub2_1;
             fns[18] = rgsc_ui_set_win_2;
@@ -671,12 +892,34 @@ static void ensure_rgsc_objects(void) {
             fns[20] = rgsc_ui_on_msg_4;
             fns[21] = rgsc_ui_is_visible_1;
             fns[22] = rgsc_ui_set_flag_2;
+            fns[23] = rgsc_ui_is_visible_1;
+        } else if (i == 5u) {
+            fns[1]  = rgsc_fail_std8;
+            fns[2]  = rgsc_fail_std6;
+            fns[5]  = rgsc_ret0_std3;
+            fns[8]  = rgsc_ret0_std1;
+            fns[10] = rgsc_ret0_std1;
+        } else if (i == 6u) {
+            fns[1]  = rgsc_fail_std2;
         } else if (i == 7u) {
-            fns[3]  = rgsc_task_dispatch_4;
+            fns[1]  = rgsc_ret0_std5;
+            fns[2]  = rgsc_ret0_std5;
+            fns[3]  = rgsc_ret0_std4;
+            fns[4]  = rgsc_ret0_std4;
+            fns[7]  = rgsc_ret0_std6;
+            fns[8]  = rgsc_ret0_std7;
+            fns[9]  = rgsc_ret0_std11;
+            fns[12] = rgsc_ret0_std2;
+            fns[13] = rgsc_ret0_std2;
+            fns[20] = rgsc_ret0_std2;
+            fns[21] = rgsc_ret0_std2;
         } else if (i == 10u) {
-            fns[1]  = rgsc_fs_mount_3;
+            fns[1]  = rgsc_ret0_std3;
+        } else if (i == 11u) {
+            fns[2]  = rgsc_ret0_std2;
         } else if (i == 12u) {
             fns[6]  = rgsc_telem_create_2;
+            fns[12] = rgsc_ret0_std4;
         }
         g_rgsc_vtbls[i] = gta4_com_build_vtable(g_rgsc_iface_names[i], NULL, fns, RGSC_MAX_SLOTS);
         g_rgsc_objs[i]  = gta4_com_alloc(16u);
@@ -703,7 +946,7 @@ static void rgsc_Update(CPU *c)         { GTA4_RET_STDCALL(c, 0, 1u); }
 static void rgsc_IsSignedIn(CPU *c)     { GTA4_RET_STDCALL(c, 0, 1u); }
 static void rgsc_IsOnline(CPU *c)       { GTA4_RET_STDCALL(c, 0, 0u); }
 static void rgsc_GetProfileName(CPU *c) {
-    if (!g_rgsc_profile_name_va) g_rgsc_profile_name_va = gta4_guest_strdup("OfflinePlayer");
+    if (!g_rgsc_profile_name_va) g_rgsc_profile_name_va = gta4_guest_strdup("Player");
     GTA4_RET_STDCALL(c, 0, g_rgsc_profile_name_va);
 }
 static void rgsc_IsEpisodeUnlocked(CPU *c) {
@@ -888,7 +1131,13 @@ void gta4_offline_trilogy_reset(void) {
     g_rgsc_profile_name_va = 0u;
     memset(g_rgsc_objs, 0, sizeof(g_rgsc_objs));
     memset(g_rgsc_vtbls, 0, sizeof(g_rgsc_vtbls));
+    g_rgsc_empty_list_obj  = 0u;
+    g_rgsc_empty_list_vtbl = 0u;
     memset(g_rgsc_slot_logged, 0, sizeof(g_rgsc_slot_logged));
+    g_rgsc_qa_last_auto    = 0u;
+    g_rgsc_qa_last_menu    = 0u;
+    g_rgsc_prof_logged     = 0;
+    g_rgsc_fs_logged       = 0;
     g_dxgi_factory_vtbl    = 0u;
     g_dxgi_adapter_vtbl    = 0u;
     g_dd7_vtbl             = 0u;

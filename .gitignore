@@ -81,7 +81,10 @@ analysis/lift_*.log
 
 # === Build Artifacts & Android CMake / Gradle Outputs ===
 build/
+build/pgo/
 build-*/
+*.profraw
+*.profdata
 out/
 cmake-build-*/
 .cxx/
@@ -96,6 +99,9 @@ local.properties
 *.a
 *.lib
 *.so
+*.dylib
+*.DYLIB
+*.app/
 *.apk
 *.aab
 *.dex

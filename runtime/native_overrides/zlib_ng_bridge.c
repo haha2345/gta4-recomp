@@ -420,6 +420,8 @@ int gta4_zlib_deflate_mem(const void *src, size_t src_len,
     return (rc == Z_STREAM_END) ? Z_OK : rc;
 }
 
+void gta4_zlib_ng_bridge_link_anchor(void) {}
+
 uint32_t gta4_zlib_crc32(uint32_t crc, const void *buf, size_t len) {
     return (uint32_t)crc32((unsigned long)crc, (const unsigned char *)buf, (unsigned int)len);
 }

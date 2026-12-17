@@ -22,7 +22,7 @@
 
 #define GTA4_MAX_WND_CLASSES 32
 #define GTA4_MAX_HWNDS       32
-#define GTA4_MSG_QUEUE_CAP   64
+#define GTA4_MSG_QUEUE_CAP   256
 
 typedef struct {
     int      used;
@@ -60,7 +60,11 @@ static uint32_t        g_next_atom        = 0xC001u;
 static uint32_t        g_next_hwnd        = 0x00200010u;
 static uint32_t        g_next_hook        = 0x00410001u;
 static uint32_t        g_next_hdc         = 0x00310002u;
+#if defined(__ANDROID__)
 static int32_t         g_cursor_show_cnt  = -1; /* Always hidden on handheld */
+#else
+static int32_t         g_cursor_show_cnt  = 0;  /* Desktop starts visible (0) per Win32 spec */
+#endif
 static int             g_posted_quit      = 0;
 static uint32_t        g_posted_quit_code = 0u;
 static uint32_t        g_capture_hwnd     = 0u;
@@ -110,6 +114,16 @@ void gta4_user32_get_display_size(uint32_t *out_w, uint32_t *out_h) {
 
 void gta4_user32_enqueue_message(uint32_t hwnd, uint32_t msg, uint32_t wparam, uint32_t lparam) {
     pthread_mutex_lock(&g_msg_lock);
+    /* Coalesce consecutive WM_MOUSEMOVE events for the same window to keep queue responsive */
+    if (msg == 0x0200u && g_msg_cnt > 0u) {
+        uint32_t last = (g_msg_head + g_msg_cnt - 1u) % GTA4_MSG_QUEUE_CAP;
+        if (g_msg_q[last].hwnd == hwnd && g_msg_q[last].msg == 0x0200u) {
+            g_msg_q[last].wparam = wparam;
+            g_msg_q[last].lparam = lparam;
+            pthread_mutex_unlock(&g_msg_lock);
+            return;
+        }
+    }
     if (g_msg_cnt < GTA4_MSG_QUEUE_CAP) {
         uint32_t tail = (g_msg_head + g_msg_cnt) % GTA4_MSG_QUEUE_CAP;
         g_msg_q[tail].hwnd   = hwnd;
@@ -373,16 +387,39 @@ static void u32_GetParent(CPU *c) {
     GTA4_RET_STDCALL(c, 1, p);
 }
 
+static void resolve_client_size_and_style(uint32_t hwnd, int32_t *out_w, int32_t *out_h,
+                                          uint32_t *out_style, uint32_t *out_exs) {
+    uint32_t hook_w = 0u, hook_h = 0u;
+    int got_hook = 0;
+    pthread_mutex_lock(&g_hooks_lock);
+    int (*cs_fn)(uint32_t, uint32_t *, uint32_t *) = g_win_hooks.get_window_client_size;
+    pthread_mutex_unlock(&g_hooks_lock);
+    if (cs_fn && cs_fn(hwnd, &hook_w, &hook_h) == 0 && hook_w > 0u && hook_h > 0u) {
+        got_hook = 1;
+    }
+
+    uint32_t dw = 1920u, dh = 1080u;
+    if (!got_hook) gta4_user32_get_display_size(&dw, &dh);
+
+    pthread_mutex_lock(&g_u32_wnd_lock);
+    wnd_obj_t *w = find_hwnd_locked(hwnd);
+    int32_t cw = got_hook ? (int32_t)hook_w : ((w && w->w > 0) ? w->w : (int32_t)dw);
+    int32_t ch = got_hook ? (int32_t)hook_h : ((w && w->h > 0) ? w->h : (int32_t)dh);
+    uint32_t st = w ? w->style : 0x90000000u;
+    uint32_t ex = w ? w->exstyle : 0u;
+    pthread_mutex_unlock(&g_u32_wnd_lock);
+
+    if (out_w) *out_w = cw;
+    if (out_h) *out_h = ch;
+    if (out_style) *out_style = st;
+    if (out_exs) *out_exs = ex;
+}
+
 static void u32_GetClientRect(CPU *c) {
     uint32_t hwnd = GTA4_ARG(c, 0);
     uint32_t rc   = GTA4_ARG(c, 1);
-    uint32_t dw = 1920u, dh = 1080u;
-    gta4_user32_get_display_size(&dw, &dh);
-    pthread_mutex_lock(&g_u32_wnd_lock);
-    wnd_obj_t *w = find_hwnd_locked(hwnd);
-    int32_t cw = (w && w->w > 0) ? w->w : (int32_t)dw;
-    int32_t ch = (w && w->h > 0) ? w->h : (int32_t)dh;
-    pthread_mutex_unlock(&g_u32_wnd_lock);
+    int32_t cw = 0, ch = 0;
+    resolve_client_size_and_style(hwnd, &cw, &ch, NULL, NULL);
     if (rc) {
         wr32(rc + 0u,  0u);
         wr32(rc + 4u,  0u);
@@ -396,15 +433,9 @@ static void u32_GetWindowInfo(CPU *c) {
     uint32_t hwnd   = GTA4_ARG(c, 0);
     uint32_t pwi_va = GTA4_ARG(c, 1);
     if (!pwi_va) { GTA4_RET_STDCALL(c, 2, 0u); return; }
-    uint32_t dw = 1920u, dh = 1080u;
-    gta4_user32_get_display_size(&dw, &dh);
-    pthread_mutex_lock(&g_u32_wnd_lock);
-    wnd_obj_t *w = find_hwnd_locked(hwnd);
-    int32_t cw = (w && w->w > 0) ? w->w : (int32_t)dw;
-    int32_t ch = (w && w->h > 0) ? w->h : (int32_t)dh;
-    uint32_t style = w ? w->style : 0x90000000u;
-    uint32_t exs   = w ? w->exstyle : 0u;
-    pthread_mutex_unlock(&g_u32_wnd_lock);
+    int32_t cw = 0, ch = 0;
+    uint32_t style = 0x90000000u, exs = 0u;
+    resolve_client_size_and_style(hwnd, &cw, &ch, &style, &exs);
 
     memset(GTA4_PTR(pwi_va), 0, 60);
     wr32(pwi_va + 0u,  60u);
@@ -454,12 +485,26 @@ static void u32_LoadCursorA(CPU *c) { GTA4_RET_STDCALL(c, 2, 0x00010001u); }
 static void u32_LoadIconA(CPU *c)   { GTA4_RET_STDCALL(c, 2, 0x00010002u); }
 static void u32_ShowCursor(CPU *c) {
     int bshow = (GTA4_ARG(c, 0) != 0u);
+#if defined(__ANDROID__)
     if (bshow) {
         if (g_cursor_show_cnt < -1) g_cursor_show_cnt++;
     } else {
         g_cursor_show_cnt--;
     }
-    GTA4_RET_STDCALL(c, 1, (uint32_t)g_cursor_show_cnt);
+    int32_t cnt = g_cursor_show_cnt;
+#else
+    pthread_mutex_lock(&g_u32_wnd_lock);
+    if (bshow) g_cursor_show_cnt++;
+    else       g_cursor_show_cnt--;
+    int32_t cnt = g_cursor_show_cnt;
+    pthread_mutex_unlock(&g_u32_wnd_lock);
+
+    pthread_mutex_lock(&g_hooks_lock);
+    void (*sc_fn)(int) = g_win_hooks.on_show_cursor;
+    pthread_mutex_unlock(&g_hooks_lock);
+    if (sc_fn) sc_fn(cnt >= 0 ? 1 : 0);
+#endif
+    GTA4_RET_STDCALL(c, 1, (uint32_t)cnt);
 }
 
 static void u32_GetDC(CPU *c) {
@@ -495,9 +540,15 @@ static void u32_EnumDisplayDevicesA(CPU *c) {
     memset(GTA4_PTR(dd_va), 0, cb);
     wr32(dd_va + 0u, cb);
     snprintf((char *)GTA4_PTR(dd_va + 4u),   32,  "\\\\.\\DISPLAY1");
+#ifdef __APPLE__
+    snprintf((char *)GTA4_PTR(dd_va + 36u),  128, "Apple Silicon GPU");
+    wr32(dd_va + 164u, 0x00000005u); /* DISPLAY_DEVICE_ACTIVE | DISPLAY_DEVICE_PRIMARY_DEVICE */
+    snprintf((char *)GTA4_PTR(dd_va + 168u), 128, "PCI\\VEN_106B&DEV_0001");
+#else
     snprintf((char *)GTA4_PTR(dd_va + 36u),  128, "RP6 Adreno 740 Turnip");
     wr32(dd_va + 164u, 0x00000005u); /* DISPLAY_DEVICE_ACTIVE | DISPLAY_DEVICE_PRIMARY_DEVICE */
     snprintf((char *)GTA4_PTR(dd_va + 168u), 128, "PCI\\VEN_5143&DEV_0740");
+#endif
     GTA4_RET_STDCALL(c, 4, 1u);
 }
 
@@ -811,7 +862,16 @@ static void u32_GetKeyboardLayoutNameA(CPU *c) {
 
 static void u32_GetKeyboardState(CPU *c) {
     uint32_t st_va = GTA4_ARG(c, 0);
-    if (st_va) memset(GTA4_PTR(st_va), 0, 256);
+    if (st_va) {
+        pthread_mutex_lock(&g_hooks_lock);
+        void (*vk_fn)(uint8_t[256]) = g_win_hooks.get_vk_keyboard_state;
+        pthread_mutex_unlock(&g_hooks_lock);
+        if (vk_fn) {
+            vk_fn((uint8_t *)GTA4_PTR(st_va));
+        } else {
+            memset(GTA4_PTR(st_va), 0, 256);
+        }
+    }
     GTA4_RET_STDCALL(c, 1, 1u);
 }
 
@@ -827,12 +887,21 @@ static uint8_t us_ansi_vk_to_char(uint32_t vk, int shifted) {
         static const char kShiftNum[10] = { ')','!','@','#','$','%','^','&','*','(' };
         return (uint8_t)(shifted ? kShiftNum[vk - '0'] : (char)vk);
     }
+    if (vk >= 0x60u && vk <= 0x69u) {
+        return (uint8_t)('0' + (vk - 0x60u));
+    }
     switch (vk) {
         case 0x08u: return '\b';
         case 0x09u: return '\t';
         case 0x0Du: return '\r';
         case 0x1Bu: return 0x1Bu;
         case 0x20u: return ' ';
+        case 0x6Au: return '*';
+        case 0x6Bu: return '+';
+        case 0x6Du: return '-';
+        case 0x6Eu: return '.';
+        case 0x6Fu: return '/';
+        case 0x92u: return '=';
         case 0xBAu: return (uint8_t)(shifted ? ':' : ';');
         case 0xBBu: return (uint8_t)(shifted ? '+' : '=');
         case 0xBCu: return (uint8_t)(shifted ? '<' : ',');
@@ -844,38 +913,162 @@ static uint8_t us_ansi_vk_to_char(uint32_t vk, int shifted) {
         case 0xDCu: return (uint8_t)(shifted ? '|' : '\\');
         case 0xDDu: return (uint8_t)(shifted ? '}' : ']');
         case 0xDEu: return (uint8_t)(shifted ? '"' : '\'');
+        case 0xE2u: return (uint8_t)(shifted ? '|' : '\\');
         default:    return 0u;
     }
+}
+
+static uint32_t vk_to_vsc(uint32_t vk, int extended_ex) {
+    static const uint8_t kAlphaScan[26] = {
+        0x1E,0x30,0x2E,0x20,0x12,0x21,0x22,0x23,0x17,0x24,0x25,0x26,0x32,
+        0x31,0x18,0x19,0x10,0x13,0x1F,0x14,0x16,0x2F,0x11,0x2D,0x15,0x2C
+    };
+    if (vk >= 'A' && vk <= 'Z') return kAlphaScan[vk - 'A'];
+    if (vk >= '1' && vk <= '9') return 0x02u + (vk - '1');
+    if (vk >= 0x70u && vk <= 0x79u) return 0x3Bu + (vk - 0x70u); /* F1..F10 */
+    switch (vk) {
+        case '0':    return 0x0Bu;
+        case 0x08u:  return 0x0Eu; /* VK_BACK */
+        case 0x09u:  return 0x0Fu; /* VK_TAB */
+        case 0x0Du:  return 0x1Cu; /* VK_RETURN */
+        case 0x10u:  return 0x2Au; /* VK_SHIFT */
+        case 0xA0u:  return 0x2Au; /* VK_LSHIFT */
+        case 0xA1u:  return 0x36u; /* VK_RSHIFT */
+        case 0x11u:  return 0x1Du; /* VK_CONTROL */
+        case 0xA2u:  return 0x1Du; /* VK_LCONTROL */
+        case 0xA3u:  return extended_ex ? 0xE01Du : 0x1Du; /* VK_RCONTROL */
+        case 0x12u:  return 0x38u; /* VK_MENU */
+        case 0xA4u:  return 0x38u; /* VK_LMENU */
+        case 0xA5u:  return extended_ex ? 0xE038u : 0x38u; /* VK_RMENU */
+        case 0x13u:  return 0x45u; /* VK_PAUSE */
+        case 0x14u:  return 0x3Au; /* VK_CAPITAL */
+        case 0x1Bu:  return 0x01u; /* VK_ESCAPE */
+        case 0x20u:  return 0x39u; /* VK_SPACE */
+        case 0x21u:  return extended_ex ? 0xE049u : 0x49u; /* VK_PRIOR */
+        case 0x22u:  return extended_ex ? 0xE051u : 0x51u; /* VK_NEXT */
+        case 0x23u:  return extended_ex ? 0xE04Fu : 0x4Fu; /* VK_END */
+        case 0x24u:  return extended_ex ? 0xE047u : 0x47u; /* VK_HOME */
+        case 0x25u:  return extended_ex ? 0xE04Bu : 0x4Bu; /* VK_LEFT */
+        case 0x26u:  return extended_ex ? 0xE048u : 0x48u; /* VK_UP */
+        case 0x27u:  return extended_ex ? 0xE04Du : 0x4Du; /* VK_RIGHT */
+        case 0x28u:  return extended_ex ? 0xE050u : 0x50u; /* VK_DOWN */
+        case 0x2Cu:  return extended_ex ? 0xE037u : 0x37u; /* VK_SNAPSHOT */
+        case 0x2Du:  return extended_ex ? 0xE052u : 0x52u; /* VK_INSERT */
+        case 0x2Eu:  return extended_ex ? 0xE053u : 0x53u; /* VK_DELETE */
+        case 0x5Bu:  return extended_ex ? 0xE05Bu : 0x5Bu; /* VK_LWIN */
+        case 0x5Cu:  return extended_ex ? 0xE05Cu : 0x5Cu; /* VK_RWIN */
+        case 0x5Du:  return extended_ex ? 0xE05Du : 0x5Du; /* VK_APPS */
+        case 0x60u:  return 0x52u; /* VK_NUMPAD0 */
+        case 0x61u:  return 0x4Fu; /* VK_NUMPAD1 */
+        case 0x62u:  return 0x50u; /* VK_NUMPAD2 */
+        case 0x63u:  return 0x51u; /* VK_NUMPAD3 */
+        case 0x64u:  return 0x4Bu; /* VK_NUMPAD4 */
+        case 0x65u:  return 0x4Cu; /* VK_NUMPAD5 */
+        case 0x66u:  return 0x4Du; /* VK_NUMPAD6 */
+        case 0x67u:  return 0x47u; /* VK_NUMPAD7 */
+        case 0x68u:  return 0x48u; /* VK_NUMPAD8 */
+        case 0x69u:  return 0x49u; /* VK_NUMPAD9 */
+        case 0x6Au:  return 0x37u; /* VK_MULTIPLY */
+        case 0x6Bu:  return 0x4Eu; /* VK_ADD */
+        case 0x6Du:  return 0x4Au; /* VK_SUBTRACT */
+        case 0x6Eu:  return 0x53u; /* VK_DECIMAL */
+        case 0x6Fu:  return extended_ex ? 0xE035u : 0x35u; /* VK_DIVIDE */
+        case 0x7Au:  return 0x57u; /* VK_F11 */
+        case 0x7Bu:  return 0x58u; /* VK_F12 */
+        case 0x90u:  return 0x45u; /* VK_NUMLOCK */
+        case 0x91u:  return 0x46u; /* VK_SCROLL */
+        case 0xBAu:  return 0x27u; /* ;: */
+        case 0xBBu:  return 0x0Du; /* =+ */
+        case 0xBCu:  return 0x33u; /* ,< */
+        case 0xBDu:  return 0x0Cu; /* -_ */
+        case 0xBEu:  return 0x34u; /* .> */
+        case 0xBFu:  return 0x35u; /* /? */
+        case 0xC0u:  return 0x29u; /* `~ */
+        case 0xDBu:  return 0x1Au; /* [{ */
+        case 0xDCu:  return 0x2Bu; /* \| */
+        case 0xDDu:  return 0x1Bu; /* ]} */
+        case 0xDEu:  return 0x28u; /* '" */
+        case 0xE2u:  return 0x56u; /* OEM_102 */
+        default:     return 0u;
+    }
+}
+
+static uint32_t vsc_to_vk(uint32_t sc, int ex) {
+    uint32_t low = sc & 0xFFu;
+    int is_e0 = ((sc >> 8) == 0xE0u) ? 1 : 0;
+    if (is_e0) {
+        switch (low) {
+            case 0x1Cu: return 0x0Du; /* KP_ENTER -> VK_RETURN */
+            case 0x1Du: return ex ? 0xA3u : 0x11u;
+            case 0x35u: return 0x6Fu; /* VK_DIVIDE */
+            case 0x37u: return 0x2Cu; /* VK_SNAPSHOT */
+            case 0x38u: return ex ? 0xA5u : 0x12u;
+            case 0x47u: return 0x24u;
+            case 0x48u: return 0x26u;
+            case 0x49u: return 0x21u;
+            case 0x4Bu: return 0x25u;
+            case 0x4Du: return 0x27u;
+            case 0x4Fu: return 0x23u;
+            case 0x50u: return 0x28u;
+            case 0x51u: return 0x22u;
+            case 0x52u: return 0x2Du;
+            case 0x53u: return 0x2Eu;
+            case 0x5Bu: return 0x5Bu;
+            case 0x5Cu: return 0x5Cu;
+            case 0x5Du: return 0x5Du;
+            default:    break;
+        }
+    }
+    static const uint8_t kVscToVk[0x59] = {
+        0x00, 0x1B, '1',  '2',  '3',  '4',  '5',  '6',  '7',  '8',  '9',  '0',  0xBD, 0xBB, 0x08, 0x09,
+        'Q',  'W',  'E',  'R',  'T',  'Y',  'U',  'I',  'O',  'P',  0xDB, 0xDD, 0x0D, 0x11, 'A',  'S',
+        'D',  'F',  'G',  'H',  'J',  'K',  'L',  0xBA, 0xDE, 0xC0, 0x10, 0xDC, 'Z',  'X',  'C',  'V',
+        'B',  'N',  'M',  0xBC, 0xBE, 0xBF, 0x10, 0x6A, 0x12, 0x20, 0x14, 0x70, 0x71, 0x72, 0x73, 0x74,
+        0x75, 0x76, 0x77, 0x78, 0x79, 0x90, 0x91, 0x67, 0x68, 0x69, 0x6D, 0x64, 0x65, 0x66, 0x6B, 0x61,
+        0x62, 0x63, 0x60, 0x6E, 0x00, 0x00, 0xE2, 0x7A, 0x7B
+    };
+    if (low < sizeof(kVscToVk)) {
+        uint32_t vk = kVscToVk[low];
+        if (ex) {
+            if (low == 0x1Du) return 0xA2u;
+            if (low == 0x2Au) return 0xA0u;
+            if (low == 0x36u) return 0xA1u;
+            if (low == 0x38u) return 0xA4u;
+        }
+        return vk;
+    }
+    return 0u;
 }
 
 static void u32_MapVirtualKeyExA(CPU *c) {
     uint32_t code = GTA4_ARG(c, 0);
     uint32_t map  = GTA4_ARG(c, 1);
     if (map == 2u) { /* MAPVK_VK_TO_CHAR */
-        GTA4_RET_STDCALL(c, 3, (uint32_t)us_ansi_vk_to_char(code, 1));
+        uint8_t ch = (code >= 'A' && code <= 'Z') ? (uint8_t)code : us_ansi_vk_to_char(code, 0);
+        GTA4_RET_STDCALL(c, 3, (uint32_t)ch);
         return;
     }
-    if (map == 0u || map == 4u) { /* MAPVK_VK_TO_VSC */
-        static const uint8_t kAlphaScan[26] = {
-            0x1E,0x30,0x2E,0x20,0x12,0x21,0x22,0x23,0x17,0x24,0x25,0x26,0x32,
-            0x31,0x18,0x19,0x10,0x13,0x1F,0x14,0x16,0x2F,0x11,0x2D,0x15,0x2C
-        };
-        if (code >= 'A' && code <= 'Z') { GTA4_RET_STDCALL(c, 3, kAlphaScan[code - 'A']); return; }
-        if (code >= '1' && code <= '9') { GTA4_RET_STDCALL(c, 3, 0x02u + (code - '1')); return; }
-        if (code == '0') { GTA4_RET_STDCALL(c, 3, 0x0Bu); return; }
-        if (code == 0x0Du) { GTA4_RET_STDCALL(c, 3, 0x1Cu); return; }
-        if (code == 0x1Bu) { GTA4_RET_STDCALL(c, 3, 0x01u); return; }
-        if (code == 0x20u) { GTA4_RET_STDCALL(c, 3, 0x39u); return; }
+    if (map == 0u || map == 4u) { /* MAPVK_VK_TO_VSC / MAPVK_VK_TO_VSC_EX */
+        GTA4_RET_STDCALL(c, 3, vk_to_vsc(code, map == 4u));
+        return;
     }
-    GTA4_RET_STDCALL(c, 3, code);
+    if (map == 1u || map == 3u) { /* MAPVK_VSC_TO_VK / MAPVK_VSC_TO_VK_EX */
+        GTA4_RET_STDCALL(c, 3, vsc_to_vk(code, map == 3u));
+        return;
+    }
+    GTA4_RET_STDCALL(c, 3, 0u);
 }
 
 static void u32_ToAsciiEx(CPU *c) {
     uint32_t vk       = GTA4_ARG(c, 0);
     uint32_t state_va = GTA4_ARG(c, 2);
     uint32_t out_va   = GTA4_ARG(c, 3);
-    int shifted = (state_va && ((rd8(state_va + 0x10u) & 0x80u) || (rd8(state_va + 0xA0u) & 0x80u))) ? 1 : 0;
-    uint8_t ch = us_ansi_vk_to_char(vk, shifted);
+    int shifted = (state_va && ((rd8(state_va + 0x10u) & 0x80u) ||
+                                (rd8(state_va + 0xA0u) & 0x80u) ||
+                                (rd8(state_va + 0xA1u) & 0x80u))) ? 1 : 0;
+    int caps    = (state_va && (rd8(state_va + 0x14u) & 0x01u)) ? 1 : 0;
+    int eff     = (vk >= 'A' && vk <= 'Z') ? (shifted ^ caps) : shifted;
+    uint8_t ch  = us_ansi_vk_to_char(vk, eff);
     if (ch && out_va) {
         wr16(out_va, ch);
         GTA4_RET_STDCALL(c, 6, 1u);
@@ -889,8 +1082,12 @@ static void u32_ToUnicodeEx(CPU *c) {
     uint32_t state_va = GTA4_ARG(c, 2);
     uint32_t out_va   = GTA4_ARG(c, 3);
     int32_t  cch      = (int32_t)GTA4_ARG(c, 4);
-    int shifted = (state_va && ((rd8(state_va + 0x10u) & 0x80u) || (rd8(state_va + 0xA0u) & 0x80u))) ? 1 : 0;
-    uint8_t ch = us_ansi_vk_to_char(vk, shifted);
+    int shifted = (state_va && ((rd8(state_va + 0x10u) & 0x80u) ||
+                                (rd8(state_va + 0xA0u) & 0x80u) ||
+                                (rd8(state_va + 0xA1u) & 0x80u))) ? 1 : 0;
+    int caps    = (state_va && (rd8(state_va + 0x14u) & 0x01u)) ? 1 : 0;
+    int eff     = (vk >= 'A' && vk <= 'Z') ? (shifted ^ caps) : shifted;
+    uint8_t ch  = us_ansi_vk_to_char(vk, eff);
     if (ch && out_va && cch > 0) {
         wr16(out_va, ch);
         if (cch > 1) wr16(out_va + 2u, 0u);
@@ -914,7 +1111,11 @@ void gta4_user32_reset(void) {
     g_next_hwnd       = 0x00200010u;
     g_next_hook       = 0x00410001u;
     g_next_hdc        = 0x00310002u;
+#if defined(__ANDROID__)
     g_cursor_show_cnt = -1;
+#else
+    g_cursor_show_cnt = 0;
+#endif
     g_capture_hwnd    = 0u;
     g_focus_hwnd      = 0u;
     pthread_mutex_unlock(&g_u32_wnd_lock);

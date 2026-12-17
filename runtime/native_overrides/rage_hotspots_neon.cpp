@@ -1,0 +1,2204 @@
+/*
+ * runtime/native_overrides/rage_hotspots_neon.cpp
+ *
+ * Top-20 Priority 4A self-contained ARM64 NEON / native C++ hotspot overrides:
+ *   1.  0x01241F50  gta4_native_aud_fir8_delay_mix
+ *   2.  0x00FC7870  gta4_native_cr_anim_blend_dispatch
+ *   3.  0x01212AC0  gta4_native_aud_biquad4_svf
+ *   4.  0x00FCAFD0  gta4_native_cr_anim_eval_vec4
+ *   5.  0x01184450  gta4_native_bt_sap_sweep_insert
+ *   6.  0x014E58E0  gta4_native_ph_bucket_weight_norm
+ *   7.  0x01236EB0  gta4_native_aud_dir_atten_5ch
+ *   8.  0x00DD4C50  gta4_native_grc_portal_frustum_cull
+ *   9.  0x01483640  gta4_native_bvh_collect_aabb_leaves
+ *   10. 0x00FD5180  gta4_native_cr_anim_eval_bone_pose
+ *   11. 0x01583280  gta4_native_skel_bone_slerp_xform
+ *   12. 0x012402B0  gta4_native_aud_spatial_doppler_gain
+ *   13. 0x01492D30  gta4_native_vis_obb_hull_cull
+ *   14. 0x00F95C10  gta4_native_Matrix34_RotateAxis
+ *   15. 0x01241830  gta4_native_aud_biquad_bank_ftz
+ *   16. 0x0121FC40  gta4_native_aud_voice_combine_params
+ *   17. 0x00DF6BE0  gta4_native_cr_skel_update_world_mats
+ *   18. 0x00FCB8B0  gta4_native_cr_anim_sibling_eval_a
+ *   19. 0x01228280  gta4_native_aud_category_tree_walk
+ *   20. 0x00FD6E50  gta4_native_cr_anim_sibling_eval_b
+ */
+#include "native_overrides.h"
+#include "../core/mem.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
+#pragma STDC FP_CONTRACT OFF
+
+/* Only external lifted callees outside the 20 overrides */
+#pragma weak L_00DBEBE0
+extern "C" void L_00DBEBE0(CPU *c);
+#pragma weak L_00DEDF60
+extern "C" void L_00DEDF60(CPU *c);
+
+namespace {
+
+static inline float rd_f32(uint32_t va) {
+    float v;
+    std::memcpy(&v, GTA4_PTR(va), sizeof(v));
+    return v;
+}
+
+static inline void wr_f32(uint32_t va, float v) {
+    std::memcpy(GTA4_PTR(va), &v, sizeof(v));
+}
+
+static inline double rd_f64(uint32_t va) {
+    double v;
+    std::memcpy(&v, GTA4_PTR(va), sizeof(v));
+    return v;
+}
+
+static inline void rd_f32x4(uint32_t va, float out[4]) {
+    std::memcpy(out, GTA4_PTR(va), 16u);
+}
+
+static inline void wr_f32x4(uint32_t va, const float in[4]) {
+    std::memcpy(GTA4_PTR(va), in, 16u);
+}
+
+/* ---- Shared helper: crAnim keyframe vec4 linear segment evaluation ---- */
+static inline void eval_keyframe_vec4(uint32_t kf_base_va, int32_t nkeys, float t, float out[4]) {
+    int32_t k = 1;
+    for (; k < nkeys; ++k) {
+        if (!(rd_f32(kf_base_va + static_cast<uint32_t>(k) * 0x30u) < t)) {
+            break;
+        }
+    }
+    const uint32_t seg_va = kf_base_va + static_cast<uint32_t>(k - 1) * 0x30u;
+    const float dt = t - rd_f32(seg_va);
+#if defined(__aarch64__)
+    float32x4_t base  = vld1q_f32(static_cast<const float *>(GTA4_PTR(seg_va + 0x10u)));
+    float32x4_t slope = vld1q_f32(static_cast<const float *>(GTA4_PTR(seg_va + 0x20u)));
+    float32x4_t res   = vaddq_f32(vmulq_n_f32(slope, dt), base);
+    vst1q_f32(out, res);
+#else
+    const float *base  = static_cast<const float *>(GTA4_PTR(seg_va + 0x10u));
+    const float *slope = static_cast<const float *>(GTA4_PTR(seg_va + 0x20u));
+    for (int i = 0; i < 4; ++i) {
+        out[i] = slope[i] * dt + base[i];
+    }
+#endif
+}
+
+/* ---- Shared helper: inlined L_00FC7430 (crAnim blend mode 3: uniform average) ---- */
+static void cr_anim_blend_mode3(uint32_t this_va, uint32_t track_idx, uint32_t out_va,
+                                uint32_t bone_id, float t, uint32_t weights_va) {
+    const int32_t count = static_cast<int32_t>(rd16(this_va + 4u));
+    if (count <= 0) {
+        return;
+    }
+    float out_v[4];
+    rd_f32x4(out_va, out_v);
+    const uint32_t clips_va = rd32(this_va);
+    const float *weights = static_cast<const float *>(GTA4_PTR(weights_va));
+
+#if defined(__aarch64__)
+    const float32x4_t vout = vld1q_f32(out_v);
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    for (int32_t i = 0; i < count; ++i) {
+        const uint32_t clip = rd32(clips_va + static_cast<uint32_t>(i) * 4u);
+        uint32_t fd = 0u;
+        if (static_cast<int32_t>(rd16(clip + 8u)) > static_cast<int32_t>(track_idx)) {
+            fd = rd32(rd32(clip + 4u) + track_idx * 4u);
+        }
+        const int8_t ch_idx = static_cast<int8_t>(rd8(fd + bone_id));
+        if (ch_idx < 0) {
+            acc = vaddq_f32(acc, vout);
+        } else {
+            const uint32_t ch = rd32(rd32(fd + 0x28u) + static_cast<uint32_t>(static_cast<int32_t>(ch_idx)) * 4u);
+            const int32_t nkeys = static_cast<int32_t>(rd16(ch + 0x1Cu));
+            float val[4];
+            eval_keyframe_vec4(rd32(ch + 0x18u), nkeys, t, val);
+            const float32x4_t vval = vld1q_f32(val);
+            const float32x4_t blended = vaddq_f32(vmulq_n_f32(vsubq_f32(vval, vout), weights[i]), vout);
+            acc = vaddq_f32(acc, blended);
+        }
+    }
+    const float inv = rd_f32(0x019788E8u) / static_cast<float>(count);
+    vst1q_f32(out_v, vmulq_n_f32(acc, inv));
+    wr_f32x4(out_va, out_v);
+#else
+    float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (int32_t i = 0; i < count; ++i) {
+        const uint32_t clip = rd32(clips_va + static_cast<uint32_t>(i) * 4u);
+        uint32_t fd = 0u;
+        if (static_cast<int32_t>(rd16(clip + 8u)) > static_cast<int32_t>(track_idx)) {
+            fd = rd32(rd32(clip + 4u) + track_idx * 4u);
+        }
+        const int8_t ch_idx = static_cast<int8_t>(rd8(fd + bone_id));
+        if (ch_idx < 0) {
+            for (int c_i = 0; c_i < 4; ++c_i) acc[c_i] += out_v[c_i];
+        } else {
+            const uint32_t ch = rd32(rd32(fd + 0x28u) + static_cast<uint32_t>(static_cast<int32_t>(ch_idx)) * 4u);
+            const int32_t nkeys = static_cast<int32_t>(rd16(ch + 0x1Cu));
+            float val[4];
+            eval_keyframe_vec4(rd32(ch + 0x18u), nkeys, t, val);
+            const float w = weights[i];
+            for (int c_i = 0; c_i < 4; ++c_i) {
+                acc[c_i] += (val[c_i] - out_v[c_i]) * w + out_v[c_i];
+            }
+        }
+    }
+    const float inv = rd_f32(0x019788E8u) / static_cast<float>(count);
+    for (int c_i = 0; c_i < 4; ++c_i) out_v[c_i] = acc[c_i] * inv;
+    wr_f32x4(out_va, out_v);
+#endif
+}
+
+/* ---- Shared helper: crAnim blend dispatcher (L_00FC7870) ---- */
+static void cr_anim_blend_dispatch_impl(CPU *c, uint32_t blend_obj_va, uint32_t track_idx,
+                                        uint32_t out_va, uint32_t bone_id, float t,
+                                        uint32_t weights_va) {
+    const int32_t idx = static_cast<int32_t>(bone_id) + static_cast<int32_t>(track_idx) * 40;
+    const uint32_t word_idx = static_cast<uint32_t>(idx >> 5);
+    const uint32_t bit_mask = 1u << (static_cast<uint32_t>(idx) & 31u);
+    if ((rd32(blend_obj_va + word_idx * 4u + 0x10u) & bit_mask) == 0u) {
+        return;
+    }
+    const uint32_t mode_tbl = rd32(rd32(blend_obj_va + 8u) + track_idx * 8u);
+    const uint8_t mode = rd8(mode_tbl + bone_id);
+    if (mode > 3u) {
+        return;
+    }
+    if (mode == 3u) {
+        cr_anim_blend_mode3(blend_obj_va, track_idx, out_va, bone_id, t, weights_va);
+        return;
+    }
+
+    /* Call existing native blend kernels without clobbering caller's CPU state/stack */
+    const uint32_t saved_ecx = c->ecx;
+    const uint32_t saved_esp = c->esp;
+    c->ecx = blend_obj_va;
+    push32(c, weights_va);
+    uint32_t t_bits;
+    std::memcpy(&t_bits, &t, 4);
+    push32(c, t_bits);
+    push32(c, bone_id);
+    push32(c, out_va);
+    push32(c, track_idx);
+    push32(c, 0x00FC793Eu);
+    if (mode == 0u) {
+        gta4_native_cr_anim_blend_avg(c);
+    } else if (mode == 1u) {
+        gta4_native_cr_anim_blend_add(c);
+    } else {
+        gta4_native_cr_anim_blend_max(c);
+    }
+    c->ecx = saved_ecx;
+    c->esp = saved_esp;
+}
+
+/* ---- Shared helper: 3x4 affine Matrix34 multiplication (L_00DF5600 / L_00DF6BE0) ---- */
+static inline void mat34_mul_3x4(float * __restrict dst,
+                                 const float * __restrict lhs,
+                                 const float * __restrict rhs) {
+#if defined(__aarch64__)
+    float32x4_t ra = vld1q_f32(rhs + 0);
+    float32x4_t rb = vld1q_f32(rhs + 4);
+    float32x4_t rc = vld1q_f32(rhs + 8);
+    float32x4_t rd = vld1q_f32(rhs + 12);
+    const float w0 = dst[3], w1 = dst[7], w2 = dst[11], w3 = dst[15];
+
+    float32x4_t l0 = vld1q_f32(lhs + 0);
+    float32x4_t l1 = vld1q_f32(lhs + 4);
+    float32x4_t l2 = vld1q_f32(lhs + 8);
+    float32x4_t l3 = vld1q_f32(lhs + 12);
+
+    float32x4_t r0 = vmulq_laneq_f32(ra, l0, 0);
+    r0 = vaddq_f32(r0, vmulq_laneq_f32(rb, l0, 1));
+    r0 = vaddq_f32(r0, vmulq_laneq_f32(rc, l0, 2));
+
+    float32x4_t r1 = vmulq_laneq_f32(ra, l1, 0);
+    r1 = vaddq_f32(r1, vmulq_laneq_f32(rb, l1, 1));
+    r1 = vaddq_f32(r1, vmulq_laneq_f32(rc, l1, 2));
+
+    float32x4_t r2 = vmulq_laneq_f32(ra, l2, 0);
+    r2 = vaddq_f32(r2, vmulq_laneq_f32(rb, l2, 1));
+    r2 = vaddq_f32(r2, vmulq_laneq_f32(rc, l2, 2));
+
+    float32x4_t r3 = vmulq_laneq_f32(ra, l3, 0);
+    r3 = vaddq_f32(r3, vmulq_laneq_f32(rb, l3, 1));
+    r3 = vaddq_f32(r3, vmulq_laneq_f32(rc, l3, 2));
+    r3 = vaddq_f32(r3, rd);
+
+    vst1q_f32(dst + 0, r0);  dst[3]  = w0;
+    vst1q_f32(dst + 4, r1);  dst[7]  = w1;
+    vst1q_f32(dst + 8, r2);  dst[11] = w2;
+    vst1q_f32(dst + 12, r3); dst[15] = w3;
+#else
+    float tmp[16];
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            tmp[i * 4 + j] = lhs[i * 4 + 0] * rhs[0 * 4 + j] +
+                             lhs[i * 4 + 1] * rhs[1 * 4 + j] +
+                             lhs[i * 4 + 2] * rhs[2 * 4 + j];
+        }
+    }
+    for (int j = 0; j < 3; ++j) {
+        tmp[12 + j] = lhs[12 + 0] * rhs[0 * 4 + j] +
+                      lhs[12 + 1] * rhs[1 * 4 + j] +
+                      lhs[12 + 2] * rhs[2 * 4 + j] +
+                      rhs[12 + j];
+    }
+    for (int i = 0; i < 4; ++i) {
+        dst[i * 4 + 0] = tmp[i * 4 + 0];
+        dst[i * 4 + 1] = tmp[i * 4 + 1];
+        dst[i * 4 + 2] = tmp[i * 4 + 2];
+    }
+#endif
+}
+
+/* ---- Shared helper: inlined L_00F95E20 + L_00F4F550/5C0/640 + L_00F95C10 ---- */
+static inline void build_axis_angle_mat33(const float axis[3], float angle, float r[9]) {
+    if (angle == 0.0f) {
+        r[0] = 1.0f; r[1] = 0.0f; r[2] = 0.0f;
+        r[3] = 0.0f; r[4] = 1.0f; r[5] = 0.0f;
+        r[6] = 0.0f; r[7] = 0.0f; r[8] = 1.0f;
+        return;
+    }
+    float ax = axis[0], ay = axis[1], az = axis[2];
+    if (ax == 0.0f) {
+        if (ay == 0.0f) {
+            const float a = (az > 0.0f) ? angle : -angle;
+            const float c = static_cast<float>(std::cos(static_cast<double>(a)));
+            const float s = static_cast<float>(std::sin(static_cast<double>(a)));
+            r[0] =  c;   r[1] = s;    r[2] = 0.0f;
+            r[3] = -s;   r[4] = c;    r[5] = 0.0f;
+            r[6] = 0.0f; r[7] = 0.0f; r[8] = 1.0f;
+            return;
+        }
+        if (az == 0.0f) {
+            const float a = (ay > 0.0f) ? angle : -angle;
+            const float c = static_cast<float>(std::cos(static_cast<double>(a)));
+            const float s = static_cast<float>(std::sin(static_cast<double>(a)));
+            r[0] = c;    r[1] = 0.0f; r[2] = -s;
+            r[3] = 0.0f; r[4] = 1.0f; r[5] = 0.0f;
+            r[6] = s;    r[7] = 0.0f; r[8] = c;
+            return;
+        }
+    } else if (ay == 0.0f && az == 0.0f) {
+        const float a = (ax > 0.0f) ? angle : -angle;
+        const float c = static_cast<float>(std::cos(static_cast<double>(a)));
+        const float s = static_cast<float>(std::sin(static_cast<double>(a)));
+        r[0] = 1.0f; r[1] = 0.0f; r[2] = 0.0f;
+        r[3] = 0.0f; r[4] =  c;   r[5] = s;
+        r[6] = 0.0f; r[7] = -s;   r[8] = c;
+        return;
+    }
+
+    const float len2 = ax * ax + ay * ay + az * az;
+    if (len2 != 0.0f) {
+        const float inv = rd_f32(0x019788E8u) / std::sqrtf(len2);
+        ax *= inv;
+        ay *= inv;
+        az *= inv;
+    } else {
+        ax = 0.0f;
+        ay = 0.0f;
+        az = 0.0f;
+    }
+    const float c = static_cast<float>(std::cos(static_cast<double>(angle)));
+    const float s = static_cast<float>(std::sin(static_cast<double>(angle)));
+    const float omc = rd_f32(0x019788E8u) - c;
+    const float xx = omc * ax * ax, yy = omc * ay * ay, zz = omc * az * az;
+    const float xy = omc * ax * ay, yz = omc * ay * az, xz = omc * ax * az;
+    const float sx = s * ax, sy = s * ay, sz = s * az;
+    r[0] = xx + c;  r[1] = xy + sz; r[2] = xz - sy;
+    r[3] = xy - sz; r[4] = yy + c;  r[5] = yz + sx;
+    r[6] = xz + sy; r[7] = yz - sx; r[8] = zz + c;
+}
+
+static inline void mat34_rotate_axis_impl(float *m, const float axis[3], float angle) {
+    float r[9];
+    build_axis_angle_mat33(axis, angle, r);
+#if defined(__aarch64__)
+    const float32x4_t r0 = { r[0], r[1], r[2], 0.0f };
+    const float32x4_t r1 = { r[3], r[4], r[5], 0.0f };
+    const float32x4_t r2 = { r[6], r[7], r[8], 0.0f };
+    for (int row = 0; row < 3; ++row) {
+        float *mr = m + row * 4;
+        const float w = mr[3];
+        const float32x4_t lv = vld1q_f32(mr);
+        float32x4_t res = vmulq_laneq_f32(r0, lv, 0);
+        res = vaddq_f32(res, vmulq_laneq_f32(r1, lv, 1));
+        res = vaddq_f32(res, vmulq_laneq_f32(r2, lv, 2));
+        vst1q_f32(mr, res);
+        mr[3] = w;
+    }
+#else
+    for (int row = 0; row < 3; ++row) {
+        float *mr = m + row * 4;
+        const float m0 = mr[0], m1 = mr[1], m2 = mr[2];
+        mr[0] = m0 * r[0] + m1 * r[3] + m2 * r[6];
+        mr[1] = m0 * r[1] + m1 * r[4] + m2 * r[7];
+        mr[2] = m0 * r[2] + m1 * r[5] + m2 * r[8];
+    }
+#endif
+}
+
+/* ---- Shared helper: inlined L_00DC1F80 (Matrix34 xform + 6-plane frustum cull) ---- */
+static inline uint32_t grc_frustum_cull_sphere_xform(uint32_t frustum_va, uint32_t sphere_va) {
+    const float *m = static_cast<const float *>(GTA4_PTR(frustum_va + 0x80u));
+    const float *s = static_cast<const float *>(GTA4_PTR(sphere_va));
+    const float sx = s[0], sy = s[1], sz = s[2], r = s[3];
+    const float tx = m[0] * sx + m[4] * sy + m[8]  * sz + m[12];
+    const float ty = m[1] * sx + m[5] * sy + m[9]  * sz + m[13];
+    const float tz = m[2] * sx + m[6] * sy + m[10] * sz + m[14];
+    const float *planes = static_cast<const float *>(GTA4_PTR(frustum_va + 0x300u));
+    uint32_t res = 2u;
+#if defined(__aarch64__)
+    const float32x4_t p_x = vdupq_n_f32(tx);
+    const float32x4_t p_y = vdupq_n_f32(ty);
+    const float32x4_t p_z = vdupq_n_f32(tz);
+    const float32x4_t v_r = vdupq_n_f32(r);
+    /* Transpose first 4 planes (SoA) */
+    float32x4x4_t p03 = vld4q_f32(planes);
+    float32x4_t d03 = vaddq_f32(vmulq_f32(p03.val[0], p_x), p03.val[3]);
+    d03 = vaddq_f32(d03, vmulq_f32(p03.val[1], p_y));
+    d03 = vaddq_f32(d03, vmulq_f32(p03.val[2], p_z));
+    d03 = vaddq_f32(d03, v_r);
+    if (vmaxvq_u32(vcltq_f32(d03, vdupq_n_f32(0.0f))) != 0u) {
+        return 0u;
+    }
+    if (vmaxvq_u32(vcltq_f32(d03, v_r)) != 0u) {
+        res = 1u;
+    }
+    for (int i = 4; i < 6; ++i) {
+        const float *p = planes + i * 4;
+        const float d = p[0] * tx + p[1] * ty + p[2] * tz + p[3] + r;
+        if (0.0f > d) return 0u;
+        if (r > d) res = 1u;
+    }
+#else
+    for (int i = 0; i < 6; ++i) {
+        const float *p = planes + i * 4;
+        const float d = p[0] * tx + p[1] * ty + p[2] * tz + p[3] + r;
+        if (0.0f > d) return 0u;
+        if (r > d) res = 1u;
+    }
+#endif
+    return res;
+}
+
+/* ---- Shared helper: inlined L_01370320 (AABB contains 3D point) ---- */
+static inline bool aabb_contains_pt(uint32_t aabb_va, float px, float py, float pz, uint32_t mask_all) {
+#if defined(__aarch64__)
+    const float32x4_t vpos = { px, py, pz, 0.0f };
+    const float32x4_t vmin = vld1q_f32(static_cast<const float *>(GTA4_PTR(aabb_va)));
+    const float32x4_t vmax = vld1q_f32(static_cast<const float *>(GTA4_PTR(aabb_va + 0x10u)));
+    const uint32x4_t vmask = { mask_all, mask_all, mask_all, 0u };
+    const uint32x4_t out = vandq_u32(vorrq_u32(vcgtq_f32(vmin, vpos), vcgtq_f32(vpos, vmax)), vmask);
+    return vmaxvq_u32(out) == 0u;
+#else
+    const float *a = static_cast<const float *>(GTA4_PTR(aabb_va));
+    if (mask_all == 0u) return true;
+    return !(a[0] > px || a[1] > py || a[2] > pz ||
+             px > a[4] || py > a[5] || pz > a[6]);
+#endif
+}
+
+/* ---- Shared helper: #18 & #20 sibling anim track eval ---- */
+static inline void cr_anim_sibling_eval_common(CPU *c, uint32_t kf_ptr_off,
+                                               uint32_t kf_cnt_off, uint32_t bone_id) {
+    const uint32_t this_va     = c->ecx;
+    const uint32_t out_va      = rd32(c->esp + 4u);
+    const float    t           = rd_f32(c->esp + 8u);
+    const uint32_t weights_va  = rd32(c->esp + 12u);
+    const uint32_t blend_va    = rd32(c->esp + 16u);
+    const int32_t  nkeys       = static_cast<int32_t>(rd16(this_va + kf_cnt_off));
+    const uint32_t kf_base_va  = rd32(this_va + kf_ptr_off);
+
+    float out[4];
+    eval_keyframe_vec4(kf_base_va, nkeys, t, out);
+    wr_f32x4(out_va, out);
+
+    if (blend_va != 0u) {
+        cr_anim_blend_dispatch_impl(c, blend_va, 0u, out_va, bone_id, t, weights_va);
+    }
+    c->esp += 20u;
+}
+
+/* ---- Shared helper: #16 aud_voice_combine_params lookup ---- */
+static inline uint32_t aud_voice_lookup_bank(uint32_t tbl_stride_va, uint32_t tbl_off,
+                                             uint8_t idx, uint8_t sub_idx, uint32_t g_base) {
+    if (idx == 0xFFu) return 0u;
+    const uint32_t stride = rd32(tbl_stride_va);
+    const uint32_t base   = rd32(static_cast<uint32_t>(sub_idx) * 0x6F40u + g_base + tbl_off);
+    return base + stride * static_cast<uint32_t>(idx);
+}
+
+static inline int32_t aud_combine_opt_s16(int32_t cur, int32_t add) {
+    if (cur == -1) return add;
+    if (add == -1) return cur;
+    return cur + add;
+}
+
+} /* namespace */
+
+/* ============================================================================
+ * 1. 0x01241F50: RAGE Audio 8-tap FIR / comb-allpass delay-line mixer (ret 8)
+ * ============================================================================ */
+extern "C" void gta4_native_aud_fir8_delay_mix(CPU *c) {
+    const uint32_t this_va     = c->ecx;
+    const uint32_t out_base_va = rd32(c->esp + 4u);
+    const uint32_t num_samples = rd32(c->esp + 8u);
+    const uint32_t mode        = rd32(this_va + 0xB4u);
+
+    if (rd8(this_va + mode * 20u + 0x89u) != 0u) {
+        c->esp += 12u;
+        return;
+    }
+    const uint8_t num_ch = rd8(this_va + 0xBCu);
+    if (num_ch == 0u) {
+        c->esp += 12u;
+        return;
+    }
+
+    const float v_half = rd_f32(0x01805920u);
+    const float v_dc   = rd_f32(0x0180CDF0u);
+    const float v_015  = rd_f32(0x0180CE00u);
+    const float v_ap_fb = rd_f32(this_va + mode * 20u + 0x80u);
+    const float v_cb_fb = rd_f32(this_va + mode * 20u + 0x7Cu);
+    const float v_wet   = rd_f32(this_va + 0x6Cu);
+
+    float dry_g4[4], ap_w4[4], cb_w4[4], ap_w4_b[4], cb_w4_b[4];
+    rd_f32x4(this_va + 0x10u, dry_g4);
+    rd_f32x4(this_va + 0x20u, ap_w4);
+    rd_f32x4(this_va + 0x30u, cb_w4);
+    rd_f32x4(this_va + 0x40u, ap_w4_b);
+    rd_f32x4(this_va + 0x50u, cb_w4_b);
+
+#if defined(__aarch64__)
+    const float32x4_t q_half   = vdupq_n_f32(v_half);
+    const float32x4_t q_dc     = vdupq_n_f32(v_dc);
+    const float32x4_t q_015    = vdupq_n_f32(v_015);
+    const float32x4_t q_ap_fb  = vdupq_n_f32(v_ap_fb);
+    const float32x4_t q_cb_fb  = vdupq_n_f32(v_cb_fb);
+    const float32x4_t q_wet    = vdupq_n_f32(v_wet);
+    const float32x4_t q_dry_g  = vld1q_f32(dry_g4);
+    const float32x4_t q_ap_w   = vld1q_f32(ap_w4);
+    const float32x4_t q_cb_w   = vld1q_f32(cb_w4);
+    const float32x4_t q_ap_wb  = vld1q_f32(ap_w4_b);
+    const float32x4_t q_cb_wb  = vld1q_f32(cb_w4_b);
+#endif
+
+    const uint8_t ch_mask_byte = rd8(this_va + 0xBEu);
+    const uint8_t bypass_other = rd8(this_va + mode * 20u + 0x88u);
+    uint32_t active_off = 0u;
+    uint32_t out_ptr_va = out_base_va;
+
+    const uint32_t nblocks = (num_samples > 0u) ? (((num_samples - 1u) >> 2) + 1u) : 0u;
+    /* Stack scratch matching 0x948 stack capacity */
+    alignas(16) float comb_temp[512 * 4];
+    float *comb_buf = comb_temp;
+    float *heap_comb = nullptr;
+    if (nblocks * 4u > 512u * 4u) {
+        heap_comb = new float[nblocks * 4u];
+        comb_buf = heap_comb;
+    }
+
+    for (uint32_t ch = 0u; ch < static_cast<uint32_t>(num_ch); ++ch) {
+        const uint32_t bit = rd32(0x0180CD58u + ch * 4u);
+        if ((ch_mask_byte & static_cast<uint8_t>(1u << (bit & 31u))) == 0u) {
+            out_ptr_va += num_samples * 4u;
+            continue;
+        }
+
+        if (bypass_other != 0u && ch != 0u) {
+            if (num_samples > 0u) {
+                const uint32_t chunks32 = ((num_samples - 1u) >> 5) + 1u;
+                std::memcpy(GTA4_PTR(out_ptr_va), GTA4_PTR(out_base_va),
+                            static_cast<size_t>(chunks32) * 128u);
+            }
+            active_off += 4u;
+            out_ptr_va += num_samples * 4u;
+            continue;
+        }
+
+        const uint32_t lp_ptr_va     = rd32(rd32(this_va + 0x64u) + active_off);
+        const uint32_t cb_idx_arr_va = rd32(rd32(this_va + 0x68u) + active_off);
+        const uint32_t cb_buf_arr_va = rd32(rd32(this_va + 0x60u) + active_off);
+        const uint32_t ap_idx_arr_va = rd32(rd32(this_va + 0x74u) + active_off);
+        const uint32_t ap_buf_arr_va = rd32(rd32(this_va + 0x70u) + active_off);
+
+        float lp_state[8];
+        for (int k = 0; k < 8; ++k) {
+            lp_state[k] = rd_f32(lp_ptr_va + static_cast<uint32_t>(k) * 4u);
+        }
+
+        if (num_samples > 0u) {
+            uint32_t cb_buf_vas[8];
+            uint32_t cb_pos[8];
+            uint32_t cb_lens[8];
+            for (int k = 0; k < 8; ++k) {
+                cb_buf_vas[k] = rd32(cb_buf_arr_va + static_cast<uint32_t>(k) * 4u);
+                cb_pos[k]     = rd32(cb_idx_arr_va + static_cast<uint32_t>(k) * 4u);
+                cb_lens[k]    = rd32(0x0180CDA4u + static_cast<uint32_t>(k) * 4u);
+            }
+
+            for (uint32_t b = 0u; b < nblocks; ++b) {
+                const float *in_p = static_cast<const float *>(GTA4_PTR(out_ptr_va + b * 16u));
+#if defined(__aarch64__)
+                const float32x4_t scaled_in = vmulq_f32(vld1q_f32(in_p), q_015);
+                float32x4_t comb_acc = vdupq_n_f32(0.0f);
+                for (int k = 0; k < 8; ++k) {
+                    float *cb_p = static_cast<float *>(GTA4_PTR(cb_buf_vas[k] + cb_pos[k] * 4u));
+                    const float32x4_t y4 = vld1q_f32(cb_p);
+                    comb_acc = vaddq_f32(comb_acc, y4);
+
+                    float p_cb[4], p_ap[4], p_cbb[4], p_apb[4];
+                    vst1q_f32(p_cb,  vmulq_f32(y4, q_cb_w));
+                    vst1q_f32(p_ap,  vmulq_f32(y4, q_ap_w));
+                    vst1q_f32(p_cbb, vmulq_f32(y4, q_cb_wb));
+                    vst1q_f32(p_apb, vmulq_f32(y4, q_ap_wb));
+
+                    const float d0 = (p_cb[0]  + p_cb[1])  + (p_cb[2]  + p_cb[3]);
+                    const float d1 = (p_ap[0]  + p_ap[1])  + (p_ap[2]  + p_ap[3]);
+                    const float d2 = (p_cbb[0] + p_cbb[1]) + (p_cbb[2] + p_cbb[3]);
+                    const float d3 = (p_apb[0] + p_apb[1]) + (p_apb[2] + p_apb[3]);
+
+                    const float32x4_t dperm = { d1, d0, d3, d2 };
+                    float32x4_t new_y = vfmaq_f32(vmulq_f32(vdupq_n_f32(lp_state[k]), q_dry_g), dperm, q_wet);
+                    new_y = vaddq_f32(new_y, scaled_in);
+                    new_y = vaddq_f32(new_y, q_dc);
+                    vst1q_f32(cb_p, new_y);
+
+                    lp_state[k] = d2;
+                    cb_pos[k] = (cb_pos[k] + 4u) % cb_lens[k];
+                }
+                comb_acc = vaddq_f32(comb_acc, q_dc);
+                vst1q_f32(comb_buf + b * 4u, comb_acc);
+#else
+                float scaled_in[4];
+                for (int j = 0; j < 4; ++j) scaled_in[j] = in_p[j] * v_015;
+                float comb_acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                for (int k = 0; k < 8; ++k) {
+                    float *cb_p = static_cast<float *>(GTA4_PTR(cb_buf_vas[k] + cb_pos[k] * 4u));
+                    float y4[4];
+                    for (int j = 0; j < 4; ++j) {
+                        y4[j] = cb_p[j];
+                        comb_acc[j] += y4[j];
+                    }
+                    const float d0 = dot4_order(y4, cb_w4);
+                    const float d1 = dot4_order(y4, ap_w4);
+                    const float d2 = dot4_order(y4, cb_w4_b);
+                    const float d3 = dot4_order(y4, ap_w4_b);
+                    const float dperm[4] = { d1, d0, d3, d2 };
+                    for (int j = 0; j < 4; ++j) {
+                        cb_p[j] = ((dperm[j] * v_wet + lp_state[k] * dry_g4[j]) + scaled_in[j]) + v_dc;
+                    }
+                    lp_state[k] = d2;
+                    cb_pos[k] = (cb_pos[k] + 4u) % cb_lens[k];
+                }
+                for (int j = 0; j < 4; ++j) comb_buf[b * 4u + j] = comb_acc[j] + v_dc;
+#endif
+            }
+            for (int k = 0; k < 8; ++k) {
+                wr32(cb_idx_arr_va + static_cast<uint32_t>(k) * 4u, cb_pos[k]);
+            }
+        }
+
+        for (int k = 0; k < 8; ++k) {
+            wr_f32(lp_ptr_va + static_cast<uint32_t>(k) * 4u, lp_state[k]);
+        }
+
+        if (num_samples > 0u) {
+            uint32_t ap_buf_vas[4];
+            uint32_t ap_pos[4];
+            uint32_t ap_lens[4];
+            for (int j = 0; j < 4; ++j) {
+                ap_buf_vas[j] = rd32(ap_buf_arr_va + static_cast<uint32_t>(j) * 4u);
+                ap_pos[j]     = rd32(ap_idx_arr_va + static_cast<uint32_t>(j) * 4u);
+                ap_lens[j]    = rd32(0x0180CDC4u + static_cast<uint32_t>(j) * 4u);
+            }
+
+            for (uint32_t s = 0u; s < num_samples; s += 32u) {
+                for (uint32_t blk = 0u; blk < 8u; ++blk) {
+                    const uint32_t samp_off = (s + blk * 4u) * 4u;
+                    float *dry_p = static_cast<float *>(GTA4_PTR(out_ptr_va + samp_off));
+                    const float *wet_in_p = comb_buf + (s + blk * 4u);
+#if defined(__aarch64__)
+                    const float32x4_t v3 = vld1q_f32(dry_p);
+                    float32x4_t v2 = vld1q_f32(wet_in_p);
+                    for (int j = 0; j < 4; ++j) {
+                        float *ap_p = static_cast<float *>(GTA4_PTR(ap_buf_vas[j] + ap_pos[j] * 4u));
+                        const float32x4_t v1 = vld1q_f32(ap_p);
+                        const float32x4_t v0 = vaddq_f32(vfmaq_f32(v2, v1, q_half), q_dc);
+                        v2 = vsubq_f32(v1, v2);
+                        vst1q_f32(ap_p, v0);
+                        ap_pos[j] = (ap_pos[j] + 4u) % ap_lens[j];
+                    }
+                    const float32x4_t out4 = vaddq_f32(
+                        vaddq_f32(vmulq_f32(v2, q_cb_fb), vmulq_f32(v3, q_ap_fb)),
+                        q_dc);
+                    vst1q_f32(dry_p, out4);
+#else
+                    float v3[4], v2[4];
+                    for (int m = 0; m < 4; ++m) { v3[m] = dry_p[m]; v2[m] = wet_in_p[m]; }
+                    for (int j = 0; j < 4; ++j) {
+                        float *ap_p = static_cast<float *>(GTA4_PTR(ap_buf_vas[j] + ap_pos[j] * 4u));
+                        for (int m = 0; m < 4; ++m) {
+                            const float v1 = ap_p[m];
+                            ap_p[m] = (v1 * v_half + v2[m]) + v_dc;
+                            v2[m]   = v1 - v2[m];
+                        }
+                        ap_pos[j] = (ap_pos[j] + 4u) % ap_lens[j];
+                    }
+                    for (int m = 0; m < 4; ++m) {
+                        dry_p[m] = (v2[m] * v_cb_fb + v3[m] * v_ap_fb) + v_dc;
+                    }
+#endif
+                }
+            }
+            for (int j = 0; j < 4; ++j) {
+                wr32(ap_idx_arr_va + static_cast<uint32_t>(j) * 4u, ap_pos[j]);
+            }
+        }
+
+        active_off += 4u;
+        out_ptr_va += num_samples * 4u;
+    }
+
+    if (heap_comb) {
+        delete[] heap_comb;
+    }
+    c->esp += 12u;
+}
+
+/* ============================================================================
+ * 2. 0x00FC7870: crAnim blend mode dispatcher (ret 0x14)
+ * ============================================================================ */
+extern "C" void gta4_native_cr_anim_blend_dispatch(CPU *c) {
+    cr_anim_blend_dispatch_impl(
+        c,
+        c->ecx,
+        rd32(c->esp + 4u),
+        rd32(c->esp + 8u),
+        rd32(c->esp + 12u),
+        rd_f32(c->esp + 16u),
+        rd32(c->esp + 20u));
+    c->esp += 24u;
+}
+
+/* ============================================================================
+ * 3. 0x01212AC0: 4-channel cascaded SIMD biquad / SVF IIR filter bank (cdecl)
+ * ============================================================================ */
+extern "C" void gta4_native_aud_biquad4_svf(CPU *c) {
+    const uint32_t sample_count = rd32(c->esp + 4u);
+    const uint32_t ch_ptrs_va   = rd32(c->esp + 8u);
+    const uint32_t state_va     = rd32(c->esp + 12u);
+
+    const float dc_scalar = rd_f32(0x01805910u);
+#if defined(__aarch64__)
+    const float32x4_t dc = vdupq_n_f32(dc_scalar);
+    const float32x4_t a0 = vld1q_f32(static_cast<const float *>(GTA4_PTR(state_va + 0x00u)));
+    const float32x4_t a1 = vld1q_f32(static_cast<const float *>(GTA4_PTR(state_va + 0x10u)));
+    const float32x4_t a2 = vld1q_f32(static_cast<const float *>(GTA4_PTR(state_va + 0x20u)));
+    const float32x4_t b1 = vld1q_f32(static_cast<const float *>(GTA4_PTR(state_va + 0x30u)));
+    const float32x4_t b2 = vld1q_f32(static_cast<const float *>(GTA4_PTR(state_va + 0x40u)));
+
+    float32x4_t d0 = vsubq_f32(vld1q_f32(static_cast<const float *>(GTA4_PTR(state_va + 0x50u))), dc);
+    float32x4_t d1 = vsubq_f32(vld1q_f32(static_cast<const float *>(GTA4_PTR(state_va + 0x60u))), dc);
+    float32x4_t d2 = vsubq_f32(vld1q_f32(static_cast<const float *>(GTA4_PTR(state_va + 0x70u))), dc);
+    float32x4_t d3 = vsubq_f32(vld1q_f32(static_cast<const float *>(GTA4_PTR(state_va + 0x80u))), dc);
+
+    if (sample_count > 0u) {
+        float *ch0 = static_cast<float *>(GTA4_PTR(rd32(ch_ptrs_va + 0u)));
+        float *ch1 = static_cast<float *>(GTA4_PTR(rd32(ch_ptrs_va + 4u)));
+        float *ch2 = static_cast<float *>(GTA4_PTR(rd32(ch_ptrs_va + 8u)));
+        float *ch3 = static_cast<float *>(GTA4_PTR(rd32(ch_ptrs_va + 12u)));
+
+        for (uint32_t i = 0u; i < sample_count; i += 4u) {
+            const float32x4_t r0 = vld1q_f32(ch0 + i);
+            const float32x4_t r1 = vld1q_f32(ch1 + i);
+            const float32x4_t r2 = vld1q_f32(ch2 + i);
+            const float32x4_t r3 = vld1q_f32(ch3 + i);
+
+            /* 4x4 transpose: s[k] = [ch0[i+k], ch1[i+k], ch2[i+k], ch3[i+k]] */
+            const float32x4_t t0 = vzip1q_f32(r0, r2);
+            const float32x4_t t1 = vzip2q_f32(r0, r2);
+            const float32x4_t t2 = vzip1q_f32(r1, r3);
+            const float32x4_t t3 = vzip2q_f32(r1, r3);
+            float32x4_t s[4] = {
+                vzip1q_f32(t0, t2),
+                vzip2q_f32(t0, t2),
+                vzip1q_f32(t1, t3),
+                vzip2q_f32(t1, t3)
+            };
+
+            float32x4_t y[4];
+            for (int k = 0; k < 4; ++k) {
+                const float32x4_t x = s[k];
+                const float32x4_t y1 = vaddq_f32(vmulq_f32(x, a0), d0);
+                const float32x4_t y2 = vaddq_f32(vmulq_f32(y1, a0), d1);
+                d0 = vaddq_f32(vsubq_f32(vmulq_f32(x, a1), vmulq_f32(y1, b1)), d2);
+                d1 = vaddq_f32(vsubq_f32(vmulq_f32(y1, a1), vmulq_f32(y2, b1)), d3);
+                d2 = vsubq_f32(vmulq_f32(x, a2), vmulq_f32(y1, b2));
+                d3 = vsubq_f32(vmulq_f32(y1, a2), vmulq_f32(y2, b2));
+                y[k] = vaddq_f32(y2, dc);
+            }
+
+            /* Transpose back to 4 channel vectors */
+            const float32x4_t u0 = vzip1q_f32(y[0], y[2]);
+            const float32x4_t u1 = vzip2q_f32(y[0], y[2]);
+            const float32x4_t u2 = vzip1q_f32(y[1], y[3]);
+            const float32x4_t u3 = vzip2q_f32(y[1], y[3]);
+            vst1q_f32(ch0 + i, vzip1q_f32(u0, u2));
+            vst1q_f32(ch1 + i, vzip2q_f32(u0, u2));
+            vst1q_f32(ch2 + i, vzip1q_f32(u1, u3));
+            vst1q_f32(ch3 + i, vzip2q_f32(u1, u3));
+        }
+    }
+
+    vst1q_f32(static_cast<float *>(GTA4_PTR(state_va + 0x50u)), vaddq_f32(d0, dc));
+    vst1q_f32(static_cast<float *>(GTA4_PTR(state_va + 0x60u)), vaddq_f32(d1, dc));
+    vst1q_f32(static_cast<float *>(GTA4_PTR(state_va + 0x70u)), vaddq_f32(d2, dc));
+    vst1q_f32(static_cast<float *>(GTA4_PTR(state_va + 0x80u)), vaddq_f32(d3, dc));
+#else
+    float a0[4], a1[4], a2[4], b1[4], b2[4], d0[4], d1[4], d2[4], d3[4];
+    rd_f32x4(state_va + 0x00u, a0); rd_f32x4(state_va + 0x10u, a1);
+    rd_f32x4(state_va + 0x20u, a2); rd_f32x4(state_va + 0x30u, b1);
+    rd_f32x4(state_va + 0x40u, b2);
+    rd_f32x4(state_va + 0x50u, d0); rd_f32x4(state_va + 0x60u, d1);
+    rd_f32x4(state_va + 0x70u, d2); rd_f32x4(state_va + 0x80u, d3);
+    for (int m = 0; m < 4; ++m) {
+        d0[m] -= dc_scalar; d1[m] -= dc_scalar;
+        d2[m] -= dc_scalar; d3[m] -= dc_scalar;
+    }
+    if (sample_count > 0u) {
+        float *chs[4] = {
+            static_cast<float *>(GTA4_PTR(rd32(ch_ptrs_va + 0u))),
+            static_cast<float *>(GTA4_PTR(rd32(ch_ptrs_va + 4u))),
+            static_cast<float *>(GTA4_PTR(rd32(ch_ptrs_va + 8u))),
+            static_cast<float *>(GTA4_PTR(rd32(ch_ptrs_va + 12u)))
+        };
+        for (uint32_t i = 0u; i < sample_count; i += 4u) {
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                for (int m = 0; m < 4; ++m) {
+                    const float x = chs[m][i + k];
+                    const float y1 = x * a0[m] + d0[m];
+                    const float y2 = y1 * a0[m] + d1[m];
+                    d0[m] = (x * a1[m] - y1 * b1[m]) + d2[m];
+                    d1[m] = (y1 * a1[m] - y2 * b1[m]) + d3[m];
+                    d2[m] = x * a2[m] - y1 * b2[m];
+                    d3[m] = y1 * a2[m] - y2 * b2[m];
+                    chs[m][i + k] = y2 + dc_scalar;
+                }
+            }
+        }
+    }
+    for (int m = 0; m < 4; ++m) {
+        d0[m] += dc_scalar; d1[m] += dc_scalar;
+        d2[m] += dc_scalar; d3[m] += dc_scalar;
+    }
+    wr_f32x4(state_va + 0x50u, d0); wr_f32x4(state_va + 0x60u, d1);
+    wr_f32x4(state_va + 0x70u, d2); wr_f32x4(state_va + 0x80u, d3);
+#endif
+    c->esp += 4u;
+}
+
+/* ============================================================================
+ * 4. 0x00FCAFD0: crAnim keyframe vec4 eval + blend (custom LTCG xmm[3].f32[0]=t)
+ * ============================================================================ */
+extern "C" void gta4_native_cr_anim_eval_vec4(CPU *c) {
+    const float    t           = c->xmm[3].f32[0];
+    const uint32_t out_va      = rd32(c->esp + 4u);
+    const uint32_t track_va    = rd32(c->esp + 8u);
+    const uint32_t blend_va    = rd32(c->esp + 12u);
+    const uint32_t blend_arg   = rd32(c->esp + 16u);
+    const int32_t  nkeys       = static_cast<int32_t>(rd16(track_va + 0x1Cu));
+
+    float out[4];
+    eval_keyframe_vec4(rd32(track_va + 0x18u), nkeys, t, out);
+    wr_f32x4(out_va, out);
+
+    if (blend_va != 0u) {
+        cr_anim_blend_dispatch_impl(c, blend_va, 3u, out_va, rd32(track_va + 0x28u), t, blend_arg);
+    }
+    c->esp += 20u;
+}
+
+/* ============================================================================
+ * 5. 0x01184450: Bullet 16-bit SAP broadphase sweep/overlap insert (ret 0x14)
+ * ============================================================================ */
+extern "C" void gta4_native_bt_sap_sweep_insert(CPU *c) {
+    const uint32_t this_va      = c->ecx;
+    const uint32_t axis         = rd32(c->esp + 4u);
+    uint32_t       new_ptr_va   = rd32(c->esp + 8u);
+    const uint8_t  emit_pairs   = rd8(c->esp + 12u);
+    const uint32_t num_new      = rd16(c->esp + 16u);
+    const uint32_t num_existing = rd16(c->esp + 20u);
+
+    if (num_new == 0u) {
+        c->esp += 24u;
+        return;
+    }
+
+    uint32_t cur_pos   = num_new + num_existing;
+    uint32_t shift_idx = num_existing;
+    const uint32_t total = cur_pos;
+    const uint32_t ep_arr_slot_va = this_va + (axis + 0x12u) * 4u;
+    const uint32_t handles_base   = rd32(this_va + 0x44u);
+
+    for (uint32_t rem = num_new; rem > 0u; --rem) {
+        const uint32_t ep_base = rd32(ep_arr_slot_va);
+        const uint32_t new_ep  = rd32(new_ptr_va);
+        const uint16_t new_pos = static_cast<uint16_t>(new_ep);
+
+        uint32_t prev_ep_va = ep_base + shift_idx * 4u;
+        uint16_t prev_pos   = rd16(prev_ep_va);
+        if (new_pos <= prev_pos) {
+            while (cur_pos > 1u && shift_idx != 0u) {
+                const uint16_t h = rd16(prev_ep_va + 2u);
+                wr16(ep_base + cur_pos * 4u + 2u, h);
+                wr16(ep_base + cur_pos * 4u, prev_pos);
+                const uint32_t aabb_va = handles_base + static_cast<uint32_t>(h) * 12u;
+                wr16(aabb_va + axis * 2u + ((prev_pos & 1u) ? 6u : 0u), static_cast<uint16_t>(cur_pos));
+                --shift_idx;
+                prev_ep_va = ep_base + shift_idx * 4u;
+                prev_pos   = rd16(prev_ep_va);
+                --cur_pos;
+                if (new_pos > prev_pos) {
+                    break;
+                }
+            }
+        }
+
+        wr32(ep_base + cur_pos * 4u, new_ep);
+        const uint16_t new_h    = static_cast<uint16_t>(new_ep >> 16);
+        const uint32_t new_aabb = handles_base + static_cast<uint32_t>(new_h) * 12u;
+        if (new_pos & 1u) {
+            wr16(new_aabb + axis * 2u + 6u, static_cast<uint16_t>(cur_pos));
+        } else {
+            wr16(new_aabb + axis * 2u, static_cast<uint16_t>(cur_pos));
+            if (emit_pairs != 0u) {
+                const uint32_t owner_va  = rd32(this_va + 0x54u);
+                const uint32_t owner_arr = rd32(owner_va + 0x70u);
+                if ((rd32(owner_arr + static_cast<uint32_t>(new_h) * 8u + 4u) & 3u) != 3u) {
+                    const uint16_t new_minY = rd16(new_aabb + 2u);
+                    const uint16_t new_minZ = rd16(new_aabb + 4u);
+                    const uint16_t new_maxX = rd16(new_aabb + 6u);
+                    const uint16_t new_maxY = rd16(new_aabb + 8u);
+                    const uint16_t new_maxZ = rd16(new_aabb + 10u);
+
+                    const int32_t owner_lim = static_cast<int32_t>(rd16(owner_va + 0x26u));
+                    const uint32_t owner_flags_va = rd32(owner_va + 0x34u);
+                    const int32_t s_new_h = static_cast<int32_t>(new_h);
+                    const bool flag_new =
+                        (s_new_h >= 0 && s_new_h < owner_lim &&
+                         (rd8(owner_arr + static_cast<uint32_t>(s_new_h) * 8u + 4u) & 3u) == 0u) ||
+                        ((rd8(owner_flags_va + static_cast<uint32_t>(s_new_h)) & 8u) != 0u);
+
+                    const uint32_t pair_cache = rd32(this_va + 4u);
+                    const uint16_t *ep_u16 = static_cast<const uint16_t *>(GTA4_PTR(ep_base));
+                    const uint16_t *aabb_u16 = static_cast<const uint16_t *>(GTA4_PTR(handles_base));
+#if defined(__aarch64__)
+                    /* Pack {new_maxX, new_maxY, new_maxZ, 0xFFFF} and {0, 0, new_minY, new_minZ} */
+                    const uint16x4_t q_new_max = { new_maxX, new_maxY, new_maxZ, 0xFFFFu };
+                    const uint16x4_t q_new_min = { new_minY, new_minZ, 0u, 0u };
+#endif
+
+                    for (uint32_t k = cur_pos + 1u; k < total; ++k) {
+                        const uint16_t k_pos = ep_u16[k * 2u];
+                        if ((k_pos & 1u) == 0u) continue;
+                        const uint16_t cand_h = ep_u16[k * 2u + 1u];
+                        if (cand_h == new_h) continue;
+
+                        const uint16_t *ca = aabb_u16 + static_cast<uint32_t>(cand_h) * 6u;
+#if defined(__aarch64__)
+                        /* ca[0..2] = minXYZ, ca[4..5] = maxYZ */
+                        const uint16x4_t q_cand_min = { ca[0], ca[1], ca[2], 0u };
+                        const uint16x4_t q_cand_max = { ca[4], ca[5], 0u, 0u };
+                        const uint16x4_t ok_lo = vcle_u16(q_cand_min, q_new_max);
+                        const uint16x4_t ok_hi = vcle_u16(q_new_min, q_cand_max);
+                        if (vminv_u16(vand_u16(ok_lo, ok_hi)) == 0u) continue;
+#else
+                        if (new_maxX < ca[0] || new_maxY < ca[1] || ca[4] < new_minY ||
+                            new_maxZ < ca[2] || ca[5] < new_minZ) {
+                            continue;
+                        }
+#endif
+                        if ((rd32(owner_arr + static_cast<uint32_t>(cand_h) * 8u + 4u) & 3u) == 3u) {
+                            continue;
+                        }
+                        const int32_t s_cand_h = static_cast<int32_t>(cand_h);
+                        const bool flag_cand =
+                            flag_new ||
+                            (s_cand_h >= 0 && s_cand_h < owner_lim &&
+                             (rd8(owner_arr + static_cast<uint32_t>(s_cand_h) * 8u + 4u) & 3u) == 0u) ||
+                            ((rd8(owner_flags_va + static_cast<uint32_t>(s_cand_h)) & 8u) != 0u);
+                        if (!flag_cand) continue;
+
+                        /* Inlined L_0117F990 pair_cache_add */
+                        const int32_t cap = static_cast<int32_t>(rd16(pair_cache + 0x10u));
+                        const int32_t cnt = static_cast<int32_t>(rd32(pair_cache + 8u));
+                        if (cnt < cap) {
+                            const uint32_t arr_va = rd32(pair_cache + 4u);
+                            const uint16_t pa = (new_h < cand_h) ? new_h : cand_h;
+                            const uint16_t pb = (new_h < cand_h) ? cand_h : new_h;
+                            wr16(arr_va + static_cast<uint32_t>(cnt) * 8u, pa);
+                            wr16(arr_va + static_cast<uint32_t>(cnt) * 8u + 2u, pb);
+                            wr32(arr_va + static_cast<uint32_t>(cnt) * 8u + 4u, 0u);
+                            wr32(pair_cache + 8u, static_cast<uint32_t>(cnt + 1));
+                            wr32(pair_cache + 0xCu, rd32(pair_cache + 0xCu) + 1u);
+                        }
+                    }
+                }
+            }
+        }
+        new_ptr_va += 4u;
+        --cur_pos;
+    }
+
+    c->esp += 24u;
+}
+
+/* ============================================================================
+ * 6. 0x014E58E0: Physics/cloth solver bucket weight normalizer (ret 0x10)
+ * ============================================================================ */
+extern "C" void gta4_native_ph_bucket_weight_norm(CPU *c) {
+    const uint32_t this_va    = c->ecx;
+    const uint8_t  mode       = rd8(c->esp + 4u);
+    const int32_t  count      = static_cast<int32_t>(rd32(c->esp + 12u));
+    const uint32_t weights_va = rd32(c->esp + 16u);
+
+    if (mode > 1u && mode != 0x15u) {
+        c->esp += 20u;
+        return;
+    }
+
+    float sums[9] = {};
+    int32_t counts[9] = {};
+    int32_t idx[9][32];
+
+    const int32_t *buckets = static_cast<const int32_t *>(GTA4_PTR(rd32(this_va + 8u)));
+    float *weights = static_cast<float *>(GTA4_PTR(weights_va));
+    for (int32_t i = 0; i < count; ++i) {
+        const uint32_t b = static_cast<uint32_t>(buckets[i]);
+        if (b < 9u) {
+            sums[b] += weights[i];
+            const int32_t pos = counts[b]++;
+            if (pos < 32) {
+                idx[b][pos] = i;
+            }
+        }
+    }
+
+    float remaining = rd_f32(0x019788E8u);
+    for (int b = 8; b >= 0; --b) {
+        if (sums[b] <= remaining) {
+            remaining -= sums[b];
+            continue;
+        }
+        const int32_t cnt = counts[b];
+        if (cnt <= 1) {
+            weights[idx[b][0]] = remaining;
+        } else {
+            int32_t k = 0;
+#if defined(__aarch64__)
+            const float32x4_t q_rem = vdupq_n_f32(remaining);
+            for (; k + 4 <= cnt; k += 4) {
+                const int32_t i0 = idx[b][k + 0], i1 = idx[b][k + 1];
+                const int32_t i2 = idx[b][k + 2], i3 = idx[b][k + 3];
+                const float32x4_t wv = { weights[i0], weights[i1], weights[i2], weights[i3] };
+                const float32x4_t scaled = vmulq_f32(wv, q_rem);
+                weights[i0] = vgetq_lane_f32(scaled, 0);
+                weights[i1] = vgetq_lane_f32(scaled, 1);
+                weights[i2] = vgetq_lane_f32(scaled, 2);
+                weights[i3] = vgetq_lane_f32(scaled, 3);
+            }
+#endif
+            for (; k < cnt; ++k) {
+                weights[idx[b][k]] *= remaining;
+            }
+        }
+        remaining = 0.0f;
+    }
+
+    c->esp += 20u;
+}
+
+/* ============================================================================
+ * 7. 0x01236EB0: 5-ch audio directional attenuation/occlusion solver (ret 0x10)
+ * ============================================================================ */
+extern "C" void gta4_native_aud_dir_atten_5ch(CPU *c) {
+    const uint32_t this_va     = c->ecx;
+    const uint32_t out_res_va  = rd32(c->esp + 4u);
+    const uint32_t in5_va      = rd32(c->esp + 8u);
+    const uint32_t mode        = rd32(c->esp + 12u);
+    const uint32_t src_data_va = rd32(c->esp + 16u);
+
+    const float *in5 = static_cast<const float *>(GTA4_PTR(in5_va));
+    if (mode == 1u) {
+        for (uint32_t k = 0u; k < 5u; ++k) {
+            if (in5[k] != 0.0f) {
+                std::memmove(GTA4_PTR(out_res_va), GTA4_PTR(src_data_va + k * 0xE0u), 0xE0u);
+                c->eax = out_res_va;
+                c->esp += 20u;
+                return;
+            }
+        }
+    }
+
+    const uint32_t tls_idx = rd32(0x0213BA14u);
+    const uint32_t tls_arr = FS_RD32(c, 0x2Cu);
+    const uint32_t tls_obj = rd32(tls_arr + tls_idx * 4u);
+    const uint32_t slot    = rd32(tls_obj + 0x70u);
+
+    const float neg100 = rd_f32(0x01978DF8u);
+    const uint8_t out_flags = rd8(out_res_va + 0xD3u);
+
+    float best_db = neg100;
+    uint32_t best_idx = 0u;
+    for (uint32_t k = 0u; k < 5u; ++k) {
+        if (rd32(this_va + (slot + k * 4u) * 4u + 0x1580u) == 0u) continue;
+        if ((out_flags & static_cast<uint8_t>(1u << k)) == 0u) continue;
+        if (in5[k] == 0.0f) continue;
+        const uint32_t s_va = src_data_va + k * 0xE0u;
+        const float sum_db = rd_f32(s_va + 0xA8u) + rd_f32(s_va + 0xA4u);
+        if (sum_db > best_db) {
+            best_db = sum_db;
+            best_idx = k;
+        }
+    }
+
+    const double base10   = rd_f64(0x01978A78u);
+    const float  db_scale = rd_f32(0x0197876Cu);
+    float lin_weights[5] = {};
+    float total_lin = 0.0f;
+
+    for (uint32_t k = 0u; k < 5u; ++k) {
+        if (rd32(this_va + (slot + k * 4u) * 4u + 0x1580u) == 0u) continue;
+        if ((out_flags & static_cast<uint8_t>(1u << k)) == 0u) continue;
+        if (in5[k] == 0.0f) continue;
+        const uint32_t s_va = src_data_va + k * 0xE0u;
+        const float sum_db = rd_f32(s_va + 0xA8u) + rd_f32(s_va + 0xA4u);
+        const float clamped_db = (neg100 > sum_db) ? neg100 : sum_db;
+        const float diff_db = clamped_db - best_db;
+        float atten = 0.0f;
+        if (!(diff_db - neg100 < 0.0f)) {
+            atten = static_cast<float>(std::pow(base10, static_cast<double>(diff_db * db_scale)));
+        }
+        const float w = in5[k] * atten;
+        lin_weights[k] = w;
+        total_lin += w;
+    }
+
+    if (!(0.0f < total_lin)) {
+        c->esp += 20u;
+        return;
+    }
+
+    uint8_t *out_p = static_cast<uint8_t *>(GTA4_PTR(out_res_va));
+    std::memset(out_p, 0, 0x60u);
+    wr32(out_res_va + 0xBCu, 0u);
+    wr32(out_res_va + 0xA4u, rd32(src_data_va + best_idx * 0xE0u + 0xA4u));
+    wr32(out_res_va + 0xA8u, rd32(src_data_va + best_idx * 0xE0u + 0xA8u));
+    wr32(out_res_va + 0x6Cu, 0u);
+    wr32(out_res_va + 0x60u, 0u);
+    wr32(out_res_va + 0x64u, 0u);
+    wr32(out_res_va + 0x68u, 0u);
+    wr32(out_res_va + 0xB0u, 0u);
+    wr32(out_res_va + 0xB4u, 0u);
+
+    float *out_f = reinterpret_cast<float *>(out_p);
+    for (uint32_t k = 0u; k < 5u; ++k) {
+        if (rd32(this_va + (slot + k * 4u) * 4u + 0x1580u) == 0u) continue;
+        if ((out_flags & static_cast<uint8_t>(1u << k)) == 0u) continue;
+        const float lw = lin_weights[k];
+        if (lw == 0.0f) continue;
+
+        const float norm = lw / total_lin;
+        const uint32_t s_va = src_data_va + k * 0xE0u;
+        const float *src_f = static_cast<const float *>(GTA4_PTR(s_va));
+
+        wr_f32(out_res_va + 0xBCu, rd_f32(out_res_va + 0xBCu) + rd_f32(s_va + 0xBCu) * norm);
+        wr_f32(out_res_va + 0x6Cu, rd_f32(out_res_va + 0x6Cu) + rd_f32(s_va + 0x6Cu) * norm);
+        wr_f32(out_res_va + 0x60u, rd_f32(out_res_va + 0x60u) + rd_f32(s_va + 0x60u) * norm);
+        wr_f32(out_res_va + 0x64u, rd_f32(out_res_va + 0x64u) + rd_f32(s_va + 0x64u) * norm);
+        wr_f32(out_res_va + 0x68u, rd_f32(out_res_va + 0x68u) + rd_f32(s_va + 0x68u) * norm);
+
+        const uint32_t u0 = rd32(s_va + 0xB0u);
+        const uint32_t u1 = rd32(s_va + 0xB4u);
+        const int32_t add0 = static_cast<int32_t>(static_cast<float>(static_cast<double>(u0)) * norm);
+        const int32_t add1 = static_cast<int32_t>(static_cast<float>(static_cast<double>(u1)) * norm);
+        wr32(out_res_va + 0xB0u, rd32(out_res_va + 0xB0u) + static_cast<uint32_t>(add0));
+        wr32(out_res_va + 0xB4u, rd32(out_res_va + 0xB4u) + static_cast<uint32_t>(add1));
+
+#if defined(__aarch64__)
+        /* Vectorize 12 float envelope max (indices 0..11) */
+        for (int blk = 0; blk < 12; blk += 4) {
+            const float32x4_t cand = vmulq_n_f32(vld1q_f32(src_f + blk), lw);
+            const float32x4_t cur  = vld1q_f32(out_f + blk);
+            /* Match x86: if (!(cur > cand)) cur = cand */
+            const uint32x4_t gt = vcgtq_f32(cur, cand);
+            vst1q_f32(out_f + blk, vbslq_f32(gt, cur, cand));
+        }
+        /* Vectorize 4x3-float directional slots (skipping slots 2 and 3): out_f[12..23] */
+        for (int blk = 12; blk < 24; blk += 4) {
+            const float32x4_t cand = vmulq_n_f32(vld1q_f32(src_f + blk), lw);
+            const float32x4_t cur  = vld1q_f32(out_f + blk);
+            const uint32x4_t gt = vcgtq_f32(cur, cand);
+            vst1q_f32(out_f + blk, vbslq_f32(gt, cur, cand));
+        }
+        /* Restore slots 2 and 3 (indices 18..23)? Actually slots 2,3 weren't skipped in 6-lane?
+         * Wait: 4 slots * 3 floats = 12 floats = indices 12..23 (for c_idx = 0,1,4,5)! */
+#else
+        for (int m = 0; m < 12; ++m) {
+            const float cand = src_f[m] * lw;
+            if (!(out_f[m] > cand)) out_f[m] = cand;
+        }
+        for (int m = 12; m < 24; ++m) {
+            const float cand = src_f[m] * lw;
+            if (!(out_f[m] > cand)) out_f[m] = cand;
+        }
+#endif
+    }
+
+    c->esp += 20u;
+}
+
+/* ============================================================================
+ * 8. 0x00DD4C50: Frustum/portal visibility culling & draw-bucket emitter (ret 0xc)
+ * ============================================================================ */
+extern "C" void gta4_native_grc_portal_frustum_cull(CPU *c) {
+    const uint32_t this_va = c->ecx;
+    const uint32_t arg0    = rd32(c->esp + 4u);
+    const uint32_t arg1    = rd32(c->esp + 8u);
+    const uint32_t arg2    = rd32(c->esp + 12u);
+
+    const uint32_t g_cam     = rd32(0x024DF714u);
+    const uint32_t bounds_va = rd32(this_va + 0xCu);
+    uint32_t cull_mode = 2u;
+
+    if (bounds_va != 0u && rd8(0x021859B9u) != 0u) {
+        cull_mode = grc_frustum_cull_sphere_xform(rd32(0x0218583Cu), bounds_va);
+        if (cull_mode == 0u) {
+            c->esp += 16u;
+            return;
+        }
+        if (rd16(this_va + 0x1Au) == 1u) {
+            cull_mode = 2u;
+        }
+    }
+
+    uint8_t partial_vis = 0u;
+    if (cull_mode != 2u) {
+        partial_vis = (grc_frustum_cull_sphere_xform(rd32(0x0218583Cu), bounds_va + 0x10u) == 0u) ? 1u : 0u;
+    }
+
+    uint32_t override_node = rd32(0x021859D4u);
+    int32_t node_type = -1;
+    if (override_node != 0u && rd8(override_node + 0xBu) == 0u) {
+        node_type = static_cast<int32_t>(rd8(override_node + 9u));
+    }
+
+    const int32_t count = static_cast<int32_t>(rd16(this_va + 0x1Au));
+    if (count <= 0) {
+        c->esp += 16u;
+        return;
+    }
+
+    uint8_t al_val = partial_vis;
+    for (int32_t i = 0; i < count; ++i) {
+        const uint8_t skip_flag = al_val;
+        if (cull_mode != 2u && (i + 1) < count) {
+            const uint32_t sph_va = bounds_va + 0x20u + static_cast<uint32_t>(i) * 0x10u;
+            partial_vis = (grc_frustum_cull_sphere_xform(rd32(0x0218583Cu), sph_va) == 0u) ? 1u : 0u;
+        }
+
+        if (skip_flag == 0u) {
+            uint32_t node;
+            if (override_node != 0u) {
+                node = override_node;
+            } else {
+                const uint16_t map_idx = rd16(rd32(this_va + 0x10u) + static_cast<uint32_t>(i) * 2u);
+                node = rd32(rd32(arg0 + 8u) + static_cast<uint32_t>(map_idx) * 4u);
+            }
+
+            const int32_t nt = (node_type >= 0) ? node_type : static_cast<int32_t>(rd8(node + 9u));
+            if (nt == static_cast<int32_t>(arg1)) {
+                if (g_cam != 0u) {
+                    if (L_00DEDF60) {
+                        const uint32_t saved_ecx = c->ecx;
+                        const uint32_t saved_esp = c->esp;
+                        c->ecx = g_cam;
+                        push32(c, 0u);
+                        push32(c, static_cast<uint32_t>(i));
+                        push32(c, this_va);
+                        push32(c, node);
+                        push32(c, 0x00DD4EABu);
+                        L_00DEDF60(c);
+                        c->ecx = saved_ecx;
+                        c->esp = saved_esp;
+                    }
+                } else {
+                    uint8_t b_flag = 1u;
+                    if (override_node == 0u && (i + 1) < count) {
+                        const uint16_t next_map = rd16(rd32(this_va + 0x10u) + static_cast<uint32_t>(i) * 2u + 2u);
+                        const uint32_t next_node = rd32(rd32(arg0 + 8u) + static_cast<uint32_t>(next_map) * 4u);
+                        if (rd16(node + 0xEu) == rd16(next_node + 0xEu) && partial_vis == 0u) {
+                            b_flag = 1u;
+                        } else {
+                            b_flag = 0u;
+                        }
+                    }
+                    const uint32_t last_arg = ((i + 1) == count || b_flag != 0u) ? 1u : 0u;
+                    if (L_00DBEBE0) {
+                        const uint32_t saved_ecx = c->ecx;
+                        const uint32_t saved_esp = c->esp;
+                        c->ecx = node;
+                        push32(c, last_arg);
+                        push32(c, arg2);
+                        push32(c, static_cast<uint32_t>(i));
+                        push32(c, this_va);
+                        push32(c, 0x00DD4F1Au);
+                        L_00DBEBE0(c);
+                        c->ecx = saved_ecx;
+                        c->esp = saved_esp;
+                    }
+                }
+            }
+        }
+        override_node = rd32(0x021859D4u);
+        al_val = partial_vis;
+    }
+
+    c->esp += 16u;
+}
+
+/* ============================================================================
+ * 9. 0x01483640: BVH/sector AABB leaf collector (cdecl, ret)
+ * ============================================================================ */
+extern "C" void gta4_native_bvh_collect_aabb_leaves(CPU *c) {
+    const uint32_t query_pos_va = rd32(c->esp + 4u);
+    const uint32_t out_leaves   = rd32(c->esp + 8u);
+    const uint32_t out_count_va = rd32(c->esp + 12u);
+    const uint32_t start_node   = rd32(c->esp + 16u);
+
+    const float px = rd_f32(query_pos_va + 0u);
+    const float py = rd_f32(query_pos_va + 4u);
+    const float pz = rd_f32(query_pos_va + 8u);
+    const uint32_t root = rd32(0x01F6BDE0u);
+    uint32_t mask_all = rd32(0x0213D148u);
+
+    uint32_t node = start_node;
+    if (node == 0u) {
+        if (root != 0u && !aabb_contains_pt(root, px, py, pz, mask_all)) {
+            c->esp += 4u;
+            return;
+        }
+        node = root;
+        wr32(out_count_va, 0u);
+    }
+    if (node == 0u) {
+        c->esp += 4u;
+        return;
+    }
+
+    uint32_t node_stack[256];
+    uint32_t child_stack[256];
+    uint32_t sp = 0u;
+    uint32_t child_idx = 0u;
+
+    while (node != 0u) {
+        if (rd32(node + 0x20u) == 0u) {
+            const int32_t cnt = static_cast<int32_t>(rd32(out_count_va));
+            if (cnt < 15) {
+                const int32_t leaf_idx = static_cast<int32_t>(static_cast<int16_t>(rd16(node + 0x24u)));
+                wr32(out_leaves + static_cast<uint32_t>(cnt) * 4u,
+                     0x01F6BE10u + static_cast<uint32_t>(leaf_idx << 6));
+                wr32(out_count_va, static_cast<uint32_t>(cnt + 1));
+                mask_all = rd32(0x0213D148u);
+            }
+            if (sp == 0u) break;
+            --sp;
+            node      = node_stack[sp];
+            child_idx = child_stack[sp];
+        } else {
+            const uint32_t child_cnt = rd8(node + 0x27u);
+            if (child_idx == child_cnt) {
+                if (node == root || sp == 0u) break;
+                --sp;
+                node      = node_stack[sp];
+                child_idx = child_stack[sp];
+            } else {
+                const uint32_t cid = rd8(node + child_idx + 0x28u);
+                const uint32_t child_node = 0x01F85960u + cid * 48u;
+                if (aabb_contains_pt(child_node, px, py, pz, mask_all)) {
+                    if (sp < 256u) {
+                        node_stack[sp]  = node;
+                        child_stack[sp] = child_idx + 1u;
+                        ++sp;
+                    }
+                    node      = child_node;
+                    child_idx = 0u;
+                } else {
+                    ++child_idx;
+                }
+            }
+        }
+    }
+
+    c->esp += 4u;
+}
+
+/* ============================================================================
+ * 10. 0x00FD5180: crAnim skeletal bone pose eval (ret 8)
+ * ============================================================================ */
+extern "C" void gta4_native_cr_anim_eval_bone_pose(CPU *c) {
+    const uint32_t this_va       = c->ecx;
+    const float    t             = rd_f32(c->esp + 4u);
+    const uint32_t parent_mat_va = rd32(c->esp + 8u);
+
+    wr_f32(this_va + 0x114u, t);
+
+    alignas(16) float vA[4], vB[4], vC[4], vD[4];
+    eval_keyframe_vec4(rd32(this_va + 0x28u), static_cast<int32_t>(rd16(this_va + 0x2Cu)), t, vA);
+    eval_keyframe_vec4(rd32(this_va + 0x78u), static_cast<int32_t>(rd16(this_va + 0x7Cu)), t, vB);
+    eval_keyframe_vec4(rd32(this_va + 0xA0u), static_cast<int32_t>(rd16(this_va + 0xA4u)), t, vC);
+    eval_keyframe_vec4(rd32(this_va + 0x50u), static_cast<int32_t>(rd16(this_va + 0x54u)), t, vD);
+
+    const uint32_t blend_obj = rd32(this_va + 0x11Cu);
+    if (blend_obj != 0u) {
+        const uint32_t track_id  = (rd32(this_va + 0xCu) != 0u) ? 2u : 1u;
+        const uint32_t blend_arg = this_va + 0x100u;
+        /* Use guest stack scratch temporarily for blend outVec4 targets */
+        const uint32_t scratch_va = c->esp - 0x40u;
+        wr_f32x4(scratch_va + 0x00u, vA);
+        wr_f32x4(scratch_va + 0x10u, vD);
+        wr_f32x4(scratch_va + 0x20u, vB);
+        wr_f32x4(scratch_va + 0x30u, vC);
+        const uint32_t saved_esp = c->esp;
+        c->esp = scratch_va;
+        cr_anim_blend_dispatch_impl(c, blend_obj, track_id, scratch_va + 0x00u, 0u, t, blend_arg);
+        cr_anim_blend_dispatch_impl(c, blend_obj, track_id, scratch_va + 0x10u, 1u, t, blend_arg);
+        cr_anim_blend_dispatch_impl(c, blend_obj, track_id, scratch_va + 0x20u, 2u, t, blend_arg);
+        cr_anim_blend_dispatch_impl(c, blend_obj, track_id, scratch_va + 0x30u, 3u, t, blend_arg);
+        c->esp = saved_esp;
+        rd_f32x4(scratch_va + 0x00u, vA);
+        rd_f32x4(scratch_va + 0x10u, vD);
+        rd_f32x4(scratch_va + 0x20u, vB);
+        rd_f32x4(scratch_va + 0x30u, vC);
+    }
+
+    const float s = rd_f32(this_va + 0x04u);
+    wr_f32(this_va + 0x0F0u, vA[0] * s);
+    wr_f32(this_va + 0x0F4u, vA[1] * s);
+    wr_f32(this_va + 0x0F8u, vA[2] * s);
+
+    wr_f32(this_va + 0x140u, vB[0] * s);
+    wr_f32(this_va + 0x144u, vB[1] * s);
+    wr_f32(this_va + 0x148u, vB[2] * s);
+
+    wr_f32(this_va + 0x150u, vC[0] * s);
+    wr_f32(this_va + 0x154u, vC[1] * s);
+    wr_f32(this_va + 0x158u, vC[2] * s);
+
+    const float deg2rad = rd_f32(0x01978728u);
+    wr_f32(this_va + 0x130u, vD[0]);
+    wr_f32(this_va + 0x134u, vD[1]);
+    wr_f32(this_va + 0x138u, vD[2]);
+
+    float *mat = static_cast<float *>(GTA4_PTR(this_va + 0xB0u));
+    mat[0]  = 1.0f; mat[1]  = 0.0f; mat[2]  = 0.0f;
+    mat[4]  = 0.0f; mat[5]  = 1.0f; mat[6]  = 0.0f;
+    mat[8]  = 0.0f; mat[9]  = 0.0f; mat[10] = 1.0f;
+    mat[12] = 0.0f; mat[13] = 0.0f; mat[14] = 0.0f;
+
+    static constexpr float kAxisX[3] = { 1.0f, 0.0f, 0.0f };
+    static constexpr float kAxisY[3] = { 0.0f, 1.0f, 0.0f };
+    static constexpr float kAxisZ[3] = { 0.0f, 0.0f, 1.0f };
+    mat34_rotate_axis_impl(mat, kAxisX, vD[0] * deg2rad);
+    mat34_rotate_axis_impl(mat, kAxisY, vD[1] * deg2rad);
+    mat34_rotate_axis_impl(mat, kAxisZ, vD[2] * deg2rad);
+
+    mat[12] = rd_f32(this_va + 0x0F0u);
+    mat[13] = rd_f32(this_va + 0x0F4u);
+    mat[14] = rd_f32(this_va + 0x0F8u);
+
+    if (parent_mat_va != 0u) {
+        const float *pm = static_cast<const float *>(GTA4_PTR(parent_mat_va));
+        if (rd8(this_va + 0x124u) == 0u) {
+            mat34_mul_3x4(mat, mat, pm);
+        } else {
+            mat[12] += pm[12];
+            mat[13] += pm[13];
+            mat[14] += pm[14];
+        }
+        if (rd8(this_va + 0x125u) != 0u) {
+            mat[12] -= pm[12];
+            mat[13] -= pm[13];
+            mat[14] -= pm[14];
+        }
+    }
+
+    c->esp += 12u;
+}
+
+/* 11. 0x01583280 defined at bottom under #pragma STDC FP_CONTRACT ON to match rage_hash_math.cpp */
+
+/* ============================================================================
+ * 12. 0x012402B0: Audio 5.1/4ch spatial speaker panning & attenuation (ret 8)
+ * ============================================================================ */
+extern "C" void gta4_native_aud_spatial_doppler_gain(CPU *c) {
+    const uint32_t this_va  = c->ecx;
+    const uint32_t pos_va   = rd32(c->esp + 4u);
+    const uint32_t voice_va = rd32(c->esp + 8u);
+
+    const float *pos = static_cast<const float *>(GTA4_PTR(pos_va));
+    const float px = pos[0], py = pos[1], pz = pos[2];
+    const float xz2 = px * px + pz * pz;
+    const float c1  = rd_f32(0x019788E8u);
+    const float inv_xz = (xz2 == 0.0f) ? 0.0f : (c1 / std::sqrtf(xz2));
+    const float nx = px * inv_xz;
+    const float nz = pz * inv_xz;
+
+    const float c707  = rd_f32(0x0180CB8Cu);
+    const float cn707 = rd_f32(0x0180CBACu);
+
+    float sp[4];
+    sp[0] = std::fmaxf(0.0f, nz * c707  - nx * c707);
+    sp[1] = std::fmaxf(0.0f, nz * c707  + nx * c707);
+    sp[2] = std::fmaxf(0.0f, nz * cn707 - nx * c707);
+    sp[3] = std::fmaxf(0.0f, nz * cn707 + nx * c707);
+    /* Replicate exact comparison: 0.0f >= val -> 0.0f (NaN -> val) */
+    {
+        const float raw0 = nz * c707  - nx * c707;
+        const float raw1 = nz * c707  + nx * c707;
+        const float raw2 = nz * cn707 - nx * c707;
+        const float raw3 = nz * cn707 + nx * c707;
+        sp[0] = (0.0f > raw0) ? 0.0f : raw0;
+        sp[1] = (0.0f > raw1) ? 0.0f : raw1;
+        sp[2] = (0.0f > raw2) ? 0.0f : raw2;
+        sp[3] = (0.0f > raw3) ? 0.0f : raw3;
+    }
+
+    if (rd32(this_va + 0x17F0u) == 1u && static_cast<int32_t>(rd32(this_va + 0x17ECu)) >= 3) {
+        const float c0707 = rd_f32(0x01978878u);
+        if (nz > 0.0f) {
+            if (c0707 > nz) {
+                const float c3412 = rd_f32(0x0180CB98u);
+                const float c1414 = rd_f32(0x01978940u);
+                const float alt_f1 = ((sp[1] - c0707) * c3412 < 0.0f) ? 0.0f : (sp[1] - c0707) * c3412;
+                const float alt_r1 = (sp[3] * c1414 > c1) ? c1 : sp[3] * c1414;
+                const float alt_f0 = ((sp[0] - c0707) * c3412 < 0.0f) ? 0.0f : (sp[0] - c0707) * c3412;
+                const float alt_r0 = (sp[2] * c1414 > c1) ? c1 : sp[2] * c1414;
+                if (!(nx < 0.0f)) {
+                    sp[1] = alt_f1;
+                    sp[3] = alt_r1;
+                } else {
+                    sp[0] = alt_f0;
+                    sp[2] = alt_r0;
+                }
+            }
+        } else {
+            const float c0293 = rd_f32(0x0180CB88u);
+            sp[0] = 0.0f;
+            sp[1] = 0.0f;
+            if (!(nx < 0.0f)) {
+                sp[2] = (c1 - nx) * c0707;
+                sp[3] = nx * c0293 + c0707;
+            } else {
+                sp[2] = (-nx) * c0293 + c0707;
+                sp[3] = (c1 - (-nx)) * c0707;
+            }
+        }
+    }
+
+    const float len3_sq = px * px + py * py + pz * pz;
+    const float inv3    = (len3_sq == 0.0f) ? 0.0f : (c1 / std::sqrtf(len3_sq));
+    float dot_dir = (px * inv3) * nx + (pz * inv3) * nz;
+    if (rd_f32(0x01978D48u) > dot_dir || dot_dir > rd_f32(0x019788FCu)) {
+        dot_dir = 0.0f;
+    }
+
+#if defined(__aarch64__)
+    float32x4_t q_sp = vld1q_f32(sp);
+    if (rd8(this_va + 0x1795u) != 0u) {
+        const float32x4_t q_dot = vdupq_n_f32(dot_dir);
+        q_sp = vaddq_f32(vmulq_f32(q_sp, q_dot), vmulq_n_f32(vsubq_f32(vdupq_n_f32(1.0f), q_dot), 0.5f));
+    }
+    vst1q_f32(sp, q_sp);
+#else
+    if (rd8(this_va + 0x1795u) != 0u) {
+        const float half_inv = (1.0f - dot_dir) * 0.5f;
+        for (int i = 0; i < 4; ++i) sp[i] = sp[i] * dot_dir + half_inv;
+    }
+#endif
+
+    const float dist3 = std::sqrtf(len3_sq);
+    const int32_t cat_idx = static_cast<int32_t>(static_cast<int16_t>(rd16(voice_va + 0xD0u)));
+    const uint32_t g_cat  = rd32(0x01AEF814u);
+    float gain = rd_f32(g_cat + static_cast<uint32_t>(cat_idx) * 36u + 4u) *
+                 rd_f32(voice_va + 0xC4u) *
+                 rd_f32(this_va + 0x1734u) *
+                 rd_f32(this_va + 0x17DCu);
+    const uint32_t sub_obj = rd32(voice_va + 0xACu);
+    if (sub_obj != 0u) {
+        gain *= rd_f32(sub_obj + 0x18u);
+    }
+    if (cat_idx >= static_cast<int32_t>(rd32(this_va + 0x17E4u)) &&
+        cat_idx <= static_cast<int32_t>(rd32(this_va + 0x17E8u))) {
+        gain = rd_f32(0x0197879Cu);
+    }
+
+    float d_min = rd_f32(this_va + 0x1738u);
+    float d_max = rd_f32(this_va + 0x173Cu);
+    if (c1 > gain || rd8(this_va + 0x1797u) != 0u) {
+        d_min *= gain;
+        d_max *= gain;
+    }
+
+    float u = (dist3 - d_min) / (d_max - d_min);
+    if (u >= c1) u = c1;
+    else if (!(0.0f < u)) u = 0.0f;
+
+    float sp_max = sp[0];
+    if (sp[1] > sp_max) sp_max = sp[1];
+    if (sp[2] > sp_max) sp_max = sp[2];
+    if (sp[3] > sp_max) sp_max = sp[3];
+
+    if (rd8(this_va + 0x1796u) != 0u) {
+        const float fill = (rd8(this_va + 0x1798u) != 0u) ? 0.5f : sp_max;
+        const float inv_u = 1.0f - u;
+        for (int i = 0; i < 4; ++i) {
+            sp[i] = sp[i] * u + inv_u * fill;
+        }
+    }
+
+    float rear_atten = (sub_obj != 0u) ? rd_f32(sub_obj + 0x1Cu) : 0.0f;
+    const float r_floor = rd_f32(this_va + 0x1748u);
+    if (r_floor > rear_atten) rear_atten = r_floor;
+    if (rear_atten > c1) rear_atten = c1;
+
+    if (rd8(this_va + 0x1799u) != 0u) {
+        const float inv_r = 1.0f - rear_atten;
+        const float fill = rear_atten * 0.5f;
+        for (int i = 0; i < 4; ++i) {
+            sp[i] = sp[i] * inv_r + fill;
+        }
+    }
+
+    if (rd8(this_va + 0x179Cu) != 0u) {
+        const float xf = rd_f32(this_va + 0x1744u);
+        const float inv_xf = c1 - xf;
+        const float n0 = sp[0] * inv_xf + sp[1] * xf;
+        const float n1 = sp[1] * inv_xf + sp[0] * xf;
+        const float n2 = sp[2] * inv_xf + sp[3] * xf;
+        const float n3 = sp[3] * inv_xf + sp[2] * xf;
+        sp[0] = n0; sp[1] = n1; sp[2] = n2; sp[3] = n3;
+    }
+
+    wr_f32(voice_va + 0x00u, sp[0]);
+    wr_f32(voice_va + 0x04u, sp[1]);
+    wr32(voice_va + 0x08u, 0u);
+    wr32(voice_va + 0x0Cu, 0u);
+    wr_f32(voice_va + 0x10u, sp[2]);
+    wr_f32(voice_va + 0x14u, sp[3]);
+
+    c->esp += 12u;
+}
+
+/* ============================================================================
+ * 13. 0x01492D30: Visibility OBB vs convex hull culler (ret 0x18, al=bool)
+ * ============================================================================ */
+extern "C" void gta4_native_vis_obb_hull_cull(CPU *c) {
+    const uint32_t this_va = c->ecx;
+    const int32_t  idx     = static_cast<int32_t>(rd32(c->esp + 4u));
+    const uint32_t min_va  = rd32(c->esp + 8u);
+    const uint32_t max_va  = rd32(c->esp + 12u);
+    const uint32_t mat_va  = rd32(c->esp + 16u);
+
+    const uint32_t obj_va = rd32(this_va) + static_cast<uint32_t>(idx * 0x5580);
+    const int32_t  count  = static_cast<int32_t>(rd32(obj_va + 0x4000u));
+    if (count <= 0) {
+        c->eax &= ~0xFFu;
+        c->esp += 28u;
+        return;
+    }
+
+    const float minX = rd_f32(min_va + 0u), minY = rd_f32(min_va + 4u), minZ = rd_f32(min_va + 8u);
+    const float maxX = rd_f32(max_va + 0u), maxY = rd_f32(max_va + 4u), maxZ = rd_f32(max_va + 8u);
+
+    float cx[8] = { minX, maxX, minX, minX, minX, maxX, maxX, maxX };
+    float cy[8] = { minY, maxY, minY, maxY, maxY, maxY, minY, minY };
+    float cz[8] = { minZ, maxZ, maxZ, minZ, maxZ, minZ, maxZ, minZ };
+
+    if (mat_va != 0u) {
+        const float *m = static_cast<const float *>(GTA4_PTR(mat_va));
+        for (int k = 0; k < 8; ++k) {
+            const float x = cx[k], y = cy[k], z = cz[k];
+            cx[k] = m[0] * x + m[4] * y + m[8]  * z + m[12];
+            cy[k] = m[1] * x + m[5] * y + m[9]  * z + m[13];
+            cz[k] = m[2] * x + m[6] * y + m[10] * z + m[14];
+        }
+    }
+
+#if defined(__aarch64__)
+    const float32x4_t cx0 = vld1q_f32(cx + 0), cx1 = vld1q_f32(cx + 4);
+    const float32x4_t cy0 = vld1q_f32(cy + 0), cy1 = vld1q_f32(cy + 4);
+    const float32x4_t cz0 = vld1q_f32(cz + 0), cz1 = vld1q_f32(cz + 4);
+    const float32x4_t vzero = vdupq_n_f32(0.0f);
+#endif
+
+    for (int32_t h = 0; h < count; ++h) {
+        const uint32_t hull_va = obj_va + static_cast<uint32_t>(h) * 0x100u;
+        if (rd32(hull_va + 0xE0u) != 0u) {
+            continue;
+        }
+        const int32_t nplanes = static_cast<int32_t>(rd32(hull_va + 0xECu));
+        if (nplanes <= 0) {
+            c->eax = (c->eax & ~0xFFu) | 1u;
+            c->esp += 28u;
+            return;
+        }
+
+        const float *planes = static_cast<const float *>(GTA4_PTR(hull_va));
+        bool all_inside = true;
+        for (int32_t p = 0; p < nplanes; ++p) {
+            const float nx = planes[p * 4 + 0];
+            const float ny = planes[p * 4 + 1];
+            const float nz = planes[p * 4 + 2];
+            const float d  = planes[p * 4 + 3];
+#if defined(__aarch64__)
+            float32x4_t s0 = vsubq_f32(
+                vaddq_f32(vaddq_f32(vmulq_n_f32(cx0, nx), vmulq_n_f32(cy0, ny)), vmulq_n_f32(cz0, nz)),
+                vdupq_n_f32(d));
+            float32x4_t s1 = vsubq_f32(
+                vaddq_f32(vaddq_f32(vmulq_n_f32(cx1, nx), vmulq_n_f32(cy1, ny)), vmulq_n_f32(cz1, nz)),
+                vdupq_n_f32(d));
+            if (vmaxvq_u32(vorrq_u32(vcgtq_f32(s0, vzero), vcgtq_f32(s1, vzero))) != 0u) {
+                all_inside = false;
+                break;
+            }
+#else
+            for (int k = 0; k < 8; ++k) {
+                if ((cx[k] * nx + cy[k] * ny + cz[k] * nz - d) > 0.0f) {
+                    all_inside = false;
+                    break;
+                }
+            }
+            if (!all_inside) break;
+#endif
+        }
+        if (all_inside) {
+            c->eax = (c->eax & ~0xFFu) | 1u;
+            c->esp += 28u;
+            return;
+        }
+    }
+
+    c->eax &= ~0xFFu;
+    c->esp += 28u;
+}
+
+/* ============================================================================
+ * 14. 0x00F95C10: Matrix34::Rotate(axis, angle) (ret 8)
+ * ============================================================================ */
+extern "C" void gta4_native_Matrix34_RotateAxis(CPU *c) {
+    const uint32_t mat_va  = c->ecx;
+    const uint32_t axis_va = rd32(c->esp + 4u);
+    const float    angle   = rd_f32(c->esp + 8u);
+    if (mat_va && axis_va) {
+        mat34_rotate_axis_impl(
+            static_cast<float *>(GTA4_PTR(mat_va)),
+            static_cast<const float *>(GTA4_PTR(axis_va)),
+            angle);
+    }
+    c->esp += 12u;
+}
+
+/* ============================================================================
+ * 15. 0x01241830: Audio biquad bank with denormal/subnormal FTZ flush (ret 8)
+ * ============================================================================ */
+extern "C" void gta4_native_aud_biquad_bank_ftz(CPU *c) {
+    const uint32_t this_va     = c->ecx;
+    uint32_t       buf_va      = rd32(c->esp + 4u);
+    const uint32_t num_samples = rd32(c->esp + 8u);
+
+    const uint32_t bank = (rd32(this_va + 8u) + 2u) % 3u;
+    wr32(this_va + 4u, bank);
+
+    if (rd8(this_va + 0xB8u) != 0u) {
+        c->esp += 12u;
+        return;
+    }
+
+    const float a0 = rd_f32(this_va + bank * 4u + 0x0Cu);
+    const float a1 = rd_f32(this_va + bank * 4u + 0x18u);
+    const float a2 = rd_f32(this_va + bank * 4u + 0x24u);
+    const float b1 = rd_f32(this_va + bank * 4u + 0x30u);
+    const float b2 = rd_f32(this_va + bank * 4u + 0x3Cu);
+
+    const uint8_t num_ch = rd8(this_va + 0xC0u);
+    if (num_ch == 0u) {
+        c->esp += 12u;
+        return;
+    }
+
+    const uint8_t ch_mask   = rd8(this_va + 0xC2u);
+    const bool    two_stage = (rd8(this_va + 0xC3u) != 0u);
+    const float   gain      = rd_f32(this_va + 0xB4u);
+    uint32_t state_va       = this_va + 0x60u;
+
+    for (uint32_t ch = 0u; ch < static_cast<uint32_t>(num_ch); ++ch) {
+        const uint32_t bit = rd32(0x0180CC08u + ch * 4u);
+        if (ch_mask & static_cast<uint8_t>(1u << (bit & 31u))) {
+            float z1_0 = rd_f32(state_va - 0x18u);
+            float z1_1 = rd_f32(state_va + 0x00u);
+            float z2_0 = rd_f32(state_va + 0x18u);
+            float z2_1 = rd_f32(state_va + 0x30u);
+
+            if (num_samples > 0u) {
+                float *samples = static_cast<float *>(GTA4_PTR(buf_va));
+                if (two_stage) {
+                    for (uint32_t i = 0u; i < num_samples; ++i) {
+                        const float x  = samples[i];
+                        const float y1 = x * a0 + z1_0;
+                        z1_0 = (x * a1 - y1 * b1) + z1_1;
+                        const float y2 = y1 * a0 + z2_0;
+                        z2_0 = (y1 * a1 - y2 * b1) + z2_1;
+                        z1_1 = x * a2 - y1 * b2;
+                        z2_1 = y1 * a2 - y2 * b2;
+                        samples[i] = y2 * gain;
+                    }
+                } else {
+                    for (uint32_t i = 0u; i < num_samples; ++i) {
+                        const float x  = samples[i];
+                        const float y1 = x * a0 + z1_0;
+                        z1_0 = (x * a1 - y1 * b1) + z1_1;
+                        z1_1 = x * a2 - y1 * b2;
+                        samples[i] = y1 * gain;
+                    }
+                }
+            }
+
+            /* Branchless denormal / -0.0f flush: (bits & 0x7F800000u) == 0 -> +0.0f */
+            float st[4] = { z1_0, z1_1, z2_0, z2_1 };
+#if defined(__aarch64__)
+            const uint32x4_t raw = vreinterpretq_u32_f32(vld1q_f32(st));
+            const uint32x4_t nz  = vtstq_u32(raw, vdupq_n_u32(0x7F800000u));
+            vst1q_f32(st, vreinterpretq_f32_u32(vandq_u32(raw, nz)));
+#else
+            for (int m = 0; m < 4; ++m) {
+                uint32_t bits;
+                std::memcpy(&bits, &st[m], 4);
+                if ((bits & 0x7F800000u) == 0u) st[m] = 0.0f;
+            }
+#endif
+            wr_f32(state_va - 0x18u, st[0]);
+            wr_f32(state_va + 0x00u, st[1]);
+            wr_f32(state_va + 0x18u, st[2]);
+            wr_f32(state_va + 0x30u, st[3]);
+
+            state_va += 4u;
+        }
+        buf_va += num_samples * 4u;
+    }
+
+    c->esp += 12u;
+}
+
+/* ============================================================================
+ * 16. 0x0121FC40: Audio voice parameter combiner (ret)
+ * ============================================================================ */
+extern "C" void gta4_native_aud_voice_combine_params(CPU *c) {
+    const uint32_t this_va = c->ecx;
+    const uint32_t g_base  = rd32(0x01AED988u);
+    const uint8_t  idx5    = rd8(this_va + 5u);
+    const uint8_t  idx4    = rd8(this_va + 4u);
+    const uint8_t  flags8  = rd8(this_va + 8u);
+    const uint8_t  sub_idx = rd8(this_va + 0x40u);
+
+    float f0 = 0.0f, f1 = 0.0f;
+    int32_t s16_a = -1, s16_b = 0;
+    uint32_t u16_58 = 0x5D5Cu, u16_5a = 0u;
+
+    if (idx5 != 0xFFu) {
+        const uint32_t obj5 = aud_voice_lookup_bank(0x01AED964u, 0x6F10u, idx5, sub_idx, g_base);
+        f0     = rd_f32(obj5 + 0x28u);
+        f1     = rd_f32(obj5 + 0x2Cu);
+        s16_a  = static_cast<int32_t>(static_cast<int16_t>(rd16(obj5 + 0x34u)));
+        s16_b  = static_cast<int32_t>(static_cast<int16_t>(rd16(obj5 + 0x36u)));
+        u16_58 = rd16(obj5 + 0x30u);
+        u16_5a = rd16(obj5 + 0x32u);
+    }
+
+    float vol = rd_f32(this_va + 0x24u);
+    if ((flags8 & 1u) == 0u) {
+        vol += f0;
+    }
+
+    uint32_t obj4 = 0u;
+    uint32_t slot4_sh = 0u;
+    if (idx4 != 0xFFu) {
+        obj4 = aud_voice_lookup_bank(0x01AED968u, 0x6F14u, idx4, sub_idx, g_base);
+        const uint32_t slot4 = rd32(0x01AEF80Cu + (rd8(obj4 + 0xE7u) & 7u) * 8u);
+        slot4_sh = slot4 << 5;
+        vol += rd_f32(obj4 + slot4_sh + 0x40u);
+    }
+
+    const uint32_t p0c = rd32(this_va + 0x0Cu);
+    if (p0c != 0u) {
+        vol += rd_f32(p0c);
+    }
+    wr_f32(this_va + 0x28u, rd_f32(this_va + 0x1Cu) + vol);
+
+    if (idx4 != 0xFFu) {
+        f1 += rd_f32(obj4 + slot4_sh + 0x44u);
+    }
+    wr_f32(this_va + 0x2Cu, f1);
+
+    int32_t obj4_s16 = -1;
+    if (idx4 != 0xFFu) {
+        obj4_s16 = static_cast<int32_t>(static_cast<int16_t>(rd16(obj4 + slot4_sh + 0x52u)));
+    }
+
+    int32_t pitch = ((flags8 & 4u) == 0u) ? s16_a : -1;
+    const uint32_t p14 = rd32(this_va + 0x14u);
+    if (p14 != 0u) {
+        pitch = aud_combine_opt_s16(pitch, static_cast<int32_t>(rd_f32(p14)));
+    }
+    pitch = aud_combine_opt_s16(pitch, static_cast<int32_t>(static_cast<int16_t>(rd16(this_va + 0x0Au))));
+    pitch = aud_combine_opt_s16(pitch, obj4_s16);
+    pitch = aud_combine_opt_s16(pitch, static_cast<int32_t>(static_cast<int16_t>(rd16(this_va + 0x7Cu))));
+    if (pitch != -1) {
+        const int64_t mul = static_cast<int64_t>(static_cast<int32_t>(0x49F49F49u)) * static_cast<int64_t>(pitch);
+        int32_t d = static_cast<int32_t>(static_cast<uint64_t>(mul) >> 32) - pitch;
+        d >>= 8;
+        const int32_t q = d + static_cast<int32_t>(static_cast<uint32_t>(d) >> 31);
+        pitch += q * 360;
+    }
+    wr16(this_va + 0x34u, static_cast<uint16_t>(pitch));
+
+    int32_t d36 = static_cast<int32_t>(static_cast<int16_t>(rd16(this_va + 0x22u)));
+    if ((flags8 & 2u) == 0u) {
+        d36 += s16_b;
+    }
+    if (idx4 != 0xFFu) {
+        d36 += static_cast<int32_t>(static_cast<int16_t>(rd16(obj4 + slot4_sh + 0x50u)));
+    }
+    const uint32_t p10 = rd32(this_va + 0x10u);
+    if (p10 != 0u) {
+        d36 += static_cast<int32_t>(rd_f32(p10) * rd_f32(0x01978BB0u));
+    }
+    wr16(this_va + 0x36u, static_cast<uint16_t>(rd16(this_va + 0x20u) + static_cast<uint16_t>(d36)));
+
+    uint32_t out_30 = 0x5D5Cu;
+    if (idx4 != 0xFFu) {
+        const uint32_t v58 = rd16(obj4 + slot4_sh + 0x58u);
+        out_30 = (v58 < u16_58) ? v58 : u16_58;
+    }
+    const uint32_t p18 = rd32(this_va + 0x18u);
+    if (p18 != 0u) {
+        const uint32_t iv = static_cast<uint32_t>(static_cast<int32_t>(rd_f32(p18)));
+        if (iv < out_30) out_30 = iv;
+    }
+    if (u16_58 < out_30) out_30 = u16_58;
+    wr16(this_va + 0x30u, static_cast<uint16_t>(out_30));
+
+    uint32_t out_32 = u16_5a;
+    if (idx4 != 0xFFu) {
+        const uint32_t v5a = rd16(obj4 + slot4_sh + 0x5Au);
+        if (v5a > out_32) out_32 = v5a;
+    }
+    wr16(this_va + 0x32u, static_cast<uint16_t>(out_32));
+
+    c->esp += 4u;
+}
+
+/* ============================================================================
+ * 17. 0x00DF6BE0: crSkeleton hierarchical local-to-world Matrix34 chain (ret 8)
+ * ============================================================================ */
+extern "C" void gta4_native_cr_skel_update_world_mats(CPU *c) {
+    const uint32_t this_va        = c->ecx;
+    const uint32_t root_parent_va = rd32(c->esp + 4u);
+    const uint32_t out_world_va   = rd32(c->esp + 8u);
+
+    const uint32_t skel_data_va   = rd32(this_va + 4u);
+    const uint32_t local_mats_va  = rd32(this_va + 0xCu);
+    const int32_t  bone_count     = static_cast<int32_t>(rd16(skel_data_va + 0x14u));
+    const int32_t *parents        = static_cast<const int32_t *>(GTA4_PTR(rd32(skel_data_va + 4u)));
+    const uint8_t *local_bytes    = static_cast<const uint8_t *>(GTA4_PTR(local_mats_va));
+    uint8_t       *world_bytes    = static_cast<uint8_t *>(GTA4_PTR(out_world_va));
+
+    if (root_parent_va != 0u) {
+        mat34_mul_3x4(
+            reinterpret_cast<float *>(world_bytes),
+            reinterpret_cast<const float *>(local_bytes),
+            static_cast<const float *>(GTA4_PTR(root_parent_va)));
+    } else {
+        const float *src = reinterpret_cast<const float *>(local_bytes);
+        float *dst = reinterpret_cast<float *>(world_bytes);
+        for (int r = 0; r < 4; ++r) {
+            dst[r * 4 + 0] = src[r * 4 + 0];
+            dst[r * 4 + 1] = src[r * 4 + 1];
+            dst[r * 4 + 2] = src[r * 4 + 2];
+        }
+    }
+
+    for (int32_t i = 1; i < bone_count; ++i) {
+        const int32_t p = parents[i];
+        mat34_mul_3x4(
+            reinterpret_cast<float *>(world_bytes + static_cast<uint32_t>(i) * 0x40u),
+            reinterpret_cast<const float *>(local_bytes + static_cast<uint32_t>(i) * 0x50u),
+            reinterpret_cast<const float *>(world_bytes + static_cast<uint32_t>(p) * 0x40u));
+    }
+
+    c->esp += 12u;
+}
+
+/* ============================================================================
+ * 18. 0x00FCB8B0: crAnim sibling track eval (count=[ecx+0x108], ret 0x10)
+ * ============================================================================ */
+extern "C" void gta4_native_cr_anim_sibling_eval_a(CPU *c) {
+    cr_anim_sibling_eval_common(c, 0x104u, 0x108u, 4u);
+}
+
+/* ============================================================================
+ * 19. 0x01228280: RAGE AudioCategory mix hierarchy tree walk (ret 4)
+ * ============================================================================ */
+static void aud_category_tree_walk_node(uint32_t node_va, uint8_t *G, const uint8_t *T) {
+    const int16_t  parent_idx = static_cast<int16_t>(rd16(node_va + 0x50u));
+    const int16_t  self_idx   = static_cast<int16_t>(rd16(node_va + 0x52u));
+    const uint16_t flags      = rd16(node_va + 0x6Eu);
+
+    uint8_t *dst = G + static_cast<int32_t>(self_idx) * 36;
+    const uint8_t *par = (parent_idx != -1) ? (G + static_cast<int32_t>(parent_idx) * 36) : nullptr;
+
+    /* 1. +0x00 (f32 add, bit 0x0001) */
+    float f0 = rd_f32(node_va + 0x04u) + rd_f32(node_va + 0x28u);
+    if (par && (flags & 0x0001u) == 0u) {
+        float pf0;
+        std::memcpy(&pf0, par + 0x00, 4);
+        f0 += pf0;
+    }
+    std::memcpy(dst + 0x00, &f0, 4);
+
+    /* 2. +0x1C (uint16_t add, bit 0x0002) */
+    uint16_t u1c = static_cast<uint16_t>(rd16(node_va + 0x44u) + rd16(node_va + 0x20u));
+    if (par && (flags & 0x0002u) == 0u) {
+        uint16_t pu1c;
+        std::memcpy(&pu1c, par + 0x1C, 2);
+        u1c = static_cast<uint16_t>(u1c + pu1c);
+    }
+    std::memcpy(dst + 0x1C, &u1c, 2);
+
+    /* 3. +0x1E (uint16_t min, bit 0x0004) */
+    uint16_t u1e = std::min(rd16(node_va + 0x46u), rd16(node_va + 0x22u));
+    if (par && (flags & 0x0004u) == 0u) {
+        uint16_t pu1e;
+        std::memcpy(&pu1e, par + 0x1E, 2);
+        u1e = std::min(u1e, pu1e);
+    }
+    std::memcpy(dst + 0x1E, &u1e, 2);
+
+    /* 4. +0x20 (uint16_t max, bit 0x0008) */
+    uint16_t u20 = std::max(rd16(node_va + 0x48u), rd16(node_va + 0x24u));
+    if (par && (flags & 0x0008u) == 0u) {
+        uint16_t pu20;
+        std::memcpy(&pu20, par + 0x20, 2);
+        u20 = std::max(u20, pu20);
+    }
+    std::memcpy(dst + 0x20, &u20, 2);
+
+    /* 5..10. +0x04..+0x18 (6x f32 mul, bits 0x0010..0x0200) */
+#if defined(__aarch64__)
+    const float32x4_t qa = vld1q_f32(static_cast<const float *>(GTA4_PTR(node_va + 0x2Cu)));
+    const float32x4_t qb = vld1q_f32(static_cast<const float *>(GTA4_PTR(node_va + 0x08u)));
+    float32x4_t qprod = vmulq_f32(qa, qb);
+    if (par) {
+        float32x4_t qp;
+        std::memcpy(&qp, par + 0x04, 16);
+        const uint32x4_t inherit4 = {
+            ((flags & 0x0010u) == 0u) ? 0xFFFFFFFFu : 0u,
+            ((flags & 0x0020u) == 0u) ? 0xFFFFFFFFu : 0u,
+            ((flags & 0x0040u) == 0u) ? 0xFFFFFFFFu : 0u,
+            ((flags & 0x0080u) == 0u) ? 0xFFFFFFFFu : 0u
+        };
+        const float32x4_t mul4 = vmulq_f32(qprod, qp);
+        qprod = vbslq_f32(inherit4, mul4, qprod);
+    }
+    std::memcpy(dst + 0x04, &qprod, 16);
+
+    float f5 = rd_f32(node_va + 0x3Cu) * rd_f32(node_va + 0x18u);
+    if (par && (flags & 0x0100u) == 0u) {
+        float pf5;
+        std::memcpy(&pf5, par + 0x14, 4);
+        f5 *= pf5;
+    }
+    std::memcpy(dst + 0x14, &f5, 4);
+
+    float f6 = rd_f32(node_va + 0x40u) * rd_f32(node_va + 0x1Cu);
+    if (par && (flags & 0x0200u) == 0u) {
+        float pf6;
+        std::memcpy(&pf6, par + 0x18, 4);
+        f6 *= pf6;
+    }
+    std::memcpy(dst + 0x18, &f6, 4);
+#else
+    for (int k = 0; k < 6; ++k) {
+        float v = rd_f32(node_va + 0x2Cu + static_cast<uint32_t>(k) * 4u) *
+                  rd_f32(node_va + 0x08u + static_cast<uint32_t>(k) * 4u);
+        if (par && (flags & static_cast<uint16_t>(0x0010u << k)) == 0u) {
+            float pv;
+            std::memcpy(&pv, par + 0x04 + k * 4, 4);
+            v *= pv;
+        }
+        std::memcpy(dst + 0x04 + k * 4, &v, 4);
+    }
+#endif
+
+    const uint32_t t_base_va = rd32(0x01AEF810u);
+    (void)T;
+    for (int k = 0; k < 13; ++k) {
+        const uint16_t raw_child = rd16(node_va + 0x54u + static_cast<uint32_t>(k) * 2u);
+        if (raw_child != 0xFFFFu) {
+            const int32_t child_idx = static_cast<int32_t>(static_cast<int16_t>(raw_child));
+            aud_category_tree_walk_node(t_base_va + static_cast<uint32_t>(child_idx * 0x70), G, T);
+        }
+    }
+}
+
+extern "C" void gta4_native_aud_category_tree_walk(CPU *c) {
+    uint8_t *G = static_cast<uint8_t *>(GTA4_PTR(rd32(0x01AEF814u)));
+    const uint8_t *T = static_cast<const uint8_t *>(GTA4_PTR(rd32(0x01AEF810u)));
+    aud_category_tree_walk_node(c->ecx, G, T);
+    c->esp += 8u;
+}
+
+/* ============================================================================
+ * 20. 0x00FD6E50: crAnim sibling track eval (count=[ecx+0x130], ret 0x10)
+ * ============================================================================ */
+extern "C" void gta4_native_cr_anim_sibling_eval_b(CPU *c) {
+    cr_anim_sibling_eval_common(c, 0x12Cu, 0x130u, 5u);
+}
+
+/* ============================================================================
+ * 11. 0x01583280: Skeleton bone quat SLERP + Matrix34 xform (ret 0x10)
+ * ============================================================================ */
+#pragma STDC FP_CONTRACT ON
+__attribute__((noinline))
+static void skel_slerp_from_quat_fma(uint32_t packed, const float *in_q, float use_t, float *out_m) {
+    /* Unpack 10:10:10:2 packed quaternion */
+    static constexpr float kHalfSqrt2    = 0.7071067690849304f;
+    static constexpr float kInv1023Scale = (2.0f * kHalfSqrt2) / 1023.0f;
+    const float c0 = static_cast<float>((packed >> 20) & 0x3FFu) * kInv1023Scale - kHalfSqrt2;
+    const float c1 = static_cast<float>((packed >> 10) & 0x3FFu) * kInv1023Scale - kHalfSqrt2;
+    const float c2 = static_cast<float>(packed & 0x3FFu) * kInv1023Scale - kHalfSqrt2;
+    const float rem = 1.0f - (c0 * c0 + c1 * c1 + c2 * c2);
+    const float rec = (rem > 0.0f) ? std::sqrtf(rem) : 0.0f;
+    float q_unp[4];
+    switch (packed >> 30) {
+        case 0u: q_unp[0] = rec; q_unp[1] = c0;  q_unp[2] = c1;  q_unp[3] = c2;  break;
+        case 1u: q_unp[0] = c0;  q_unp[1] = rec; q_unp[2] = c1;  q_unp[3] = c2;  break;
+        case 2u: q_unp[0] = c0;  q_unp[1] = c1;  q_unp[2] = rec; q_unp[3] = c2;  break;
+        default: q_unp[0] = c0;  q_unp[1] = c1;  q_unp[2] = c2;  q_unp[3] = rec; break;
+    }
+
+    const float pre_dot = in_q[0] * q_unp[0] + in_q[1] * q_unp[1] + in_q[2] * q_unp[2] + in_q[3] * q_unp[3];
+    if (0.0f > pre_dot) {
+        q_unp[0] = -q_unp[0];
+        q_unp[1] = -q_unp[1];
+        q_unp[2] = -q_unp[2];
+        q_unp[3] = -q_unp[3];
+    }
+
+    /* Quat_Slerp(q_unp, in_q, use_t) */
+    const float dot = in_q[0] * q_unp[0] + in_q[1] * q_unp[1] + in_q[2] * q_unp[2] + in_q[3] * q_unp[3];
+    const float half_theta = (dot >= -1.0f && dot < 1.0f) ? std::acosf(std::fabsf(dot)) : 0.0f;
+    const float sin_ht = std::sinf(half_theta);
+    float q_out[4];
+    if (sin_ht != 0.0f) {
+        const float inv_sin = 1.0f / sin_ht;
+        const float ang1 = half_theta * use_t;
+        const float ang0 = half_theta - ang1;
+        const float s0 = std::sinf(ang0) * inv_sin;
+        const float s1 = std::sinf(ang1) * inv_sin;
+        float rx = s0 * q_unp[0] + s1 * in_q[0];
+        float ry = s0 * q_unp[1] + s1 * in_q[1];
+        float rz = s0 * q_unp[2] + s1 * in_q[2];
+        float rw = s0 * q_unp[3] + s1 * in_q[3];
+        const float len2 = rx * rx + ry * ry + rz * rz + rw * rw;
+        if (len2 != 0.0f) {
+            const float inv_len = 1.0f / std::sqrtf(len2);
+            rx *= inv_len; ry *= inv_len; rz *= inv_len; rw *= inv_len;
+        }
+        q_out[0] = rx; q_out[1] = ry; q_out[2] = rz; q_out[3] = rw;
+    } else {
+        q_out[0] = q_unp[0]; q_out[1] = q_unp[1]; q_out[2] = q_unp[2]; q_out[3] = q_unp[3];
+    }
+
+    /* Matrix34_FromQuat */
+    static constexpr float kSqrt2 = 1.4142135381698608f;
+    const float sx = q_out[0] * kSqrt2, sy = q_out[1] * kSqrt2;
+    const float sz = q_out[2] * kSqrt2, sw = q_out[3] * kSqrt2;
+    const float sx2 = sx * sx, sy2 = sy * sy, sz2 = sz * sz;
+    out_m[0]  = 1.0f - (sz2 + sy2);
+    out_m[1]  = sy * sx + sw * sz;
+    out_m[2]  = sz * sx - sw * sy;
+    out_m[4]  = sy * sx - sw * sz;
+    out_m[5]  = 1.0f - (sz2 + sx2);
+    out_m[6]  = sw * sx + sz * sy;
+    out_m[8]  = sw * sy + sz * sx;
+    out_m[9]  = sz * sy - sw * sx;
+    out_m[10] = 1.0f - (sy2 + sx2);
+    out_m[15] = q_out[3];
+}
+
+#pragma STDC FP_CONTRACT OFF
+extern "C" void gta4_native_skel_bone_slerp_xform(CPU *c) {
+    const uint32_t this_va    = c->ecx;
+    const uint32_t out_mat_va = rd32(c->esp + 4u);
+    const uint32_t in_quat_va = rd32(c->esp + 8u);
+    const uint32_t in_pos_va  = rd32(c->esp + 12u);
+    const float    t          = rd_f32(c->esp + 16u);
+
+    const float *in_q = static_cast<const float *>(GTA4_PTR(in_quat_va));
+    const float *in_p = static_cast<const float *>(GTA4_PTR(in_pos_va));
+
+    float use_t = t;
+    if (in_p[0] == 0.0f && in_p[1] == 0.0f && in_p[2] == 0.0f) {
+        const float tol = rd_f32(0x019786B4u);
+        const float *ref = static_cast<const float *>(GTA4_PTR(0x01AA00D0u));
+        bool near_id = true;
+        for (int k = 0; k < 4; ++k) {
+            if (in_q[k] < (ref[k] - tol) || (ref[k] + tol) < in_q[k] ||
+                std::isnan(in_q[k]) || std::isnan(ref[k])) {
+                near_id = false;
+                break;
+            }
+        }
+        if (near_id) {
+            use_t = 0.0f;
+        }
+    }
+
+    float *out_m = static_cast<float *>(GTA4_PTR(out_mat_va));
+    skel_slerp_from_quat_fma(rd32(this_va + 4u), in_q, use_t, out_m);
+
+    /* Translation lerp uses non-FMA rounding matching L_01583280_orig SSE mulss/addss */
+    const float inv_t = rd_f32(0x019788E8u) - use_t;
+    out_m[12] = rd_f32(this_va + 0x08u) * inv_t + in_p[0] * use_t;
+    out_m[13] = rd_f32(this_va + 0x0Cu) * inv_t + in_p[1] * use_t;
+    out_m[14] = rd_f32(this_va + 0x10u) * inv_t + in_p[2] * use_t;
+
+    c->esp += 20u;
+}
+
+/* Strong link anchor for crt_overrides.c */
+extern "C" void gta4_rage_hotspots_neon_link_anchor(void) {}

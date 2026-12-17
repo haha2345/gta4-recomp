@@ -26,6 +26,9 @@
 #include <linux/futex.h>
 #include <sys/syscall.h>
 #endif
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 
 /* ---- Topology state ---- */
 static pthread_once_t  g_topo_once = PTHREAD_ONCE_INIT;
@@ -38,6 +41,25 @@ static int      g_main_logged_fallback     = 0;
 static int32_t  g_main_tid                 = 0;
 static int32_t  g_render_tid               = 0;
 static int      g_split_active             = 0;
+#ifdef __APPLE__
+static pthread_t g_apple_main_pt;
+static int       g_apple_has_main_pt       = 0;
+static pthread_t g_apple_render_pt;
+static int       g_apple_has_render_pt     = 0;
+
+int gta4_sched_is_protected_pthread(pthread_t pt);
+int gta4_sched_is_protected_pthread(pthread_t pt) {
+    if (__atomic_load_n(&g_apple_has_main_pt, __ATOMIC_ACQUIRE) &&
+        pthread_equal(pt, g_apple_main_pt)) {
+        return 1;
+    }
+    if (__atomic_load_n(&g_apple_has_render_pt, __ATOMIC_ACQUIRE) &&
+        pthread_equal(pt, g_apple_render_pt)) {
+        return 1;
+    }
+    return 0;
+}
+#endif
 static uint32_t g_frame_counter            = 0u;
 static uint64_t g_stat_prime_frames        = 0ull;
 static uint64_t g_stat_fallback_frames     = 0ull;
@@ -75,6 +97,10 @@ static uint64_t               g_stat_rumble_pop  = 0ull;
 static uint64_t               g_stat_rumble_drop = 0ull;
 
 static pthread_mutex_t        g_rumble_wlock     = PTHREAD_MUTEX_INITIALIZER;
+#ifdef __APPLE__
+static pthread_mutex_t        g_rumble_cv_lock   = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t         g_rumble_cv        = PTHREAD_COND_INITIALIZER;
+#endif
 static pthread_t              g_rumble_thread;
 static int                    g_rumble_running   = 0;
 static int                    g_rumble_stop      = 0;
@@ -87,6 +113,7 @@ static uint64_t monotonic_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+#if defined(__linux__) || defined(__ANDROID__)
 static int read_sysfs_ulong(const char *path, unsigned long *out_val) {
     FILE *fp = fopen(path, "r");
     if (!fp) return 0;
@@ -96,11 +123,13 @@ static int read_sysfs_ulong(const char *path, unsigned long *out_val) {
     if (ok && out_val) *out_val = val;
     return ok;
 }
+#endif
 
 static void probe_topology_once(void) {
     memset(&g_topo, 0, sizeof(g_topo));
     g_topo.probed = 1;
 
+#if defined(__linux__) || defined(__ANDROID__)
     int online_ids[GTA4_SCHED_MAX_CPUS];
     unsigned long freqs[GTA4_SCHED_MAX_CPUS];
     int count = 0;
@@ -175,8 +204,12 @@ static void probe_topology_once(void) {
             g_topo.prime_count, g_topo.prime_khz / 1000ul, g_topo.prime_mask,
             g_topo.gold_count, g_topo.gold_khz / 1000ul, g_topo.gold_mask,
             g_topo.silver_count, g_topo.silver_khz / 1000ul, g_topo.silver_mask);
+#else
+    g_topo.heterogeneous = 0;
+#endif
 }
 
+#if defined(__linux__) || defined(__ANDROID__)
 static int build_cpuset(const int *cpus, int count, cpu_set_t *out_set) {
     CPU_ZERO(out_set);
     int added = 0;
@@ -188,6 +221,7 @@ static int build_cpuset(const int *cpus, int count, cpu_set_t *out_set) {
     }
     return added;
 }
+#endif
 
 static int try_set_affinity_pid_list(pid_t tid, const int *cpus, int count) {
 #if defined(__linux__) || defined(__ANDROID__)
@@ -298,7 +332,13 @@ void gta4_sched_get_stats(gta4_sched_stats_t *out) {
 int gta4_sched_pin_main_thread(void) {
     pthread_once(&g_topo_once, probe_topology_once);
 
-#ifdef SYS_gettid
+#ifdef __APPLE__
+    g_apple_main_pt = pthread_self();
+    __atomic_store_n(&g_apple_has_main_pt, 1, __ATOMIC_RELEASE);
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    return 1;
+#else
+#if defined(SYS_gettid)
     int32_t cur_tid = (int32_t)syscall(SYS_gettid);
     if (__atomic_load_n(&g_main_tid, __ATOMIC_ACQUIRE) == 0 && cur_tid > 0) {
         __atomic_store_n(&g_main_tid, cur_tid, __ATOMIC_RELEASE);
@@ -307,6 +347,7 @@ int gta4_sched_pin_main_thread(void) {
 
     /* Request PRIO_PROCESS = -4 for Prime main/render thread (best-effort on non-privileged Linux) */
     (void)setpriority(PRIO_PROCESS, 0, -4);
+#endif
 
     if (!g_topo.heterogeneous || g_topo.prime_count <= 0) {
         return 0;
@@ -338,9 +379,16 @@ int gta4_sched_pin_main_thread(void) {
 
 int gta4_sched_register_render_thread(void) {
     pthread_once(&g_topo_once, probe_topology_once);
+#ifdef __APPLE__
+    g_apple_render_pt = pthread_self();
+    __atomic_store_n(&g_apple_has_render_pt, 1, __ATOMIC_RELEASE);
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    return 1;
+#else
     (void)setpriority(PRIO_PROCESS, 0, -4);
+#endif
 
-#ifdef SYS_gettid
+#if defined(SYS_gettid) && !defined(__APPLE__)
     int32_t cur_tid = (int32_t)syscall(SYS_gettid);
     int32_t main_tid = __atomic_load_n(&g_main_tid, __ATOMIC_ACQUIRE);
     if (cur_tid <= 0) return 0;
@@ -399,6 +447,42 @@ int gta4_sched_register_render_thread(void) {
 
 int gta4_sched_pin_role_tid(int32_t tid, gta4_thread_role_t role) {
     pthread_once(&g_topo_once, probe_topology_once);
+#ifdef __APPLE__
+    if (tid == 0) {
+        qos_class_t qos = QOS_CLASS_UTILITY;
+        switch (role) {
+            case GTA4_THREAD_MAIN:
+                g_apple_main_pt = pthread_self();
+                __atomic_store_n(&g_apple_has_main_pt, 1, __ATOMIC_RELEASE);
+                qos = QOS_CLASS_USER_INTERACTIVE;
+                break;
+            case GTA4_THREAD_RENDER:
+                g_apple_render_pt = pthread_self();
+                __atomic_store_n(&g_apple_has_render_pt, 1, __ATOMIC_RELEASE);
+                qos = QOS_CLASS_USER_INTERACTIVE;
+                break;
+            case GTA4_THREAD_AUDIO:
+                qos = QOS_CLASS_USER_INTERACTIVE;
+                break;
+            case GTA4_THREAD_ENGINE:
+            case GTA4_THREAD_DXVK_SUBMIT:
+            case GTA4_THREAD_DXVK_SHADER:
+            case GTA4_THREAD_PHYSICS:
+                qos = QOS_CLASS_USER_INITIATED;
+                break;
+            case GTA4_THREAD_STREAMER:
+            case GTA4_THREAD_RUMBLE:
+            case GTA4_THREAD_MEDIA:
+            case GTA4_THREAD_BACKGROUND:
+            default:
+                qos = QOS_CLASS_UTILITY;
+                break;
+        }
+        (void)pthread_set_qos_class_self_np(qos, 0);
+        return 1;
+    }
+    return 0;
+#endif
     pid_t target_pid = (tid > 0) ? (pid_t)tid : 0;
 
     switch (role) {
@@ -420,7 +504,7 @@ int gta4_sched_pin_role_tid(int32_t tid, gta4_thread_role_t role) {
 
         case GTA4_THREAD_RENDER: {
             int32_t effective_tid = tid;
-#ifdef SYS_gettid
+#if defined(SYS_gettid) && !defined(__APPLE__)
             if (effective_tid <= 0) {
                 effective_tid = (int32_t)syscall(SYS_gettid);
             }
@@ -486,7 +570,7 @@ int gta4_sched_pin_guest_affinity_tid(int32_t tid, uint32_t win32_mask) {
     if (!g_topo.heterogeneous) return 0;
 
     int32_t effective_tid = tid;
-#ifdef SYS_gettid
+#if defined(SYS_gettid) && !defined(__APPLE__)
     if (effective_tid <= 0) {
         effective_tid = (int32_t)syscall(SYS_gettid);
     }
@@ -683,7 +767,7 @@ void gta4_sched_attach_adpf_threads(const int32_t *extra_tids, int extra_count, 
     int32_t rtid = __atomic_load_n(&g_render_tid, __ATOMIC_ACQUIRE);
     if (mtid > 0) changed |= adpf_add_tid_locked(mtid, 3u);
     if (rtid > 0) changed |= adpf_add_tid_locked(rtid, 3u);
-#ifdef SYS_gettid
+#if defined(SYS_gettid) && !defined(__APPLE__)
     {
         int32_t self_tid = (int32_t)syscall(SYS_gettid);
         uint8_t self_p = (self_tid == mtid || self_tid == rtid) ? 3u : 2u;
@@ -701,7 +785,7 @@ void gta4_sched_attach_adpf_threads(const int32_t *extra_tids, int extra_count, 
 }
 
 void gta4_sched_register_worker_tid(int32_t tid) {
-#ifdef SYS_gettid
+#if defined(SYS_gettid) && !defined(__APPLE__)
     if (tid <= 0) tid = (int32_t)syscall(SYS_gettid);
 #endif
     if (tid <= 0) return;
@@ -853,6 +937,10 @@ int gta4_rumble_push(uint16_t left_motor, uint16_t right_motor, uint32_t duratio
                 __atomic_add_fetch(&g_rumble_wake_futex, 1, __ATOMIC_SEQ_CST);
 #ifdef __linux__
                 (void)syscall(SYS_futex, &g_rumble_wake_futex, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+#elif defined(__APPLE__)
+                pthread_mutex_lock(&g_rumble_cv_lock);
+                pthread_cond_signal(&g_rumble_cv);
+                pthread_mutex_unlock(&g_rumble_cv_lock);
 #endif
                 return 0;
             }
@@ -894,6 +982,8 @@ static void *rumble_worker_main(void *arg) {
     (void)arg;
 #if defined(__linux__) || defined(__ANDROID__)
     (void)pthread_setname_np(pthread_self(), "GTA4_Rumble");
+#elif defined(__APPLE__)
+    (void)pthread_setname_np("GTA4_Rumble");
 #endif
     (void)gta4_sched_pin_role(GTA4_THREAD_RUMBLE);
 
@@ -911,6 +1001,14 @@ static void *rumble_worker_main(void *arg) {
 #ifdef __linux__
         struct timespec timeout = { 0, 50000000L }; /* 50 ms bounded wait */
         (void)syscall(SYS_futex, &g_rumble_wake_futex, FUTEX_WAIT_PRIVATE, wake_val, &timeout, NULL, 0);
+#elif defined(__APPLE__)
+        pthread_mutex_lock(&g_rumble_cv_lock);
+        if (__atomic_load_n(&g_rumble_wake_futex, __ATOMIC_SEQ_CST) == wake_val &&
+            !__atomic_load_n(&g_rumble_stop, __ATOMIC_ACQUIRE)) {
+            struct timespec rel = { 0, 50000000L }; /* 50 ms bounded wait */
+            (void)pthread_cond_timedwait_relative_np(&g_rumble_cv, &g_rumble_cv_lock, &rel);
+        }
+        pthread_mutex_unlock(&g_rumble_cv_lock);
 #else
         (void)wake_val;
         struct timespec ts = { 0, 4000000L };
@@ -931,7 +1029,17 @@ int gta4_rumble_start_worker(gta4_rumble_handler_fn handler, void *user) {
     g_rumble_user    = user;
     __atomic_store_n(&g_rumble_stop, 0, __ATOMIC_RELEASE);
 
-    if (pthread_create(&g_rumble_thread, NULL, rumble_worker_main, NULL) != 0) {
+    pthread_attr_t attr;
+    pthread_attr_t *pattr = NULL;
+#ifdef __APPLE__
+    if (pthread_attr_init(&attr) == 0) {
+        (void)pthread_attr_setstacksize(&attr, 1024u * 1024u);
+        pattr = &attr;
+    }
+#endif
+    int rc = pthread_create(&g_rumble_thread, pattr, rumble_worker_main, NULL);
+    if (pattr) pthread_attr_destroy(pattr);
+    if (rc != 0) {
         pthread_mutex_unlock(&g_rumble_wlock);
         return -1;
     }
@@ -950,6 +1058,10 @@ void gta4_rumble_stop_worker(void) {
     __atomic_add_fetch(&g_rumble_wake_futex, 1, __ATOMIC_SEQ_CST);
 #ifdef __linux__
     (void)syscall(SYS_futex, &g_rumble_wake_futex, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+#elif defined(__APPLE__)
+    pthread_mutex_lock(&g_rumble_cv_lock);
+    pthread_cond_broadcast(&g_rumble_cv);
+    pthread_mutex_unlock(&g_rumble_cv_lock);
 #endif
     pthread_join(g_rumble_thread, NULL);
     g_rumble_running = 0;

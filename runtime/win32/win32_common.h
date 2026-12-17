@@ -94,6 +94,11 @@ const char *gta4_win32_get_writable_base_dir(void);
 void        gta4_win32_set_docs_dir(const char *dir);
 const char *gta4_win32_get_docs_dir(char *out_dir, size_t cap);
 const char *gta4_win32_get_save_dir(char *out_dir, size_t cap);
+void        gta4_win32_set_save_override_dir(const char *dir);
+const char *gta4_win32_get_save_override_dir(void);
+const char *gta4_win32_get_profile_save_dir(char *out_dir, size_t cap,
+                                            char *out_prof_id8, size_t id_cap,
+                                            int create_if_missing);
 void        gta4_win32_set_exe_path(const char *win_path);
 void        gta4_win32_set_command_line(const char *cmdline);
 int         gta4_win32_get_benchmark_txt_written(void);
@@ -170,6 +175,9 @@ typedef struct {
     void  (*pump_events)(void);
     int   (*consume_quit)(int remove_msg);
     void  (*get_display_size)(uint32_t *out_w, uint32_t *out_h);
+    int   (*get_window_client_size)(uint32_t hwnd, uint32_t *out_w, uint32_t *out_h);
+    void  (*on_show_cursor)(int visible);
+    void  (*get_vk_keyboard_state)(uint8_t out_vk[256]);
 } gta4_window_hooks_t;
 
 void  gta4_user32_set_window_hooks(const gta4_window_hooks_t *hooks);

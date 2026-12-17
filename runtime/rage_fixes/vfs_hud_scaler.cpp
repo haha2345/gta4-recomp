@@ -5,7 +5,6 @@
  *   - common/data/hud.dat          (preserving exact HUD_SUBITILES spelling)
  *   - common/data/frontend_360.dat (HLP / MAP / CNT / MID spacing)
  *   - common/data/RadioLogo.dat    (car radio logo scale & duration)
- *   - common/data/fonts.dat        ([PROP] widths synchronized with rp6_font_metrics.bin)
  *
  * Supports 1.0x [Original], 1.25x [RP6 Default], and 1.40x [Large] (1.12x over
  * RP6 Default, clamped within [0.045 .. 0.955] safe screen zone).
@@ -257,67 +256,6 @@ static std::string transform_pair_dat(const char *src, size_t len, int scale_mod
     return out;
 }
 
-static std::string transform_fonts_dat(const char *src, size_t len) {
-    std::string input(src, len);
-    if (!gta4_font_is_ready()) {
-        return input;
-    }
-    const uint8_t *props = gta4_font_get_prop_widths();
-    if (!props) {
-        return input;
-    }
-
-    std::istringstream iss(input);
-    std::string out;
-    out.reserve(len + 512u);
-    std::string line;
-    bool in_prop = false;
-    bool prop_emitted = false;
-
-    while (std::getline(iss, line)) {
-        bool has_cr = (!line.empty() && line.back() == '\r');
-        if (has_cr) line.pop_back();
-        std::string trimmed = trim_copy(line);
-
-        if (trimmed == "[PROP]") {
-            in_prop = true;
-            prop_emitted = false;
-            out += line + (has_cr ? "\r\n" : "\n");
-            continue;
-        }
-        if (trimmed == "[/PROP]") {
-            if (!prop_emitted) {
-                for (int row = 0; row < 16; ++row) {
-                    char rowbuf[128];
-                    int pos = 0;
-                    for (int col = 0; col < 16; ++col) {
-                        int idx = row * 16 + col;
-                        pos += snprintf(rowbuf + pos, sizeof(rowbuf) - static_cast<size_t>(pos),
-                                        "%3u%s", static_cast<unsigned>(props[idx]),
-                                        (col == 15) ? "" : " ");
-                    }
-                    out += rowbuf;
-                    out += (has_cr ? "\r\n" : "\n");
-                }
-                prop_emitted = true;
-            }
-            in_prop = false;
-            out += line + (has_cr ? "\r\n" : "\n");
-            continue;
-        }
-
-        if (in_prop) {
-            if (!trimmed.empty() && trimmed[0] == '#') {
-                out += line + (has_cr ? "\r\n" : "\n");
-            }
-            continue;
-        }
-
-        out += line + (has_cr ? "\r\n" : "\n");
-    }
-    return out;
-}
-
 static bool iequals(const std::string &a, const char *b) {
     size_t blen = strlen(b);
     if (a.size() != blen) return false;
@@ -402,6 +340,167 @@ static std::string transform_visual_settings_dat(const char *src, size_t len) {
     return out;
 }
 
+static uint32_t read_le32(const uint8_t *p) {
+    uint32_t v = 0u;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static void append_le32(std::string &out, uint32_t v) {
+    out.append(reinterpret_cast<const char *>(&v), 4u);
+}
+
+static std::u16string utf8_to_u16_bmp(const char *s) {
+    std::u16string res;
+    if (!s) return res;
+    const unsigned char *p = reinterpret_cast<const unsigned char *>(s);
+    while (*p) {
+        uint32_t cp = 0u;
+        if ((*p & 0x80u) == 0u) {
+            cp = *p++;
+        } else if ((*p & 0xE0u) == 0xC0u && p[1]) {
+            cp = ((uint32_t)(p[0] & 0x1Fu) << 6) | (uint32_t)(p[1] & 0x3Fu);
+            p += 2;
+        } else if ((*p & 0xF0u) == 0xE0u && p[1] && p[2]) {
+            cp = ((uint32_t)(p[0] & 0x0Fu) << 12) |
+                 ((uint32_t)(p[1] & 0x3Fu) << 6) |
+                 (uint32_t)(p[2] & 0x3Fu);
+            p += 3;
+        } else {
+            p++;
+            cp = '?';
+        }
+        if (cp <= 0xFFFFu) res.push_back(static_cast<char16_t>(cp));
+    }
+    return res;
+}
+
+static bool transform_gxt_desktop_sanitize(const uint8_t *data, size_t len, std::string *out_bytes) {
+    if (!data || len < 16u || !out_bytes) return false;
+    if (data[0] != 0x04u || data[1] != 0x00u || data[2] != 0x10u || data[3] != 0x00u) return false;
+    if (memcmp(data + 4, "TABL", 4) != 0) return false;
+
+    uint32_t tabl_sz = read_le32(data + 8);
+    if ((tabl_sz % 12u) != 0u || 12u + static_cast<size_t>(tabl_sz) > len) return false;
+    uint32_t n_tables = tabl_sz / 12u;
+    if (n_tables == 0u || n_tables > 4096u) return false;
+
+    struct GxtRep { std::u16string from, to; };
+    const GxtRep reps[] = {
+        { utf8_to_u16_bmp("查看 RP6 掌机键位"),     utf8_to_u16_bmp("查看控制器键位") },
+        { utf8_to_u16_bmp("RP6 手柄设置"),           utf8_to_u16_bmp("控制器设置") },
+        { utf8_to_u16_bmp("RP6 掌机选项"),           utf8_to_u16_bmp("控制器选项") },
+        { utf8_to_u16_bmp("请重新连接 RP6 手柄"),     utf8_to_u16_bmp("请重新连接控制器") },
+        { utf8_to_u16_bmp("未能在您的 RP6 设备上找到"), utf8_to_u16_bmp("未能在您的设备上找到") },
+        { utf8_to_u16_bmp("RP6"),                    utf8_to_u16_bmp("Xbox 360") },
+    };
+    const std::u16string legal1 = u"Rockstar Games";
+    const std::u16string legal2 = u"Take-Two";
+    const std::u16string legal3 = u"trademarks";
+
+    std::vector<uint32_t> offsets(n_tables);
+    for (uint32_t i = 0u; i < n_tables; ++i) {
+        offsets[i] = read_le32(data + 12u + i * 12u + 8u);
+        if (offsets[i] > len) return false;
+    }
+
+    size_t changed_count = 0u;
+    std::string tabl_entries;
+    std::string body;
+    tabl_entries.reserve(tabl_sz);
+    body.reserve(len);
+
+    for (uint32_t i = 0u; i < n_tables; ++i) {
+        uint32_t off = offsets[i];
+        uint32_t end_off = (i + 1u < n_tables) ? offsets[i + 1u] : static_cast<uint32_t>(len);
+        if (end_off < off + 8u || end_off > len) return false;
+
+        const uint8_t *chunk = data + off;
+        uint32_t c_len = end_off - off;
+        uint32_t prefix_len = 0u;
+        if (memcmp(chunk, "TKEY", 4) != 0) {
+            if (c_len < 16u || memcmp(chunk + 8, "TKEY", 4) != 0) return false;
+            prefix_len = 8u;
+        }
+        uint32_t tkey_sz = read_le32(chunk + prefix_len + 4u);
+        uint32_t tdat_rel = prefix_len + 8u + tkey_sz;
+        if ((tkey_sz % 8u) != 0u || tdat_rel + 8u > c_len || memcmp(chunk + tdat_rel, "TDAT", 4) != 0) {
+            return false;
+        }
+        uint32_t tdat_sz = read_le32(chunk + tdat_rel + 4u);
+        if (tdat_rel + 8u + tdat_sz > c_len) return false;
+
+        const uint8_t *tkey_ptr = chunk + prefix_len + 8u;
+        const uint8_t *tdat_ptr = chunk + tdat_rel + 8u;
+        uint32_t n_keys = tkey_sz / 8u;
+
+        std::string new_tkey;
+        std::string new_tdat;
+        new_tkey.reserve(tkey_sz);
+        new_tdat.reserve(tdat_sz + 1024u);
+
+        for (uint32_t k = 0u; k < n_keys; ++k) {
+            uint32_t soff  = read_le32(tkey_ptr + k * 8u);
+            uint32_t khash = read_le32(tkey_ptr + k * 8u + 4u);
+            if (soff >= tdat_sz) return false;
+            uint32_t send = soff;
+            while (send + 1u < tdat_sz && (tdat_ptr[send] != 0u || tdat_ptr[send + 1u] != 0u)) {
+                send += 2u;
+            }
+            size_t u16_len = (send - soff) / 2u;
+            std::u16string s(u16_len, u'\0');
+            if (u16_len > 0u) memcpy(&s[0], tdat_ptr + soff, u16_len * 2u);
+
+            if (s.find(legal1) == std::u16string::npos &&
+                s.find(legal2) == std::u16string::npos &&
+                s.find(legal3) == std::u16string::npos) {
+                std::u16string orig_s = s;
+                for (const auto &r : reps) {
+                    size_t pos = 0u;
+                    while ((pos = s.find(r.from, pos)) != std::u16string::npos) {
+                        s.replace(pos, r.from.size(), r.to);
+                        pos += r.to.size();
+                    }
+                }
+                if (s != orig_s) changed_count++;
+            }
+
+            append_le32(new_tkey, static_cast<uint32_t>(new_tdat.size()));
+            append_le32(new_tkey, khash);
+            if (!s.empty()) {
+                new_tdat.append(reinterpret_cast<const char *>(s.data()), s.size() * 2u);
+            }
+            new_tdat.push_back('\0');
+            new_tdat.push_back('\0');
+        }
+        while ((new_tdat.size() % 4u) != 0u) new_tdat.push_back('\0');
+
+        uint32_t new_table_off = 12u + tabl_sz + static_cast<uint32_t>(body.size());
+        tabl_entries.append(reinterpret_cast<const char *>(data + 12u + i * 12u), 8u);
+        append_le32(tabl_entries, new_table_off);
+
+        if (prefix_len > 0u) {
+            body.append(reinterpret_cast<const char *>(chunk), prefix_len);
+        }
+        body.append("TKEY", 4u);
+        append_le32(body, static_cast<uint32_t>(new_tkey.size()));
+        body.append(new_tkey);
+        body.append("TDAT", 4u);
+        append_le32(body, static_cast<uint32_t>(new_tdat.size()));
+        body.append(new_tdat);
+    }
+
+    if (changed_count == 0u) return false;
+
+    out_bytes->clear();
+    out_bytes->reserve(12u + tabl_entries.size() + body.size());
+    out_bytes->append(reinterpret_cast<const char *>(data), 8u);
+    append_le32(*out_bytes, tabl_sz);
+    out_bytes->append(tabl_entries);
+    out_bytes->append(body);
+    return true;
+}
+
 } /* namespace */
 
 extern "C" int gta4_vfs_generate_overlay(const char *rel_path,
@@ -428,10 +527,14 @@ extern "C" int gta4_vfs_generate_overlay(const char *rel_path,
         result = transform_pair_dat(src, orig_len, scale_mode,
                                     kRadioLogoDefaults,
                                     sizeof(kRadioLogoDefaults) / sizeof(kRadioLogoDefaults[0]));
-    } else if (ends_with(norm, "common/data/fonts.dat") || norm == "fonts.dat") {
-        result = transform_fonts_dat(src, orig_len);
     } else if (ends_with(norm, "common/data/visualsettings.dat") || norm == "visualsettings.dat") {
         result = transform_visual_settings_dat(src, orig_len);
+    } else if (ends_with(norm, "american.gxt")) {
+        int pm = gta4_fixes_get_rp6_preset_mode();
+        if (pm == 0 || pm == 1) return 0;
+        if (!transform_gxt_desktop_sanitize(static_cast<const uint8_t *>(orig_data), orig_len, &result)) {
+            return 0;
+        }
     } else {
         return 0;
     }

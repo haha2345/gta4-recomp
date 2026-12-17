@@ -14,23 +14,84 @@ endif()
 option(GTA4_BUILD_HOST_PC "Build desktop PC host and smoke_test targets" ON)
 option(GTA4_LINK_LIFTED   "Link prebuilt build/lifted/libgta4_lifted_x64.a into gta4_host" ON)
 option(GTA4_ENABLE_DXVK   "Enable dxvk-native D3D9 Vulkan backend on desktop host" ON)
+set(GTA4_PGO_MODE "OFF" CACHE STRING "LLVM PGO mode: OFF, GEN, or USE")
+set(GTA4_PGO_PROFILE_DIR "/tmp/gta4_pgo_raw" CACHE PATH "Directory for PGO .profraw outputs (GEN mode)")
+set(GTA4_PGO_PROFDATA "${CMAKE_CURRENT_SOURCE_DIR}/build/pgo/gta4_m4.profdata" CACHE FILEPATH "Merged .profdata path (USE mode)")
 
-set(GTA4_DEPS_X64_DIR   "${CMAKE_CURRENT_SOURCE_DIR}/build/deps_x64")
-set(GTA4_ZLIB_INC       "${GTA4_DEPS_X64_DIR}/zlib-ng/include")
-set(GTA4_ZLIB_LIB       "${GTA4_DEPS_X64_DIR}/zlib-ng/lib/libz.a")
-set(GTA4_OPENAL_INC     "${GTA4_DEPS_X64_DIR}/openal-soft/include")
-set(GTA4_OPENAL_DIR     "${GTA4_DEPS_X64_DIR}/openal-soft/lib")
-set(GTA4_OPENAL_LIB     "${GTA4_OPENAL_DIR}/libopenal.so")
-set(GTA4_FFMPEG_INC     "${GTA4_DEPS_X64_DIR}/ffmpeg/include")
-set(GTA4_FFMPEG_DIR     "${GTA4_DEPS_X64_DIR}/ffmpeg/lib")
-set(GTA4_DXMATH_INC     "${GTA4_DEPS_X64_DIR}/DirectXMath/Inc")
-set(GTA4_DXVK_INC       "${GTA4_DEPS_X64_DIR}/dxvk/include/dxvk")
-set(GTA4_DXVK_DIR       "${GTA4_DEPS_X64_DIR}/dxvk/lib")
-set(GTA4_DXVK_LIB       "${GTA4_DXVK_DIR}/libdxvk_d3d9.so")
+string(TOUPPER "${GTA4_PGO_MODE}" _GTA4_PGO_MODE_UPPER)
+set(_GTA4_PGO_COMPILE_FLAGS "")
+set(_GTA4_PGO_LINK_FLAGS "")
+if(_GTA4_PGO_MODE_UPPER STREQUAL "GEN")
+    set(_GTA4_PGO_COMPILE_FLAGS
+        "-DGTA4_PGO_INSTRUMENT=1"
+        "-fprofile-generate=${GTA4_PGO_PROFILE_DIR}"
+        "-fprofile-update=atomic"
+    )
+    set(_GTA4_PGO_LINK_FLAGS
+        "-fprofile-generate=${GTA4_PGO_PROFILE_DIR}"
+        "-fprofile-update=atomic"
+    )
+elseif(_GTA4_PGO_MODE_UPPER STREQUAL "USE")
+    if(NOT EXISTS "${GTA4_PGO_PROFDATA}")
+        message(FATAL_ERROR "GTA4_PGO_MODE=USE requires existing GTA4_PGO_PROFDATA: ${GTA4_PGO_PROFDATA}")
+    endif()
+    set(_GTA4_PGO_COMPILE_FLAGS
+        "-fprofile-use=${GTA4_PGO_PROFDATA}"
+        "-Wno-profile-instr-out-of-date"
+        "-Wno-profile-instr-unprofiled"
+        "-Wno-backend-plugin"
+    )
+    set(_GTA4_PGO_LINK_FLAGS
+        "-fprofile-use=${GTA4_PGO_PROFDATA}"
+        "-Wno-profile-instr-out-of-date"
+        "-Wno-profile-instr-unprofiled"
+        "-Wno-backend-plugin"
+    )
+elseif(NOT _GTA4_PGO_MODE_UPPER STREQUAL "OFF")
+    message(FATAL_ERROR "Invalid GTA4_PGO_MODE='${GTA4_PGO_MODE}' (expected OFF, GEN, or USE)")
+endif()
+
+if(APPLE)
+    enable_language(OBJCXX)
+    set(CMAKE_OBJCXX_STANDARD 20)
+    set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+    set(GTA4_BREW_PREFIX "/opt/homebrew" CACHE PATH "Homebrew prefix on Apple Silicon")
+    if(EXISTS "${GTA4_BREW_PREFIX}/lib/pkgconfig")
+        set(_GTA4_OLD_PKG_CONFIG "$ENV{PKG_CONFIG_PATH}")
+        set(ENV{PKG_CONFIG_PATH} "${GTA4_BREW_PREFIX}/lib/pkgconfig:${GTA4_BREW_PREFIX}/opt/sdl2/lib/pkgconfig:${GTA4_BREW_PREFIX}/opt/ffmpeg/lib/pkgconfig:${GTA4_BREW_PREFIX}/opt/openal-soft/lib/pkgconfig:${_GTA4_OLD_PKG_CONFIG}")
+    endif()
+    set(GTA4_DEPS_MAC_DIR   "${CMAKE_CURRENT_SOURCE_DIR}/build/deps_mac")
+    set(GTA4_ZLIB_INC       "${GTA4_DEPS_MAC_DIR}/zlib-ng/include")
+    set(GTA4_ZLIB_LIB       "${GTA4_DEPS_MAC_DIR}/zlib-ng/lib/libz.a")
+    set(GTA4_OPENAL_INC     "${GTA4_BREW_PREFIX}/opt/openal-soft/include")
+    set(GTA4_OPENAL_DIR     "${GTA4_BREW_PREFIX}/opt/openal-soft/lib")
+    set(GTA4_OPENAL_LIB     "${GTA4_OPENAL_DIR}/libopenal.dylib")
+    set(GTA4_DXMATH_INC     "${GTA4_DEPS_MAC_DIR}/DirectXMath/Inc")
+    set(GTA4_DXVK_INC       "${GTA4_DEPS_MAC_DIR}/dxvk/include/dxvk")
+    set(GTA4_DXVK_DIR       "${GTA4_DEPS_MAC_DIR}/dxvk/lib")
+    set(GTA4_DXVK_LIB       "${GTA4_DXVK_DIR}/libdxvk_d3d9.dylib")
+else()
+    set(GTA4_DEPS_X64_DIR   "${CMAKE_CURRENT_SOURCE_DIR}/build/deps_x64")
+    set(GTA4_ZLIB_INC       "${GTA4_DEPS_X64_DIR}/zlib-ng/include")
+    set(GTA4_ZLIB_LIB       "${GTA4_DEPS_X64_DIR}/zlib-ng/lib/libz.a")
+    set(GTA4_OPENAL_INC     "${GTA4_DEPS_X64_DIR}/openal-soft/include")
+    set(GTA4_OPENAL_DIR     "${GTA4_DEPS_X64_DIR}/openal-soft/lib")
+    set(GTA4_OPENAL_LIB     "${GTA4_OPENAL_DIR}/libopenal.so")
+    set(GTA4_FFMPEG_INC     "${GTA4_DEPS_X64_DIR}/ffmpeg/include")
+    set(GTA4_FFMPEG_DIR     "${GTA4_DEPS_X64_DIR}/ffmpeg/lib")
+    set(GTA4_DXMATH_INC     "${GTA4_DEPS_X64_DIR}/DirectXMath/Inc")
+    set(GTA4_DXVK_INC       "${GTA4_DEPS_X64_DIR}/dxvk/include/dxvk")
+    set(GTA4_DXVK_DIR       "${GTA4_DEPS_X64_DIR}/dxvk/lib")
+    set(GTA4_DXVK_LIB       "${GTA4_DXVK_DIR}/libdxvk_d3d9.so")
+endif()
 
 find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SDL2 REQUIRED sdl2)
+if(APPLE)
+    pkg_check_modules(FFMPEG REQUIRED libavformat libavcodec libswresample libswscale libavutil)
+    set(GTA4_FFMPEG_INC ${FFMPEG_INCLUDE_DIRS})
+endif()
 
 set(GTA4_RUNTIME_C_SOURCES
     runtime/core/mem.c
@@ -62,6 +123,7 @@ set(GTA4_RUNTIME_CXX_SOURCES
     runtime/d3d9_bridge/d3dx9_c_bridge.cpp
     runtime/native_overrides/rage_hash_math.cpp
     runtime/native_overrides/rage_font.cpp
+    runtime/native_overrides/rage_hotspots_neon.cpp
     runtime/rage_fixes/rage_fixes.cpp
     runtime/rage_fixes/vfs_hud_scaler.cpp
 )
@@ -71,6 +133,15 @@ if(GTA4_ENABLE_DXVK AND EXISTS "${GTA4_DXVK_LIB}")
     set(_GTA4_DXVK_ACTIVE TRUE)
 else()
     set(_GTA4_DXVK_ACTIVE FALSE)
+endif()
+
+if(APPLE)
+    list(APPEND GTA4_RUNTIME_CXX_SOURCES
+        runtime/d3d9_bridge/metal_shader.cpp
+        runtime/d3d9_bridge/metal_backend.mm
+    )
+    set_source_files_properties(runtime/d3d9_bridge/metal_backend.mm
+        PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 endif()
 
 add_library(gta4_runtime STATIC
@@ -92,7 +163,7 @@ target_include_directories(gta4_runtime PUBLIC
     "${GTA4_DXMATH_INC}"
     "${GTA4_ZLIB_INC}"
     "${GTA4_OPENAL_INC}"
-    "${GTA4_FFMPEG_INC}"
+    ${GTA4_FFMPEG_INC}
     ${SDL2_INCLUDE_DIRS}
 )
 
@@ -101,87 +172,302 @@ if(_GTA4_DXVK_ACTIVE)
     target_include_directories(gta4_runtime PUBLIC "${GTA4_DXVK_INC}")
 endif()
 
-find_program(GTA4_LLVM_AR NAMES llvm-ar-18 llvm-ar)
-find_program(GTA4_LLVM_RANLIB NAMES llvm-ranlib-18 llvm-ranlib)
-find_program(GTA4_LLD NAMES ld.lld lld)
-set(_GTA4_HOST_LTO_FLAG "")
-set(_GTA4_HOST_LTO_LINK "")
-if(CMAKE_C_COMPILER_ID MATCHES "Clang" AND GTA4_LLVM_AR AND GTA4_LLD)
-    set(CMAKE_AR "${GTA4_LLVM_AR}")
-    set(CMAKE_C_COMPILER_AR "${GTA4_LLVM_AR}")
-    set(CMAKE_CXX_COMPILER_AR "${GTA4_LLVM_AR}")
-    if(GTA4_LLVM_RANLIB)
-        set(CMAKE_RANLIB "${GTA4_LLVM_RANLIB}")
-        set(CMAKE_C_COMPILER_RANLIB "${GTA4_LLVM_RANLIB}")
-        set(CMAKE_CXX_COMPILER_RANLIB "${GTA4_LLVM_RANLIB}")
-    endif()
+if(APPLE)
+    target_compile_definitions(gta4_runtime PUBLIC GTA4_ENABLE_METAL_BACKEND=1)
+endif()
+
+if(APPLE)
     set(_GTA4_HOST_LTO_FLAG -flto=thin)
-    set(_GTA4_HOST_LTO_LINK "-flto=thin" "-fuse-ld=lld")
+    set(_GTA4_HOST_LTO_LINK -flto=thin)
+    set(_GTA4_OPT_FLAGS
+        -O3
+        -g
+        -mcpu=apple-m4
+        -fomit-frame-pointer
+        -fno-math-errno
+        -fno-trapping-math
+        -fstrict-aliasing
+        -ftls-model=initial-exec
+        -ffunction-sections
+        -fdata-sections
+        ${_GTA4_HOST_LTO_FLAG}
+        -Wall
+        -Wextra
+        -Wno-unused-parameter
+    )
+else()
+    find_program(GTA4_LLVM_AR NAMES llvm-ar-18 llvm-ar)
+    find_program(GTA4_LLVM_RANLIB NAMES llvm-ranlib-18 llvm-ranlib)
+    find_program(GTA4_LLD NAMES ld.lld lld)
+    set(_GTA4_HOST_LTO_FLAG "")
+    set(_GTA4_HOST_LTO_LINK "")
+    if(CMAKE_C_COMPILER_ID MATCHES "Clang" AND GTA4_LLVM_AR AND GTA4_LLD)
+        set(CMAKE_AR "${GTA4_LLVM_AR}")
+        set(CMAKE_C_COMPILER_AR "${GTA4_LLVM_AR}")
+        set(CMAKE_CXX_COMPILER_AR "${GTA4_LLVM_AR}")
+        if(GTA4_LLVM_RANLIB)
+            set(CMAKE_RANLIB "${GTA4_LLVM_RANLIB}")
+            set(CMAKE_C_COMPILER_RANLIB "${GTA4_LLVM_RANLIB}")
+            set(CMAKE_CXX_COMPILER_RANLIB "${GTA4_LLVM_RANLIB}")
+        endif()
+        set(_GTA4_HOST_LTO_FLAG -flto=thin)
+        set(_GTA4_HOST_LTO_LINK "-flto=thin" "-fuse-ld=lld")
+    endif()
+
+    set(_GTA4_OPT_FLAGS
+        -O3
+        -g
+        -fomit-frame-pointer
+        -fno-math-errno
+        -fno-trapping-math
+        -fstrict-aliasing
+        -ftls-model=initial-exec
+        -ffunction-sections
+        -fdata-sections
+        ${_GTA4_HOST_LTO_FLAG}
+        -Wall
+        -Wextra
+        -Wno-unused-parameter
+    )
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+        list(APPEND _GTA4_OPT_FLAGS -march=x86-64-v3)
+    endif()
 endif()
 
-set(_GTA4_OPT_FLAGS
-    -O3
-    -g
-    -fomit-frame-pointer
-    -fno-math-errno
-    -fno-trapping-math
-    -fstrict-aliasing
-    -ftls-model=initial-exec
-    -ffunction-sections
-    -fdata-sections
-    ${_GTA4_HOST_LTO_FLAG}
-    -Wall
-    -Wextra
-    -Wno-unused-parameter
-)
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
-    list(APPEND _GTA4_OPT_FLAGS -march=x86-64-v3)
+target_compile_options(gta4_runtime PRIVATE ${_GTA4_OPT_FLAGS} ${_GTA4_PGO_COMPILE_FLAGS})
+
+if(APPLE)
+    target_link_directories(gta4_runtime PUBLIC
+        ${FFMPEG_LIBRARY_DIRS}
+        ${SDL2_LIBRARY_DIRS}
+    )
+    target_link_libraries(gta4_runtime PUBLIC
+        "${GTA4_OPENAL_LIB}"
+        ${FFMPEG_LINK_LIBRARIES}
+        "${GTA4_ZLIB_LIB}"
+        ${SDL2_LINK_LIBRARIES}
+        ${SDL2_LDFLAGS_OTHER}
+        Threads::Threads
+        "-Wl,-framework,Metal"
+        "-Wl,-framework,MetalFX"
+        "-Wl,-framework,QuartzCore"
+        "-Wl,-framework,Foundation"
+        "-Wl,-framework,AppKit"
+    )
+else()
+    set(_GTA4_FFMPEG_LIBS
+        "${GTA4_FFMPEG_DIR}/libavformat.a"
+        "${GTA4_FFMPEG_DIR}/libavcodec.a"
+        "${GTA4_FFMPEG_DIR}/libswresample.a"
+        "${GTA4_FFMPEG_DIR}/libswscale.a"
+        "${GTA4_FFMPEG_DIR}/libavutil.a"
+    )
+
+    target_link_libraries(gta4_runtime PUBLIC
+        "${GTA4_OPENAL_LIB}"
+        ${_GTA4_FFMPEG_LIBS}
+        "${GTA4_ZLIB_LIB}"
+        ${SDL2_LIBRARIES}
+        Threads::Threads
+        m
+        dl
+    )
 endif()
-
-target_compile_options(gta4_runtime PRIVATE ${_GTA4_OPT_FLAGS})
-
-set(_GTA4_FFMPEG_LIBS
-    "${GTA4_FFMPEG_DIR}/libavformat.a"
-    "${GTA4_FFMPEG_DIR}/libavcodec.a"
-    "${GTA4_FFMPEG_DIR}/libswresample.a"
-    "${GTA4_FFMPEG_DIR}/libswscale.a"
-    "${GTA4_FFMPEG_DIR}/libavutil.a"
-)
-
-target_link_libraries(gta4_runtime PUBLIC
-    "${GTA4_OPENAL_LIB}"
-    ${_GTA4_FFMPEG_LIBS}
-    "${GTA4_ZLIB_LIB}"
-    ${SDL2_LIBRARIES}
-    Threads::Threads
-    m
-    dl
-)
 
 if(_GTA4_DXVK_ACTIVE)
     target_link_libraries(gta4_runtime PUBLIC "${GTA4_DXVK_LIB}")
 endif()
 
-target_link_options(gta4_runtime INTERFACE "-Wl,-u,gta4_wire_subsystem_hooks")
+if(APPLE)
+    target_link_options(gta4_runtime INTERFACE "-Wl,-u,_gta4_wire_subsystem_hooks")
+else()
+    target_link_options(gta4_runtime INTERFACE "-Wl,-u,gta4_wire_subsystem_hooks")
+endif()
+if(_GTA4_PGO_LINK_FLAGS)
+    target_link_options(gta4_runtime INTERFACE ${_GTA4_PGO_LINK_FLAGS})
+endif()
 
 set(_GTA4_RPATH "${GTA4_DXVK_DIR}:${GTA4_OPENAL_DIR}")
 
 if(GTA4_BUILD_HOST_PC)
     add_executable(smoke_test host_pc/smoke_test.c)
-    target_compile_options(smoke_test PRIVATE ${_GTA4_OPT_FLAGS})
-    target_link_options(smoke_test PRIVATE ${_GTA4_HOST_LTO_LINK} "-Wl,--gc-sections" "-Wl,-rpath,${_GTA4_RPATH}")
-    target_link_libraries(smoke_test PRIVATE gta4_runtime)
-
-    set(GTA4_LIFTED_ARCHIVE "${CMAKE_CURRENT_SOURCE_DIR}/build/lifted/libgta4_lifted_x64.a")
-    if(GTA4_LINK_LIFTED AND EXISTS "${GTA4_LIFTED_ARCHIVE}")
-        add_executable(gta4_host host_pc/main.c)
-        target_compile_options(gta4_host PRIVATE ${_GTA4_OPT_FLAGS})
-        target_link_options(gta4_host PRIVATE ${_GTA4_HOST_LTO_LINK} "-Wl,--gc-sections" "-rdynamic" "-Wl,-rpath,${_GTA4_RPATH}")
-        target_link_libraries(gta4_host PRIVATE
-            "-Wl,--start-group"
-            "${GTA4_LIFTED_ARCHIVE}"
-            gta4_runtime
-            "-Wl,--end-group"
+    target_compile_options(smoke_test PRIVATE ${_GTA4_OPT_FLAGS} ${_GTA4_PGO_COMPILE_FLAGS})
+    if(APPLE)
+        set(_GTA4_MAC_RPATHS
+            "-Wl,-rpath,${GTA4_DXVK_DIR}"
+            "-Wl,-rpath,${GTA4_OPENAL_DIR}"
+            "-Wl,-rpath,${GTA4_BREW_PREFIX}/lib"
         )
+        set(_GTA4_MAC_WEAK_RAGE_FONT
+            "-Wl,-U,_L_012AF0F0_orig"
+            "-Wl,-U,_L_012B2BB0_orig"
+            "-Wl,-U,_L_012AF920_orig"
+            "-Wl,-U,_L_012A00A0_orig"
+            "-Wl,-U,_L_012AC7C0_orig"
+            "-Wl,-U,_L_012ABDE0_orig"
+            "-Wl,-U,_L_012AC1E0_orig"
+            "-Wl,-U,_L_012AC6C0_orig"
+            "-Wl,-U,_L_012B1140_orig"
+            "-Wl,-U,_L_012AC150"
+            "-Wl,-U,_L_00DB55C0_orig"
+            "-Wl,-U,_L_010334F0_orig"
+            "-Wl,-U,_gta4_font_set_hud_draw_cb"
+            "-Wl,-U,_L_01241F50_orig"
+            "-Wl,-U,_L_00FC7870_orig"
+            "-Wl,-U,_L_01212AC0_orig"
+            "-Wl,-U,_L_00FCAFD0_orig"
+            "-Wl,-U,_L_01184450_orig"
+            "-Wl,-U,_L_014E58E0_orig"
+            "-Wl,-U,_L_01236EB0_orig"
+            "-Wl,-U,_L_00DD4C50_orig"
+            "-Wl,-U,_L_01483640_orig"
+            "-Wl,-U,_L_00FD5180_orig"
+            "-Wl,-U,_L_01583280_orig"
+            "-Wl,-U,_L_012402B0_orig"
+            "-Wl,-U,_L_01492D30_orig"
+            "-Wl,-U,_L_00F95C10_orig"
+            "-Wl,-U,_L_01241830_orig"
+            "-Wl,-U,_L_0121FC40_orig"
+            "-Wl,-U,_L_00DF6BE0_orig"
+            "-Wl,-U,_L_00FCB8B0_orig"
+            "-Wl,-U,_L_01228280_orig"
+            "-Wl,-U,_L_00FD6E50_orig"
+            "-Wl,-U,_L_00DBEBE0"
+            "-Wl,-U,_L_00DEDF60"
+        )
+        set(_GTA4_MAC_STRONG_LIFTED_SYMS
+            "-Wl,-u,_L_012AF0F0_orig"
+            "-Wl,-u,_L_012B2BB0_orig"
+            "-Wl,-u,_L_012AF920_orig"
+            "-Wl,-u,_L_012A00A0_orig"
+            "-Wl,-u,_L_012AC7C0_orig"
+            "-Wl,-u,_L_012ABDE0_orig"
+            "-Wl,-u,_L_012AC1E0_orig"
+            "-Wl,-u,_L_012AC6C0_orig"
+            "-Wl,-u,_L_012B1140_orig"
+            "-Wl,-u,_L_012AC150"
+            "-Wl,-u,_L_01241F50_orig"
+            "-Wl,-u,_L_00FC7870_orig"
+            "-Wl,-u,_L_01212AC0_orig"
+            "-Wl,-u,_L_00FCAFD0_orig"
+            "-Wl,-u,_L_01184450_orig"
+            "-Wl,-u,_L_014E58E0_orig"
+            "-Wl,-u,_L_01236EB0_orig"
+            "-Wl,-u,_L_00DD4C50_orig"
+            "-Wl,-u,_L_01483640_orig"
+            "-Wl,-u,_L_00FD5180_orig"
+            "-Wl,-u,_L_01583280_orig"
+            "-Wl,-u,_L_012402B0_orig"
+            "-Wl,-u,_L_01492D30_orig"
+            "-Wl,-u,_L_00F95C10_orig"
+            "-Wl,-u,_L_01241830_orig"
+            "-Wl,-u,_L_0121FC40_orig"
+            "-Wl,-u,_L_00DF6BE0_orig"
+            "-Wl,-u,_L_00FCB8B0_orig"
+            "-Wl,-u,_L_01228280_orig"
+            "-Wl,-u,_L_00FD6E50_orig"
+            "-Wl,-u,_L_00DBEBE0"
+            "-Wl,-u,_L_00DEDF60"
+        )
+        target_link_options(smoke_test PRIVATE
+            ${_GTA4_HOST_LTO_LINK}
+            "-Wl,-dead_strip"
+            "-Wl,-export_dynamic"
+            "-Wl,-force_load,$<TARGET_FILE:gta4_runtime>"
+            ${_GTA4_MAC_RPATHS}
+            ${_GTA4_MAC_WEAK_RAGE_FONT}
+        )
+        target_link_libraries(smoke_test PRIVATE gta4_runtime)
+
+        add_executable(gta4_metal_selftest tests/gta4_metal_selftest.cpp)
+        target_include_directories(gta4_metal_selftest PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/runtime"
+        )
+        target_compile_options(gta4_metal_selftest PRIVATE ${_GTA4_OPT_FLAGS} ${_GTA4_PGO_COMPILE_FLAGS})
+        target_link_options(gta4_metal_selftest PRIVATE
+            ${_GTA4_HOST_LTO_LINK}
+            "-Wl,-dead_strip"
+            "-Wl,-export_dynamic"
+            "-Wl,-force_load,$<TARGET_FILE:gta4_runtime>"
+            ${_GTA4_MAC_RPATHS}
+            ${_GTA4_MAC_WEAK_RAGE_FONT}
+        )
+        target_link_libraries(gta4_metal_selftest PRIVATE gta4_runtime)
+
+        add_executable(precompile_metal_shaders
+            tools/macos/precompile_metal_shaders.mm
+            runtime/d3d9_bridge/metal_shader.cpp
+        )
+        set_source_files_properties(tools/macos/precompile_metal_shaders.mm
+            PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        target_include_directories(precompile_metal_shaders PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/runtime/d3d9_bridge"
+        )
+        target_compile_options(precompile_metal_shaders PRIVATE ${_GTA4_OPT_FLAGS})
+        target_link_options(precompile_metal_shaders PRIVATE
+            ${_GTA4_HOST_LTO_LINK}
+            "-Wl,-dead_strip"
+            ${_GTA4_MAC_RPATHS}
+        )
+        target_link_libraries(precompile_metal_shaders PRIVATE
+            "-Wl,-framework,Metal"
+            "-Wl,-framework,Foundation"
+            Threads::Threads
+        )
+
+        set(GTA4_LIFTED_ARCHIVE "${CMAKE_CURRENT_SOURCE_DIR}/build/macos_arm64/libgta4_lifted_macos_arm64.a" CACHE FILEPATH "Path to lifted macOS arm64 static archive")
+        if(GTA4_LINK_LIFTED AND EXISTS "${GTA4_LIFTED_ARCHIVE}")
+            add_executable(gta4_host host_pc/main.c)
+            target_compile_options(gta4_host PRIVATE ${_GTA4_OPT_FLAGS} ${_GTA4_PGO_COMPILE_FLAGS})
+            target_link_options(gta4_host PRIVATE
+                ${_GTA4_HOST_LTO_LINK}
+                "-Wl,-dead_strip"
+                "-Wl,-export_dynamic"
+                "-Wl,-force_load,$<TARGET_FILE:gta4_runtime>"
+                ${_GTA4_MAC_RPATHS}
+                ${_GTA4_MAC_STRONG_LIFTED_SYMS}
+            )
+            target_link_libraries(gta4_host PRIVATE
+                "${GTA4_LIFTED_ARCHIVE}"
+                gta4_runtime
+            )
+
+            add_executable(gta4_neon_override_test tests/gta4_neon_override_test.cpp)
+            target_include_directories(gta4_neon_override_test PRIVATE
+                "${CMAKE_CURRENT_SOURCE_DIR}/runtime"
+            )
+            target_compile_options(gta4_neon_override_test PRIVATE ${_GTA4_OPT_FLAGS} ${_GTA4_PGO_COMPILE_FLAGS})
+            target_link_options(gta4_neon_override_test PRIVATE
+                ${_GTA4_HOST_LTO_LINK}
+                "-Wl,-dead_strip"
+                "-Wl,-export_dynamic"
+                "-Wl,-force_load,$<TARGET_FILE:gta4_runtime>"
+                ${_GTA4_MAC_RPATHS}
+                ${_GTA4_MAC_STRONG_LIFTED_SYMS}
+                "-Wl,-U,_L_00DB55C0_orig"
+                "-Wl,-U,_L_010334F0_orig"
+                "-Wl,-U,_gta4_font_set_hud_draw_cb"
+            )
+            target_link_libraries(gta4_neon_override_test PRIVATE
+                "${GTA4_LIFTED_ARCHIVE}"
+                gta4_runtime
+            )
+        endif()
+    else()
+        target_link_options(smoke_test PRIVATE ${_GTA4_HOST_LTO_LINK} "-Wl,--gc-sections" "-Wl,-rpath,${_GTA4_RPATH}")
+        target_link_libraries(smoke_test PRIVATE gta4_runtime)
+
+        set(GTA4_LIFTED_ARCHIVE "${CMAKE_CURRENT_SOURCE_DIR}/build/lifted/libgta4_lifted_x64.a" CACHE FILEPATH "Path to lifted x64 static archive")
+        if(GTA4_LINK_LIFTED AND EXISTS "${GTA4_LIFTED_ARCHIVE}")
+            add_executable(gta4_host host_pc/main.c)
+            target_compile_options(gta4_host PRIVATE ${_GTA4_OPT_FLAGS} ${_GTA4_PGO_COMPILE_FLAGS})
+            target_link_options(gta4_host PRIVATE ${_GTA4_HOST_LTO_LINK} "-Wl,--gc-sections" "-rdynamic" "-Wl,-rpath,${_GTA4_RPATH}")
+            target_link_libraries(gta4_host PRIVATE
+                "-Wl,--start-group"
+                "${GTA4_LIFTED_ARCHIVE}"
+                gta4_runtime
+                "-Wl,--end-group"
+            )
+        endif()
     endif()
 endif()

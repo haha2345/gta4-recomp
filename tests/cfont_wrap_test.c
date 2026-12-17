@@ -376,26 +376,33 @@ int main(void) {
         gta4_heap_free(va1);
     }
 
-    /* 6. glue_vfs_overlay("common/data/fonts.dat", ...) activation via CreateFileA */
+    /* 6. fonts.dat pass-through preserves stock cell [PROP] UV widths; hud.dat uses VFS overlay */
     {
         char tmp_dir[] = "/tmp/gta4_fonts_vfs_XXXXXX";
         char *made = mkdtemp(tmp_dir);
-        CHECK(made != NULL, "6a. Create temp game dir for fonts.dat VFS test");
+        CHECK(made != NULL, "6a. Create temp game dir for fonts.dat VFS pass-through test");
         if (made) {
-            char d1[512], d2[512], fpath[512];
+            char d1[512], d2[512], fpath[512], hpath[512];
             snprintf(d1, sizeof(d1), "%s/common", made);
             snprintf(d2, sizeof(d2), "%s/common/data", made);
             snprintf(fpath, sizeof(fpath), "%s/common/data/fonts.dat", made);
+            snprintf(hpath, sizeof(hpath), "%s/common/data/hud.dat", made);
             mkdir(d1, 0755);
             mkdir(d2, 0755);
+            static const char kOrigFontsDat[] =
+                "[FONT_ID]\n0\n"
+                "[PROP]\n"
+                " 26 23 15 12 16 10 27 23 23 13 23 20 25 19 15 21\n"
+                "[/PROP]\n";
             FILE *fp = fopen(fpath, "wb");
             if (fp) {
-                static const char kOrigFontsDat[] =
-                    "[FONT_ID 0]\n"
-                    "[PROP]\n"
-                    " 16  16  16  16  16  16  16  16  16  16  16  16  16  16  16  16\n"
-                    "[/PROP]\n";
                 fwrite(kOrigFontsDat, 1, sizeof(kOrigFontsDat) - 1u, fp);
+                fclose(fp);
+            }
+            static const char kOrigHudDat[] = "HUD_RADAR 0.120 0.780\n";
+            fp = fopen(hpath, "wb");
+            if (fp) {
+                fwrite(kOrigHudDat, 1, sizeof(kOrigHudDat) - 1u, fp);
                 fclose(fp);
             }
 
@@ -413,22 +420,31 @@ int main(void) {
             }
             uint32_t nread = rd32(nread_va);
             const char *txt = (const char *)GTA4_PTR(buf_va);
-            const uint8_t *props = gta4_font_get_prop_widths();
-            char expect_i[16], expect_w[16];
-            snprintf(expect_i, sizeof(expect_i), "%3u", (unsigned)props[(unsigned)'i']);
-            snprintf(expect_w, sizeof(expect_w), "%3u", (unsigned)props[(unsigned)'W']);
-            int ok_overlay = (rok != 0u && nread > 100u &&
-                              strstr(txt, "[PROP]") != NULL &&
-                              strstr(txt, expect_i) != NULL &&
-                              strstr(txt, expect_w) != NULL &&
-                              props[(unsigned)'i'] == 8u &&
-                              props[(unsigned)'W'] == 31u);
-            CHECK(ok_overlay,
-                  "6b. glue_vfs_overlay transforms common/data/fonts.dat with MiSans [PROP] widths");
+            int ok_passthrough = (rok != 0u && nread == sizeof(kOrigFontsDat) - 1u &&
+                                  memcmp(txt, kOrigFontsDat, nread) == 0);
+            CHECK(ok_passthrough,
+                  "6b. CreateFileA(common\\data\\fonts.dat) preserves stock cell [PROP] UV widths");
 
+            uint32_t hgpath = gta4_guest_strdup("common\\data\\hud.dat");
+            uint32_t hcf_args[7] = { hgpath, 0x80000000u, 1u, 0u, 3u, 0x80u, 0u };
+            uint32_t hh = call_iat_stdcall(&cpu, "KERNEL32.dll", "CreateFileA", hcf_args, 7u);
+            wr32(nread_va, 0u);
+            uint32_t hrf_args[5] = { hh, buf_va, 4095u, nread_va, 0u };
+            uint32_t hrok = (hh != 0xFFFFFFFFu)
+                ? call_iat_stdcall(&cpu, "KERNEL32.dll", "ReadFile", hrf_args, 5u) : 0u;
+            if (hh != 0xFFFFFFFFu) {
+                call_iat_stdcall(&cpu, "KERNEL32.dll", "CloseHandle", &hh, 1u);
+            }
+            uint32_t hnread = rd32(nread_va);
+            if (hnread < 4095u) ((char *)GTA4_PTR(buf_va))[hnread] = '\0';
+            CHECK(hrok != 0u && hnread > 0u && strstr((const char *)GTA4_PTR(buf_va), "HUD_RADAR") != NULL,
+                  "6c. glue_vfs_overlay still serves common/data/hud.dat");
+
+            gta4_heap_free(hgpath);
             gta4_heap_free(gpath);
             gta4_heap_free(buf_va);
             gta4_heap_free(nread_va);
+            unlink(hpath);
             unlink(fpath);
             rmdir(d2);
             rmdir(d1);

@@ -1,10 +1,10 @@
 # gta4-recomp
 
-> **《侠盗猎车手 IV：完整版》(Grand Theft Auto IV: The Complete Edition, v1.2.0.59)** 的 **x86-32 静态重编译（Static Recompilation）** 工程 —— 面向 **Retroid Pocket 6（Android ARM64 / Snapdragon 8 Gen 2 / Adreno 740 / 5.5" 1080p60）** 与 **Linux x86_64** 的高性能原生移植与持续开发仓库。
+> **《侠盗猎车手 IV：完整版》(Grand Theft Auto IV: The Complete Edition, v1.2.0.59)** 的 **x86-32 静态重编译（Static Recompilation）** 工程 —— 面向 **macOS Apple Silicon (M4 / ARM64 Direct Metal + MetalFX)**、**Retroid Pocket 6 (Android ARM64 / Snapdragon 8 Gen 2)** 与 **Linux x86_64** 的高性能原生移植仓库。
 
-![Platform](https://img.shields.io/badge/Platform-Android%20ARM64%20(arm64--v8a)%20%7C%20Linux%20x86__64-0288D1)
-![Target](https://img.shields.io/badge/Target-Retroid%20Pocket%206%20(SD8%20Gen%202%20%7C%205.5%22%201080p60)-2E7D32)
-![Graphics](https://img.shields.io/badge/Graphics-DXVK--Native%203.2.0%20%7C%20Mesa%20Turnip-EF6C00)
+![Platform](https://img.shields.io/badge/Platform-macOS%20Apple%20Silicon%20(arm64)%20%7C%20Android%20ARM64%20%7C%20Linux%20x86__64-0288D1)
+![Target](https://img.shields.io/badge/Target-Apple%20M4%20(2560x1664@60)%20%7C%20RP6%20(1080p60)-2E7D32)
+![Graphics](https://img.shields.io/badge/Graphics-Direct%20D3D9%E2%86%92Metal%20%2B%20MetalFX%20%7C%20DXVK--Native-EF6C00)
 ![Policy](https://img.shields.io/badge/Policy-Strict%20BYOG%20Clean--Room-546E7A)
 
 > [!IMPORTANT]
@@ -72,6 +72,23 @@
 2. 连接 RP6 真机，运行 `Preset 0` 与 `Preset 1` 的 Star Junction `-benchmark` 及 `>= 60s` 自由驾驶测试，验证 **Stage 6D 帧率/功耗提升** 以及 **`Stop Game` 零崩溃**；
 3. 基于真机 logcat 中的 `[d3d9] Stats`、`cpu7_mhz`、`kgsl_mhz`、`kgsl_busy`、`board_power_w` 剖析剩余 CPU/GPU 瓶颈，向 `1080p@60 FPS` 与 `< 5W` 继续优化。
 
+### 1.4 macOS Apple Silicon (M4) 原生 Metal 移植与实测表现
+
+在 macOS ARM64 端实现了绕过 `WineD3D` / `DXVK` / `MoltenVK` 多层转译的 **D3D9 直译 Apple Metal 原生后端**、免登录离线存档互通，以及多阶段 CPU/GPU 深度优化：
+
+- **Direct `D3D9 -> Native Apple Metal` + MetalFX 分离管线**（`runtime/d3d9_bridge/metal_backend.mm`、`metal_shader.cpp`）：内置 DXBC SM3.0 -> DualBank FP16 MSL 转译器（`2,354/2,354` 游戏内着色器零错误离线预编译）、MetalFX 空间超分 + 4 档动态分辨率缩放（`--drs=auto`）+ 原生视网膜 HUD 独立合成层，以及 48 MiB WriteCombined Host-Only 常量环与 TBDR Pre-Pass 合并。
+- **零分配异步编码与 PSO 热缓存**：16 MiB 无锁 SPSC 命令环驱动独立 `GTA4_MtlEnc` 编码线程（`--async-encode=on`）、`GTA4_PsoWorker` 异步冷 PSO 编译（`--async-pso=on`）与落盘 `G4PR` 配方预热（热启动 18.45 ms 预热 627 条 PSO，`pso_misses = 0`）。
+- **ARM64 NEON 热点覆盖 + LLVM IR PGO & ThinLTO**：`runtime/native_overrides/rage_hotspots_neon.cpp` 覆盖 20 个 RAGE 骨骼/物理/音频热点（`tests/gta4_neon_override_test.cpp` `20/20 × 1,000` `max_ulp = 0`），配合 257 分片 `-mcpu=apple-m4 -flto=thin` 与 LLVM IR PGO 构建。
+- **免登录离线存档与跨平台互通**：屏蔽 Social Club / GFWL 登录拦截，原生支持自动存档与手动存档（`~/Library/Application Support/gta4-recomp/OfflineSave/` 或 `--save-dir`），生成标准 `SGTA400`–`SGTA415` 槽位，可与 PC / Android 跨平台直接共享。
+
+| 优化阶段（Apple M4 Retina `2560x1664` Ultra，Algonquin `Benchmark.cli`） | 平均帧率 | 说明 |
+| :--- | :---: | :--- |
+| `dxvk-native` + `MoltenVK`（优化前基线） | `23.43 FPS` | 多层 Vulkan 转译路径 |
+| **Direct Native Metal + MetalFX + HUD 分离** | `42.34 FPS` | 直连 Apple GPU，消除 MoltenVK 中间层 |
+| **Tier 1 + Tier 2（`--drs=off` 固定分辨率）** | `46.91 FPS` | ConstRing + Two-Level PSO + DualBank FP16 + TBDR |
+| **Tier 1 + Tier 2（`--drs=auto` 动态缩放）** | `64.30 FPS` | 4 档物理 MetalFX DRS + Self-Aliasing Scratch 修复 |
+| **Tier 1–4 + Async Encoder + Top-20 NEON + LLVM PGO** | **`65.30 FPS`** | `d3d9.avg_fps = 72.31`、`bench_avg_cpu_frame_ms = 5.804 ms`、`pso_misses = 0`；5,610 帧 3D 实机 `avg_cpu_frame_ms = 1.394 ms` |
+
 ---
 
 ## 2. 系统架构与仓库结构
@@ -101,16 +118,17 @@ flowchart LR
 | **`tools/audit/`** | `cleanroom_repo_audit.py`（Tier 0 洁净室审计：检查追踪文件扩展名、DRM/ASI 引用、非法 RVA 区域与 `.gitignore`） |
 | **`tools/android/`** | `setup_third_party.sh`、`build_zlib_ng.sh`、`build_openal_soft.sh`、`build_ffmpeg.sh`、`build_sdl2_dxvk.sh`、`apply_dxvk_android_patch.py`、`fetch_turnip_drivers.sh`、`build_android_arm64.sh`、`build_apk.sh`、`run_arm64_qemu_test.sh`、`deploy_rp6.ps1` |
 | **`tools/qa/`** | `run_all_local_gates.sh`（18 项本地门禁总控）、`ui_ergonomics_audit.py`、`run_trilogy_regression.py`、`rp6_hw_bench.py`、`run_official_benchmark.sh`、`setup_wsl_rtx4090_vulkan.sh`（位于 `tools/android/`，用于 WSL2 Vulkan 测试） |
+| **`tools/macos/`** | macOS 依赖与发布工具链：`setup_macos_deps.sh`、`build_macos_deps.sh`、`build_macos.sh`（ThinLTO + LLVM PGO）、`pgo_train.sh`、`wire_native_overrides.py`、`precompile_metal_shaders.mm`、`package_macos_release.py`（`.app` 打包与 dylib 签名重定位） |
 | **`runtime/core/`** | `mem.c`（4 GiB LAA 窗口 + 768 MiB 流式隔离池）、`pe_loader.c`、`tls_seh.c`（`0x8F0` TLS + SafeSEH）、`dispatch.c`（4096-slot IC 间接跳转）、`cpu.h`、`runtime_glue.c` |
-| **`runtime/native_overrides/`** | 原生高精度/高性能覆盖实现：`rage_hash_math.cpp`（`atStringHash`、`Matrix34`、Bullet NEON、`grcCommandBuffer` 覆盖）、`rage_font.cpp`、`zlib_ng_bridge.c`、`crt_overrides.c` |
-| **`runtime/d3d9_bridge/`** | `d3d9_shim.c`（D3D9 StateCache + Fast-Path + 环形 Staging）、`dxvk_backend.cpp`、`d3d9_ctab.c`、`d3dx9_math.cpp`、`rp6_glyphs.c` |
+| **`runtime/native_overrides/`** | 原生高精度/高性能覆盖实现：`rage_hash_math.cpp`、`rage_hotspots_neon.cpp`（20 项 ARM64 NEON 热点覆盖）、`rage_font.cpp`、`zlib_ng_bridge.c`、`crt_overrides.c` |
+| **`runtime/d3d9_bridge/`** | `d3d9_shim.c`（D3D9 StateCache + Fast-Path）、`d3d9_backend.h`、`metal_backend.mm` + `metal_shader.cpp`（Direct Metal + DualBank FP16 MSL + MetalFX + Async SPSC + `G4PR` 配方预热）、`dxvk_backend.cpp`、`d3d9_ctab.c`、`d3dx9_math.cpp`、`rp6_glyphs.c` |
 | **`runtime/rage_fixes/`** | `rage_fixes.cpp`（60 FPS 物理/过场 FOV/直升机 QTE/加载防死锁/预设对齐）、`vfs_hud_scaler.cpp`（5.5" 1080p `hud.dat` 非破坏性注入缩放） |
 | **`runtime/win32/`** | 21 个 Win32 DLL（329 导入）Clean-Room HLE：`kernel32_shim.c`（含安全退栈）、`user32_gdi32_shim.c`、`crypt_wintrust_ws2_shim.c`、`offline_trilogy_shim.c`、`misc_win32_shim.c` |
 | **`runtime/audio/` & `video/`** | `dsound_openal_shim.c` + `winmm_audio_shim.c`（OpenAL Soft AAudio/EAX）、`binkw32_ffmpeg_shim.c` + `wmvcore_ffmpeg_shim.c`（FFmpeg 6.1.2） |
 | **`runtime/input/` & `vcomp/`** | `sdl_rp6_input.c` + `dinput8_xinput_shim.c`（Retro/Xbox ABXY 自适应与震动隔离）、`sched_rp6.c`（SD8 Gen 2 三丛集 ADPF + Prime 自愈） |
-| **`host_pc/`** | `main.c`（Linux x86_64 宿主入口）、`smoke_test.c`（84 项核心自检）、`run_rp6_sim_test.sh` |
+| **`host_pc/`** | `main.c`（Linux x86_64 与 macOS Apple Silicon 宿主入口，支持 `.app` 资源发现与免登录离线存档）、`smoke_test.c`（86 项核心自检）、`run_rp6_sim_test.sh` |
 | **`android/`** | Kotlin 启动器（`MainActivity.kt`）、JNI/Turnip 桥接（`jni_bridge.cpp`、`adreno_driver.cpp`、`CMakeLists.txt`）与 Gradle 配置 |
-| **`tests/`** | 13 个专项测试：`lifter_diff_test.c`、`diff_rage_math.c`、`bench_zlib_ng.c`、`gta4_dxvk_selftest.cpp`、`gta4_openal_selftest.c`、`rage_audio_stress_test.c`、`gta4_media_selftest.c`、`save_roundtrip_test.c`、`grc_cmdbuf_fastpath_test.cpp`、`win32_worker_shutdown_test.c`、`cfont_wrap_test.c`、`vfs_visual_test.c`、`rp6_abxy_swap_test.c` |
+| **`tests/`** | 15 个专项测试：包含上述基础门禁与 `gta4_metal_selftest.cpp`（22+ 项 Direct Metal / MetalFX / SPSC / G4PR 自检）、`gta4_neon_override_test.cpp`（Top-20 NEON `max_ulp = 0` 验证）、`grc_cmdbuf_fastpath_test.cpp`、`win32_worker_shutdown_test.c` 等 |
 | **`docs/`** | 全套架构蓝图 `IMPLEMENTATION_PLAN.md` 与四大设计附录 `drafts/01..04` |
 
 ---
@@ -299,6 +317,39 @@ done
 
 # 首次部署时同时推送 PC 版 BYOG 游戏文件与烘焙资产到 /sdcard/Download/GTAIV-RP6：
 .\tools\android\deploy_rp6.ps1 -GameDir "D:\BaiduNetdiskDownload\Grand Theft Auto IV-TCE" -PushBakedAssets -PushByogGameFiles
+```
+
+### Step 6：macOS Apple Silicon (ARM64) 构建、PGO 与独立包发布
+
+适用于搭载 Apple M 系列芯片的 macOS（建议 macOS 14+，提前通过 Homebrew 安装 `cmake`、`ninja`、`meson`、`sdl2-compat`、`openal-soft`、`ffmpeg`、`vulkan-loader`、`molten-vk`、`pkg-config`）：
+
+1. **构建 macOS 第三方依赖（如 DirectXMath / dxvk-native 对比后端）**：
+```bash
+bash tools/macos/setup_macos_deps.sh
+bash tools/macos/build_macos_deps.sh
+```
+
+2. **编译 Apple M4 ThinLTO + LLVM IR PGO 可执行文件**：
+```bash
+# (可选) 若需重跑 PGO 采集：
+bash tools/macos/build_macos.sh --pgo-gen
+bash tools/macos/pgo_train.sh "/path/to/Grand Theft Auto IV-TCE"
+
+# 使用 PGO profile 构建 build/macos_host/gta4_host、precompile_metal_shaders 与全套测试：
+bash tools/macos/build_macos.sh --pgo-use
+```
+
+3. **打包独立可分发 `.app` 与归档（自动打包全部 `.dylib` 依赖与字体资产并签名）**：
+```bash
+python3 tools/macos/package_macos_release.py --version v1.0.0
+```
+输出产物：`build/macos_release/GTA4Recomp-macOS-arm64-v1.0.0.zip` 与对应 `.sha256`（零 Homebrew 绝对路径依赖、零版权游戏资产，支持直接解压运行）。
+
+4. **离线运行测试（非侵入式自检与着色器预热）**：
+```bash
+ALSOFT_DRIVERS=null ./build/macos_host/smoke_test --backend=metal "/path/to/Grand Theft Auto IV-TCE"
+./build/macos_host/gta4_metal_selftest
+./build/macos_host/gta4_neon_override_test "/path/to/Grand Theft Auto IV-TCE"
 ```
 
 ---

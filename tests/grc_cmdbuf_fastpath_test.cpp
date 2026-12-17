@@ -36,6 +36,8 @@ void gta4_register_font_hooks_stub(void) {}
 void L_00DB55C0_orig(CPU *c) { (void)c; }
 void L_010334F0_orig(CPU *c) { (void)c; }
 int gta4_d3d9_try_fast_set_const_f(int is_ps, uint32_t dev_va, uint32_t reg_idx, const float *src, uint32_t cnt);
+void gta4_d3d9_get_shader_const_i(int is_ps, uint32_t reg_idx, int32_t *dst, uint32_t cnt);
+void gta4_d3d9_get_shader_const_b(int is_ps, uint32_t reg_idx, uint32_t *dst, uint32_t cnt);
 }
 
 static int g_failures = 0;
@@ -250,6 +252,60 @@ int main() {
     push32(&cpu, eff_a2); push32(&cpu, eff_vars); push32(&cpu, eff_sh); push32(&cpu, 0x0EFFFFF0u);
     gta4_native_grc_effect_set_ps(&cpu);
     CHECK(g_wrapped_fallback_calls == 0, "Immediate grc_effect_set_ps bypassed COM");
+
+    /* Test 1E: grc_effect_set_ps/vs c_type=1 -> INT4 & c_type=7 -> BOOL + guest shadow sync */
+    const uint32_t ib_vars_va  = gta4_heap_alloc(32u, 1);
+    const uint32_t ib_ptrs_va  = gta4_heap_alloc(16u, 1);
+    const uint32_t ib_types_va = gta4_heap_alloc(16u, 1);
+    const uint32_t ib_tbl_va   = gta4_heap_alloc(32u, 1);
+    const uint32_t ib_pairs_va = gta4_heap_alloc(16u, 1);
+    const uint32_t ib_i_val_va = gta4_heap_alloc(16u, 1);
+    const uint32_t ib_b_val_va = gta4_heap_alloc(16u, 1);
+    wr32(ib_i_val_va + 0u, 77u); wr32(ib_i_val_va + 4u, 88u); wr32(ib_i_val_va + 8u, 99u); wr32(ib_i_val_va + 12u, 111u);
+    wr32(ib_b_val_va, 1u);
+    wr32(ib_ptrs_va + 0u, ib_i_val_va);
+    wr32(ib_ptrs_va + 4u, ib_b_val_va);
+    wr8(ib_types_va + 0u, 1u); /* non-zero = shader constant */
+    wr8(ib_types_va + 1u, 1u);
+    wr32(ib_vars_va + 0u, ib_ptrs_va);
+    wr32(ib_vars_va + 0x10u, ib_types_va);
+    /* samp_idx 0 -> c_type=1 (INT), reg=3; samp_idx 1 -> c_type=7 (BOOL), reg=5 */
+    wr8(ib_tbl_va + 0u, 1u);  wr16(ib_tbl_va + 2u, 3u);
+    wr8(ib_tbl_va + 8u, 7u);  wr16(ib_tbl_va + 10u, 5u);
+    wr8(ib_pairs_va + 0u, 0u); wr8(ib_pairs_va + 1u, 0u);
+    wr8(ib_pairs_va + 2u, 1u); wr8(ib_pairs_va + 3u, 1u);
+    wr32(eff_sh + 4u, ib_tbl_va);
+    wr32(eff_pass + 4u, ib_pairs_va);
+    wr16(eff_pass + 8u, 2u);
+    wr32(0x021829E8u + 3u * 4u, 0u);
+    wr32(0x021825E8u + 5u * 4u, 0u);
+    cpu.ecx = eff_pass;
+    push32(&cpu, eff_a2); push32(&cpu, ib_vars_va); push32(&cpu, eff_sh); push32(&cpu, 0x0EFFFFF0u);
+    gta4_native_grc_effect_set_ps(&cpu);
+    int32_t got_ps_i[4] = {0, 0, 0, 0};
+    uint32_t got_ps_b = 0u;
+    gta4_d3d9_get_shader_const_i(1, 3u, got_ps_i, 1u);
+    gta4_d3d9_get_shader_const_b(1, 5u, &got_ps_b, 1u);
+    CHECK(got_ps_i[0] == 77 && got_ps_i[3] == 111 && rd32(0x021829E8u + 3u * 4u) == 77u &&
+          got_ps_b == 1u && rd32(0x021825E8u + 5u * 4u) == 1u && g_wrapped_fallback_calls == 0,
+          "grc_effect_set_ps routed c_type=1->INT4 & c_type=7->BOOL with shadow sync");
+
+    wr32(eff_sh + 8u, vs_va);
+    wr32(0x024DBC68u, 0u);
+    wr32(0x02184DE8u + 3u * 4u, 0u);
+    wr32(0x021851E8u + 5u * 4u, 0u);
+    cpu.ecx = eff_pass;
+    push32(&cpu, eff_a2); push32(&cpu, ib_vars_va); push32(&cpu, eff_sh); push32(&cpu, 0x0EFFFFF0u);
+    gta4_native_grc_effect_set_vs(&cpu);
+    int32_t got_vs_i[4] = {0, 0, 0, 0};
+    uint32_t got_vs_b = 0u;
+    gta4_d3d9_get_shader_const_i(0, 3u, got_vs_i, 1u);
+    gta4_d3d9_get_shader_const_b(0, 5u, &got_vs_b, 1u);
+    CHECK(got_vs_i[0] == 77 && got_vs_i[3] == 111 && rd32(0x02184DE8u + 3u * 4u) == 77u &&
+          got_vs_b == 1u && rd32(0x021851E8u + 5u * 4u) == 1u && g_wrapped_fallback_calls == 0,
+          "grc_effect_set_vs routed c_type=1->INT4 & c_type=7->BOOL with shadow sync");
+    wr16(eff_pass + 8u, 0u);
+    wr32(eff_sh + 8u, ps_va);
 
     /* Test 1D: grc_set_texture_and_samplers fast path */
     const uint32_t tex_vtbl_va = 0x0EE00200u;

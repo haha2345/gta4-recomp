@@ -90,7 +90,7 @@ WARN_LINES="$(cat "$LOG_DIR"/*.stderr 2>/dev/null | grep -c . || true)"
 
 echo "[1/3] Compiled $OBJ_COUNT/$SRC_COUNT objects in ${COMPILE_MS} ms (stderr lines: $WARN_LINES)"
 if [[ "$WARN_LINES" -gt 0 ]]; then
-    head -n 40 "$LOG_DIR"/*.stder
+    head -n 40 "$LOG_DIR"/*.stderr
 fi
 
 echo "[2/3] Archiving $ARCHIVE_PATH via $AR_BIN..."

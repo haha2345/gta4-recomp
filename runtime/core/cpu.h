@@ -30,9 +30,15 @@ extern "C" {
 #if defined(__GNUC__) || defined(__clang__)
 #define GTA4_LIKELY(x)   __builtin_expect(!!(x), 1)
 #define GTA4_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define GTA4_COLD        __attribute__((cold))
+#define GTA4_NOINLINE    __attribute__((noinline))
+#define GTA4_NORETURN    __attribute__((noreturn))
 #else
 #define GTA4_LIKELY(x)   (x)
 #define GTA4_UNLIKELY(x) (x)
+#define GTA4_COLD
+#define GTA4_NOINLINE
+#define GTA4_NORETURN
 #endif
 
 #ifndef DW8_LIKELY
@@ -167,7 +173,7 @@ _Static_assert((offsetof(CPU, xmm) & 15u) == 0u, "CPU.xmm must be 16-byte aligne
 /* Central indirect/direct call & import/COM thunk dispatcher */
 void dispatch(CPU *c, uint32_t target_va);
 void dispatch_jmp(CPU *c, uint32_t target_va);
-void gta4_dispatch_ic_slow(CPU *c, uint32_t target_va, gta4_ic_slot_t *slot);
+GTA4_COLD void gta4_dispatch_ic_slow(CPU *c, uint32_t target_va, gta4_ic_slot_t *slot);
 
 static inline void dispatch_icall(CPU * __restrict c, uint32_t target_va, uint32_t ic_slot) {
     gta4_ic_slot_t *slot = &c->ic[ic_slot & (GTA4_CPU_IC_SIZE - 1u)];
@@ -182,8 +188,8 @@ static inline void dispatch_icall(CPU * __restrict c, uint32_t target_va, uint32
     dispatch_icall((c), (uint32_t)(target_va), (uint32_t)(site_id))
 
 /* Diagnostic handlers */
-void gta4_recomp_todo(uint32_t va, const char *text);
-void gta4_fastfail(CPU *c, uint32_t code);
+GTA4_COLD void gta4_recomp_todo(uint32_t va, const char *text);
+GTA4_COLD GTA4_NORETURN void gta4_fastfail(CPU *c, uint32_t code);
 
 #ifndef RECOMP_TODO
 #define RECOMP_TODO(va, text) gta4_recomp_todo((va), (text))

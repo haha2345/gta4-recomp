@@ -7,6 +7,9 @@
  * fine-aiming, [FW: Retro/Xbox] button swap (userSwap xor hwRetroSwap),
  * Silver-core rumble shaping, and pocket lifecycle control release.
  */
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -16,6 +19,11 @@
 
 #define SDL_MAIN_HANDLED
 #include <SDL.h>
+#ifdef __APPLE__
+#include <SDL_metal.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#endif
 
 #include <ctype.h>
 #include <math.h>
@@ -54,7 +62,11 @@ static gta4_edge_fifo_t g_pad_fifo[GTA4_INPUT_MAX_PADS];
 static pthread_mutex_t g_inj_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t         g_inj_keys[256];
 static gta4_inj_pad_t  g_inj_pads[GTA4_INPUT_MAX_PADS] = {
+#if defined(__ANDROID__)
     { {0}, {0}, {0}, 0xFFFFFFFFu, 0u, 1, 0, {0, 0} },
+#else
+    { {0}, {0}, {0}, 0xFFFFFFFFu, 0u, 0, 0, {0, 0} },
+#endif
     { {0}, {0}, {0}, 0xFFFFFFFFu, 0u, 0, 0, {0, 0} },
     { {0}, {0}, {0}, 0xFFFFFFFFu, 0u, 0, 0, {0, 0} },
     { {0}, {0}, {0}, 0xFFFFFFFFu, 0u, 0, 0, {0, 0} }
@@ -536,6 +548,12 @@ void gta4_sdl_clear_edge_events(void) {
     pthread_mutex_unlock(&g_inj_lock);
 }
 
+/* Weak fallback so standalone input/media tests without user32_gdi32_shim.c link cleanly */
+__attribute__((weak)) void gta4_user32_enqueue_message(uint32_t hwnd, uint32_t msg,
+                                                       uint32_t wparam, uint32_t lparam) {
+    (void)hwnd; (void)msg; (void)wparam; (void)lparam;
+}
+
 /* ---- Desktop SDL2 vs Android Native Separation ---- */
 static void gta4_input_script_reset(void);
 
@@ -548,6 +566,12 @@ typedef struct {
     int         used;
     uint32_t    guest_hwnd;
     SDL_Window *win;
+    uint32_t    log_w;
+    uint32_t    log_h;
+#ifdef __APPLE__
+    SDL_MetalView metal_view;
+    void         *metal_layer;
+#endif
 } sdl_win_slot_t;
 
 typedef struct {
@@ -557,67 +581,505 @@ typedef struct {
     char                name[128];
 } sdl_pad_slot_t;
 
-static pthread_mutex_t g_sdl_lock = PTHREAD_MUTEX_INITIALIZER;
-static int             g_sdl_video_inited = 0;
-static int             g_sdl_pad_inited   = 0;
-static int             g_quit_requested   = 0;
-static sdl_win_slot_t  g_windows[GTA4_MAX_SDL_WINDOWS];
-static sdl_pad_slot_t  g_pads[GTA4_MAX_SDL_PADS];
-static uint8_t         g_sdl_dik_state[256];
+typedef enum {
+    GTA4_CURSOR_UNLOCKED_MENU   = 0,
+    GTA4_CURSOR_LOCKED_GAMEPLAY = 1,
+    GTA4_CURSOR_HOST_RELEASED   = 2
+} gta4_cursor_mode_t;
+
+static pthread_mutex_t    g_sdl_lock = PTHREAD_MUTEX_INITIALIZER;
+static int                g_sdl_video_inited = 0;
+static int                g_sdl_pad_inited   = 0;
+static int                g_quit_requested   = 0;
+static sdl_win_slot_t     g_windows[GTA4_MAX_SDL_WINDOWS];
+static sdl_pad_slot_t     g_pads[GTA4_MAX_SDL_PADS];
+static uint8_t            g_sdl_dik_state[256];
+static uint8_t            g_sdl_vk_state[256];
+static uint32_t           g_focus_guest_hwnd = 0u;
+
+static uint32_t           g_cached_pixel_w = 0u;
+static uint32_t           g_cached_pixel_h = 0u;
+static uint32_t           g_cached_log_w   = 0u;
+static uint32_t           g_cached_log_h   = 0u;
+
+static int                g_mouse_enabled         = 1;
+static int32_t            g_mouse_dx              = 0;
+static int32_t            g_mouse_dy              = 0;
+static int32_t            g_mouse_dz              = 0;
+static float              g_scroll_accum          = 0.0f;
+static uint8_t            g_mouse_buttons[8];
+static int32_t            g_mouse_last_x          = -1;
+static int32_t            g_mouse_last_y          = -1;
+static int                g_guest_coop_exclusive  = 0;
+static int                g_guest_cursor_visible  = 1;
+static int                g_host_released         = 0;
+static int                g_window_focused        = 1;
+static gta4_cursor_mode_t g_applied_cursor_mode   = GTA4_CURSOR_UNLOCKED_MENU;
+static int                g_test_window_mode      = 0;
+static int                g_test_win_w            = 320;
+static int                g_test_win_h            = 180;
+static int                g_use_metal_window      = 0;
+
+void gta4_sdl_set_use_metal_window(int enable) {
+    __atomic_store_n(&g_use_metal_window, enable ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+int gta4_sdl_get_use_metal_window(void) {
+#ifdef __APPLE__
+    return __atomic_load_n(&g_use_metal_window, __ATOMIC_ACQUIRE) ? 1 : 0;
+#else
+    return 0;
+#endif
+}
+
+static int is_test_window_active(void) {
+    if (__atomic_load_n(&g_test_window_mode, __ATOMIC_ACQUIRE) != 0) return 1;
+    const char *env = getenv("GTA4_TEST_WINDOW");
+    return (env && env[0] == '1') ? 1 : 0;
+}
+
+void gta4_sdl_set_test_window_mode(int enabled, int width, int height) {
+    pthread_mutex_lock(&g_sdl_lock);
+    if (width > 64 && width <= 1920)  g_test_win_w = width;
+    if (height > 64 && height <= 1080) g_test_win_h = height;
+    pthread_mutex_unlock(&g_sdl_lock);
+    __atomic_store_n(&g_test_window_mode, enabled ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+int gta4_sdl_is_test_window_mode(void) {
+    return is_test_window_active();
+}
+
+#ifdef __APPLE__
+typedef struct mac_dispatch_item {
+    gta4_mac_dispatch_fn_t    fn;
+    void                     *ctx;
+    int                       done;
+    pthread_cond_t            cv;
+    struct mac_dispatch_item *next;
+} mac_dispatch_item_t;
+
+static pthread_mutex_t      g_mac_disp_lock = PTHREAD_MUTEX_INITIALIZER;
+static mac_dispatch_item_t *g_mac_disp_head = NULL;
+static mac_dispatch_item_t *g_mac_disp_tail = NULL;
+static Uint32               g_mac_wake_event_type = 0u;
+static volatile int         g_mac_loop_active     = 0;
+static volatile int         g_mac_sdl_headless    = 0;
+static volatile int        *g_mac_guest_done_ptr  = NULL;
+
+static void mac_wake_event_loop(void) {
+    Uint32 et = __atomic_load_n(&g_mac_wake_event_type, __ATOMIC_ACQUIRE);
+    if (et != 0u && et != (Uint32)-1) {
+        SDL_Event ev;
+        SDL_zero(ev);
+        ev.type = et;
+        SDL_PushEvent(&ev);
+    }
+}
+
+void gta4_mac_run_on_main_thread(gta4_mac_dispatch_fn_t fn, void *ctx) {
+    if (!fn) return;
+    if (pthread_main_np() != 0 || __atomic_load_n(&g_mac_loop_active, __ATOMIC_ACQUIRE) == 0) {
+        fn(ctx);
+        return;
+    }
+    mac_dispatch_item_t item;
+    item.fn   = fn;
+    item.ctx  = ctx;
+    item.done = 0;
+    item.next = NULL;
+    pthread_cond_init(&item.cv, NULL);
+
+    pthread_mutex_lock(&g_mac_disp_lock);
+    if (g_mac_disp_tail) g_mac_disp_tail->next = &item;
+    else g_mac_disp_head = &item;
+    g_mac_disp_tail = &item;
+    pthread_mutex_unlock(&g_mac_disp_lock);
+
+    mac_wake_event_loop();
+
+    pthread_mutex_lock(&g_mac_disp_lock);
+    while (!item.done) {
+        pthread_cond_wait(&item.cv, &g_mac_disp_lock);
+    }
+    pthread_mutex_unlock(&g_mac_disp_lock);
+    pthread_cond_destroy(&item.cv);
+}
+
+static void mac_drain_dispatch_queue_thread0(void) {
+    for (;;) {
+        pthread_mutex_lock(&g_mac_disp_lock);
+        mac_dispatch_item_t *item = g_mac_disp_head;
+        if (!item) {
+            pthread_mutex_unlock(&g_mac_disp_lock);
+            break;
+        }
+        g_mac_disp_head = item->next;
+        if (!g_mac_disp_head) g_mac_disp_tail = NULL;
+        pthread_mutex_unlock(&g_mac_disp_lock);
+
+        item->fn(item->ctx);
+
+        pthread_mutex_lock(&g_mac_disp_lock);
+        item->done = 1;
+        pthread_cond_signal(&item->cv);
+        pthread_mutex_unlock(&g_mac_disp_lock);
+    }
+}
+#else
+void gta4_mac_run_on_main_thread(gta4_mac_dispatch_fn_t fn, void *ctx) {
+    if (fn) fn(ctx);
+}
+void gta4_mac_init_main_thread_sdl(int headless) { (void)headless; }
+void gta4_mac_run_main_event_loop(volatile int *guest_done_flag) { (void)guest_done_flag; }
+void gta4_mac_notify_guest_done(void) {}
+#endif /* __APPLE__ */
 
 static uint8_t sdl_scancode_to_dik(SDL_Scancode sc) {
     switch (sc) {
-        case SDL_SCANCODE_ESCAPE:       return 0x01u;
-        case SDL_SCANCODE_1:            return 0x02u;
-        case SDL_SCANCODE_2:            return 0x03u;
-        case SDL_SCANCODE_3:            return 0x04u;
-        case SDL_SCANCODE_4:            return 0x05u;
-        case SDL_SCANCODE_5:            return 0x06u;
-        case SDL_SCANCODE_6:            return 0x07u;
-        case SDL_SCANCODE_7:            return 0x08u;
-        case SDL_SCANCODE_8:            return 0x09u;
-        case SDL_SCANCODE_9:            return 0x0Au;
-        case SDL_SCANCODE_0:            return 0x0Bu;
-        case SDL_SCANCODE_MINUS:        return 0x0Cu;
-        case SDL_SCANCODE_EQUALS:       return 0x0Du;
-        case SDL_SCANCODE_BACKSPACE:    return 0x0Eu;
-        case SDL_SCANCODE_TAB:          return 0x0Fu;
-        case SDL_SCANCODE_Q:            return 0x10u;
-        case SDL_SCANCODE_W:            return 0x11u;
-        case SDL_SCANCODE_E:            return 0x12u;
-        case SDL_SCANCODE_R:            return 0x13u;
-        case SDL_SCANCODE_T:            return 0x14u;
-        case SDL_SCANCODE_Y:            return 0x15u;
-        case SDL_SCANCODE_U:            return 0x16u;
-        case SDL_SCANCODE_I:            return 0x17u;
-        case SDL_SCANCODE_O:            return 0x18u;
-        case SDL_SCANCODE_P:            return 0x19u;
-        case SDL_SCANCODE_RETURN:       return 0x1Cu;
-        case SDL_SCANCODE_LCTRL:        return 0x1Du;
-        case SDL_SCANCODE_A:            return 0x1Eu;
-        case SDL_SCANCODE_S:            return 0x1Fu;
-        case SDL_SCANCODE_D:            return 0x20u;
-        case SDL_SCANCODE_F:            return 0x21u;
-        case SDL_SCANCODE_G:            return 0x22u;
-        case SDL_SCANCODE_H:            return 0x23u;
-        case SDL_SCANCODE_J:            return 0x24u;
-        case SDL_SCANCODE_K:            return 0x25u;
-        case SDL_SCANCODE_L:            return 0x26u;
-        case SDL_SCANCODE_LSHIFT:       return 0x2Au;
-        case SDL_SCANCODE_Z:            return 0x2Cu;
-        case SDL_SCANCODE_X:            return 0x2Du;
-        case SDL_SCANCODE_C:            return 0x2Eu;
-        case SDL_SCANCODE_V:            return 0x2Fu;
-        case SDL_SCANCODE_B:            return 0x30u;
-        case SDL_SCANCODE_N:            return 0x31u;
-        case SDL_SCANCODE_M:            return 0x32u;
-        case SDL_SCANCODE_SPACE:        return 0x39u;
-        case SDL_SCANCODE_UP:           return 0xC8u;
-        case SDL_SCANCODE_LEFT:         return 0xCBu;
-        case SDL_SCANCODE_RIGHT:        return 0xCDu;
-        case SDL_SCANCODE_DOWN:         return 0xD0u;
-        default:                        return 0x00u;
+        case SDL_SCANCODE_ESCAPE:        return 0x01u;
+        case SDL_SCANCODE_1:             return 0x02u;
+        case SDL_SCANCODE_2:             return 0x03u;
+        case SDL_SCANCODE_3:             return 0x04u;
+        case SDL_SCANCODE_4:             return 0x05u;
+        case SDL_SCANCODE_5:             return 0x06u;
+        case SDL_SCANCODE_6:             return 0x07u;
+        case SDL_SCANCODE_7:             return 0x08u;
+        case SDL_SCANCODE_8:             return 0x09u;
+        case SDL_SCANCODE_9:             return 0x0Au;
+        case SDL_SCANCODE_0:             return 0x0Bu;
+        case SDL_SCANCODE_MINUS:         return 0x0Cu;
+        case SDL_SCANCODE_EQUALS:        return 0x0Du;
+        case SDL_SCANCODE_BACKSPACE:     return 0x0Eu;
+        case SDL_SCANCODE_TAB:           return 0x0Fu;
+        case SDL_SCANCODE_Q:             return 0x10u;
+        case SDL_SCANCODE_W:             return 0x11u;
+        case SDL_SCANCODE_E:             return 0x12u;
+        case SDL_SCANCODE_R:             return 0x13u;
+        case SDL_SCANCODE_T:             return 0x14u;
+        case SDL_SCANCODE_Y:             return 0x15u;
+        case SDL_SCANCODE_U:             return 0x16u;
+        case SDL_SCANCODE_I:             return 0x17u;
+        case SDL_SCANCODE_O:             return 0x18u;
+        case SDL_SCANCODE_P:             return 0x19u;
+        case SDL_SCANCODE_LEFTBRACKET:   return 0x1Au;
+        case SDL_SCANCODE_RIGHTBRACKET:  return 0x1Bu;
+        case SDL_SCANCODE_RETURN:        return 0x1Cu;
+        case SDL_SCANCODE_LCTRL:         return 0x1Du;
+        case SDL_SCANCODE_A:             return 0x1Eu;
+        case SDL_SCANCODE_S:             return 0x1Fu;
+        case SDL_SCANCODE_D:             return 0x20u;
+        case SDL_SCANCODE_F:             return 0x21u;
+        case SDL_SCANCODE_G:             return 0x22u;
+        case SDL_SCANCODE_H:             return 0x23u;
+        case SDL_SCANCODE_J:             return 0x24u;
+        case SDL_SCANCODE_K:             return 0x25u;
+        case SDL_SCANCODE_L:             return 0x26u;
+        case SDL_SCANCODE_SEMICOLON:     return 0x27u;
+        case SDL_SCANCODE_APOSTROPHE:    return 0x28u;
+        case SDL_SCANCODE_GRAVE:         return 0x29u;
+        case SDL_SCANCODE_LSHIFT:        return 0x2Au;
+        case SDL_SCANCODE_BACKSLASH:
+        case SDL_SCANCODE_NONUSHASH:     return 0x2Bu;
+        case SDL_SCANCODE_Z:             return 0x2Cu;
+        case SDL_SCANCODE_X:             return 0x2Du;
+        case SDL_SCANCODE_C:             return 0x2Eu;
+        case SDL_SCANCODE_V:             return 0x2Fu;
+        case SDL_SCANCODE_B:             return 0x30u;
+        case SDL_SCANCODE_N:             return 0x31u;
+        case SDL_SCANCODE_M:             return 0x32u;
+        case SDL_SCANCODE_COMMA:         return 0x33u;
+        case SDL_SCANCODE_PERIOD:        return 0x34u;
+        case SDL_SCANCODE_SLASH:         return 0x35u;
+        case SDL_SCANCODE_RSHIFT:        return 0x36u;
+        case SDL_SCANCODE_KP_MULTIPLY:   return 0x37u;
+        case SDL_SCANCODE_LALT:          return 0x38u;
+        case SDL_SCANCODE_SPACE:         return 0x39u;
+        case SDL_SCANCODE_CAPSLOCK:      return 0x3Au;
+        case SDL_SCANCODE_F1:            return 0x3Bu;
+        case SDL_SCANCODE_F2:            return 0x3Cu;
+        case SDL_SCANCODE_F3:            return 0x3Du;
+        case SDL_SCANCODE_F4:            return 0x3Eu;
+        case SDL_SCANCODE_F5:            return 0x3Fu;
+        case SDL_SCANCODE_F6:            return 0x40u;
+        case SDL_SCANCODE_F7:            return 0x41u;
+        case SDL_SCANCODE_F8:            return 0x42u;
+        case SDL_SCANCODE_F9:            return 0x43u;
+        case SDL_SCANCODE_F10:           return 0x44u;
+        case SDL_SCANCODE_NUMLOCKCLEAR:  return 0x45u;
+        case SDL_SCANCODE_SCROLLLOCK:    return 0x46u;
+        case SDL_SCANCODE_KP_7:          return 0x47u;
+        case SDL_SCANCODE_KP_8:          return 0x48u;
+        case SDL_SCANCODE_KP_9:          return 0x49u;
+        case SDL_SCANCODE_KP_MINUS:      return 0x4Au;
+        case SDL_SCANCODE_KP_4:          return 0x4Bu;
+        case SDL_SCANCODE_KP_5:          return 0x4Cu;
+        case SDL_SCANCODE_KP_6:          return 0x4Du;
+        case SDL_SCANCODE_KP_PLUS:       return 0x4Eu;
+        case SDL_SCANCODE_KP_1:          return 0x4Fu;
+        case SDL_SCANCODE_KP_2:          return 0x50u;
+        case SDL_SCANCODE_KP_3:          return 0x51u;
+        case SDL_SCANCODE_KP_0:          return 0x52u;
+        case SDL_SCANCODE_KP_PERIOD:     return 0x53u;
+        case SDL_SCANCODE_NONUSBACKSLASH:return 0x56u;
+        case SDL_SCANCODE_F11:           return 0x57u;
+        case SDL_SCANCODE_F12:           return 0x58u;
+        case SDL_SCANCODE_F13:           return 0x64u;
+        case SDL_SCANCODE_F14:           return 0x65u;
+        case SDL_SCANCODE_F15:           return 0x66u;
+        case SDL_SCANCODE_KP_EQUALS:     return 0x8Du;
+        case SDL_SCANCODE_KP_ENTER:      return 0x9Cu;
+        case SDL_SCANCODE_RCTRL:         return 0x9Du;
+        case SDL_SCANCODE_KP_DIVIDE:     return 0xB5u;
+        case SDL_SCANCODE_PRINTSCREEN:   return 0xB7u;
+        case SDL_SCANCODE_RALT:          return 0xB8u;
+        case SDL_SCANCODE_PAUSE:         return 0xC5u;
+        case SDL_SCANCODE_HOME:          return 0xC7u;
+        case SDL_SCANCODE_UP:            return 0xC8u;
+        case SDL_SCANCODE_PAGEUP:        return 0xC9u;
+        case SDL_SCANCODE_LEFT:          return 0xCBu;
+        case SDL_SCANCODE_RIGHT:         return 0xCDu;
+        case SDL_SCANCODE_END:           return 0xCFu;
+        case SDL_SCANCODE_DOWN:          return 0xD0u;
+        case SDL_SCANCODE_PAGEDOWN:      return 0xD1u;
+        case SDL_SCANCODE_INSERT:        return 0xD2u;
+        case SDL_SCANCODE_DELETE:        return 0xD3u;
+        case SDL_SCANCODE_LGUI:          return 0xDBu;
+        case SDL_SCANCODE_RGUI:          return 0xDCu;
+        case SDL_SCANCODE_APPLICATION:   return 0xDDu;
+        default:                         return 0x00u;
     }
+}
+
+static uint8_t sdl_scancode_to_vk(SDL_Scancode sc) {
+    if (sc >= SDL_SCANCODE_A && sc <= SDL_SCANCODE_Z) {
+        return (uint8_t)('A' + (sc - SDL_SCANCODE_A));
+    }
+    if (sc >= SDL_SCANCODE_1 && sc <= SDL_SCANCODE_9) {
+        return (uint8_t)('1' + (sc - SDL_SCANCODE_1));
+    }
+    switch (sc) {
+        case SDL_SCANCODE_0:             return (uint8_t)'0';
+        case SDL_SCANCODE_ESCAPE:        return 0x1Bu;
+        case SDL_SCANCODE_MINUS:         return 0xBDu;
+        case SDL_SCANCODE_EQUALS:        return 0xBBu;
+        case SDL_SCANCODE_BACKSPACE:     return 0x08u;
+        case SDL_SCANCODE_TAB:           return 0x09u;
+        case SDL_SCANCODE_LEFTBRACKET:   return 0xDBu;
+        case SDL_SCANCODE_RIGHTBRACKET:  return 0xDDu;
+        case SDL_SCANCODE_RETURN:        return 0x0Du;
+        case SDL_SCANCODE_KP_ENTER:      return 0x0Du;
+        case SDL_SCANCODE_LCTRL:         return 0xA2u;
+        case SDL_SCANCODE_RCTRL:         return 0xA3u;
+        case SDL_SCANCODE_SEMICOLON:     return 0xBAu;
+        case SDL_SCANCODE_APOSTROPHE:    return 0xDEu;
+        case SDL_SCANCODE_GRAVE:         return 0xC0u;
+        case SDL_SCANCODE_LSHIFT:        return 0xA0u;
+        case SDL_SCANCODE_RSHIFT:        return 0xA1u;
+        case SDL_SCANCODE_BACKSLASH:
+        case SDL_SCANCODE_NONUSHASH:     return 0xDCu;
+        case SDL_SCANCODE_COMMA:         return 0xBCu;
+        case SDL_SCANCODE_PERIOD:        return 0xBEu;
+        case SDL_SCANCODE_SLASH:         return 0xBFu;
+        case SDL_SCANCODE_KP_MULTIPLY:   return 0x6Au;
+        case SDL_SCANCODE_LALT:          return 0xA4u;
+        case SDL_SCANCODE_RALT:          return 0xA5u;
+        case SDL_SCANCODE_SPACE:         return 0x20u;
+        case SDL_SCANCODE_CAPSLOCK:      return 0x14u;
+        case SDL_SCANCODE_F1:            return 0x70u;
+        case SDL_SCANCODE_F2:            return 0x71u;
+        case SDL_SCANCODE_F3:            return 0x72u;
+        case SDL_SCANCODE_F4:            return 0x73u;
+        case SDL_SCANCODE_F5:            return 0x74u;
+        case SDL_SCANCODE_F6:            return 0x75u;
+        case SDL_SCANCODE_F7:            return 0x76u;
+        case SDL_SCANCODE_F8:            return 0x77u;
+        case SDL_SCANCODE_F9:            return 0x78u;
+        case SDL_SCANCODE_F10:           return 0x79u;
+        case SDL_SCANCODE_F11:           return 0x7Au;
+        case SDL_SCANCODE_F12:           return 0x7Bu;
+        case SDL_SCANCODE_F13:           return 0x7Cu;
+        case SDL_SCANCODE_F14:           return 0x7Du;
+        case SDL_SCANCODE_F15:           return 0x7Eu;
+        case SDL_SCANCODE_NUMLOCKCLEAR:  return 0x90u;
+        case SDL_SCANCODE_SCROLLLOCK:    return 0x91u;
+        case SDL_SCANCODE_KP_0:          return 0x60u;
+        case SDL_SCANCODE_KP_1:          return 0x61u;
+        case SDL_SCANCODE_KP_2:          return 0x62u;
+        case SDL_SCANCODE_KP_3:          return 0x63u;
+        case SDL_SCANCODE_KP_4:          return 0x64u;
+        case SDL_SCANCODE_KP_5:          return 0x65u;
+        case SDL_SCANCODE_KP_6:          return 0x66u;
+        case SDL_SCANCODE_KP_7:          return 0x67u;
+        case SDL_SCANCODE_KP_8:          return 0x68u;
+        case SDL_SCANCODE_KP_9:          return 0x69u;
+        case SDL_SCANCODE_KP_PLUS:       return 0x6Bu;
+        case SDL_SCANCODE_KP_MINUS:      return 0x6Du;
+        case SDL_SCANCODE_KP_PERIOD:     return 0x6Eu;
+        case SDL_SCANCODE_KP_DIVIDE:     return 0x6Fu;
+        case SDL_SCANCODE_KP_EQUALS:     return 0x92u;
+        case SDL_SCANCODE_NONUSBACKSLASH:return 0xE2u;
+        case SDL_SCANCODE_PRINTSCREEN:   return 0x2Cu;
+        case SDL_SCANCODE_PAUSE:         return 0x13u;
+        case SDL_SCANCODE_HOME:          return 0x24u;
+        case SDL_SCANCODE_UP:            return 0x26u;
+        case SDL_SCANCODE_PAGEUP:        return 0x21u;
+        case SDL_SCANCODE_LEFT:          return 0x25u;
+        case SDL_SCANCODE_RIGHT:         return 0x27u;
+        case SDL_SCANCODE_END:           return 0x23u;
+        case SDL_SCANCODE_DOWN:          return 0x28u;
+        case SDL_SCANCODE_PAGEDOWN:      return 0x22u;
+        case SDL_SCANCODE_INSERT:        return 0x2Du;
+        case SDL_SCANCODE_DELETE:        return 0x2Eu;
+        case SDL_SCANCODE_LGUI:          return 0x5Bu;
+        case SDL_SCANCODE_RGUI:          return 0x5Cu;
+        case SDL_SCANCODE_APPLICATION:   return 0x5Du;
+        default:                         return 0x00u;
+    }
+}
+
+static int is_extended_dik(uint8_t dik, SDL_Scancode sc) {
+    if (sc == SDL_SCANCODE_NUMLOCKCLEAR) return 1;
+    switch (dik) {
+        case 0x9Cu: case 0x9Du: case 0xB5u: case 0xB7u: case 0xB8u:
+        case 0xC7u: case 0xC8u: case 0xC9u: case 0xCBu: case 0xCDu:
+        case 0xCFu: case 0xD0u: case 0xD1u: case 0xD2u: case 0xD3u:
+        case 0xDBu: case 0xDCu: case 0xDDu:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+static void sync_vk_modifiers_locked(SDL_Keymod mod) {
+    g_sdl_vk_state[0x10u] = ((g_sdl_vk_state[0xA0u] | g_sdl_vk_state[0xA1u]) & 0x80u) ? 0x80u : 0x00u;
+    g_sdl_vk_state[0x11u] = ((g_sdl_vk_state[0xA2u] | g_sdl_vk_state[0xA3u]) & 0x80u) ? 0x80u : 0x00u;
+    g_sdl_vk_state[0x12u] = ((g_sdl_vk_state[0xA4u] | g_sdl_vk_state[0xA5u]) & 0x80u) ? 0x80u : 0x00u;
+    g_sdl_vk_state[0x14u] = (uint8_t)((g_sdl_vk_state[0x14u] & 0x80u) | ((mod & KMOD_CAPS) ? 0x01u : 0x00u));
+    g_sdl_vk_state[0x90u] = (uint8_t)((g_sdl_vk_state[0x90u] & 0x80u) | ((mod & KMOD_NUM) ? 0x01u : 0x00u));
+}
+
+static uint32_t find_guest_hwnd_by_sdl_id_locked(Uint32 sdl_win_id) {
+    if (sdl_win_id != 0u) {
+        for (int i = 0; i < GTA4_MAX_SDL_WINDOWS; ++i) {
+            if (g_windows[i].used && g_windows[i].win && SDL_GetWindowID(g_windows[i].win) == sdl_win_id) {
+                return g_windows[i].guest_hwnd;
+            }
+        }
+    }
+    if (g_focus_guest_hwnd != 0u) return g_focus_guest_hwnd;
+    for (int i = 0; i < GTA4_MAX_SDL_WINDOWS; ++i) {
+        if (g_windows[i].used) return g_windows[i].guest_hwnd;
+    }
+    return 0u;
+}
+
+static SDL_Window *find_primary_window_locked(void) {
+    if (g_focus_guest_hwnd != 0u) {
+        for (int i = 0; i < GTA4_MAX_SDL_WINDOWS; ++i) {
+            if (g_windows[i].used && g_windows[i].guest_hwnd == g_focus_guest_hwnd && g_windows[i].win) {
+                return g_windows[i].win;
+            }
+        }
+    }
+    for (int i = 0; i < GTA4_MAX_SDL_WINDOWS; ++i) {
+        if (g_windows[i].used && g_windows[i].win) return g_windows[i].win;
+    }
+    return NULL;
+}
+
+static gta4_cursor_mode_t compute_desired_cursor_mode_locked(void) {
+    if (!g_mouse_enabled) return GTA4_CURSOR_UNLOCKED_MENU;
+    if (!g_window_focused || g_host_released) return GTA4_CURSOR_HOST_RELEASED;
+    if (g_guest_coop_exclusive || !g_guest_cursor_visible) return GTA4_CURSOR_LOCKED_GAMEPLAY;
+    return GTA4_CURSOR_UNLOCKED_MENU;
+}
+
+static void apply_cursor_mode_cb(void *ctx) {
+    (void)ctx;
+    pthread_mutex_lock(&g_sdl_lock);
+    gta4_cursor_mode_t desired = compute_desired_cursor_mode_locked();
+    gta4_cursor_mode_t prev    = g_applied_cursor_mode;
+    SDL_Window *win            = find_primary_window_locked();
+    int32_t wx = g_mouse_last_x;
+    int32_t wy = g_mouse_last_y;
+    uint32_t lw = 0u, lh = 0u;
+    for (int i = 0; i < GTA4_MAX_SDL_WINDOWS; ++i) {
+        if (g_windows[i].used && g_windows[i].win == win) {
+            lw = g_windows[i].log_w;
+            lh = g_windows[i].log_h;
+            break;
+        }
+    }
+    if (is_test_window_active()) {
+        if (win) {
+            SDL_SetRelativeMouseMode(SDL_FALSE);
+            SDL_SetWindowGrab(win, SDL_FALSE);
+            SDL_ShowCursor(SDL_ENABLE);
+        }
+        g_applied_cursor_mode = GTA4_CURSOR_UNLOCKED_MENU;
+        pthread_mutex_unlock(&g_sdl_lock);
+        return;
+    }
+    if (desired == prev || !win) {
+        pthread_mutex_unlock(&g_sdl_lock);
+        return;
+    }
+    g_applied_cursor_mode = desired;
+    pthread_mutex_unlock(&g_sdl_lock);
+
+    if (desired == GTA4_CURSOR_LOCKED_GAMEPLAY) {
+        SDL_SetWindowGrab(win, SDL_TRUE);
+        SDL_SetRelativeMouseMode(SDL_TRUE);
+        SDL_ShowCursor(SDL_DISABLE);
+    } else {
+        SDL_SetRelativeMouseMode(SDL_FALSE);
+        SDL_SetWindowGrab(win, SDL_FALSE);
+        SDL_ShowCursor(SDL_ENABLE);
+        if (prev == GTA4_CURSOR_LOCKED_GAMEPLAY && desired == GTA4_CURSOR_UNLOCKED_MENU && lw > 0u && lh > 0u) {
+            if (wx < 0 || wx >= (int32_t)lw) wx = (int32_t)(lw / 2u);
+            if (wy < 0 || wy >= (int32_t)lh) wy = (int32_t)(lh / 2u);
+            SDL_WarpMouseInWindow(win, wx, wy);
+        }
+    }
+}
+
+static void sync_cursor_mode_async_safe(void) {
+    pthread_mutex_lock(&g_sdl_lock);
+    int need = (compute_desired_cursor_mode_locked() != g_applied_cursor_mode && find_primary_window_locked() != NULL);
+    pthread_mutex_unlock(&g_sdl_lock);
+    if (need) {
+        gta4_mac_run_on_main_thread(apply_cursor_mode_cb, NULL);
+    }
+}
+
+static uint32_t current_win32_mk_flags_locked(SDL_Keymod mod) {
+    uint32_t mk = 0u;
+    if (g_mouse_buttons[0]) mk |= 0x0001u; /* MK_LBUTTON */
+    if (g_mouse_buttons[1]) mk |= 0x0002u; /* MK_RBUTTON */
+    if (mod & KMOD_SHIFT)   mk |= 0x0004u; /* MK_SHIFT */
+    if (mod & KMOD_CTRL)    mk |= 0x0008u; /* MK_CONTROL */
+    if (g_mouse_buttons[2]) mk |= 0x0010u; /* MK_MBUTTON */
+    if (g_mouse_buttons[3]) mk |= 0x0020u; /* MK_XBUTTON1 */
+    if (g_mouse_buttons[4]) mk |= 0x0040u; /* MK_XBUTTON2 */
+    return mk;
+}
+
+static void cache_display_sizes_thread0(void) {
+    SDL_DisplayMode pm, dm;
+    uint32_t pw = 0u, ph = 0u, lw = 0u, lh = 0u;
+    if (SDL_GetDisplayMode(0, 0, &pm) == 0 && pm.w > 0 && pm.h > 0) {
+        pw = (uint32_t)pm.w;
+        ph = (uint32_t)pm.h;
+    }
+    if (SDL_GetDesktopDisplayMode(0, &dm) == 0 && dm.w > 0 && dm.h > 0) {
+        lw = (uint32_t)dm.w;
+        lh = (uint32_t)dm.h;
+    }
+    pthread_mutex_lock(&g_sdl_lock);
+    if (pw > 0u && ph > 0u) { g_cached_pixel_w = pw; g_cached_pixel_h = ph; }
+    if (lw > 0u && lh > 0u) { g_cached_log_w = lw;   g_cached_log_h = lh; }
+    pthread_mutex_unlock(&g_sdl_lock);
 }
 
 static void open_controller_index_locked(int joy_index) {
@@ -659,79 +1121,317 @@ static void close_controller_id_locked(SDL_JoystickID id) {
     }
 }
 
-static void ensure_sdl_pads_locked(void) {
-    if (g_sdl_pad_inited) return;
+static void ensure_sdl_pads_thread0_cb(void *ctx) {
+    (void)ctx;
+    pthread_mutex_lock(&g_sdl_lock);
+    int already = g_sdl_pad_inited;
+    pthread_mutex_unlock(&g_sdl_lock);
+    if (already) return;
+
     if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS) != 0) return;
-    g_sdl_pad_inited = 1;
     int n = SDL_NumJoysticks();
-    for (int i = 0; i < n; ++i) open_controller_index_locked(i);
+    pthread_mutex_lock(&g_sdl_lock);
+    if (!g_sdl_pad_inited) {
+        g_sdl_pad_inited = 1;
+        for (int i = 0; i < n; ++i) open_controller_index_locked(i);
+    }
+    pthread_mutex_unlock(&g_sdl_lock);
+}
+
+static void ensure_sdl_pads_safe(void) {
+    pthread_mutex_lock(&g_sdl_lock);
+    int inited = g_sdl_pad_inited;
+    pthread_mutex_unlock(&g_sdl_lock);
+    if (!inited) {
+        gta4_mac_run_on_main_thread(ensure_sdl_pads_thread0_cb, NULL);
+    }
+}
+
+static void ensure_sdl_video_thread0_cb(void *ctx) {
+    (void)ctx;
+    pthread_mutex_lock(&g_sdl_lock);
+    int v_inited = g_sdl_video_inited;
+    pthread_mutex_unlock(&g_sdl_lock);
+    if (!v_inited) {
+        SDL_SetMainReady();
+        SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_SCALING, "0");
+#ifdef SDL_HINT_MAC_CTRL_CLICK_EMULATE_RIGHT_CLICK
+        SDL_SetHint(SDL_HINT_MAC_CTRL_CLICK_EMULATE_RIGHT_CLICK, "1");
+#endif
+        SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "0");
+        if (is_test_window_active()) {
+#ifdef SDL_HINT_MAC_BACKGROUND_APP
+            SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1");
+#endif
+        }
+        if (SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_EVENTS) == 0) {
+            pthread_mutex_lock(&g_sdl_lock);
+            g_sdl_video_inited = 1;
+            pthread_mutex_unlock(&g_sdl_lock);
+            cache_display_sizes_thread0();
+        }
+    }
+    ensure_sdl_pads_thread0_cb(NULL);
 }
 
 void gta4_sdl_ensure_video(void) {
     pthread_mutex_lock(&g_sdl_lock);
-    if (!g_sdl_video_inited) {
-        if (SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_EVENTS) == 0) {
-            g_sdl_video_inited = 1;
+    int ok = (g_sdl_video_inited && g_sdl_pad_inited);
+    pthread_mutex_unlock(&g_sdl_lock);
+    if (!ok) {
+        gta4_mac_run_on_main_thread(ensure_sdl_video_thread0_cb, NULL);
+    }
+}
+
+#ifdef __APPLE__
+void gta4_mac_init_main_thread_sdl(int headless) {
+    g_mac_sdl_headless = headless ? 1 : 0;
+    SDL_SetMainReady();
+    SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_SCALING, "0");
+    SDL_SetHint(SDL_HINT_MAC_CTRL_CLICK_EMULATE_RIGHT_CLICK, "1");
+    SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "0");
+    if (is_test_window_active()) {
+#ifdef SDL_HINT_MAC_BACKGROUND_APP
+        SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1");
+#endif
+    }
+
+    Uint32 flags = headless
+        ? (SDL_INIT_EVENTS | SDL_INIT_GAMECONTROLLER)
+        : (SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMECONTROLLER);
+    if (SDL_Init(flags) == 0) {
+        int n = SDL_NumJoysticks();
+        pthread_mutex_lock(&g_sdl_lock);
+        if (!headless) g_sdl_video_inited = 1;
+        g_sdl_pad_inited = 1;
+        for (int i = 0; i < n; ++i) open_controller_index_locked(i);
+        pthread_mutex_unlock(&g_sdl_lock);
+        if (!headless) {
+            cache_display_sizes_thread0();
+        }
+        Uint32 et = SDL_RegisterEvents(1);
+        __atomic_store_n(&g_mac_wake_event_type, et, __ATOMIC_RELEASE);
+    }
+}
+#endif
+
+typedef struct {
+    uint32_t    guest_hwnd;
+    int         width;
+    int         height;
+    const char *title;
+    SDL_Window *out_win;
+} mac_create_win_args_t;
+
+static void create_window_thread0_cb(void *ctx) {
+    mac_create_win_args_t *a = (mac_create_win_args_t *)ctx;
+    ensure_sdl_video_thread0_cb(NULL);
+
+    int w = a->width;
+    int h = a->height;
+    if (w <= 0 || w > 4096) w = 1920;
+    if (h <= 0 || h > 2160) h = 1080;
+
+    int test_win = is_test_window_active();
+    int pos_x = SDL_WINDOWPOS_CENTERED;
+    int pos_y = SDL_WINDOWPOS_CENTERED;
+    SDL_DisplayMode dm;
+    int have_dm = (SDL_GetDesktopDisplayMode(0, &dm) == 0 && dm.w > 0 && dm.h > 0);
+    if (test_win) {
+        pthread_mutex_lock(&g_sdl_lock);
+        w = (g_test_win_w > 64) ? g_test_win_w : 320;
+        h = (g_test_win_h > 64) ? g_test_win_h : 180;
+        pthread_mutex_unlock(&g_sdl_lock);
+        if (have_dm) {
+            pos_x = (dm.w > w + 24) ? (dm.w - w - 24) : 0;
+            pos_y = (dm.h > h + 64) ? (dm.h - h - 64) : 0;
+        } else {
+            pos_x = 16;
+            pos_y = 48;
+        }
+    } else if (have_dm) {
+        /* Clamp initial logical dimensions to desktop logical display mode while preserving aspect ratio */
+        if (w > dm.w || h > dm.h) {
+            double sx = (double)dm.w / (double)w;
+            double sy = (double)dm.h / (double)h;
+            double s  = (sx < sy) ? sx : sy;
+            int nw = (int)llround((double)w * s);
+            int nh = (int)llround((double)h * s);
+            if (nw > 0 && nh > 0) {
+                w = nw;
+                h = nh;
+            }
         }
     }
-    ensure_sdl_pads_locked();
-    pthread_mutex_unlock(&g_sdl_lock);
+
+    const char *wt = (a->title && a->title[0]) ? a->title : "GTA IV: TCE (gta4-recomp)";
+    int use_metal = gta4_sdl_get_use_metal_window();
+#ifdef __APPLE__
+    Uint32 api_flag = use_metal ? SDL_WINDOW_METAL : SDL_WINDOW_VULKAN;
+#else
+    Uint32 api_flag = SDL_WINDOW_VULKAN;
+    (void)use_metal;
+#endif
+    Uint32 wflags = test_win
+        ? (api_flag | SDL_WINDOW_SHOWN | SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_BORDERLESS)
+        : (api_flag | SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+    SDL_Window *win = SDL_CreateWindow(wt, pos_x, pos_y, w, h, wflags);
+    if (!win) {
+        win = SDL_CreateWindow(wt, pos_x, pos_y,
+                               w, h, api_flag | SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+    }
+    if (win) {
+        int lw = w, lh = h;
+        SDL_GetWindowSize(win, &lw, &lh);
+#ifdef __APPLE__
+        SDL_MetalView mview = NULL;
+        void *mlayer = NULL;
+        if (use_metal) {
+            mview = SDL_Metal_CreateView(win);
+            if (mview) {
+                mlayer = SDL_Metal_GetLayer(mview);
+            }
+        }
+#endif
+        pthread_mutex_lock(&g_sdl_lock);
+        for (int i = 0; i < GTA4_MAX_SDL_WINDOWS; ++i) {
+            if (!g_windows[i].used) {
+                g_windows[i].used       = 1;
+                g_windows[i].guest_hwnd = a->guest_hwnd;
+                g_windows[i].win        = win;
+                g_windows[i].log_w      = (uint32_t)(lw > 0 ? lw : w);
+                g_windows[i].log_h      = (uint32_t)(lh > 0 ? lh : h);
+#ifdef __APPLE__
+                g_windows[i].metal_view  = mview;
+                g_windows[i].metal_layer = mlayer;
+#endif
+                break;
+            }
+        }
+        g_focus_guest_hwnd = a->guest_hwnd;
+        g_window_focused   = 1;
+        pthread_mutex_unlock(&g_sdl_lock);
+        apply_cursor_mode_cb(NULL);
+    }
+    a->out_win = win;
 }
 
 void *gta4_sdl_create_window(uint32_t guest_hwnd, int width, int height, const char *title) {
-    pthread_mutex_lock(&g_sdl_lock);
-    if (!g_sdl_video_inited) {
-        if (SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_EVENTS) != 0) {
-            pthread_mutex_unlock(&g_sdl_lock);
-            return NULL;
-        }
-        g_sdl_video_inited = 1;
-    }
-    ensure_sdl_pads_locked();
+    mac_create_win_args_t args;
+    args.guest_hwnd = guest_hwnd;
+    args.width      = width;
+    args.height     = height;
+    args.title      = title;
+    args.out_win    = NULL;
+    gta4_mac_run_on_main_thread(create_window_thread0_cb, &args);
+    return args.out_win;
+}
 
-    if (width <= 0 || width > 4096) width = 1920;
-    if (height <= 0 || height > 2160) height = 1080;
-    const char *wt = (title && title[0]) ? title : "GTA IV: TCE (gta4-recomp)";
-    SDL_Window *win = SDL_CreateWindow(wt, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                                       width, height, SDL_WINDOW_VULKAN | SDL_WINDOW_SHOWN);
-    if (!win) {
-        win = SDL_CreateWindow(wt, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                               width, height, SDL_WINDOW_SHOWN);
-    }
-    for (int i = 0; i < GTA4_MAX_SDL_WINDOWS && win; ++i) {
-        if (!g_windows[i].used) {
-            g_windows[i].used = 1;
-            g_windows[i].guest_hwnd = guest_hwnd;
-            g_windows[i].win = win;
+typedef struct {
+    uint32_t guest_hwnd;
+    int      width;
+    int      height;
+} mac_resize_win_args_t;
+
+static void resize_window_thread0_cb(void *ctx) {
+    mac_resize_win_args_t *a = (mac_resize_win_args_t *)ctx;
+    if (is_test_window_active()) return;
+    pthread_mutex_lock(&g_sdl_lock);
+    SDL_Window *win = NULL;
+    for (int i = 0; i < GTA4_MAX_SDL_WINDOWS; ++i) {
+        if (g_windows[i].used && g_windows[i].guest_hwnd == a->guest_hwnd && g_windows[i].win) {
+            win = g_windows[i].win;
             break;
         }
     }
     pthread_mutex_unlock(&g_sdl_lock);
-    return win;
+    if (!win) return;
+
+    int w = a->width;
+    int h = a->height;
+    SDL_DisplayMode dm;
+    if (SDL_GetDesktopDisplayMode(0, &dm) == 0 && dm.w > 0 && dm.h > 0) {
+        if (w > dm.w || h > dm.h) {
+            double sx = (double)dm.w / (double)w;
+            double sy = (double)dm.h / (double)h;
+            double s  = (sx < sy) ? sx : sy;
+            int nw = (int)llround((double)w * s);
+            int nh = (int)llround((double)h * s);
+            if (nw > 0 && nh > 0) { w = nw; h = nh; }
+        }
+    }
+    SDL_SetWindowSize(win, w, h);
+    int lw = w, lh = h;
+    SDL_GetWindowSize(win, &lw, &lh);
+
+    pthread_mutex_lock(&g_sdl_lock);
+    for (int i = 0; i < GTA4_MAX_SDL_WINDOWS; ++i) {
+        if (g_windows[i].used && g_windows[i].guest_hwnd == a->guest_hwnd) {
+            g_windows[i].log_w = (uint32_t)(lw > 0 ? lw : w);
+            g_windows[i].log_h = (uint32_t)(lh > 0 ? lh : h);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_sdl_lock);
 }
 
 void gta4_sdl_resize_window(uint32_t guest_hwnd, int width, int height) {
-    pthread_mutex_lock(&g_sdl_lock);
-    for (int i = 0; i < GTA4_MAX_SDL_WINDOWS; ++i) {
-        if (g_windows[i].used && g_windows[i].guest_hwnd == guest_hwnd && g_windows[i].win) {
-            SDL_SetWindowSize(g_windows[i].win, width, height);
-            break;
-        }
+    mac_resize_win_args_t args;
+    args.guest_hwnd = guest_hwnd;
+    args.width      = width;
+    args.height     = height;
+    gta4_mac_run_on_main_thread(resize_window_thread0_cb, &args);
+}
+
+typedef struct {
+    SDL_Window *win;
+#ifdef __APPLE__
+    SDL_MetalView mview;
+#endif
+} mac_destroy_win_args_t;
+
+static void destroy_window_thread0_cb(void *ctx) {
+    mac_destroy_win_args_t *a = (mac_destroy_win_args_t *)ctx;
+    if (!a) return;
+#ifdef __APPLE__
+    if (a->mview) {
+        SDL_Metal_DestroyView(a->mview);
+        a->mview = NULL;
     }
-    pthread_mutex_unlock(&g_sdl_lock);
+#endif
+    if (a->win) {
+        SDL_SetRelativeMouseMode(SDL_FALSE);
+        SDL_SetWindowGrab(a->win, SDL_FALSE);
+        SDL_ShowCursor(SDL_ENABLE);
+        SDL_DestroyWindow(a->win);
+    }
 }
 
 void gta4_sdl_destroy_window(uint32_t guest_hwnd) {
+    mac_destroy_win_args_t dargs;
+    memset(&dargs, 0, sizeof(dargs));
     pthread_mutex_lock(&g_sdl_lock);
     for (int i = 0; i < GTA4_MAX_SDL_WINDOWS; ++i) {
         if (g_windows[i].used && g_windows[i].guest_hwnd == guest_hwnd) {
-            if (g_windows[i].win) SDL_DestroyWindow(g_windows[i].win);
-            g_windows[i].used = 0;
-            g_windows[i].win = NULL;
+            dargs.win = g_windows[i].win;
+#ifdef __APPLE__
+            dargs.mview = g_windows[i].metal_view;
+#endif
+            memset(&g_windows[i], 0, sizeof(g_windows[i]));
             break;
         }
     }
+    if (g_focus_guest_hwnd == guest_hwnd) {
+        g_focus_guest_hwnd = 0u;
+        for (int i = 0; i < GTA4_MAX_SDL_WINDOWS; ++i) {
+            if (g_windows[i].used) { g_focus_guest_hwnd = g_windows[i].guest_hwnd; break; }
+        }
+    }
+    g_applied_cursor_mode = GTA4_CURSOR_UNLOCKED_MENU;
     pthread_mutex_unlock(&g_sdl_lock);
+    if (dargs.win) {
+        gta4_mac_run_on_main_thread(destroy_window_thread0_cb, &dargs);
+    }
 }
 
 void *gta4_sdl_get_window(uint32_t guest_hwnd) {
@@ -747,13 +1447,513 @@ void *gta4_sdl_get_window(uint32_t guest_hwnd) {
     return res;
 }
 
+void *gta4_sdl_get_metal_layer(uint32_t guest_hwnd) {
+#ifdef __APPLE__
+    void *layer = NULL;
+    pthread_mutex_lock(&g_sdl_lock);
+    for (int i = 0; i < GTA4_MAX_SDL_WINDOWS; ++i) {
+        if (g_windows[i].used && (guest_hwnd == 0u || g_windows[i].guest_hwnd == guest_hwnd)) {
+            layer = g_windows[i].metal_layer;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_sdl_lock);
+    return layer;
+#else
+    (void)guest_hwnd;
+    return NULL;
+#endif
+}
+
+#ifdef __APPLE__
+typedef struct {
+    uint32_t guest_hwnd;
+    uint32_t w;
+    uint32_t h;
+} mac_metal_drawable_size_args_t;
+
+typedef struct {
+    double width;
+    double height;
+} gta4_cgsize_abi_t;
+
+static void set_metal_drawable_size_thread0_cb(void *ctx) {
+    mac_metal_drawable_size_args_t *a = (mac_metal_drawable_size_args_t *)ctx;
+    if (!a || a->w == 0u || a->h == 0u) return;
+    void *layer = NULL;
+    pthread_mutex_lock(&g_sdl_lock);
+    for (int i = 0; i < GTA4_MAX_SDL_WINDOWS; ++i) {
+        if (g_windows[i].used && (a->guest_hwnd == 0u || g_windows[i].guest_hwnd == a->guest_hwnd)) {
+            layer = g_windows[i].metal_layer;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_sdl_lock);
+    if (layer) {
+        SEL sel = sel_registerName("setDrawableSize:");
+        gta4_cgsize_abi_t sz = { (double)a->w, (double)a->h };
+        ((void (*)(id, SEL, gta4_cgsize_abi_t))objc_msgSend)((id)layer, sel, sz);
+    }
+}
+#endif
+
+void gta4_sdl_set_metal_drawable_size(uint32_t guest_hwnd, uint32_t w, uint32_t h) {
+#ifdef __APPLE__
+    if (w == 0u || h == 0u) return;
+    mac_metal_drawable_size_args_t args;
+    args.guest_hwnd = guest_hwnd;
+    args.w = w;
+    args.h = h;
+    gta4_mac_run_on_main_thread(set_metal_drawable_size_thread0_cb, &args);
+#else
+    (void)guest_hwnd; (void)w; (void)h;
+#endif
+}
+
+int gta4_sdl_get_desktop_pixel_size(uint32_t *out_w, uint32_t *out_h) {
+    pthread_mutex_lock(&g_sdl_lock);
+    uint32_t pw = g_cached_pixel_w;
+    uint32_t ph = g_cached_pixel_h;
+    pthread_mutex_unlock(&g_sdl_lock);
+
+    if (pw == 0u || ph == 0u) {
+        gta4_sdl_ensure_video();
+        pthread_mutex_lock(&g_sdl_lock);
+        pw = g_cached_pixel_w;
+        ph = g_cached_pixel_h;
+        pthread_mutex_unlock(&g_sdl_lock);
+    }
+    if (pw > 0u && ph > 0u) {
+        if (out_w) *out_w = pw;
+        if (out_h) *out_h = ph;
+        return 0;
+    }
+    return -1;
+}
+
+int gta4_sdl_get_window_logical_size(uint32_t guest_hwnd, uint32_t *out_w, uint32_t *out_h) {
+    if (is_test_window_active()) return -1;
+    uint32_t lw = 0u, lh = 0u;
+    pthread_mutex_lock(&g_sdl_lock);
+    for (int i = 0; i < GTA4_MAX_SDL_WINDOWS; ++i) {
+        if (g_windows[i].used && (guest_hwnd == 0u || g_windows[i].guest_hwnd == guest_hwnd)) {
+            lw = g_windows[i].log_w;
+            lh = g_windows[i].log_h;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_sdl_lock);
+    if (lw > 0u && lh > 0u) {
+        if (out_w) *out_w = lw;
+        if (out_h) *out_h = lh;
+        return 0;
+    }
+    return -1;
+}
+
+void gta4_sdl_set_mouse_enabled(int enabled) {
+    __atomic_store_n(&g_mouse_enabled, enabled ? 1 : 0, __ATOMIC_RELEASE);
+    sync_cursor_mode_async_safe();
+}
+
+int gta4_sdl_is_mouse_enabled(void) {
+    return __atomic_load_n(&g_mouse_enabled, __ATOMIC_ACQUIRE);
+}
+
+void gta4_sdl_get_mouse_state2(uint8_t out_dimouse2[20]) {
+    if (!out_dimouse2) return;
+    if (!gta4_sdl_is_mouse_enabled()) {
+        memset(out_dimouse2, 0, 20u);
+        return;
+    }
+    pthread_mutex_lock(&g_sdl_lock);
+    int32_t lx = g_mouse_dx; g_mouse_dx = 0;
+    int32_t ly = g_mouse_dy; g_mouse_dy = 0;
+    int32_t lz = g_mouse_dz; g_mouse_dz = 0;
+    memcpy(out_dimouse2 + 0,  &lx, 4u);
+    memcpy(out_dimouse2 + 4,  &ly, 4u);
+    memcpy(out_dimouse2 + 8,  &lz, 4u);
+    memcpy(out_dimouse2 + 12, g_mouse_buttons, 8u);
+    pthread_mutex_unlock(&g_sdl_lock);
+}
+
+void gta4_sdl_set_mouse_coop_exclusive(uint32_t guest_hwnd, int exclusive) {
+    pthread_mutex_lock(&g_sdl_lock);
+    if (guest_hwnd != 0u) g_focus_guest_hwnd = guest_hwnd;
+    g_guest_coop_exclusive = exclusive ? 1 : 0;
+    pthread_mutex_unlock(&g_sdl_lock);
+    sync_cursor_mode_async_safe();
+}
+
+void gta4_sdl_set_guest_cursor_visible(int visible) {
+    pthread_mutex_lock(&g_sdl_lock);
+    g_guest_cursor_visible = visible ? 1 : 0;
+    pthread_mutex_unlock(&g_sdl_lock);
+    sync_cursor_mode_async_safe();
+}
+
+void gta4_sdl_get_vk_keyboard_state(uint8_t out_vk[256]) {
+    if (!out_vk) return;
+    pthread_mutex_lock(&g_sdl_lock);
+    memcpy(out_vk, g_sdl_vk_state, 256u);
+    pthread_mutex_unlock(&g_sdl_lock);
+}
+
+uint32_t gta4_sdl_get_focus_guest_hwnd(void) {
+    pthread_mutex_lock(&g_sdl_lock);
+    uint32_t h = g_focus_guest_hwnd;
+    pthread_mutex_unlock(&g_sdl_lock);
+    return h;
+}
+
+static void handle_focus_lost_thread0(uint32_t target_hwnd) {
+    uint32_t now_ms = edge_now_ms();
+    pthread_mutex_lock(&g_sdl_lock);
+    g_window_focused = 0;
+    g_host_released  = 1;
+    for (uint32_t d = 1u; d < 256u; ++d) {
+        if (g_sdl_dik_state[d]) {
+            g_sdl_dik_state[d] = 0x00u;
+            edge_fifo_push(&g_kb_fifo, d, 0x00u, now_ms);
+        }
+    }
+    uint8_t caps_tog = g_sdl_vk_state[0x14u] & 0x01u;
+    uint8_t num_tog  = g_sdl_vk_state[0x90u] & 0x01u;
+    memset(g_sdl_vk_state, 0, sizeof(g_sdl_vk_state));
+    g_sdl_vk_state[0x14u] = caps_tog;
+    g_sdl_vk_state[0x90u] = num_tog;
+
+    g_mouse_dx = 0;
+    g_mouse_dy = 0;
+    g_mouse_dz = 0;
+    g_scroll_accum = 0.0f;
+    memset(g_mouse_buttons, 0, sizeof(g_mouse_buttons));
+    pthread_mutex_unlock(&g_sdl_lock);
+
+    apply_cursor_mode_cb(NULL);
+
+    if (target_hwnd != 0u) {
+        gta4_user32_enqueue_message(target_hwnd, 0x0215u /* WM_CAPTURECHANGED */, 0u, 0u);
+        gta4_user32_enqueue_message(target_hwnd, 0x001Cu /* WM_ACTIVATEAPP */, 0u, 0u);
+    }
+}
+
+static void handle_sdl_event_thread0(const SDL_Event *ev) {
+    if (!ev) return;
+
+#ifdef __APPLE__
+    Uint32 wake_et = __atomic_load_n(&g_mac_wake_event_type, __ATOMIC_ACQUIRE);
+    if (wake_et != 0u && ev->type == wake_et) {
+        return;
+    }
+#endif
+
+    if (ev->type == SDL_QUIT) {
+        pthread_mutex_lock(&g_sdl_lock);
+        g_quit_requested = 1;
+        pthread_mutex_unlock(&g_sdl_lock);
+        return;
+    }
+
+    if (ev->type == SDL_CONTROLLERDEVICEADDED) {
+        pthread_mutex_lock(&g_sdl_lock);
+        open_controller_index_locked(ev->cdevice.which);
+        pthread_mutex_unlock(&g_sdl_lock);
+        return;
+    }
+
+    if (ev->type == SDL_CONTROLLERDEVICEREMOVED) {
+        pthread_mutex_lock(&g_sdl_lock);
+        close_controller_id_locked(ev->cdevice.which);
+        pthread_mutex_unlock(&g_sdl_lock);
+        return;
+    }
+
+    if (ev->type == SDL_WINDOWEVENT) {
+        Uint8 wev = ev->window.event;
+        pthread_mutex_lock(&g_sdl_lock);
+        uint32_t hwnd = find_guest_hwnd_by_sdl_id_locked(ev->window.windowID);
+        if (wev == SDL_WINDOWEVENT_SIZE_CHANGED || wev == SDL_WINDOWEVENT_RESIZED) {
+            for (int i = 0; i < GTA4_MAX_SDL_WINDOWS; ++i) {
+                if (g_windows[i].used && g_windows[i].win &&
+                    SDL_GetWindowID(g_windows[i].win) == ev->window.windowID) {
+                    if (ev->window.data1 > 0 && ev->window.data2 > 0) {
+                        g_windows[i].log_w = (uint32_t)ev->window.data1;
+                        g_windows[i].log_h = (uint32_t)ev->window.data2;
+                    }
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&g_sdl_lock);
+        } else if (wev == SDL_WINDOWEVENT_FOCUS_LOST || wev == SDL_WINDOWEVENT_MINIMIZED) {
+            pthread_mutex_unlock(&g_sdl_lock);
+            if (!is_test_window_active()) {
+                handle_focus_lost_thread0(hwnd);
+            }
+        } else if (wev == SDL_WINDOWEVENT_FOCUS_GAINED || wev == SDL_WINDOWEVENT_RESTORED) {
+            g_window_focused   = 1;
+            if (hwnd != 0u) g_focus_guest_hwnd = hwnd;
+            pthread_mutex_unlock(&g_sdl_lock);
+            apply_cursor_mode_cb(NULL);
+            if (hwnd != 0u) {
+                gta4_user32_enqueue_message(hwnd, 0x001Cu /* WM_ACTIVATEAPP */, 1u, 0u);
+            }
+        } else if (wev == SDL_WINDOWEVENT_CLOSE) {
+            g_quit_requested = 1;
+            pthread_mutex_unlock(&g_sdl_lock);
+        } else {
+            pthread_mutex_unlock(&g_sdl_lock);
+        }
+        return;
+    }
+
+    if (ev->type == SDL_KEYDOWN || ev->type == SDL_KEYUP) {
+        SDL_Scancode sc = ev->key.keysym.scancode;
+        SDL_Keymod mod  = (SDL_Keymod)ev->key.keysym.mod;
+        int down        = (ev->type == SDL_KEYDOWN) ? 1 : 0;
+
+        /* Ctrl+G toggles host mouse release / re-capture */
+        if (down && !ev->key.repeat && sc == SDL_SCANCODE_G && (mod & KMOD_CTRL) != 0) {
+            pthread_mutex_lock(&g_sdl_lock);
+            g_host_released = !g_host_released;
+            if (g_host_released) {
+                g_mouse_dx = 0;
+                g_mouse_dy = 0;
+                g_mouse_dz = 0;
+                g_scroll_accum = 0.0f;
+                memset(g_mouse_buttons, 0, sizeof(g_mouse_buttons));
+            }
+            pthread_mutex_unlock(&g_sdl_lock);
+            apply_cursor_mode_cb(NULL);
+            return;
+        }
+
+        uint8_t dik = sdl_scancode_to_dik(sc);
+        uint8_t vk  = sdl_scancode_to_vk(sc);
+        if (!dik && !vk) return;
+
+        int is_gui_key = (sc == SDL_SCANCODE_LGUI || sc == SDL_SCANCODE_RGUI);
+        int gui_mod    = ((mod & KMOD_GUI) != 0);
+
+        /* Cmd+<key> stuck-key guard: never latch non-modifier keydown while Cmd/GUI is held */
+        if (down && gui_mod && !is_gui_key) {
+            return;
+        }
+
+        uint32_t post_hwnd = 0u;
+        uint32_t wm_msg    = 0u;
+        uint32_t wm_wp     = 0u;
+        uint32_t wm_lp     = 0u;
+
+        pthread_mutex_lock(&g_sdl_lock);
+        post_hwnd = find_guest_hwnd_by_sdl_id_locked(ev->key.windowID);
+        if (dik) {
+            uint8_t nv = down ? 0x80u : 0x00u;
+            if (g_sdl_dik_state[dik] != nv) {
+                g_sdl_dik_state[dik] = nv;
+                edge_fifo_push(&g_kb_fifo, dik, nv, edge_now_ms());
+            }
+        }
+        if (vk) {
+            if (down) g_sdl_vk_state[vk] |= 0x80u;
+            else      g_sdl_vk_state[vk] &= (uint8_t)~0x80u;
+            sync_vk_modifiers_locked(mod);
+        }
+
+        /* Enqueue Win32 WM_KEYDOWN/UP or WM_SYSKEYDOWN/UP when key pressed/released */
+        if (post_hwnd != 0u && dik != 0u) {
+            uint32_t wp_vk = vk;
+            if (wp_vk == 0xA0u || wp_vk == 0xA1u) wp_vk = 0x10u; /* VK_SHIFT */
+            else if (wp_vk == 0xA2u || wp_vk == 0xA3u) wp_vk = 0x11u; /* VK_CONTROL */
+            else if (wp_vk == 0xA4u || wp_vk == 0xA5u) wp_vk = 0x12u; /* VK_MENU */
+
+            int alt_down = ((mod & KMOD_ALT) != 0);
+            int is_sys   = (alt_down || sc == SDL_SCANCODE_F10) ? 1 : 0;
+            wm_msg = down ? (is_sys ? 0x0104u : 0x0100u) : (is_sys ? 0x0105u : 0x0101u);
+            wm_wp  = wp_vk;
+            wm_lp  = 1u | (((uint32_t)(dik & 0x7Fu)) << 16);
+            if (is_extended_dik(dik, sc)) wm_lp |= 0x01000000u;
+            if (is_sys && alt_down)       wm_lp |= 0x20000000u;
+            if (!down)                    wm_lp |= 0xC0000000u;
+            else if (ev->key.repeat)      wm_lp |= 0x40000000u;
+        }
+        pthread_mutex_unlock(&g_sdl_lock);
+
+        if (wm_msg != 0u && (!gui_mod || !down)) {
+            gta4_user32_enqueue_message(post_hwnd, wm_msg, wm_wp, wm_lp);
+        }
+        return;
+    }
+
+    if (!gta4_sdl_is_mouse_enabled()) return;
+
+    if (ev->type == SDL_MOUSEMOTION) {
+        uint32_t post_hwnd = 0u;
+        uint32_t wm_wp     = 0u;
+        uint32_t wm_lp     = 0u;
+        int send_wm        = 0;
+
+        pthread_mutex_lock(&g_sdl_lock);
+        if (g_window_focused && !g_host_released) {
+            g_mouse_dx += ev->motion.xrel;
+            g_mouse_dy += ev->motion.yrel;
+            g_mouse_last_x = ev->motion.x;
+            g_mouse_last_y = ev->motion.y;
+            if (g_applied_cursor_mode == GTA4_CURSOR_UNLOCKED_MENU) {
+                post_hwnd = find_guest_hwnd_by_sdl_id_locked(ev->motion.windowID);
+                if (post_hwnd != 0u) {
+                    int16_t lx = (int16_t)ev->motion.x;
+                    int16_t ly = (int16_t)ev->motion.y;
+                    wm_wp   = current_win32_mk_flags_locked(SDL_GetModState());
+                    wm_lp   = (((uint32_t)(uint16_t)ly) << 16) | (uint32_t)(uint16_t)lx;
+                    send_wm = 1;
+                }
+            }
+        }
+        pthread_mutex_unlock(&g_sdl_lock);
+
+        if (send_wm) {
+            gta4_user32_enqueue_message(post_hwnd, 0x0200u /* WM_MOUSEMOVE */, wm_wp, wm_lp);
+        }
+        return;
+    }
+
+    if (ev->type == SDL_MOUSEBUTTONDOWN || ev->type == SDL_MOUSEBUTTONUP) {
+        int down = (ev->type == SDL_MOUSEBUTTONDOWN) ? 1 : 0;
+        int bidx = -1;
+        uint32_t wm_msg = 0u;
+        uint32_t xbtn_hi = 0u;
+        switch (ev->button.button) {
+            case SDL_BUTTON_LEFT:   bidx = 0; wm_msg = down ? 0x0201u : 0x0202u; break;
+            case SDL_BUTTON_RIGHT:  bidx = 1; wm_msg = down ? 0x0204u : 0x0205u; break;
+            case SDL_BUTTON_MIDDLE: bidx = 2; wm_msg = down ? 0x0207u : 0x0208u; break;
+            case SDL_BUTTON_X1:     bidx = 3; wm_msg = down ? 0x020Bu : 0x020Cu; xbtn_hi = 0x00010000u; break;
+            case SDL_BUTTON_X2:     bidx = 4; wm_msg = down ? 0x020Bu : 0x020Cu; xbtn_hi = 0x00020000u; break;
+            default: break;
+        }
+        if (bidx < 0) return;
+
+        int relock_consume = 0;
+        uint32_t post_hwnd = 0u;
+        uint32_t wm_wp     = 0u;
+        uint32_t wm_lp     = 0u;
+
+        pthread_mutex_lock(&g_sdl_lock);
+        if (down && g_window_focused && g_host_released) {
+            g_host_released = 0;
+            if (g_guest_coop_exclusive || !g_guest_cursor_visible) {
+                relock_consume = 1;
+            }
+        }
+        if (!relock_consume && g_window_focused && !g_host_released) {
+            g_mouse_buttons[bidx] = down ? 0x80u : 0x00u;
+            g_mouse_last_x = ev->button.x;
+            g_mouse_last_y = ev->button.y;
+            post_hwnd = find_guest_hwnd_by_sdl_id_locked(ev->button.windowID);
+            if (post_hwnd != 0u) {
+                int16_t lx = (int16_t)ev->button.x;
+                int16_t ly = (int16_t)ev->button.y;
+                wm_wp = current_win32_mk_flags_locked(SDL_GetModState()) | xbtn_hi;
+                wm_lp = (((uint32_t)(uint16_t)ly) << 16) | (uint32_t)(uint16_t)lx;
+            }
+        }
+        pthread_mutex_unlock(&g_sdl_lock);
+
+        if (relock_consume) {
+            apply_cursor_mode_cb(NULL);
+            return;
+        }
+        if (post_hwnd != 0u && wm_msg != 0u) {
+            gta4_user32_enqueue_message(post_hwnd, wm_msg, wm_wp, wm_lp);
+        }
+        return;
+    }
+
+    if (ev->type == SDL_MOUSEWHEEL) {
+        float dy = ev->wheel.preciseY;
+        if (ev->wheel.direction == SDL_MOUSEWHEEL_FLIPPED) dy = -dy;
+
+        uint32_t post_hwnd = 0u;
+        uint32_t wm_wp     = 0u;
+        uint32_t wm_lp     = 0u;
+        int send_wm        = 0;
+
+        pthread_mutex_lock(&g_sdl_lock);
+        if (g_window_focused && !g_host_released) {
+            g_scroll_accum += dy;
+            int32_t steps = (int32_t)g_scroll_accum;
+            if (steps != 0) {
+                g_scroll_accum -= (float)steps;
+                int32_t delta = steps * 120;
+                g_mouse_dz += delta;
+                post_hwnd = find_guest_hwnd_by_sdl_id_locked(ev->wheel.windowID);
+                if (post_hwnd != 0u) {
+                    int16_t lx = (int16_t)g_mouse_last_x;
+                    int16_t ly = (int16_t)g_mouse_last_y;
+                    uint16_t mk = (uint16_t)(current_win32_mk_flags_locked(SDL_GetModState()) & 0xFFFFu);
+                    wm_wp   = (((uint32_t)(uint16_t)(int16_t)delta) << 16) | (uint32_t)mk;
+                    wm_lp   = (((uint32_t)(uint16_t)ly) << 16) | (uint32_t)(uint16_t)lx;
+                    send_wm = 1;
+                }
+            }
+        }
+        pthread_mutex_unlock(&g_sdl_lock);
+
+        if (send_wm) {
+            gta4_user32_enqueue_message(post_hwnd, 0x020Au /* WM_MOUSEWHEEL */, wm_wp, wm_lp);
+        }
+        return;
+    }
+}
+
+static void drain_sdl_events_thread0(void) {
+    SDL_Event ev;
+    while (SDL_PollEvent(&ev)) {
+        handle_sdl_event_thread0(&ev);
+    }
+}
+
+#ifdef __APPLE__
+void gta4_mac_run_main_event_loop(volatile int *guest_done_flag) {
+    g_mac_guest_done_ptr = guest_done_flag;
+    __atomic_store_n(&g_mac_loop_active, 1, __ATOMIC_RELEASE);
+
+    while (!guest_done_flag || !__atomic_load_n(guest_done_flag, __ATOMIC_ACQUIRE)) {
+        mac_drain_dispatch_queue_thread0();
+        SDL_Event ev;
+        if (SDL_WaitEventTimeout(&ev, 100)) {
+            handle_sdl_event_thread0(&ev);
+            drain_sdl_events_thread0();
+        }
+        mac_drain_dispatch_queue_thread0();
+    }
+
+    __atomic_store_n(&g_mac_loop_active, 0, __ATOMIC_RELEASE);
+    mac_drain_dispatch_queue_thread0();
+    g_mac_guest_done_ptr = NULL;
+}
+
+void gta4_mac_notify_guest_done(void) {
+    if (g_mac_guest_done_ptr) {
+        __atomic_store_n(g_mac_guest_done_ptr, 1, __ATOMIC_RELEASE);
+    }
+    mac_wake_event_loop();
+}
+#endif
+
 void gta4_sdl_pump_events(void) {
+#ifdef __APPLE__
+    if (pthread_main_np() == 0) {
+        return;
+    }
+#endif
     static uint32_t s_last_pump_ms = 0u;
     uint32_t now_ms = edge_now_ms();
     uint32_t prev_ms = __atomic_load_n(&s_last_pump_ms, __ATOMIC_RELAXED);
     if ((uint32_t)(now_ms - prev_ms) < 4u && prev_ms != 0u) {
         return;
     }
+
     pthread_mutex_lock(&g_sdl_lock);
     if (!g_sdl_video_inited && !g_sdl_pad_inited) {
         pthread_mutex_unlock(&g_sdl_lock);
@@ -764,26 +1964,9 @@ void gta4_sdl_pump_events(void) {
         return;
     }
     __atomic_store_n(&s_last_pump_ms, now_ms, __ATOMIC_RELAXED);
-    SDL_Event ev;
-    while (SDL_PollEvent(&ev)) {
-        if (ev.type == SDL_QUIT) {
-            g_quit_requested = 1;
-        } else if (ev.type == SDL_KEYDOWN || ev.type == SDL_KEYUP) {
-            uint8_t dik = sdl_scancode_to_dik(ev.key.keysym.scancode);
-            if (dik) {
-                uint8_t nv = (ev.type == SDL_KEYDOWN) ? 0x80u : 0x00u;
-                if (g_sdl_dik_state[dik] != nv) {
-                    g_sdl_dik_state[dik] = nv;
-                    edge_fifo_push(&g_kb_fifo, dik, nv, edge_now_ms());
-                }
-            }
-        } else if (ev.type == SDL_CONTROLLERDEVICEADDED) {
-            open_controller_index_locked(ev.cdevice.which);
-        } else if (ev.type == SDL_CONTROLLERDEVICEREMOVED) {
-            close_controller_id_locked(ev.cdevice.which);
-        }
-    }
     pthread_mutex_unlock(&g_sdl_lock);
+
+    drain_sdl_events_thread0();
 }
 
 int gta4_sdl_consume_quit(int remove_flag) {
@@ -816,8 +1999,8 @@ static void read_raw_pad_inputs(int pad_idx, int16_t *lx, int16_t *ly,
     memset(btns, 0, 32);
     int conn = 0;
 
+    ensure_sdl_pads_safe();
     pthread_mutex_lock(&g_sdl_lock);
-    ensure_sdl_pads_locked();
     if (pad_idx >= 0 && pad_idx < GTA4_MAX_SDL_PADS && g_pads[pad_idx].used && g_pads[pad_idx].ctrl) {
         SDL_GameController *gc = g_pads[pad_idx].ctrl;
         conn = 1;
@@ -877,8 +2060,8 @@ static void read_raw_pad_inputs(int pad_idx, int16_t *lx, int16_t *ly,
 
 int gta4_sdl_get_gamepad_count(void) {
     int count = 0;
+    ensure_sdl_pads_safe();
     pthread_mutex_lock(&g_sdl_lock);
-    ensure_sdl_pads_locked();
     for (int i = 0; i < GTA4_MAX_SDL_PADS; ++i) {
         if (g_pads[i].used) count++;
     }
@@ -894,8 +2077,8 @@ int gta4_sdl_get_gamepad_count(void) {
 
 int gta4_sdl_is_gamepad_connected(int pad_idx) {
     if (pad_idx < 0 || pad_idx >= GTA4_INPUT_MAX_PADS) return 0;
+    ensure_sdl_pads_safe();
     pthread_mutex_lock(&g_sdl_lock);
-    ensure_sdl_pads_locked();
     int used = (g_pads[pad_idx].used && g_pads[pad_idx].ctrl) ? 1 : 0;
     pthread_mutex_unlock(&g_sdl_lock);
     if (used) return 1;
@@ -962,21 +2145,77 @@ void gta4_sdl_set_gamepad_rumble(int pad_idx, uint16_t low_freq, uint16_t high_f
     shape_and_push_rumble(pad_idx, low_freq, high_freq, duration_ms);
 }
 
+typedef struct {
+    SDL_Window         *wins[GTA4_MAX_SDL_WINDOWS];
+#ifdef __APPLE__
+    SDL_MetalView       mviews[GTA4_MAX_SDL_WINDOWS];
+#endif
+    SDL_GameController *ctrls[GTA4_MAX_SDL_PADS];
+    int                 quit_pad;
+    int                 quit_vid;
+} mac_shutdown_sdl_args_t;
+
+static void shutdown_sdl_thread0_cb(void *ctx) {
+    mac_shutdown_sdl_args_t *a = (mac_shutdown_sdl_args_t *)ctx;
+    for (int i = 0; i < GTA4_MAX_SDL_WINDOWS; ++i) {
+#ifdef __APPLE__
+        if (a->mviews[i]) {
+            SDL_Metal_DestroyView(a->mviews[i]);
+        }
+#endif
+        if (a->wins[i]) {
+            SDL_SetRelativeMouseMode(SDL_FALSE);
+            SDL_SetWindowGrab(a->wins[i], SDL_FALSE);
+            SDL_ShowCursor(SDL_ENABLE);
+            SDL_DestroyWindow(a->wins[i]);
+        }
+    }
+    for (int i = 0; i < GTA4_MAX_SDL_PADS; ++i) {
+        if (a->ctrls[i]) SDL_GameControllerClose(a->ctrls[i]);
+    }
+    if (a->quit_pad) SDL_QuitSubSystem(SDL_INIT_GAMECONTROLLER);
+    if (a->quit_vid) SDL_QuitSubSystem(SDL_INIT_VIDEO);
+}
+
 void gta4_input_shutdown(void) {
+    mac_shutdown_sdl_args_t sargs;
+    memset(&sargs, 0, sizeof(sargs));
+
     pthread_mutex_lock(&g_sdl_lock);
     for (int i = 0; i < GTA4_MAX_SDL_WINDOWS; ++i) {
-        if (g_windows[i].used && g_windows[i].win) SDL_DestroyWindow(g_windows[i].win);
+        if (g_windows[i].used && g_windows[i].win) {
+            sargs.wins[i] = g_windows[i].win;
+#ifdef __APPLE__
+            sargs.mviews[i] = g_windows[i].metal_view;
+#endif
+        }
         memset(&g_windows[i], 0, sizeof(g_windows[i]));
     }
     for (int i = 0; i < GTA4_MAX_SDL_PADS; ++i) {
-        if (g_pads[i].used && g_pads[i].ctrl) SDL_GameControllerClose(g_pads[i].ctrl);
+        if (g_pads[i].used && g_pads[i].ctrl) sargs.ctrls[i] = g_pads[i].ctrl;
         memset(&g_pads[i], 0, sizeof(g_pads[i]));
     }
-    if (g_sdl_pad_inited) { SDL_QuitSubSystem(SDL_INIT_GAMECONTROLLER); g_sdl_pad_inited = 0; }
-    if (g_sdl_video_inited) { SDL_QuitSubSystem(SDL_INIT_VIDEO); g_sdl_video_inited = 0; }
+    sargs.quit_pad = g_sdl_pad_inited;   g_sdl_pad_inited = 0;
+    sargs.quit_vid = g_sdl_video_inited; g_sdl_video_inited = 0;
     g_quit_requested = 0;
+    g_focus_guest_hwnd = 0u;
+    g_cached_pixel_w = g_cached_pixel_h = 0u;
+    g_cached_log_w   = g_cached_log_h   = 0u;
+    g_mouse_dx = g_mouse_dy = g_mouse_dz = 0;
+    g_scroll_accum = 0.0f;
+    g_mouse_last_x = g_mouse_last_y = -1;
+    g_guest_coop_exclusive = 0;
+    g_guest_cursor_visible = 1;
+    g_host_released        = 0;
+    g_window_focused       = 1;
+    g_applied_cursor_mode  = GTA4_CURSOR_UNLOCKED_MENU;
+    memset(g_mouse_buttons, 0, sizeof(g_mouse_buttons));
     memset(g_sdl_dik_state, 0, sizeof(g_sdl_dik_state));
+    memset(g_sdl_vk_state, 0, sizeof(g_sdl_vk_state));
     pthread_mutex_unlock(&g_sdl_lock);
+
+    gta4_mac_run_on_main_thread(shutdown_sdl_thread0_cb, &sargs);
+
     gta4_input_clear_injected();
     gta4_sdl_clear_edge_events();
     gta4_input_script_reset();
@@ -988,7 +2227,43 @@ __attribute__((weak)) extern void *gta4_android_get_native_window(void);
 static int g_android_quit_requested = 0;
 
 /* Android JNI manages ANativeWindow and input injection; SDL video/pad init is a no-op. */
+void gta4_mac_run_on_main_thread(gta4_mac_dispatch_fn_t fn, void *ctx) {
+    if (fn) fn(ctx);
+}
+void gta4_mac_init_main_thread_sdl(int headless) { (void)headless; }
+void gta4_mac_run_main_event_loop(volatile int *guest_done_flag) { (void)guest_done_flag; }
+void gta4_mac_notify_guest_done(void) {}
+
 void gta4_sdl_ensure_video(void) {}
+int  gta4_sdl_get_desktop_pixel_size(uint32_t *out_w, uint32_t *out_h) {
+    (void)out_w; (void)out_h; return -1;
+}
+int  gta4_sdl_get_window_logical_size(uint32_t guest_hwnd, uint32_t *out_w, uint32_t *out_h) {
+    (void)guest_hwnd; (void)out_w; (void)out_h; return -1;
+}
+void gta4_sdl_set_mouse_enabled(int enabled) { (void)enabled; }
+int  gta4_sdl_is_mouse_enabled(void) { return 0; }
+void gta4_sdl_get_mouse_state2(uint8_t out_dimouse2[20]) {
+    if (out_dimouse2) memset(out_dimouse2, 0, 20u);
+}
+void gta4_sdl_set_mouse_coop_exclusive(uint32_t guest_hwnd, int exclusive) {
+    (void)guest_hwnd; (void)exclusive;
+}
+void gta4_sdl_set_guest_cursor_visible(int visible) { (void)visible; }
+void gta4_sdl_set_test_window_mode(int enabled, int width, int height) {
+    (void)enabled; (void)width; (void)height;
+}
+int  gta4_sdl_is_test_window_mode(void) { return 0; }
+void gta4_sdl_set_use_metal_window(int enable) { (void)enable; }
+int  gta4_sdl_get_use_metal_window(void) { return 0; }
+void *gta4_sdl_get_metal_layer(uint32_t guest_hwnd) { (void)guest_hwnd; return NULL; }
+void gta4_sdl_set_metal_drawable_size(uint32_t guest_hwnd, uint32_t w, uint32_t h) {
+    (void)guest_hwnd; (void)w; (void)h;
+}
+void gta4_sdl_get_vk_keyboard_state(uint8_t out_vk[256]) {
+    if (out_vk) memset(out_vk, 0, 256u);
+}
+uint32_t gta4_sdl_get_focus_guest_hwnd(void) { return 0u; }
 
 void *gta4_sdl_create_window(uint32_t guest_hwnd, int width, int height, const char *title) {
     (void)guest_hwnd; (void)width; (void)height; (void)title;

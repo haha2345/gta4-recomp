@@ -41,6 +41,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 _PCRECOMP_CANDIDATES = [
     os.environ.get("DW8_PCRECOMP_DIR", ""),
+    os.path.join(os.environ.get("GTA4_BUILD_ROOT", "/tmp/gta4_deps_build"), "pcrecomp", "tools", "lift"),
     "/mnt/d/BaiduNetdiskDownload/wushuang7/dw8-recomp/third_party/pcrecomp/tools/lift",
     r"D:\BaiduNetdiskDownload\wushuang7\dw8-recomp\third_party\pcrecomp\tools\lift",
     str(REPO_ROOT.parent / "wushuang7" / "dw8-recomp" / "third_party" / "pcrecomp" / "tools" / "lift"),
@@ -200,6 +201,26 @@ NATIVE_DIRECT_OVERRIDES = {
     0x012ABDE0: "gta4_native_CFont_GetCharSizeNormal",
     0x012AC6C0: "gta4_native_CFont_GetNextWord",
     0x012B1140: "gta4_native_CFont_RenderChar",
+    0x00DD4C50: "gta4_native_grc_portal_frustum_cull",
+    0x00DF6BE0: "gta4_native_cr_skel_update_world_mats",
+    0x00F95C10: "gta4_native_Matrix34_RotateAxis",
+    0x00FC7870: "gta4_native_cr_anim_blend_dispatch",
+    0x00FCAFD0: "gta4_native_cr_anim_eval_vec4",
+    0x00FCB8B0: "gta4_native_cr_anim_sibling_eval_a",
+    0x00FD5180: "gta4_native_cr_anim_eval_bone_pose",
+    0x00FD6E50: "gta4_native_cr_anim_sibling_eval_b",
+    0x01184450: "gta4_native_bt_sap_sweep_insert",
+    0x01212AC0: "gta4_native_aud_biquad4_svf",
+    0x0121FC40: "gta4_native_aud_voice_combine_params",
+    0x01228280: "gta4_native_aud_category_tree_walk",
+    0x01236EB0: "gta4_native_aud_dir_atten_5ch",
+    0x012402B0: "gta4_native_aud_spatial_doppler_gain",
+    0x01241830: "gta4_native_aud_biquad_bank_ftz",
+    0x01241F50: "gta4_native_aud_fir8_delay_mix",
+    0x01483640: "gta4_native_bvh_collect_aabb_leaves",
+    0x01492D30: "gta4_native_vis_obb_hull_cull",
+    0x014E58E0: "gta4_native_ph_bucket_weight_norm",
+    0x01583280: "gta4_native_skel_bone_slerp_xform",
 }
 
 TERMINATORS_NO_FALLTHROUGH = frozenset((
@@ -253,7 +274,7 @@ class GTA4Lifter(Lifter):
     def is_sse(self, insn):
         m = insn.mnemonic
         if m in (
-            "haddps", "movlhps", "movhlps",
+            "haddps", "movlhps", "movhlps", "movhps", "movhpd",
             "pcmpistri", "cvttpd2dq", "pmulld",
             "addsubps", "pinsrb", "rcpss", "roundps",
         ):
@@ -282,6 +303,12 @@ class GTA4Lifter(Lifter):
             return [f"sse_palignr(&c->xmm[{self._xi(d)}], {self._xm(insn, s)}, 0x{imm:02X}u);"]
         if m == "movhlps":
             return [f"sse_movhlps(&c->xmm[{self._xi(d)}], c->xmm[{self._xi(s)}]);"]
+        if m in ("movhps", "movhpd"):
+            if self._is_xmm(d):
+                if self._is_xmm(s):
+                    return [f"c->xmm[{self._xi(d)}].u64[1] = c->xmm[{self._xi(s)}].u64[0];"]
+                return [f"c->xmm[{self._xi(d)}].u64[1] = rd64({self.addr_expr(insn, s)});"]
+            return [f"wr64({self.addr_expr(insn, d)}, c->xmm[{self._xi(s)}].u64[1]);"]
         if m == "pcmpistri":
             imm = (ops[2].imm & 0xFF) if len(ops) > 2 else 0
             return [f"sse_pcmpistri(c, c->xmm[{self._xi(d)}], {self._xm(insn, s)}, 0x{imm:02X}u);"]
@@ -2294,6 +2321,12 @@ def selftest():
     #    call dword ptr [eax + 0x10] (FF 50 10); ret (C3)
     out = lift(b"\xff\x50\x10\xc3")
     assert "GTA4_CALL_IC(c, " in out, out
+
+    # 3b. movhps / movhpd must load/store high 64 bits (u64[1]), never u64[0]
+    out_mh = lift(b"\x0f\x16\x19\x0f\x17\x06\xc3")  # movhps xmm3, [ecx]; movhps [esi], xmm0; ret
+    assert "c->xmm[3].u64[1] = rd64(" in out_mh, out_mh
+    assert ", c->xmm[0].u64[1]);" in out_mh, out_mh
+    assert ".u64[0]" not in out_mh, out_mh
 
     # 4. Non-contiguous CFG, entry jump, internal VA-gap fallthrough, flags & fusion guards
     _run_noncontig_cfg_selftests()

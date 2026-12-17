@@ -16,12 +16,14 @@
 
 #include <stdint.h>
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 #if defined(DW8_ENABLE_DXVK_NATIVE) && !defined(GTA4_ENABLE_DXVK_NATIVE)
 #define GTA4_ENABLE_DXVK_NATIVE 1
+#endif
+
+#include "d3d9_backend.h"
+
+#ifdef __cplusplus
+extern "C" {
 #endif
 
 typedef enum {

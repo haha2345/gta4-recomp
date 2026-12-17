@@ -32,6 +32,9 @@
 #include <windows.h>
 #else
 #include <errno.h>
+#if defined(__APPLE__)
+#include <mach/mach_time.h>
+#endif
 #endif
 
 #if defined(__cplusplus)
@@ -46,14 +49,25 @@ static atomic_int g_initialized(0);
 static atomic_int g_loading_active(0);
 static atomic_int g_paused(0);
 static atomic_int g_last_dt_bits(0); /* IEEE-754 float bits */
-static atomic_int g_rp6_preset_mode(-1); /* -1=unmanaged, 0=1080p60 RP6 Console+, 1=1080p60 Endurance <5W */
-
-#if !defined(_WIN32)
-static struct timespec g_next_deadline;
-static int g_has_deadline = 0;
+static atomic_int g_rp6_preset_mode(-1); /* -1=unmanaged, 0=1080p60 RP6 Console+, 1=1080p60 Endurance <5W, 2=macOS Ultra, 3=M4 Retina Ultra */
+#if defined(__APPLE__)
+static atomic_int g_upscaler_mode(1); /* 0=off, 1=metalfx, 2=rcas */
+static atomic_int g_hud_native_res(1);
 #else
+static atomic_int g_upscaler_mode(0);
+static atomic_int g_hud_native_res(0);
+#endif
+
+#if defined(_WIN32)
 static LARGE_INTEGER g_qpc_freq;
 static LARGE_INTEGER g_next_qpc;
+static int g_has_deadline = 0;
+#elif defined(__APPLE__)
+static uint64_t g_next_mach_deadline = 0ull;
+static mach_timebase_info_data_t g_mach_tb = {0u, 0u};
+static int g_has_deadline = 0;
+#else
+static struct timespec g_next_deadline;
 static int g_has_deadline = 0;
 #endif
 
@@ -76,8 +90,12 @@ static void init_defaults_unlocked(gta4_rage_fixes_config_t *cfg)
 {
     memset(cfg, 0, sizeof(*cfg));
 
-    /* UI & Typography (RP6 5.5" 1080p default) */
+    /* UI & Typography (RP6 5.5" 1080p default on Android; 1.0x on desktop) */
+#if defined(__ANDROID__)
     cfg->ui_scale_mode              = GTA4_UI_SCALE_RP6_DEFAULT;
+#else
+    cfg->ui_scale_mode              = GTA4_UI_SCALE_ORIGINAL;
+#endif
     cfg->pill_backdrop              = 1;
     cfg->phone_enlarged             = 1;
 
@@ -162,25 +180,27 @@ static void sanitize_config(gta4_rage_fixes_config_t *cfg)
 
 static void write_guest_settings_table(uint32_t base_va, int mode)
 {
-    const uint32_t render_quality = (mode == 0) ? 1u : 0u;
-    const uint32_t view_dist      = (mode == 0) ? 15u : 11u;
-    const uint32_t detail_dist    = (mode == 0) ? 10u : 8u;
-    const uint32_t car_density    = (mode == 0) ? 12u : 10u;
-    const uint32_t shadow_quality = (mode == 0) ? 1u : 0u;
-    const uint32_t refl_res       = 0u;
+    const uint32_t render_quality = (mode == 2 || mode == 3) ? 4u  : ((mode == 0) ? 1u : 0u);
+    const uint32_t view_dist      = (mode == 3) ? 40u : ((mode == 2) ? 25u : ((mode == 0) ? 15u : 11u));
+    const uint32_t detail_dist    = (mode == 3) ? 50u : ((mode == 2) ? 35u : ((mode == 0) ? 10u : 8u));
+    const uint32_t car_density    = (mode == 3) ? 45u : ((mode == 2) ? 35u : ((mode == 0) ? 12u : 10u));
+    const uint32_t night_shadows  = 0u;
+    const uint32_t shadow_quality = (mode == 2 || mode == 3) ? 3u  : ((mode == 0) ? 1u : 0u);
+    const uint32_t refl_res       = (mode == 3) ? 4u  : ((mode == 2) ? 3u  : 0u);
+    const uint32_t water_quality  = (mode == 2 || mode == 3) ? 3u  : 0u;
 
-    /* Preserve +0x00 (VideoModeIdx -> 1920x1080 via CLI), +0x04 (Windowed), +0x08 (AspectRatio) */
+    /* Preserve +0x00 (VideoModeIdx), +0x04 (Windowed), +0x08 (AspectRatio) */
     wr32(GVA(base_va + 0x0Cu), 2u);             /* TextureQuality = High */
-    wr32(GVA(base_va + 0x10u), render_quality); /* RenderQuality (0=Low,1=Med/2xAF,2=High/4xAF) */
+    wr32(GVA(base_va + 0x10u), render_quality); /* RenderQuality (0=Low..4=Very High/16x AF) */
     wr32(GVA(base_va + 0x14u), view_dist);      /* ViewDistance */
     wr32(GVA(base_va + 0x18u), detail_dist);    /* DetailDistance */
     wr32(GVA(base_va + 0x1Cu), car_density);    /* CarDensity */
-    wr32(GVA(base_va + 0x20u), 1u);             /* Definition = On (crisp 1080p, skips blur) */
-    wr32(GVA(base_va + 0x24u), 0u);             /* VSync = Off */
-    wr32(GVA(base_va + 0x28u), 0u);             /* NightShadows = Off */
-    wr32(GVA(base_va + 0x2Cu), shadow_quality); /* ShadowQuality (0=Off,1=Low+4-tap PCF) */
-    wr32(GVA(base_va + 0x30u), refl_res);       /* ReflectionRes (0=Low/Off 16x16,1=Med 128x128) */
-    wr32(GVA(base_va + 0x34u), 0u);             /* WaterQuality = Low (128x128) */
+    wr32(GVA(base_va + 0x20u), 1u);             /* Definition = On */
+    wr32(GVA(base_va + 0x24u), 0u);             /* VSync = Off (host frame pacer owns pacing) */
+    wr32(GVA(base_va + 0x28u), night_shadows);  /* NightShadows (0=Off..3=Very High) */
+    wr32(GVA(base_va + 0x2Cu), shadow_quality); /* ShadowQuality (0=Off..4=Very High) */
+    wr32(GVA(base_va + 0x30u), refl_res);       /* ReflectionRes (0=Off..4=Very High) */
+    wr32(GVA(base_va + 0x34u), water_quality);  /* WaterQuality (0=Low..3=Very High) */
 }
 
 extern "C" {
@@ -231,8 +251,20 @@ int gta4_fixes_get_ui_scale_mode(void)
 void gta4_fixes_set_rp6_preset_mode(int preset_mode)
 {
     ensure_initialized();
-    const int norm = (preset_mode == 0 || preset_mode == 1) ? preset_mode : -1;
+    const int norm = (preset_mode >= 0 && preset_mode <= 3) ? preset_mode : -1;
     g_rp6_preset_mode.store(norm);
+    if (norm == 2 || norm == 3) {
+        g_cfg.force_shadow_filter           = GTA4_SHADOW_FILTER_4TAP;
+        g_cfg.shadow_softness               = 1.5f;
+        g_cfg.shadow_bias                   = 5.0f;
+        g_cfg.extra_dynamic_shadows         = 0;
+        g_cfg.dynamic_shadow_for_trees      = 0;
+        g_cfg.high_resolution_shadows       = 0;
+        g_cfg.high_resolution_night_shadows = 0;
+        g_cfg.vehicle_night_shadows         = 0;
+        g_cfg.anisotropic_filter            = 16;
+        g_cfg.aa_mode                       = GTA4_AA_FXAA;
+    }
 }
 
 int gta4_fixes_get_rp6_preset_mode(void)
@@ -241,11 +273,42 @@ int gta4_fixes_get_rp6_preset_mode(void)
     return g_rp6_preset_mode.load();
 }
 
+void gta4_fixes_set_upscaler_mode(int mode)
+{
+    ensure_initialized();
+    if (mode < 0 || mode > 2) {
+#if defined(__APPLE__)
+        mode = 1;
+#else
+        mode = 0;
+#endif
+    }
+    g_upscaler_mode.store(mode);
+}
+
+int gta4_fixes_get_upscaler_mode(void)
+{
+    ensure_initialized();
+    return g_upscaler_mode.load();
+}
+
+void gta4_fixes_set_hud_native_res(int enabled)
+{
+    ensure_initialized();
+    g_hud_native_res.store(enabled ? 1 : 0);
+}
+
+int gta4_fixes_get_hud_native_res(void)
+{
+    ensure_initialized();
+    return g_hud_native_res.load() ? 1 : 0;
+}
+
 void gta4_fixes_apply_guest_engine_preset(void)
 {
     ensure_initialized();
     const int mode = g_rp6_preset_mode.load();
-    if (mode != 0 && mode != 1) {
+    if (mode < 0 || mode > 3) {
         return;
     }
     if (!g_gta4_mem_base) {
@@ -256,6 +319,23 @@ void gta4_fixes_apply_guest_engine_preset(void)
     if (gta4_mem_query(GVA(0x01AF0E80u), NULL, NULL, &prot) == 1 &&
         (prot & GTA4_PROT_WRITE) != 0) {
         write_guest_settings_table(0x01AF0E80u, mode);
+    }
+
+    if (mode == 2 || mode == 3) {
+        prot = 0;
+        if (gta4_mem_query(GVA(0x01AF128Cu), NULL, NULL, &prot) == 1 &&
+            (prot & GTA4_PROT_WRITE) != 0) {
+            write_guest_settings_table(0x01AF128Cu, mode);
+        }
+        /* Default Audio Output to Stereo (1) rather than Headphone crossfeed (0) or >1 */
+        prot = 0;
+        if (gta4_mem_query(GVA(0x01AF0D74u), NULL, NULL, &prot) == 1 &&
+            (prot & GTA4_PROT_WRITE) != 0) {
+            uint32_t out_mode = rd32(GVA(0x01AF0D74u));
+            if (out_mode != 1u) {
+                wr32(GVA(0x01AF0D74u), 1u);
+            }
+        }
     }
 
     prot = 0;
@@ -314,9 +394,73 @@ void gta4_fixes_on_frame_present(void)
 {
     ensure_initialized();
 
+    /* Apply Ultra preset + Stereo audio once right after engine init / settings load */
+    static uint32_t s_present_count = 0u;
+    s_present_count++;
+    const int pmode = g_rp6_preset_mode.load();
+    if ((pmode == 2 || pmode == 3) &&
+        (s_present_count == 1u || s_present_count == 30u || s_present_count == 120u)) {
+        gta4_fixes_apply_guest_engine_preset();
+    }
+
+    /* Suppress modal SG_AUTO_SL_OVR prompt (bPromptBeforeAutosaveOverwrite at 0x019C1BA7) */
+    if (g_gta4_mem_base) {
+        int id_prot = 0;
+        if (gta4_mem_query(GVA(0x01933688u), NULL, NULL, &id_prot) == 1 &&
+            (id_prot & GTA4_PROT_READ) != 0 &&
+            rd32(GVA(0x01933688u)) == 0x61A90B24u) {
+            int save_prot = 0;
+            if (gta4_mem_query(GVA(0x019C1BA7u), NULL, NULL, &save_prot) == 1 &&
+                (save_prot & GTA4_PROT_WRITE) != 0) {
+                wr8(GVA(0x019C1BA7u), 0u);
+            }
+        }
+    }
+
     const int fps_limit = gta4_fixes_get_active_fps_limit();
 
-#if !defined(_WIN32)
+#if defined(__APPLE__)
+    static uint64_t s_prev_frame_mach = 0ull;
+    static int s_has_prev = 0;
+
+    if (g_mach_tb.denom == 0u) {
+        mach_timebase_info(&g_mach_tb);
+    }
+
+    if (fps_limit > 0) {
+        const uint64_t period_ns = (uint64_t)((1000000000ULL + (uint64_t)(fps_limit / 2)) / (uint64_t)fps_limit);
+        const uint64_t period_ticks = (uint64_t)(((__uint128_t)period_ns * (uint64_t)g_mach_tb.denom) / (uint64_t)g_mach_tb.numer);
+        uint64_t now = mach_absolute_time();
+
+        if (!g_has_deadline) {
+            g_next_mach_deadline = now;
+            g_has_deadline = 1;
+        }
+
+        g_next_mach_deadline += period_ticks;
+
+        if (now >= g_next_mach_deadline) {
+            g_next_mach_deadline = now;
+        } else {
+            (void)mach_wait_until(g_next_mach_deadline);
+        }
+    } else {
+        g_has_deadline = 0;
+    }
+
+    uint64_t after = mach_absolute_time();
+    if (g_paused.load()) {
+        g_last_dt_bits.store(float_to_bits(0.0f));
+    } else if (s_has_prev && after >= s_prev_frame_mach) {
+        double dt = (double)(after - s_prev_frame_mach) *
+                    ((double)g_mach_tb.numer / (double)g_mach_tb.denom) * 1e-9;
+        if (dt < 0.0) dt = 0.0;
+        if (dt > 0.1) dt = 0.1;
+        g_last_dt_bits.store(float_to_bits((float)dt));
+    }
+    s_prev_frame_mach = after;
+    s_has_prev = 1;
+#elif !defined(_WIN32)
     static struct timespec s_prev_frame;
     static int s_has_prev = 0;
 

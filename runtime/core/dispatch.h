@@ -49,6 +49,7 @@ typedef void (*gta4_shim_fn)(CPU *c);
 int  gta4_dispatch_init(void);
 void gta4_dispatch_shutdown(void);
 void gta4_dispatch_set_trace(int enabled);
+void gta4_pgo_flush_profile(void);
 
 /* Native override & lifted lookup APIs */
 int            gta4_dispatch_register_override(uint32_t va, gta4_lifted_fn fn);
@@ -72,8 +73,8 @@ uint32_t gta4_com_build_vtable(const char *iface_name, const char *const *method
                                const gta4_shim_fn *fns, uint32_t count);
 
 /* Diagnostic helpers */
-void gta4_dump_cpu(const CPU *c, const char *reason, uint32_t target_va);
-void gta4_dispatch_dump_breadcrumbs(void *file_ptr);
+GTA4_COLD void gta4_dump_cpu(const CPU *c, const char *reason, uint32_t target_va);
+GTA4_COLD void gta4_dispatch_dump_breadcrumbs(void *file_ptr);
 void gta4_dispatch_dump_crash_info(int fd, const CPU *c);
 
 /* Master registration entry point (registers all 21 DLLs / 329 imports & hooks) */

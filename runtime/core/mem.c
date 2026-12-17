@@ -98,6 +98,7 @@ typedef struct gta4_thread_mag {
 } gta4_thread_mag_t;
 
 static pthread_mutex_t    g_mem_lock       = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t    g_prot_lock      = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t           g_page_size      = GTA4_PAGE_SIZE;
 static uint32_t           g_mem_epoch      = 0u;
 
@@ -690,19 +691,77 @@ void gta4_mem_shutdown(void) {
 }
 
 int gta4_mem_commit(uint32_t va, uint32_t size, int prot) {
-    if (!g_gta4_mem_base || size == 0u) return -1;
+    if (!g_gta4_mem_base || !g_page_prot || size == 0u) return -1;
     uint64_t start = (uint64_t)va & ~0xFFFull;
     uint64_t end   = ((uint64_t)va + (uint64_t)size + 0xFFFull) & ~0xFFFull;
     if (end > GTA4_MEM_WINDOW_SIZE) {
         fprintf(stderr, "[mem] gta4_mem_commit out of 4 GiB window: va=0x%08x size=0x%x\n", va, size);
         return -1;
     }
-    if (mprotect(g_gta4_mem_base + start, (size_t)(end - start), prot_to_posix(prot)) != 0) {
-        fprintf(stderr, "[mem] mprotect(0x%08llx, 0x%llx) failed: %s\n",
-                (unsigned long long)start, (unsigned long long)(end - start), strerror(errno));
-        return -1;
+
+    uint32_t g_first  = (uint32_t)(start >> 12);
+    uint32_t g_last   = (uint32_t)(end >> 12);
+    if (g_last > GTA4_NUM_PAGES) g_last = GTA4_NUM_PAGES;
+
+    uint32_t subpages = (g_page_size >= GTA4_PAGE_SIZE) ? (g_page_size >> 12) : 1u;
+    uint32_t h_first  = g_first & ~(subpages - 1u);
+    uint32_t h_last   = (g_last + subpages - 1u) & ~(subpages - 1u);
+    if (h_last > GTA4_NUM_PAGES) h_last = GTA4_NUM_PAGES;
+
+    pthread_mutex_lock(&g_prot_lock);
+
+    int      has_run        = 0;
+    uint32_t run_start_hp   = h_first;
+    int      run_posix_prot = 0;
+
+    for (uint32_t hp = h_first; hp < h_last; hp += subpages) {
+        int u_prot = 0;
+        uint32_t hp_end = hp + subpages;
+        if (hp_end > GTA4_NUM_PAGES) hp_end = GTA4_NUM_PAGES;
+        for (uint32_t p = hp; p < hp_end; ++p) {
+            int p_prot = (p >= g_first && p < g_last)
+                             ? (prot & GTA4_PAGE_PROT_MASK)
+                             : (int)(g_page_prot[p] & GTA4_PAGE_PROT_MASK);
+            u_prot |= p_prot;
+        }
+#ifdef __APPLE__
+        /* Apple Silicon W^X: never request PROT_WRITE|PROT_EXEC simultaneously */
+        if (u_prot & GTA4_PROT_WRITE) {
+            u_prot &= ~GTA4_PROT_EXEC;
+        }
+#endif
+        int posix_prot = prot_to_posix(u_prot);
+        if (!has_run) {
+            has_run        = 1;
+            run_start_hp   = hp;
+            run_posix_prot = posix_prot;
+        } else if (posix_prot != run_posix_prot) {
+            uint64_t r_start = (uint64_t)run_start_hp << 12;
+            uint64_t r_end   = (uint64_t)hp << 12;
+            if (mprotect(g_gta4_mem_base + r_start, (size_t)(r_end - r_start), run_posix_prot) != 0) {
+                fprintf(stderr, "[mem] mprotect(0x%08llx, 0x%llx) failed: %s\n",
+                        (unsigned long long)r_start, (unsigned long long)(r_end - r_start), strerror(errno));
+                pthread_mutex_unlock(&g_prot_lock);
+                return -1;
+            }
+            run_start_hp   = hp;
+            run_posix_prot = posix_prot;
+        }
     }
+
+    if (has_run && h_last > run_start_hp) {
+        uint64_t r_start = (uint64_t)run_start_hp << 12;
+        uint64_t r_end   = (uint64_t)h_last << 12;
+        if (mprotect(g_gta4_mem_base + r_start, (size_t)(r_end - r_start), run_posix_prot) != 0) {
+            fprintf(stderr, "[mem] mprotect(0x%08llx, 0x%llx) failed: %s\n",
+                    (unsigned long long)r_start, (unsigned long long)(r_end - r_start), strerror(errno));
+            pthread_mutex_unlock(&g_prot_lock);
+            return -1;
+        }
+    }
+
     record_page_prot(start, end, prot, 1);
+    pthread_mutex_unlock(&g_prot_lock);
     return 0;
 }
 
@@ -712,6 +771,7 @@ int gta4_mem_protect(uint32_t va, uint32_t size, int prot) {
 
 int gta4_mem_query(uint32_t va, uint32_t *out_base, uint32_t *out_size, int *out_prot) {
     if (!g_gta4_mem_base || !g_page_prot) return -1;
+    pthread_mutex_lock(&g_prot_lock);
     uint32_t page = va >> 12;
     uint8_t val = g_page_prot[page];
     uint32_t lo = page;
@@ -719,6 +779,7 @@ int gta4_mem_query(uint32_t va, uint32_t *out_base, uint32_t *out_size, int *out
     const uint32_t max_scan = 16384u; /* cap scan to 64 MiB per query for O(1) latency */
     while (lo > 0u && (page - lo) < max_scan && g_page_prot[lo - 1u] == val) lo--;
     while (hi < GTA4_NUM_PAGES && (hi - page) < max_scan && g_page_prot[hi] == val) hi++;
+    pthread_mutex_unlock(&g_prot_lock);
     if (out_base) *out_base = lo << 12;
     if (out_size) *out_size = (hi - lo) << 12;
     if (out_prot) *out_prot = (int)(val & GTA4_PAGE_PROT_MASK);
@@ -728,9 +789,10 @@ int gta4_mem_query(uint32_t va, uint32_t *out_base, uint32_t *out_size, int *out
 /* ---- Stack & COM Arena Allocators ---- */
 
 uint32_t gta4_stack_alloc(uint32_t size, uint32_t *out_bottom) {
+    uint32_t ps = g_page_size ? g_page_size : GTA4_PAGE_SIZE;
     if (size < GTA4_MIN_THREAD_STACK_SIZE) size = GTA4_MIN_THREAD_STACK_SIZE;
-    size = align_up_u32(size, 0x1000u);
-    uint32_t guard = 0x1000u;
+    size = align_up_u32(size, ps);
+    uint32_t guard = ps;
     uint32_t total = size + guard;
 
     pthread_mutex_lock(&g_mem_lock);
@@ -745,12 +807,12 @@ uint32_t gta4_stack_alloc(uint32_t size, uint32_t *out_bottom) {
     }
     if (g_stack_cursor < GTA4_STACK_BASE + total) {
         pthread_mutex_unlock(&g_mem_lock);
-        uint32_t hbuf = gta4_heap_alloc(size + 0x2000u, 0);
+        uint32_t hbuf = gta4_heap_alloc(size + 2u * ps, 0);
         if (!hbuf) {
             fprintf(stderr, "[mem] FATAL: Stack region and heap fallback exhausted\n");
             return 0u;
         }
-        uint32_t bottom_h = align_up_u32(hbuf, 0x1000u);
+        uint32_t bottom_h = align_up_u32(hbuf, ps);
         pthread_mutex_lock(&g_mem_lock);
         if (g_heap_stack_cnt < GTA4_STACK_FREELIST_CAP) {
             g_heap_stacks[g_heap_stack_cnt].bottom = bottom_h;
@@ -763,7 +825,7 @@ uint32_t gta4_stack_alloc(uint32_t size, uint32_t *out_bottom) {
     }
     uint32_t top_limit = g_stack_cursor;
     g_stack_cursor -= total;
-    uint32_t bottom = g_stack_cursor + guard; /* leave 4 KiB guard page PROT_NONE */
+    uint32_t bottom = g_stack_cursor + guard; /* leave host-page guard PROT_NONE */
     pthread_mutex_unlock(&g_mem_lock);
 
     if (gta4_mem_commit(bottom, size, GTA4_PROT_RW) != 0) {
@@ -789,8 +851,9 @@ void gta4_stack_free(uint32_t stack_bottom, uint32_t size) {
         if (hbuf != 0u) gta4_heap_free(hbuf);
         return;
     }
+    uint32_t ps = g_page_size ? g_page_size : GTA4_PAGE_SIZE;
     if (size < GTA4_MIN_THREAD_STACK_SIZE) size = GTA4_MIN_THREAD_STACK_SIZE;
-    size = align_up_u32(size, 0x1000u);
+    size = align_up_u32(size, ps);
     if (size >= GTA4_DONTNEED_THRESHOLD && g_gta4_mem_base != NULL) {
         (void)madvise(g_gta4_mem_base + stack_bottom, size, MADV_DONTNEED);
     }

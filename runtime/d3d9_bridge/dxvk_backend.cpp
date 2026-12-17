@@ -28,6 +28,14 @@
 #include <unordered_map>
 #include <vector>
 
+#ifdef __APPLE__
+#include <SDL2/SDL.h>
+#include <errno.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#endif
+
 #ifndef D3DPTFILTERCAPS_MINFPOINT
 #define D3DPTFILTERCAPS_MINFPOINT 0x00000100u
 #endif
@@ -47,8 +55,18 @@
 
 /* Weak optional platform window/lifecycle symbols (also settable via gta4_d3d9_set_window_hooks) */
 extern "C" {
+#ifdef __APPLE__
+__attribute__((weak)) void    *gta4_host_get_native_window(uint32_t guest_hwnd) { (void)guest_hwnd; return nullptr; }
+__attribute__((weak)) void     gta4_host_pump_events(void) {}
+__attribute__((weak)) int      gta4_sdl_get_desktop_pixel_size(uint32_t *out_w, uint32_t *out_h) {
+    (void)out_w; (void)out_h;
+    return -1;
+}
+#else
 __attribute__((weak)) void    *gta4_host_get_native_window(uint32_t guest_hwnd);
 __attribute__((weak)) void     gta4_host_pump_events(void);
+#endif
+#ifdef __ANDROID__
 __attribute__((weak)) void    *dw8_host_get_native_window(uint32_t guest_hwnd);
 __attribute__((weak)) int      gta4_android_begin_present(void);
 __attribute__((weak)) void     gta4_android_end_present(void);
@@ -58,6 +76,7 @@ __attribute__((weak)) int      dw8_android_begin_present(void);
 __attribute__((weak)) void     dw8_android_end_present(void);
 __attribute__((weak)) uint32_t dw8_android_get_surface_generation(void);
 __attribute__((weak)) int      dw8_android_wait_for_surface(uint32_t timeout_ms);
+#endif
 }
 
 /* Verify ABI assumptions for structs directly copied between 32-bit guest and 64-bit host */
@@ -98,7 +117,9 @@ static void *call_get_native_window(uint32_t guest_hwnd) {
     }
     if (fn) return fn(guest_hwnd);
     if (gta4_host_get_native_window) return gta4_host_get_native_window(guest_hwnd);
+#ifdef __ANDROID__
     if (dw8_host_get_native_window)  return dw8_host_get_native_window(guest_hwnd);
+#endif
     return nullptr;
 }
 
@@ -109,8 +130,10 @@ static uint32_t call_get_surface_generation(void) {
         fn = g_win_hooks.get_surface_generation;
     }
     if (fn) return fn();
+#ifdef __ANDROID__
     if (gta4_android_get_surface_generation) return gta4_android_get_surface_generation();
     if (dw8_android_get_surface_generation)  return dw8_android_get_surface_generation();
+#endif
     return 0u;
 }
 
@@ -121,8 +144,10 @@ static int call_wait_for_surface(uint32_t timeout_ms) {
         fn = g_win_hooks.wait_for_surface;
     }
     if (fn) return fn(timeout_ms);
+#ifdef __ANDROID__
     if (gta4_android_wait_for_surface) return gta4_android_wait_for_surface(timeout_ms);
     if (dw8_android_wait_for_surface)  return dw8_android_wait_for_surface(timeout_ms);
+#endif
     return 1;
 }
 
@@ -133,8 +158,10 @@ static int call_begin_present(void) {
         fn = g_win_hooks.begin_present;
     }
     if (fn) return fn();
+#ifdef __ANDROID__
     if (gta4_android_begin_present) return gta4_android_begin_present();
     if (dw8_android_begin_present)  return dw8_android_begin_present();
+#endif
     return 1;
 }
 
@@ -145,8 +172,10 @@ static void call_end_present(void) {
         fn = g_win_hooks.end_present;
     }
     if (fn) { fn(); return; }
+#ifdef __ANDROID__
     if (gta4_android_end_present) { gta4_android_end_present(); return; }
     if (dw8_android_end_present)  { dw8_android_end_present();  return; }
+#endif
 }
 
 struct ObjEntry {
@@ -456,17 +485,21 @@ static const D3DDISPLAYMODE kStdGta4Modes[] = {
     { 1280,  768, 60, D3DFMT_X8R8G8B8 },
     { 1280,  960, 60, D3DFMT_X8R8G8B8 },
     { 1280, 1024, 60, D3DFMT_X8R8G8B8 },
+    { 1440,  900, 60, D3DFMT_X8R8G8B8 },
     { 1600,  900, 60, D3DFMT_X8R8G8B8 },
     { 1600, 1200, 60, D3DFMT_X8R8G8B8 },
+    { 1680, 1050, 60, D3DFMT_X8R8G8B8 },
     { 1920, 1080, 60, D3DFMT_X8R8G8B8 },
     { 1920, 1200, 60, D3DFMT_X8R8G8B8 },
+    { 2560, 1440, 60, D3DFMT_X8R8G8B8 },
+    { 2560, 1600, 60, D3DFMT_X8R8G8B8 },
 };
 
 static std::vector<D3DDISPLAYMODE> build_adapter_modes(IDirect3D9 *d3d, uint32_t adapter, D3DFORMAT fmt) {
     std::vector<D3DDISPLAYMODE> modes;
     if (d3d) {
         uint32_t n = d3d->GetAdapterModeCount(adapter, fmt);
-        modes.reserve(n + 16);
+        modes.reserve(n + 20);
         for (uint32_t i = 0; i < n; ++i) {
             D3DDISPLAYMODE dm{};
             if (SUCCEEDED(d3d->EnumAdapterModes(adapter, fmt, i, &dm))) {
@@ -489,6 +522,34 @@ static std::vector<D3DDISPLAYMODE> build_adapter_modes(IDirect3D9 *d3d, uint32_t
                 modes.push_back(add);
             }
         }
+#ifdef __APPLE__
+        uint32_t nat_w = 0u, nat_h = 0u;
+        (void)gta4_sdl_get_desktop_pixel_size(&nat_w, &nat_h);
+        if ((nat_w < 640u || nat_h < 480u) && pthread_main_np() != 0) {
+            SDL_DisplayMode sdm{};
+            if (SDL_GetDisplayMode(0, 0, &sdm) == 0 && sdm.w >= 640 && sdm.h >= 480) {
+                nat_w = static_cast<uint32_t>(sdm.w);
+                nat_h = static_cast<uint32_t>(sdm.h);
+            }
+        }
+        if (nat_w >= 640u && nat_h >= 480u) {
+            bool found = false;
+            for (const auto &m : modes) {
+                if (m.Width == nat_w && m.Height == nat_h) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                D3DDISPLAYMODE nat_dm{};
+                nat_dm.Width       = nat_w;
+                nat_dm.Height      = nat_h;
+                nat_dm.RefreshRate = 60u;
+                nat_dm.Format      = fmt;
+                modes.push_back(nat_dm);
+            }
+        }
+#endif
     }
     return modes;
 }
@@ -1037,19 +1098,34 @@ static void write_guest_pp(uint32_t pp_va, const D3DPRESENT_PARAMETERS &pp, uint
 }
 
 static void write_guest_adapter_id(uint32_t id_va, const D3DADAPTER_IDENTIFIER9 &id) {
+    D3DADAPTER_IDENTIFIER9 patched = id;
+#ifdef __APPLE__
+    if (patched.Description[0] == '\0' ||
+        std::strstr(patched.Description, "DXVK") != nullptr ||
+        std::strstr(patched.Description, "Vulkan") != nullptr ||
+        std::strstr(patched.Description, "Adapter") != nullptr) {
+        char brand[128] = "";
+        size_t blen = sizeof(brand) - 1u;
+        if (sysctlbyname("machdep.cpu.brand_string", brand, &blen, nullptr, 0) == 0 && brand[0] != '\0') {
+            std::snprintf(patched.Description, sizeof(patched.Description), "%s (Metal / DXVK)", brand);
+        } else {
+            std::snprintf(patched.Description, sizeof(patched.Description), "Apple Silicon GPU (Metal / DXVK)");
+        }
+    }
+#endif
     uint8_t *dst = static_cast<uint8_t *>(GTA4_PTR(id_va));
     std::memset(dst, 0, 1100);
-    std::memcpy(dst + 0,    id.Driver, 512);
-    std::memcpy(dst + 512,  id.Description, 512);
-    std::memcpy(dst + 1024, id.DeviceName, 32);
-    wr32(id_va + 1056, id.DriverVersion.LowPart);
-    wr32(id_va + 1060, static_cast<uint32_t>(id.DriverVersion.HighPart));
-    wr32(id_va + 1064, id.VendorId);
-    wr32(id_va + 1068, id.DeviceId);
-    wr32(id_va + 1072, id.SubSysId);
-    wr32(id_va + 1076, id.Revision);
-    std::memcpy(dst + 1080, &id.DeviceIdentifier, 16);
-    wr32(id_va + 1096, id.WHQLLevel);
+    std::memcpy(dst + 0,    patched.Driver, 512);
+    std::memcpy(dst + 512,  patched.Description, 512);
+    std::memcpy(dst + 1024, patched.DeviceName, 32);
+    wr32(id_va + 1056, patched.DriverVersion.LowPart);
+    wr32(id_va + 1060, static_cast<uint32_t>(patched.DriverVersion.HighPart));
+    wr32(id_va + 1064, patched.VendorId);
+    wr32(id_va + 1068, patched.DeviceId);
+    wr32(id_va + 1072, patched.SubSysId);
+    wr32(id_va + 1076, patched.Revision);
+    std::memcpy(dst + 1080, &patched.DeviceIdentifier, 16);
+    wr32(id_va + 1096, patched.WHQLLevel);
 }
 
 static void patch_rage_caps(D3DCAPS9 &caps) {
@@ -1539,16 +1615,59 @@ static void flush_dyn_slot_spans(uint32_t slot_idx) {
     ds.has_discard = 0u;
 }
 
+#ifdef __APPLE__
+static void mkdir_recursive(const std::string &path) {
+    if (path.empty()) return;
+    std::string cur;
+    cur.reserve(path.size());
+    for (size_t i = 0; i < path.size(); ++i) {
+        cur.push_back(path[i]);
+        if ((path[i] == '/' && i > 0) || i + 1 == path.size()) {
+            if (mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) {
+                /* best effort */
+            }
+        }
+    }
+}
+#endif
+
 static void apply_turnip_dxvk_defaults() {
     setenv("DXVK_WSI_DRIVER", "SDL2", 0);
     setenv("DXVK_STATE_CACHE", "1", 0);
+#ifdef __APPLE__
+    setenv("MVK_CONFIG_RESUME_LOST_DEVICE", "1", 0);
+    setenv("MVK_CONFIG_FAST_MATH_ENABLED", "1", 0);
+#endif
     const char *home = std::getenv("HOME");
+#ifdef __APPLE__
+    const char *existing_cache = std::getenv("DXVK_STATE_CACHE_PATH");
+    if (!existing_cache || !existing_cache[0]) {
+        std::string cache_dir = (home && home[0])
+            ? (std::string(home) + "/Library/Caches/gta4-recomp/dxvk")
+            : std::string("/tmp/gta4_dxvk_cache");
+        mkdir_recursive(cache_dir);
+        setenv("DXVK_STATE_CACHE_PATH", cache_dir.c_str(), 1);
+    }
+#else
     if (home && home[0]) {
         std::string cache_dir = std::string(home) + "/.cache/gta4_dxvk_cache";
         setenv("DXVK_STATE_CACHE_PATH", cache_dir.c_str(), 0);
     } else {
         setenv("DXVK_STATE_CACHE_PATH", "/tmp/gta4_dxvk_cache", 0);
     }
+#endif
+#ifdef __APPLE__
+    setenv("DXVK_CONFIG",
+           "dxvk.enableGraphicsPipelineLibrary = False; "
+           "dxvk.numCompilerThreads = 4; "
+           "dxvk.trackPipelineLifetime = True; "
+           "dxvk.maxMemoryBudget = 4096; "
+           "d3d9.maxAvailableMemory = 1792; "
+           "d3d9.deferSurfaceCreation = True; "
+           "d3d9.maxFrameLatency = 1; "
+           "d3d9.numBackBuffers = 3",
+           0);
+#else
     setenv("DXVK_CONFIG",
            "dxvk.enableGraphicsPipelineLibrary = False; "
            "dxvk.numCompilerThreads = 3; "
@@ -1559,6 +1678,7 @@ static void apply_turnip_dxvk_defaults() {
            "d3d9.maxFrameLatency = 1; "
            "d3d9.numBackBuffers = 3",
            0);
+#endif
 }
 
 static uint32_t do_hot_recreate_swapchain(IDirect3DDevice9 *dev) {
@@ -2112,10 +2232,12 @@ static uint32_t create_device_common(IDirect3D9 *d3d, bool is_ex, uint32_t adapt
             }
             hr = d3d_ex->CreateDeviceEx(adapter, static_cast<D3DDEVTYPE>(dev_type),
                                         focus_win, mt_flags, &pp,
-                                        mode_ex_va ? &mode_ex : nullptr, &dev_ex);
-            if (FAILED(hr) && !pp.Windowed) {
+                                        (!pp.Windowed && mode_ex_va) ? &mode_ex : nullptr, &dev_ex);
+            if (FAILED(hr) && (!pp.Windowed || pp.MultiSampleType != D3DMULTISAMPLE_NONE)) {
                 pp.Windowed = TRUE;
                 pp.FullScreen_RefreshRateInHz = 0;
+                pp.MultiSampleType = D3DMULTISAMPLE_NONE;
+                pp.MultiSampleQuality = 0;
                 hr = d3d_ex->CreateDeviceEx(adapter, static_cast<D3DDEVTYPE>(dev_type),
                                             focus_win, mt_flags, &pp, nullptr, &dev_ex);
             }
@@ -2127,19 +2249,26 @@ static uint32_t create_device_common(IDirect3D9 *d3d, bool is_ex, uint32_t adapt
     if (!dev) {
         hr = d3d->CreateDevice(adapter, static_cast<D3DDEVTYPE>(dev_type),
                                focus_win, mt_flags, &pp, &dev);
-        if (FAILED(hr) && !pp.Windowed) {
-            std::fprintf(stderr, "[d3d9/dxvk] Fullscreen CreateDevice failed (hr=0x%08X); retrying windowed...\n",
-                         hr_u32(hr));
+        if (FAILED(hr) && (!pp.Windowed || pp.MultiSampleType != D3DMULTISAMPLE_NONE)) {
+            std::fprintf(stderr, "[d3d9/dxvk] CreateDevice failed (hr=0x%08X, win=%d, ms=%u); retrying windowed...\n",
+                         hr_u32(hr), pp.Windowed, static_cast<uint32_t>(pp.MultiSampleType));
             pp.Windowed = TRUE;
             pp.FullScreen_RefreshRateInHz = 0;
+            pp.MultiSampleType = D3DMULTISAMPLE_NONE;
+            pp.MultiSampleQuality = 0;
             hr = d3d->CreateDevice(adapter, static_cast<D3DDEVTYPE>(dev_type),
                                    focus_win, mt_flags, &pp, &dev);
         }
     }
 
     if (FAILED(hr) || !dev) {
-        std::fprintf(stderr, "[d3d9/dxvk] IDirect3D9::CreateDevice FAILED (hr=0x%08X, hwnd=%p, %ux%u)\n",
-                     hr_u32(hr), static_cast<void *>(focus_win), pp.BackBufferWidth, pp.BackBufferHeight);
+        if (static_cast<D3DDEVTYPE>(dev_type) != D3DDEVTYPE_HAL) {
+            std::fprintf(stderr, "[d3d9/dxvk] Non-HAL CreateDevice probe (dev_type=%u) rejected (hr=0x%08X)\n",
+                         dev_type, hr_u32(hr));
+        } else {
+            std::fprintf(stderr, "[d3d9/dxvk] IDirect3D9::CreateDevice FAILED (hr=0x%08X, hwnd=%p, %ux%u)\n",
+                         hr_u32(hr), static_cast<void *>(focus_win), pp.BackBufferWidth, pp.BackBufferHeight);
+        }
         *out_dev_va = 0;
         return hr_u32(hr);
     }
@@ -4022,6 +4151,174 @@ uint32_t gta4_dxvk_query_get_data(uint32_t q_va, uint32_t data_va, uint32_t size
     }
     return hr_u32(hr);
 }
+
+const gta4_d3d9_backend_ops_t g_gta4_dxvk_backend_ops = {
+    "dxvk",
+    GTA4_BACKEND_DXVK,
+    gta4_dxvk_is_active,
+    gta4_dxvk_shutdown,
+    gta4_dxvk_wait_idle_for_surface_loss,
+    gta4_dxvk_notify_surface_changed,
+    gta4_dxvk_get_surface_generation,
+    gta4_dxvk_hot_recreate_swapchain,
+    gta4_dxvk_set_dump_frame,
+    gta4_dxvk_add_dump_frame,
+    gta4_dxvk_flush_dynamic_buffers,
+    gta4_dxvk_get_dyn_staging_stats,
+    gta4_dxvk_addref,
+    gta4_dxvk_release,
+    gta4_dxvk_get_resource_type,
+    gta4_dxvk_res_get_device,
+    gta4_dxvk_direct3d_create9,
+    gta4_dxvk_direct3d_create9_ex,
+    gta4_dxvk_d3d9_get_adapter_count,
+    gta4_dxvk_d3d9_get_adapter_identifier,
+    gta4_dxvk_d3d9_get_adapter_mode_count,
+    gta4_dxvk_d3d9_enum_adapter_modes,
+    gta4_dxvk_d3d9_get_adapter_display_mode,
+    gta4_dxvk_d3d9_check_device_type,
+    gta4_dxvk_d3d9_check_device_format,
+    gta4_dxvk_d3d9_check_device_multisample_type,
+    gta4_dxvk_d3d9_check_depth_stencil_match,
+    gta4_dxvk_d3d9_check_device_format_conversion,
+    gta4_dxvk_d3d9_get_device_caps,
+    gta4_dxvk_d3d9_create_device,
+    gta4_dxvk_d3d9_create_device_ex,
+    gta4_dxvk_dev_create_additional_swap_chain,
+    gta4_dxvk_dev_get_swap_chain,
+    gta4_dxvk_dev_get_number_of_swap_chains,
+    gta4_dxvk_sc_present,
+    gta4_dxvk_sc_get_front_buffer_data,
+    gta4_dxvk_sc_get_back_buffer,
+    gta4_dxvk_sc_get_raster_status,
+    gta4_dxvk_sc_get_display_mode,
+    gta4_dxvk_sc_get_device,
+    gta4_dxvk_sc_get_present_parameters,
+    gta4_dxvk_dev_test_cooperative_level,
+    gta4_dxvk_dev_get_available_texture_mem,
+    gta4_dxvk_dev_evict_managed_resources,
+    gta4_dxvk_dev_get_direct3d,
+    gta4_dxvk_dev_get_device_caps,
+    gta4_dxvk_dev_get_display_mode,
+    gta4_dxvk_dev_get_creation_parameters,
+    gta4_dxvk_dev_reset,
+    gta4_dxvk_dev_present,
+    gta4_dxvk_dev_get_back_buffer,
+    gta4_dxvk_dev_set_gamma_ramp,
+    gta4_dxvk_dev_get_gamma_ramp,
+    gta4_dxvk_dev_create_texture,
+    gta4_dxvk_dev_create_volume_texture,
+    gta4_dxvk_dev_create_cube_texture,
+    gta4_dxvk_dev_create_vertex_buffer,
+    gta4_dxvk_dev_create_index_buffer,
+    gta4_dxvk_dev_create_render_target,
+    gta4_dxvk_dev_create_depth_stencil_surface,
+    gta4_dxvk_dev_create_offscreen_plain_surface,
+    gta4_dxvk_dev_create_vertex_declaration,
+    gta4_dxvk_dev_create_vertex_shader,
+    gta4_dxvk_dev_create_pixel_shader,
+    gta4_dxvk_dev_create_state_block,
+    gta4_dxvk_dev_create_query,
+    gta4_dxvk_dev_update_surface,
+    gta4_dxvk_dev_update_texture,
+    gta4_dxvk_dev_get_render_target_data,
+    gta4_dxvk_dev_stretch_rect,
+    gta4_dxvk_dev_color_fill,
+    gta4_dxvk_dev_set_render_target,
+    gta4_dxvk_dev_get_render_target,
+    gta4_dxvk_dev_set_depth_stencil_surface,
+    gta4_dxvk_dev_get_depth_stencil_surface,
+    gta4_dxvk_dev_begin_scene,
+    gta4_dxvk_dev_end_scene,
+    gta4_dxvk_dev_clear,
+    gta4_dxvk_dev_set_transform,
+    gta4_dxvk_dev_get_transform,
+    gta4_dxvk_dev_set_transform_host,
+    gta4_dxvk_dev_get_transform_host,
+    gta4_dxvk_dev_set_viewport,
+    gta4_dxvk_dev_get_viewport,
+    gta4_dxvk_dev_set_viewport_host,
+    gta4_dxvk_dev_get_viewport_host,
+    gta4_dxvk_dev_set_scissor_rect,
+    gta4_dxvk_dev_get_scissor_rect,
+    gta4_dxvk_dev_set_scissor_rect_host,
+    gta4_dxvk_dev_get_scissor_rect_host,
+    gta4_dxvk_dev_set_clip_plane,
+    gta4_dxvk_dev_get_clip_plane,
+    gta4_dxvk_dev_set_clip_plane_host,
+    gta4_dxvk_dev_get_clip_plane_host,
+    gta4_dxvk_dev_set_render_state,
+    gta4_dxvk_dev_get_render_state,
+    gta4_dxvk_dev_begin_state_block,
+    gta4_dxvk_dev_end_state_block,
+    gta4_dxvk_dev_get_texture,
+    gta4_dxvk_dev_set_texture,
+    gta4_dxvk_dev_get_texture_stage_state,
+    gta4_dxvk_dev_set_texture_stage_state,
+    gta4_dxvk_dev_get_sampler_state,
+    gta4_dxvk_dev_set_sampler_state,
+    gta4_dxvk_dev_validate_device,
+    gta4_dxvk_dev_set_vertex_declaration,
+    gta4_dxvk_dev_get_vertex_declaration,
+    gta4_dxvk_dev_set_fvf,
+    gta4_dxvk_dev_get_fvf,
+    gta4_dxvk_dev_set_vertex_shader,
+    gta4_dxvk_dev_get_vertex_shader,
+    gta4_dxvk_dev_set_pixel_shader,
+    gta4_dxvk_dev_get_pixel_shader,
+    gta4_dxvk_set_shader_const_f,
+    gta4_dxvk_set_shader_const_i,
+    gta4_dxvk_set_shader_const_b,
+    gta4_dxvk_sync_shader_consts,
+    gta4_dxvk_dev_set_stream_source,
+    gta4_dxvk_dev_get_stream_source,
+    gta4_dxvk_dev_set_stream_source_freq,
+    gta4_dxvk_dev_set_indices,
+    gta4_dxvk_dev_get_indices,
+    gta4_dxvk_dev_draw_primitive,
+    gta4_dxvk_dev_draw_indexed_primitive,
+    gta4_dxvk_dev_draw_primitive_up,
+    gta4_dxvk_dev_draw_indexed_primitive_up,
+    gta4_dxvk_surf_get_desc,
+    gta4_dxvk_surf_lock_rect,
+    gta4_dxvk_surf_unlock_rect,
+    gta4_dxvk_tex_get_level_count,
+    gta4_dxvk_tex_set_lod,
+    gta4_dxvk_tex_get_lod,
+    gta4_dxvk_tex_generate_mip_sublevels,
+    gta4_dxvk_tex_get_level_desc,
+    gta4_dxvk_tex_get_surface_level,
+    gta4_dxvk_tex_lock_rect,
+    gta4_dxvk_tex_unlock_rect,
+    gta4_dxvk_tex_add_dirty_rect,
+    gta4_dxvk_tex_upload_bgra_bottom_up,
+    gta4_dxvk_tex_upload_bgra_top_down,
+    gta4_dxvk_cube_get_level_desc,
+    gta4_dxvk_cube_get_cubemap_surface,
+    gta4_dxvk_cube_lock_rect,
+    gta4_dxvk_cube_unlock_rect,
+    gta4_dxvk_cube_add_dirty_rect,
+    gta4_dxvk_voltex_get_level_desc,
+    gta4_dxvk_voltex_get_volume_level,
+    gta4_dxvk_voltex_lock_box,
+    gta4_dxvk_voltex_unlock_box,
+    gta4_dxvk_voltex_add_dirty_box,
+    gta4_dxvk_vol_get_device,
+    gta4_dxvk_vol_get_container,
+    gta4_dxvk_vol_get_desc,
+    gta4_dxvk_vol_lock_box,
+    gta4_dxvk_vol_unlock_box,
+    gta4_dxvk_buf_lock,
+    gta4_dxvk_buf_unlock,
+    gta4_dxvk_buf_get_desc,
+    gta4_dxvk_sb_capture,
+    gta4_dxvk_sb_apply,
+    gta4_dxvk_query_issue,
+    gta4_dxvk_query_get_data,
+    nullptr,
+    nullptr,
+    nullptr
+};
 
 } /* extern "C" */
 

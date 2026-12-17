@@ -83,6 +83,8 @@ typedef struct {
     int                pad_idx;
     int32_t            axis_min[6];
     int32_t            axis_max[6];
+    uint32_t           buffer_size;
+    uint32_t           axis_mode;
     uint32_t           seq;
 } gta4_di_dev_t;
 
@@ -458,15 +460,24 @@ static void didev_SetProperty(CPU *c) {
     uint32_t self = GTA4_ARG(c, 0), prop = GTA4_ARG(c, 1), pdiph = GTA4_ARG(c, 2);
     pthread_mutex_lock(&g_di_lock);
     gta4_di_dev_t *d = find_di_dev_locked(self);
-    if (d && pdiph && prop == 4u && rd32(pdiph) >= 24u) {
-        int32_t lmin = (int32_t)rd32(pdiph + 16u);
-        int32_t lmax = (int32_t)rd32(pdiph + 20u);
-        if (lmin < lmax) {
-            int ax = resolve_di_axis_idx(rd32(pdiph + 12u), rd32(pdiph + 8u));
-            if (ax == -2) {
-                for (int a = 0; a < 6; ++a) { d->axis_min[a] = lmin; d->axis_max[a] = lmax; }
-            } else if (ax >= 0 && ax < 6) {
-                d->axis_min[ax] = lmin; d->axis_max[ax] = lmax;
+    if (d && pdiph) {
+        uint32_t diph_sz = rd32(pdiph);
+        if (prop == 1u && diph_sz >= 20u) {
+            /* DIPROP_BUFFERSIZE (1) */
+            d->buffer_size = rd32(pdiph + 16u);
+        } else if (prop == 2u && diph_sz >= 20u) {
+            /* DIPROP_AXISMODE (2): 0=REL, 1=ABS */
+            d->axis_mode = rd32(pdiph + 16u);
+        } else if (prop == 4u && diph_sz >= 24u) {
+            int32_t lmin = (int32_t)rd32(pdiph + 16u);
+            int32_t lmax = (int32_t)rd32(pdiph + 20u);
+            if (lmin < lmax) {
+                int ax = resolve_di_axis_idx(rd32(pdiph + 12u), rd32(pdiph + 8u));
+                if (ax == -2) {
+                    for (int a = 0; a < 6; ++a) { d->axis_min[a] = lmin; d->axis_max[a] = lmax; }
+                } else if (ax >= 0 && ax < 6) {
+                    d->axis_min[ax] = lmin; d->axis_max[ax] = lmax;
+                }
             }
         }
     }
@@ -487,11 +498,16 @@ static void didev_GetDeviceState(CPU *c) {
 
         if (have && snap.kind == GTA4_DI_DEV_KEYBOARD && cb == 256u) {
             gta4_sdl_get_keyboard_state((uint8_t *)GTA4_PTR(dst));
+        } else if (have && snap.kind == GTA4_DI_DEV_MOUSE && gta4_sdl_is_mouse_enabled() &&
+                   (cb == 16u || cb == 20u)) {
+            uint8_t ms2[20];
+            gta4_sdl_get_mouse_state2(ms2);
+            memcpy(GTA4_PTR(dst), ms2, cb);
         } else if (have && snap.kind == GTA4_DI_DEV_GAMEPAD && cb >= 64u) {
             gta4_sdl_get_gamepad_state(snap.pad_idx, snap.axis_min, snap.axis_max,
                                        (uint8_t *)GTA4_PTR(dst), cb);
         } else {
-            /* Suppress mouse jitter on handheld (zero out mouse state) */
+            /* Suppress mouse jitter on handheld / unmapped format (zero out state) */
             memset(GTA4_PTR(dst), 0, cb);
         }
     }
@@ -631,6 +647,22 @@ static void didev_EnumEffects(CPU *c) {
     GTA4_RET_STDCALL(c, 4, DI_OK);
 }
 
+static void didev_SetCooperativeLevel(CPU *c) {
+    uint32_t self  = GTA4_ARG(c, 0);
+    uint32_t hwnd  = GTA4_ARG(c, 1);
+    uint32_t flags = GTA4_ARG(c, 2);
+
+    pthread_mutex_lock(&g_di_lock);
+    gta4_di_dev_t *d = find_di_dev_locked(self);
+    int is_mouse = (d && d->kind == GTA4_DI_DEV_MOUSE) ? 1 : 0;
+    pthread_mutex_unlock(&g_di_lock);
+
+    if (is_mouse) {
+        gta4_sdl_set_mouse_coop_exclusive(hwnd, (flags & 1u) != 0u);
+    }
+    GTA4_RET_STDCALL(c, 3, DI_OK);
+}
+
 static void didev_Poll(CPU *c) {
     gta4_sdl_pump_events();
     GTA4_RET_STDCALL(c, 1, DI_OK);
@@ -643,7 +675,7 @@ static uint32_t get_didev8_vtbl(void) {
         didev_GetCapabilities, didev_EnumObjects, didev_GetProperty, didev_SetProperty,
         di_ok_1, di_ok_1,
         didev_GetDeviceState, didev_GetDeviceData,
-        di_ok_2, di_ok_2, di_ok_3, di_ok_4,
+        di_ok_2, di_ok_2, didev_SetCooperativeLevel, di_ok_4,
         didev_GetDeviceInfo,
         di_ok_3, di_ok_4,
         didev_CreateEffect, didev_EnumEffects,

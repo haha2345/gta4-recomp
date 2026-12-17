@@ -201,7 +201,31 @@ void gta4_crt_qsort_override(CPU *c) {
 
 void gta4_register_native_overrides(void) {
     extern void gta4_rage_hash_math_link_anchor(void);
+    extern void gta4_zlib_ng_bridge_link_anchor(void);
+    extern void gta4_rage_hotspots_neon_link_anchor(void);
+    extern void gta4_native_aud_fir8_delay_mix(CPU *c);
+    extern void gta4_native_cr_anim_blend_dispatch(CPU *c);
+    extern void gta4_native_aud_biquad4_svf(CPU *c);
+    extern void gta4_native_cr_anim_eval_vec4(CPU *c);
+    extern void gta4_native_bt_sap_sweep_insert(CPU *c);
+    extern void gta4_native_ph_bucket_weight_norm(CPU *c);
+    extern void gta4_native_aud_dir_atten_5ch(CPU *c);
+    extern void gta4_native_grc_portal_frustum_cull(CPU *c);
+    extern void gta4_native_bvh_collect_aabb_leaves(CPU *c);
+    extern void gta4_native_cr_anim_eval_bone_pose(CPU *c);
+    extern void gta4_native_skel_bone_slerp_xform(CPU *c);
+    extern void gta4_native_aud_spatial_doppler_gain(CPU *c);
+    extern void gta4_native_vis_obb_hull_cull(CPU *c);
+    extern void gta4_native_Matrix34_RotateAxis(CPU *c);
+    extern void gta4_native_aud_biquad_bank_ftz(CPU *c);
+    extern void gta4_native_aud_voice_combine_params(CPU *c);
+    extern void gta4_native_cr_skel_update_world_mats(CPU *c);
+    extern void gta4_native_cr_anim_sibling_eval_a(CPU *c);
+    extern void gta4_native_aud_category_tree_walk(CPU *c);
+    extern void gta4_native_cr_anim_sibling_eval_b(CPU *c);
     gta4_rage_hash_math_link_anchor();
+    gta4_zlib_ng_bridge_link_anchor();
+    gta4_rage_hotspots_neon_link_anchor();
     /* MSVC 2012 CRT hot-path overrides (memmove/memset symbols live in dispatch.c) */
     gta4_dispatch_register_override(0x01789670u, gta4_crt_native_memmove);
     gta4_dispatch_register_override(0x01789CC0u, gta4_crt_native_memset);
@@ -251,6 +275,28 @@ void gta4_register_native_overrides(void) {
     gta4_dispatch_register_override(0x00DC73E0u, gta4_native_grc_effect_apply_pass);
     gta4_dispatch_register_override(0x00DB55C0u, gta4_native_grc_replay_cmdbuf_single);
     gta4_dispatch_register_override(0x010334F0u, gta4_native_grc_replay_cmdbuf_multi);
+
+    /* Priority 4A ARM64 NEON / native C++ hotspot overrides */
+    gta4_dispatch_register_override(0x01241F50u, gta4_native_aud_fir8_delay_mix);
+    gta4_dispatch_register_override(0x00FC7870u, gta4_native_cr_anim_blend_dispatch);
+    gta4_dispatch_register_override(0x01212AC0u, gta4_native_aud_biquad4_svf);
+    gta4_dispatch_register_override(0x00FCAFD0u, gta4_native_cr_anim_eval_vec4);
+    gta4_dispatch_register_override(0x01184450u, gta4_native_bt_sap_sweep_insert);
+    gta4_dispatch_register_override(0x014E58E0u, gta4_native_ph_bucket_weight_norm);
+    gta4_dispatch_register_override(0x01236EB0u, gta4_native_aud_dir_atten_5ch);
+    gta4_dispatch_register_override(0x00DD4C50u, gta4_native_grc_portal_frustum_cull);
+    gta4_dispatch_register_override(0x01483640u, gta4_native_bvh_collect_aabb_leaves);
+    gta4_dispatch_register_override(0x00FD5180u, gta4_native_cr_anim_eval_bone_pose);
+    gta4_dispatch_register_override(0x01583280u, gta4_native_skel_bone_slerp_xform);
+    gta4_dispatch_register_override(0x012402B0u, gta4_native_aud_spatial_doppler_gain);
+    gta4_dispatch_register_override(0x01492D30u, gta4_native_vis_obb_hull_cull);
+    gta4_dispatch_register_override(0x00F95C10u, gta4_native_Matrix34_RotateAxis);
+    gta4_dispatch_register_override(0x01241830u, gta4_native_aud_biquad_bank_ftz);
+    gta4_dispatch_register_override(0x0121FC40u, gta4_native_aud_voice_combine_params);
+    gta4_dispatch_register_override(0x00DF6BE0u, gta4_native_cr_skel_update_world_mats);
+    gta4_dispatch_register_override(0x00FCB8B0u, gta4_native_cr_anim_sibling_eval_a);
+    gta4_dispatch_register_override(0x01228280u, gta4_native_aud_category_tree_walk);
+    gta4_dispatch_register_override(0x00FD6E50u, gta4_native_cr_anim_sibling_eval_b);
 
     /* Simplified Chinese (MiSans) native CFont overrides */
     if (gta4_native_CFont_Initialise)     gta4_dispatch_register_override(0x012AF0F0u, gta4_native_CFont_Initialise);

@@ -95,6 +95,12 @@ void gta4_fixes_set_rp6_preset_mode(int preset_mode);
 int  gta4_fixes_get_rp6_preset_mode(void);
 void gta4_fixes_apply_guest_engine_preset(void);
 
+/* Upscaler & native-res HUD toggles (0=off, 1=metalfx, 2=rcas) */
+void gta4_fixes_set_upscaler_mode(int mode);
+int  gta4_fixes_get_upscaler_mode(void);
+void gta4_fixes_set_hud_native_res(int enabled);
+int  gta4_fixes_get_hud_native_res(void);
+
 /* Frame-pacing, CLoadingScreens 30 FPS guard & pause freeze (called from sc_Present) */
 void gta4_fixes_set_loading_active(int active);
 int  gta4_fixes_is_loading_active(void);

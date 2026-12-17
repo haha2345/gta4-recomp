@@ -11,6 +11,11 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+#ifdef __APPLE__
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE
+#endif
+#endif
 
 #include "audio_backend.h"
 #include "../core/dispatch.h"
@@ -30,6 +35,9 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach/mach_time.h>
+#endif
 
 /* ---- Win32 / DirectSound constants ---- */
 #define DS_OK                       0x00000000u
@@ -72,8 +80,24 @@
 #define GTA4_DS_FREELIST_CAP        512u
 #define GTA4_DMA_MAX_SLICES         64u
 #define GTA4_DMA_TICK_NS            1500000ULL /* 1.5 ms fixed CLOCK_MONOTONIC DMA pull tick */
-#define GTA4_DMA_TARGET_Q_DEPTH     5u
+#define GTA4_DMA_TARGET_Q_DEPTH     10u
 #define GTA4_DMA_FADE_SAMPLES       64u
+
+#ifndef AL_DIRECT_CHANNELS_SOFT
+#define AL_DIRECT_CHANNELS_SOFT     0x1033
+#endif
+#ifndef AL_REMIX_UNMATCHED_SOFT
+#define AL_REMIX_UNMATCHED_SOFT     0x0002
+#endif
+#ifndef AL_NUM_RESAMPLERS_SOFT
+#define AL_NUM_RESAMPLERS_SOFT      0x1210
+#endif
+#ifndef AL_DEFAULT_RESAMPLER_SOFT
+#define AL_DEFAULT_RESAMPLER_SOFT   0x1211
+#endif
+#ifndef AL_SOURCE_RESAMPLER_SOFT
+#define AL_SOURCE_RESAMPLER_SOFT    0x1213
+#endif
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -620,6 +644,34 @@ static uint64_t dma_now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+static void configure_direct_2d_source_locked(ALuint src, uint16_t channels, int is_3d, int32_t pan_mb) {
+    if (!src) return;
+    alGetError();
+    if (alIsExtensionPresent("AL_SOFT_direct_channels")) {
+        ALint mode = AL_FALSE;
+        if (!is_3d && channels >= 2u && pan_mb == 0) {
+            if (alIsExtensionPresent("AL_SOFT_direct_channels_remix")) {
+                mode = AL_REMIX_UNMATCHED_SOFT;
+            } else {
+                mode = AL_TRUE;
+            }
+        }
+        alSourcei(src, AL_DIRECT_CHANNELS_SOFT, mode);
+        if (alGetError() != AL_NO_ERROR && mode == AL_REMIX_UNMATCHED_SOFT) {
+            alSourcei(src, AL_DIRECT_CHANNELS_SOFT, AL_TRUE);
+            alGetError();
+        }
+    }
+    if (alIsExtensionPresent("AL_SOFT_source_resampler")) {
+        ALint num_res = alGetInteger(AL_NUM_RESAMPLERS_SOFT);
+        if (alGetError() == AL_NO_ERROR && num_res >= 3) {
+            ALint best = (num_res >= 4) ? 3 : 2; /* Fast BSinc or Cubic instead of linear */
+            alSourcei(src, AL_SOURCE_RESAMPLER_SOFT, best);
+            alGetError();
+        }
+    }
+}
+
 static void record_al_err_locked(void) {
     ALenum err = alGetError();
     if (err != AL_NO_ERROR) {
@@ -873,7 +925,8 @@ static void dma_pull_one_slice_locked(ds_buffer_t *b, int allow_underrun_count) 
     uint32_t max_frames = sizeof(local_s16) / (sizeof(int16_t) * b->channels);
     if (frames > max_frames) frames = max_frames;
 
-    if (b->dma_slice_fresh[slice_idx]) {
+    int fresh_hit = (b->dma_slice_fresh[slice_idx] != 0u);
+    if (fresh_hit) {
         b->dma_slice_fresh[slice_idx] = 0u;
         convert_guest_pcm_to_s16(GTA4_PTR(b->guest_buf_va + b->dma_pull_pos),
                                  src_bytes, b->src_channels, b->src_bits, b->src_is_float,
@@ -891,11 +944,11 @@ static void dma_pull_one_slice_locked(ds_buffer_t *b, int allow_underrun_count) 
         b->dma_last_frame[0] = pcm[(frames - 1u) * b->channels + 0u];
         b->dma_last_frame[1] = (b->channels > 1u) ? pcm[(frames - 1u) * b->channels + 1u] : b->dma_last_frame[0];
     } else {
+        /* Smooth decay to silence without advancing pull_pos or notify credits */
         if (allow_underrun_count) {
             g_dma_underruns++;
             b->dma_need_fadein = 1;
         }
-        /* Smooth decay from last frame to silence (prevents click/buzz on underrun) */
         uint32_t fade_n = (frames < GTA4_DMA_FADE_SAMPLES) ? frames : GTA4_DMA_FADE_SAMPLES;
         for (uint32_t i = 0u; i < frames; ++i) {
             float w = (i < fade_n) ? (0.5f * (1.0f + cosf((float)M_PI * (float)(i + 1u) / (float)fade_n))) : 0.0f;
@@ -929,10 +982,10 @@ static void dma_pull_one_slice_locked(ds_buffer_t *b, int allow_underrun_count) 
     b->al_q_count++;
     b->stream_queued_bytes += src_bytes;
     g_dma_slices_pulled++;
+    b->dma_last_pull_bytes += src_bytes;
 
     uint32_t prev_play = b->play_cursor;
     b->dma_pull_pos = (b->dma_pull_pos + src_bytes) % b->buf_bytes;
-    b->dma_last_pull_bytes += src_bytes;
     b->play_cursor = b->dma_pull_pos;
     b->write_cursor = (b->play_cursor + b->dma_slice_bytes) % b->buf_bytes;
 
@@ -940,8 +993,9 @@ static void dma_pull_one_slice_locked(ds_buffer_t *b, int allow_underrun_count) 
         for (uint32_t n = 0u; n < b->dma_ring_count; ++n) {
             uint32_t off = b->dma_ring_notifies[n].offset;
             if (cursor_crossed(prev_play, b->play_cursor, off, b->buf_bytes)) {
-                if (b->dma_notify_credits < b->dma_ring_count) {
-                    b->dma_notify_credits++;
+                b->dma_notify_credits++;
+                if (b->dma_notify_credits >= 2u * b->dma_ring_count) {
+                    b->dma_notify_credits -= b->dma_ring_count;
                 }
             }
         }
@@ -961,6 +1015,8 @@ static void *dma_thread_main(void *arg) {
     (void)arg;
 #if defined(__linux__) || defined(__ANDROID__)
     (void)pthread_setname_np(pthread_self(), "GTA4_AudioDMA");
+#elif defined(__APPLE__)
+    (void)pthread_setname_np("GTA4_AudioDMA");
 #endif
     (void)gta4_sched_pin_role(GTA4_THREAD_AUDIO);
 
@@ -1003,6 +1059,20 @@ static void *dma_thread_main(void *arg) {
 #if defined(__linux__) || defined(__ANDROID__)
         while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next_ts, NULL) == EINTR) {
         }
+#elif defined(__APPLE__)
+        {
+            static mach_timebase_info_data_t s_tb = { 0, 0 };
+            if (s_tb.denom == 0u) {
+                mach_timebase_info(&s_tb);
+            }
+            uint64_t now_ns_cur = dma_now_ns();
+            uint64_t target_ns_cur = (uint64_t)next_ts.tv_sec * 1000000000ull + (uint64_t)next_ts.tv_nsec;
+            if (target_ns_cur > now_ns_cur) {
+                uint64_t delta_ns = target_ns_cur - now_ns_cur;
+                uint64_t delta_ticks = (uint64_t)(((__uint128_t)delta_ns * s_tb.denom) / s_tb.numer);
+                mach_wait_until(mach_absolute_time() + delta_ticks);
+            }
+        }
 #else
         struct timespec rel = { 0, (long)GTA4_DMA_TICK_NS };
         nanosleep(&rel, NULL);
@@ -1028,20 +1098,22 @@ static void *dma_thread_main(void *arg) {
                 if (dt_ns > 50000000ull) dt_ns = 50000000ull;
                 b->dma_last_tick_ns = now_ns;
 
-                /* Adaptive rate lock around target q_depth == 5 */
+                /* Crystal-smooth PLL pacing around target q_depth == 10 (58 ms > CoreAudio 32 ms) */
                 uint32_t q = b->al_q_count;
                 double rate_scale = 1.0;
-                if (q <= 3u) rate_scale = 1.08;
-                else if (q == 4u) rate_scale = 1.02;
-                else if (q == GTA4_DMA_TARGET_Q_DEPTH) rate_scale = 1.00;
-                else if (q == 6u) rate_scale = 0.98;
-                else if (q >= 7u && q < 10u) rate_scale = 0.92;
-                else if (q >= 10u) rate_scale = 0.0;
+                if (q <= 5u) rate_scale = 1.015;
+                else if (q <= 7u) rate_scale = 1.005;
+                else if (q == 8u) rate_scale = 1.002;
+                else if (q >= 9u && q <= 11u) rate_scale = 1.000;
+                else if (q == 12u) rate_scale = 0.998;
+                else if (q <= 14u) rate_scale = 0.995;
+                else if (q < 18u) rate_scale = 0.985;
+                else rate_scale = 0.0;
 
                 double bytes_per_ns = ((double)b->sample_rate * (double)b->src_block_align * rate_scale) / 1e9;
                 b->dma_clock_bytes += (double)dt_ns * bytes_per_ns;
 
-                while ((uint64_t)b->dma_clock_bytes >= b->dma_last_pull_bytes + b->dma_slice_bytes &&
+                while (b->dma_clock_bytes >= (double)(b->dma_last_pull_bytes + b->dma_slice_bytes) &&
                        b->al_q_count < GTA4_DS_STREAM_QUEUE_BUFS - 1u) {
                     dma_pull_one_slice_locked(b, 1);
                 }
@@ -1050,8 +1122,14 @@ static void *dma_thread_main(void *arg) {
                     ALint state = AL_STOPPED;
                     alGetSourcei(b->al_source, AL_SOURCE_STATE, &state);
                     if (state != AL_PLAYING) {
-                        alSourcePlay(b->al_source);
-                        record_al_err_locked();
+                        if (state == AL_STOPPED && b->al_q_count < 6u) {
+                            g_dma_underruns++;
+                            dma_prime_silence_locked(b, 6u - b->al_q_count);
+                        }
+                        if (b->al_q_count >= 4u) {
+                            alSourcePlay(b->al_source);
+                            record_al_err_locked();
+                        }
                     }
                 }
                 g_dma_last_q_depth = b->al_q_count;
@@ -1136,9 +1214,13 @@ static void *dma_thread_main(void *arg) {
 static void ensure_dma_thread_locked(void) {
     if (g_dma_started) return;
     g_dma_stop = 0;
-    if (pthread_create(&g_dma_thread, NULL, dma_thread_main, NULL) == 0) {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 2u * 1024u * 1024u);
+    if (pthread_create(&g_dma_thread, &attr, dma_thread_main, NULL) == 0) {
         g_dma_started = 1;
     }
+    pthread_attr_destroy(&attr);
 }
 
 /* ---- Non-DMA IDirectSoundNotify & Stream Monitor Thread ---- */
@@ -1146,6 +1228,8 @@ static void *notify_thread_main(void *arg) {
     (void)arg;
 #if defined(__linux__) || defined(__ANDROID__)
     (void)pthread_setname_np(pthread_self(), "GTA4_AudioNotif");
+#elif defined(__APPLE__)
+    (void)pthread_setname_np("GTA4_AudioNotif");
 #endif
     gta4_sched_pin_role(GTA4_THREAD_AUDIO);
 
@@ -1217,9 +1301,13 @@ static void *notify_thread_main(void *arg) {
 static void ensure_notify_thread_locked(void) {
     if (g_notify_started) return;
     g_notify_stop = 0;
-    if (pthread_create(&g_notify_thread, NULL, notify_thread_main, NULL) == 0) {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 2u * 1024u * 1024u);
+    if (pthread_create(&g_notify_thread, &attr, notify_thread_main, NULL) == 0) {
         g_notify_started = 1;
     }
+    pthread_attr_destroy(&attr);
 }
 
 /* ---- Guest COM Allocation Helpers ---- */
@@ -1266,9 +1354,12 @@ static void apply_source_gain_pan_locked(ds_buffer_t *b) {
     }
     alSourcef(b->al_source, AL_GAIN, gain);
     if (!(b->caps_flags & DSBCAPS_CTRL3D)) {
+        configure_direct_2d_source_locked(b->al_source, b->channels, 0, b->pan_mb);
         float pan_x = clampf_val((float)b->pan_mb / 10000.0f, -1.0f, 1.0f);
         alSourcei(b->al_source, AL_SOURCE_RELATIVE, AL_TRUE);
         alSource3f(b->al_source, AL_POSITION, pan_x, 0.0f, 0.0f);
+    } else {
+        configure_direct_2d_source_locked(b->al_source, b->channels, 1, 0);
     }
 }
 
@@ -1384,6 +1475,15 @@ static void ds_com_qi(CPU *c) {
     if (!ppv) { GTA4_RET_STDCALL(c, 3, DSERR_INVALIDPARAM); return; }
 
     if (!riid_va) {
+        pthread_mutex_lock(&g_al_lock);
+        ds_buffer_t *b = buf_from_obj_locked(self, NULL);
+        if (b) {
+            b->ref_cnt++;
+        }
+        if (self >= GTA4_COM_ARENA_BASE && self + 16u <= GTA4_COM_ARENA_END) {
+            wr32(self + 4u, rd32(self + 4u) + 1u);
+        }
+        pthread_mutex_unlock(&g_al_lock);
         wr32(ppv, self);
         GTA4_RET_STDCALL(c, 3, DS_OK);
         return;
@@ -1402,7 +1502,12 @@ static void ds_com_qi(CPU *c) {
             ds_guid_eq(&iid, &kIID_IDirectSoundBuffer) ||
             ds_guid_eq(&iid, &kIID_IDirectSoundBuffer8)) {
             b->ref_cnt++;
-            out_obj = (kind == DS_OBJ_BUF) ? self : alloc_ds_com_obj(get_dsbuf8_vtbl(), DS_OBJ_BUF, idx, b->gen);
+            if (kind == DS_OBJ_BUF) {
+                out_obj = self;
+                wr32(self + 4u, rd32(self + 4u) + 1u);
+            } else {
+                out_obj = alloc_ds_com_obj(get_dsbuf8_vtbl(), DS_OBJ_BUF, idx, b->gen);
+            }
         } else if (ds_guid_eq(&iid, &kIID_IDirectSound3DBuffer)) {
             b->ref_cnt++;
             out_obj = alloc_ds_com_obj(get_ds3dbuf8_vtbl(), DS_OBJ_3DBUF, idx, b->gen);
@@ -1449,6 +1554,7 @@ static void ds_com_addref(CPU *c) {
     ds_buffer_t *b = buf_from_obj_locked(self, NULL);
     if (b) {
         rc = ++b->ref_cnt;
+        wr32(self + 4u, rd32(self + 4u) + 1u);
     } else if (self >= GTA4_COM_ARENA_BASE && self + 16u <= GTA4_COM_ARENA_END) {
         rc = rd32(self + 4u) + 1u;
         wr32(self + 4u, rc);
@@ -1465,10 +1571,16 @@ static void ds_com_release(CPU *c) {
     if (b) {
         if (b->ref_cnt > 0u) b->ref_cnt--;
         rc = b->ref_cnt;
+        uint32_t own_rc = rd32(self + 4u);
+        if (own_rc > 0u) {
+            own_rc--;
+            wr32(self + 4u, own_rc);
+        }
         if (rc == 0u && !b->is_primary) {
             free_ds_buffer_locked(b);
         }
-        if (g_ds_free_count < GTA4_DS_FREELIST_CAP) {
+        if (own_rc == 0u && g_ds_free_count < GTA4_DS_FREELIST_CAP) {
+            wr32(self + 12u, 0xFFFFFFFFu);
             g_ds_freelist[g_ds_free_count++] = self;
         }
     } else if (self >= GTA4_COM_ARENA_BASE && self + 16u <= GTA4_COM_ARENA_END) {
@@ -1718,7 +1830,7 @@ static void ds8_DuplicateSoundBuffer(CPU *c) {
 
 static void ds8_GetSpeakerConfig(CPU *c) {
     uint32_t pcfg = GTA4_ARG(c, 1);
-    if (pcfg) wr32(pcfg, 0x00000002u); /* DSSPEAKER_STEREO */
+    if (pcfg) wr32(pcfg, 0x00000004u); /* DSSPEAKER_STEREO */
     GTA4_RET_STDCALL(c, 2, DS_OK);
 }
 
@@ -2043,22 +2155,14 @@ static void dsbuf_Play(CPU *c) {
                 b->dma_pull_pos = 0u;
                 b->play_cursor = 0u;
                 b->write_cursor = b->buf_bytes ? (b->dma_slice_bytes % b->buf_bytes) : 0u;
-                b->dma_clock_bytes = 0.0;
+                b->dma_clock_bytes = -(double)b->dma_slice_bytes;
                 b->dma_last_pull_bytes = 0ull;
                 b->dma_last_tick_ns = dma_now_ns();
-                b->dma_notify_credits = (b->dma_ring_count > 0u) ? 1u : 0u;
-                int any_fresh = 0;
-                for (uint32_t s = 0u; s < b->dma_slice_count && s < GTA4_DMA_MAX_SLICES; ++s) {
-                    if (b->dma_slice_fresh[s]) { any_fresh = 1; break; }
-                }
-                uint32_t prime_n = (b->dma_slice_count < 4u) ? b->dma_slice_count : 4u;
-                if (any_fresh) {
-                    for (uint32_t p = 0u; p < prime_n; ++p) {
-                        dma_pull_one_slice_locked(b, 0);
-                    }
-                } else {
-                    dma_prime_silence_locked(b, prime_n);
-                }
+                b->dma_need_fadein = 1;
+                b->dma_last_frame[0] = 0;
+                b->dma_last_frame[1] = 0;
+                b->dma_notify_credits = (b->dma_ring_count >= 5u) ? 5u : ((b->dma_ring_count > 0u) ? 1u : 0u);
+                dma_prime_silence_locked(b, 8u);
             } else {
                 b->dma_last_tick_ns = dma_now_ns();
             }
@@ -2979,7 +3083,11 @@ static void shim_DirectSoundEnumerateA(CPU *c) {
     uint32_t ctx_va = GTA4_ARG(c, 1);
     if (cb_va) {
         uint32_t guid_va = gta4_heap_alloc(16u, 1);
+#ifdef __APPLE__
+        uint32_t desc_va = gta4_guest_strdup("macOS OpenAL CoreAudio Output");
+#else
         uint32_t desc_va = gta4_guest_strdup("RP6 OpenAL AAudio Output");
+#endif
         uint32_t mod_va  = gta4_guest_strdup("openal-soft");
         if (guid_va) ds_write_guid(guid_va, &kDSDEVID_DefaultPlayback);
         invoke_ds_enum_cb(c, cb_va, 0u, gta4_guest_strdup("Primary Sound Driver"), mod_va, ctx_va);
@@ -2998,7 +3106,11 @@ static void shim_DirectSoundEnumerateW(CPU *c) {
     uint32_t ctx_va = GTA4_ARG(c, 1);
     if (cb_va) {
         uint32_t guid_va = gta4_heap_alloc(16u, 1);
+#ifdef __APPLE__
+        uint32_t desc_va = gta4_guest_strdup_utf16("macOS OpenAL CoreAudio Output");
+#else
         uint32_t desc_va = gta4_guest_strdup_utf16("RP6 OpenAL AAudio Output");
+#endif
         uint32_t mod_va  = gta4_guest_strdup_utf16("openal-soft");
         if (guid_va) ds_write_guid(guid_va, &kDSDEVID_DefaultPlayback);
         invoke_ds_enum_cb(c, cb_va, 0u, gta4_guest_strdup_utf16("Primary Sound Driver"), mod_va, ctx_va);
@@ -3079,6 +3191,7 @@ gta4_al_stream_t *gta4_al_stream_open(uint32_t channels, uint32_t sample_rate) {
         pthread_mutex_unlock(&g_al_lock);
         return NULL;
     }
+    configure_direct_2d_source_locked(st->source, (uint16_t)channels, 0, 0);
     alSourcei(st->source, AL_SOURCE_RELATIVE, AL_TRUE);
     alSource3f(st->source, AL_POSITION, 0.0f, 0.0f, 0.0f);
     alSourcef(st->source, AL_GAIN, 1.0f);

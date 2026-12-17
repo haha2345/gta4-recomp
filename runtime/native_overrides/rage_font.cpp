@@ -886,8 +886,14 @@ static bool is_cjk_codepoint_u16(uint16_t ch) {
 }
 
 static bool is_font_chs_renderable_u16(uint16_t ch) {
-    if (ch >= 0x0100u) return true;
-    return (ch == 0x00B7u && gta4_font_lookup_utf16(ch) != GTA4_FONT_INVALID_SLOT);
+    /* Protect the 256 native fonts.dat [MAP] slots (arg_ch = 0x00..0xFF -> +0x20 = 0x20..0x11F)
+     * such as 0xFD keycap padding (ch=0x11D), accented chars, and button glyphs. */
+    if (ch < 0x0120u) {
+        return (ch == 0x00B7u && gta4_font_lookup_utf16(ch) != GTA4_FONT_INVALID_SLOT);
+    }
+    return (ch == 0x3000u ||
+            gta4_font_lookup_utf16(ch) != GTA4_FONT_INVALID_SLOT ||
+            is_cjk_codepoint_u16(ch));
 }
 
 static void guest_call_cdecl1_void(CPU *c, uint32_t fn_va, uint32_t a0) {
@@ -1043,6 +1049,51 @@ static float compute_chs_char_adv_512(uint16_t ch, uint8_t style, bool prop_enab
     return 28.0f;
 }
 
+static inline float cfont_get_screen_aspect(void) {
+    uint32_t w = rd32(GVA(0x019EC884u));
+    uint32_t h = rd32(GVA(0x019EC880u));
+    if (w >= 320u && h >= 200u && w <= 16384u && h <= 16384u) {
+        float a = static_cast<float>(w) / static_cast<float>(h);
+        if (a >= 1.20f && a <= 3.60f) return a;
+    }
+    return 16.0f / 9.0f;
+}
+
+static inline float compute_chs_adv_ratio(uint16_t ch, uint8_t style, bool prop_enabled) {
+    (void)style;
+    if (ch == 0x3000u) return 1.0f;
+    if (ch == 0x00B7u) return 0.50f;
+    if (!prop_enabled) return 1.0f;
+    uint16_t slot = gta4_font_lookup_utf16(ch);
+    if (slot != GTA4_FONT_INVALID_SLOT) {
+        const gta4_glyph_metric_t *m = gta4_font_get_metric(slot);
+        if (m && m->adv_px > 0u) {
+            float r = static_cast<float>(m->adv_px) / 44.0f;
+            if (r < 0.35f) r = 0.35f;
+            if (r > 1.08f) r = 1.08f;
+            return r;
+        }
+    }
+    return 1.0f;
+}
+
+static inline float compute_chs_char_width_norm(uint16_t ch, uint8_t style, bool prop_enabled,
+                                                float scale_x, float scale_y,
+                                                float extra, float slant) {
+    float res_x = rd_f32(GVA(0x019C6690u));
+    if (res_x <= 0.0f) res_x = 512.0f;
+    if (scale_y > 0.0f) {
+        float line_h_c = rd_f32(GVA(0x01815F6Cu));
+        if (line_h_c <= 0.0f) line_h_c = 0.065580f;
+        float aspect    = cfont_get_screen_aspect();
+        float em_w_norm = (scale_y * line_h_c) / aspect;
+        float adv_ratio = compute_chs_adv_ratio(ch, style, prop_enabled);
+        return adv_ratio * em_w_norm + (extra / res_x + slant) * scale_x;
+    }
+    float adv_512 = compute_chs_char_adv_512(ch, style, prop_enabled);
+    return ((adv_512 + extra) / res_x + slant) * scale_x;
+}
+
 static bool read_file_bytes(const char *path, std::vector<uint8_t> *out) {
     if (!path || !out) return false;
     FILE *fp = fopen(path, "rb");
@@ -1092,16 +1143,22 @@ static void parse_json_string(const char *&p, const char *end, std::string &out)
 
 extern "C" {
 
-__attribute__((weak)) void L_012AF0F0_orig(CPU *c);
-__attribute__((weak)) void L_012B2BB0_orig(CPU *c);
-__attribute__((weak)) void L_012AF920_orig(CPU *c);
-__attribute__((weak)) void L_012A00A0_orig(CPU *c);
-__attribute__((weak)) void L_012AC7C0_orig(CPU *c);
-__attribute__((weak)) void L_012ABDE0_orig(CPU *c);
-__attribute__((weak)) void L_012AC1E0_orig(CPU *c);
-__attribute__((weak)) void L_012AC6C0_orig(CPU *c);
-__attribute__((weak)) void L_012B1140_orig(CPU *c);
-__attribute__((weak)) void L_012AC150(CPU *c);
+#ifdef __APPLE__
+#define GTA4_WEAK_LIFTED_IMPORT __attribute__((weak_import))
+#else
+#define GTA4_WEAK_LIFTED_IMPORT __attribute__((weak))
+#endif
+
+GTA4_WEAK_LIFTED_IMPORT void L_012AF0F0_orig(CPU *c);
+GTA4_WEAK_LIFTED_IMPORT void L_012B2BB0_orig(CPU *c);
+GTA4_WEAK_LIFTED_IMPORT void L_012AF920_orig(CPU *c);
+GTA4_WEAK_LIFTED_IMPORT void L_012A00A0_orig(CPU *c);
+GTA4_WEAK_LIFTED_IMPORT void L_012AC7C0_orig(CPU *c);
+GTA4_WEAK_LIFTED_IMPORT void L_012ABDE0_orig(CPU *c);
+GTA4_WEAK_LIFTED_IMPORT void L_012AC1E0_orig(CPU *c);
+GTA4_WEAK_LIFTED_IMPORT void L_012AC6C0_orig(CPU *c);
+GTA4_WEAK_LIFTED_IMPORT void L_012B1140_orig(CPU *c);
+GTA4_WEAK_LIFTED_IMPORT void L_012AC150(CPU *c);
 
 int gta4_font_load_chs_tables(const char *whm_table_path, const char *custom_json_path) {
     int loaded = 0;
@@ -1234,8 +1291,10 @@ void gta4_native_CFont_GetCharSize(CPU *c) {
     uint16_t arg_ch    = static_cast<uint16_t>(rd32(c->esp + 4u));
     uint8_t  use_extra = static_cast<uint8_t>(rd32(c->esp + 8u));
     uint16_t ch        = static_cast<uint16_t>(arg_ch + 0x20u);
+    uint8_t  style     = rd8(GVA(0x019C66C1u));
 
-    if (!is_font_chs_renderable_u16(ch) || !gta4_font_is_ready()) {
+    if (!is_font_chs_renderable_u16(ch) || !gta4_font_is_ready() ||
+        (ch == 0x00B7u && style >= 3u)) {
         if (L_012AC7C0_orig) {
             L_012AC7C0_orig(c);
         } else {
@@ -1245,20 +1304,17 @@ void gta4_native_CFont_GetCharSize(CPU *c) {
         return;
     }
 
-    uint8_t style        = rd8(GVA(0x019C66C1u));
     uint8_t sub          = rd8(GVA(0x019C66BDu));
     bool    prop_enabled = (rd8(GVA(0x019C66BEu)) != 0u);
 
-    float adv_512 = compute_chs_char_adv_512(ch, style, prop_enabled);
     float extra   = (use_extra && style < 4u && sub < 3u)
                         ? rd_f32(GVA(0x01B2567Cu + (static_cast<uint32_t>(style) * 0x96u + sub) * 4u))
                         : 0.0f;
-    float res_x   = rd_f32(GVA(0x019C6690u));
-    if (res_x <= 0.0f) res_x = 512.0f;
     float slant   = rd_f32(GVA(0x019C66C4u));
     float scale_x = rd_f32(GVA(0x019C66A4u));
+    float scale_y = rd_f32(GVA(0x019C66A8u));
 
-    float w = ((adv_512 + extra) / res_x + slant) * scale_x;
+    float w = compute_chs_char_width_norm(ch, style, prop_enabled, scale_x, scale_y, extra, slant);
     fpush(c, static_cast<double>(w));
     c->esp += 4u;
 }
@@ -1303,15 +1359,22 @@ static inline float compute_char_width_normal(CPU *c, uint32_t slot, uint16_t ch
 
     uint32_t base = GVA(0x01B2BF18u + slot * 0x48u);
     float   scale_x      = rd_f32(base + 0x04u);
+    float   scale_y      = rd_f32(base + 0x08u);
     bool    prop_enabled = (rd8(base + 0x16u) != 0u);
     uint8_t style        = rd8(base + 0x28u);
     uint8_t sub          = rd8(base + 0x29u);
     float   slant        = rd_f32(base + 0x34u);
 
+    float extra = (style < 4u && sub < 3u)
+                      ? rd_f32(GVA(0x01B2567Cu + (static_cast<uint32_t>(style) * 0x96u + sub) * 4u))
+                      : 0.0f;
+    if (is_font_chs_renderable_u16(ch) && gta4_font_is_ready() &&
+        !(ch == 0x00B7u && style >= 3u)) {
+        return compute_chs_char_width_norm(ch, style, prop_enabled, scale_x, scale_y, extra, slant);
+    }
+
     float adv_512;
-    if (is_font_chs_renderable_u16(ch) && gta4_font_is_ready()) {
-        adv_512 = compute_chs_char_adv_512(ch, style, prop_enabled);
-    } else if (!prop_enabled) {
+    if (!prop_enabled) {
         if (style < 4u) {
             float u = rd_f32(GVA(0x01B25678u + static_cast<uint32_t>(style) * 0x258u));
             adv_512 = (u > 0.0f) ? u : 25.0f;
@@ -1324,9 +1387,6 @@ static inline float compute_char_width_normal(CPU *c, uint32_t slot, uint16_t ch
         adv_512 = (ch == 0x0020u) ? 9.0f : 18.0f;
     }
 
-    float extra = (style < 4u && sub < 3u)
-                      ? rd_f32(GVA(0x01B2567Cu + (static_cast<uint32_t>(style) * 0x96u + sub) * 4u))
-                      : 0.0f;
     float res_x = rd_f32(GVA(0x019C6690u));
     if (res_x <= 0.0f) res_x = 512.0f;
 
@@ -1577,13 +1637,15 @@ static float measure_cfont_range_cpp(CPU *c, uint32_t slot, uint32_t start_va, u
 void gta4_native_CFont_GetCharSizeNormal(CPU *c) {
     uint16_t arg_ch = static_cast<uint16_t>(rd32(c->esp + 4u));
     uint16_t ch     = static_cast<uint16_t>(arg_ch + 0x20u);
+    uint32_t slot   = cfont_get_active_slot(c);
+    uint8_t  style  = rd8(GVA(0x01B2BF18u + slot * 0x48u + 0x28u));
 
-    if ((!is_font_chs_renderable_u16(ch) || !gta4_font_is_ready()) && L_012ABDE0_orig) {
+    if ((!is_font_chs_renderable_u16(ch) || !gta4_font_is_ready() ||
+         (ch == 0x00B7u && style >= 3u)) && L_012ABDE0_orig) {
         L_012ABDE0_orig(c);
         return;
     }
 
-    uint32_t slot = cfont_get_active_slot(c);
     float w = compute_char_width_normal(c, slot, ch);
     fpush(c, static_cast<double>(w));
     c->esp += 4u;
@@ -1684,6 +1746,12 @@ void gta4_native_CFont_GetNextWord(CPU *c) {
     c->esp += 4u;
 }
 
+static void (*g_hud_draw_cb)(void) = nullptr;
+
+void gta4_font_set_hud_draw_cb(void (*cb)(void)) {
+    g_hud_draw_cb = cb;
+}
+
 void gta4_native_CFont_RenderChar(CPU *c) {
     if (rd32(GVA(0x019C66C8u)) != 0u) {
         if (L_012B1140_orig) L_012B1140_orig(c);
@@ -1693,8 +1761,10 @@ void gta4_native_CFont_RenderChar(CPU *c) {
 
     uint16_t arg_ch = static_cast<uint16_t>(rd32(c->esp + 12u));
     uint16_t ch     = static_cast<uint16_t>(arg_ch + 0x20u);
+    uint8_t  style  = rd8(GVA(0x019C66C1u));
 
-    if (!is_font_chs_renderable_u16(ch) || !gta4_font_is_ready()) {
+    if (!is_font_chs_renderable_u16(ch) || !gta4_font_is_ready() ||
+        (ch == 0x00B7u && style >= 3u)) {
         if (L_012B1140_orig) L_012B1140_orig(c);
         else c->esp += 4u;
         return;
@@ -1749,17 +1819,18 @@ void gta4_native_CFont_RenderChar(CPU *c) {
 
     float res_x = rd_f32(GVA(0x019C6690u));
     if (res_x <= 0.0f) res_x = 512.0f;
-    uint8_t style = rd8(GVA(0x019C66C1u));
-    float adv_512 = compute_chs_char_adv_512(ch, style, rd8(GVA(0x019C66BEu)) != 0u);
-    float adv_norm = (adv_512 / res_x) * scale_x;
+    float adv_norm = compute_chs_char_width_norm(
+        ch, style, rd8(GVA(0x019C66BEu)) != 0u, scale_x, scale_y, 0.0f, 0.0f);
 
     const float cell_scale = static_cast<float>(GTA4_FONT_ACTIVE_PX) / 44.0f;
-    float box_w = (31.0f / res_x) * scale_x * cell_scale;
     float box_h = char_h_norm * cell_scale;
+    float box_w = (scale_y > 0.0f)
+                      ? (box_h / cfont_get_screen_aspect())
+                      : ((31.0f / res_x) * scale_x * cell_scale);
 
     float qx0 = x + 0.5f * adv_norm - 0.5f * box_w;
     float qx1 = qx0 + box_w;
-    float qy0 = y - 0.18f * char_h_norm;
+    float qy0 = y - 0.16f * char_h_norm;
     float qy1 = qy0 + box_h;
 
     uint32_t color     = rd32(GVA(0x019C66B0u));
@@ -1784,6 +1855,8 @@ void gta4_native_CFont_RenderChar(CPU *c) {
     wr_f32(uv_va + 4u,  v1);
     wr_f32(uv_va + 8u,  u1);
     wr_f32(uv_va + 12u, v0);
+
+    if (g_hud_draw_cb) g_hud_draw_cb();
 
     if (flag != 0u) {
         /* Flush any preceding queued ASCII/Latin glyphs first to preserve Z-order */

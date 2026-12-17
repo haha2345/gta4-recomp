@@ -23,6 +23,9 @@
 #include <fnmatch.h>
 #include <limits.h>
 #include <pthread.h>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,7 +44,9 @@
  * ============================================================================ */
 static char g_game_dir[1024]          = ".";
 static char g_game_writable_dir[1024] = ".";
+static int  g_writable_dir_explicit   = 0;
 static char g_docs_dir[1024]          = "";
+static char g_save_override_dir[1024] = "";
 static char g_cwd_win[1024]           = "C:\\GTAIV";
 static char g_exe_win[1024]           = "C:\\GTAIV\\GTAIV.exe";
 static char g_cmdline_override[2048]  = "";
@@ -87,14 +92,44 @@ static pthread_once_t         g_active_threads_cv_once = PTHREAD_ONCE_INIT;
 static uint32_t               g_active_guest_threads = 0u;
 
 static gta4_episode_t         g_episode             = GTA4_EPISODE_IV;
+#if defined(__ANDROID__)
 static gta4_ui_scale_mode_t   g_ui_scale            = GTA4_UI_SCALE_RP6_DEFAULT;
+#else
+static gta4_ui_scale_mode_t   g_ui_scale            = GTA4_UI_SCALE_ORIGINAL;
+#endif
 
 static void init_monotonic_cond(pthread_cond_t *cv) {
+#ifdef __APPLE__
+    pthread_cond_init(cv, NULL);
+#else
     pthread_condattr_t attr;
     pthread_condattr_init(&attr);
     pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
     pthread_cond_init(cv, &attr);
     pthread_condattr_destroy(&attr);
+#endif
+}
+
+static int cond_timedwait_monotonic_abs(pthread_cond_t *cv, pthread_mutex_t *mtx,
+                                        const struct timespec *deadline) {
+#ifdef __APPLE__
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (now.tv_sec > deadline->tv_sec ||
+        (now.tv_sec == deadline->tv_sec && now.tv_nsec >= deadline->tv_nsec)) {
+        return ETIMEDOUT;
+    }
+    struct timespec rel;
+    rel.tv_sec  = deadline->tv_sec - now.tv_sec;
+    rel.tv_nsec = deadline->tv_nsec - now.tv_nsec;
+    if (rel.tv_nsec < 0) {
+        rel.tv_sec  -= 1;
+        rel.tv_nsec += 1000000000L;
+    }
+    return pthread_cond_timedwait_relative_np(cv, mtx, &rel);
+#else
+    return pthread_cond_timedwait(cv, mtx, deadline);
+#endif
 }
 
 static void pause_init_cv_once(void) { init_monotonic_cond(&g_pause_cv); }
@@ -296,8 +331,8 @@ static int is_ui_dat_overlay_target(const char *rel_lower) {
     return (strcmp(base, "hud.dat") == 0 ||
             strcmp(base, "frontend_360.dat") == 0 ||
             strcmp(base, "radiologo.dat") == 0 ||
-            strcmp(base, "fonts.dat") == 0 ||
-            strcmp(base, "visualsettings.dat") == 0);
+            strcmp(base, "visualsettings.dat") == 0 ||
+            strcmp(base, "american.gxt") == 0);
 }
 
 void gta4_vfs_register_overlay_hook(gta4_vfs_overlay_cb cb, void *user) {
@@ -420,12 +455,25 @@ void gta4_win32_set_game_dir(const char *dir) {
     snprintf(g_game_dir, sizeof(g_game_dir), "%s", dir);
     size_t n = strlen(g_game_dir);
     while (n > 1u && g_game_dir[n - 1u] == '/') g_game_dir[--n] = '\0';
-    snprintf(g_game_writable_dir, sizeof(g_game_writable_dir), "%s", g_game_dir);
+    if (!g_writable_dir_explicit) {
+#ifdef __APPLE__
+        const char *home = getenv("HOME");
+        if (home && home[0]) {
+            snprintf(g_game_writable_dir, sizeof(g_game_writable_dir),
+                     "%s/Library/Application Support/gta4-recomp", home);
+        } else {
+            snprintf(g_game_writable_dir, sizeof(g_game_writable_dir), "%s", g_game_dir);
+        }
+#else
+        snprintf(g_game_writable_dir, sizeof(g_game_writable_dir), "%s", g_game_dir);
+#endif
+    }
     gta4_win32_invalidate_path_cache();
 }
 
 void gta4_win32_set_writable_base_dir(const char *dir) {
     if (!dir || !dir[0]) return;
+    g_writable_dir_explicit = 1;
     snprintf(g_game_writable_dir, sizeof(g_game_writable_dir), "%s", dir);
     size_t n = strlen(g_game_writable_dir);
     while (n > 1u && g_game_writable_dir[n - 1u] == '/') g_game_writable_dir[--n] = '\0';
@@ -451,11 +499,22 @@ const char *gta4_win32_get_docs_dir(char *out_dir, size_t cap) {
     if (env_docs && env_docs[0]) {
         snprintf(out_dir, cap, "%s", env_docs);
     } else {
+#ifdef __APPLE__
+        const char *home = getenv("HOME");
+        if (!g_writable_dir_explicit && home && home[0]) {
+            snprintf(out_dir, cap, "%s/Library/Application Support/gta4-recomp", home);
+        } else {
+            snprintf(out_dir, cap, "%s/gta4_save", g_game_writable_dir);
+        }
+#else
         snprintf(out_dir, cap, "%s/gta4_save", g_game_writable_dir);
+#endif
     }
     mkdir_p(out_dir);
     return out_dir;
 }
+
+static int copy_file_atomic(const char *src_path, const char *dst_path);
 
 const char *gta4_win32_get_save_dir(char *out_dir, size_t cap) {
     if (!out_dir || cap == 0u) return NULL;
@@ -463,6 +522,156 @@ const char *gta4_win32_get_save_dir(char *out_dir, size_t cap) {
     if (!gta4_win32_get_docs_dir(docs, sizeof(docs))) return NULL;
     snprintf(out_dir, cap, "%s/Rockstar Games/GTA IV", docs);
     mkdir_p(out_dir);
+    return out_dir;
+}
+
+void gta4_win32_set_save_override_dir(const char *dir) {
+    if (dir && dir[0]) {
+        snprintf(g_save_override_dir, sizeof(g_save_override_dir), "%s", dir);
+        size_t n = strlen(g_save_override_dir);
+        while (n > 1u && (g_save_override_dir[n - 1u] == '/' || g_save_override_dir[n - 1u] == '\\')) {
+            g_save_override_dir[--n] = '\0';
+        }
+        mkdir_p(g_save_override_dir);
+    } else {
+        g_save_override_dir[0] = '\0';
+    }
+    gta4_win32_invalidate_path_cache();
+}
+
+const char *gta4_win32_get_save_override_dir(void) {
+    if (g_save_override_dir[0]) return g_save_override_dir;
+    const char *env = getenv("GTA4_SAVE_DIR");
+    return (env && env[0]) ? env : NULL;
+}
+
+static int is_atomic_sidecar_name(const char *name) {
+    if (!name || !name[0]) return 0;
+    if (strcmp(name, ".DS_Store") == 0) return 1;
+    if (name[0] == '.' && name[1] == '_') return 1;
+    size_t len = strlen(name);
+    if (len >= 8u && strcasecmp(name + len - 8u, ".bak.tmp") == 0) return 1;
+    if (len >= 4u && (strcasecmp(name + len - 4u, ".tmp") == 0 ||
+                      strcasecmp(name + len - 4u, ".bak") == 0)) return 1;
+    return 0;
+}
+
+static int is_8hex_dir_name(const char *s) {
+    if (!s) return 0;
+    for (int i = 0; i < 8; ++i) {
+        if (!isxdigit((unsigned char)s[i])) return 0;
+    }
+    return s[8] == '\0';
+}
+
+static int dir_has_sgta4_files(const char *dir) {
+    if (!dir || !dir[0]) return 0;
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    int found = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        if (strncasecmp(ent->d_name, "SGTA4", 5) == 0 && !is_atomic_sidecar_name(ent->d_name)) {
+            found = 1;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+const char *gta4_win32_get_profile_save_dir(char *out_dir, size_t cap,
+                                            char *out_prof_id8, size_t id_cap,
+                                            int create_if_missing) {
+    if (!out_dir || cap == 0u) return NULL;
+    char prof_id[16] = "F0000001";
+    const char *ovr = gta4_win32_get_save_override_dir();
+    if (ovr && ovr[0]) {
+        snprintf(out_dir, cap, "%s", ovr);
+        size_t n = strlen(out_dir);
+        while (n > 1u && (out_dir[n - 1u] == '/' || out_dir[n - 1u] == '\\')) {
+            out_dir[--n] = '\0';
+        }
+        if (create_if_missing) mkdir_p(out_dir);
+        if (out_prof_id8 && id_cap > 0u) snprintf(out_prof_id8, id_cap, "%s", prof_id);
+        return out_dir;
+    }
+
+    char docs[1024];
+    if (!gta4_win32_get_docs_dir(docs, sizeof(docs))) return NULL;
+
+    char profiles_root[1200];
+    snprintf(profiles_root, sizeof(profiles_root), "%s/Rockstar Games/GTA IV/Profiles", docs);
+
+    char default_dir[1280];
+    snprintf(default_dir, sizeof(default_dir), "%s/%s", profiles_root, prof_id);
+
+    /* If default F0000001 has no saves yet, adopt an existing Windows PC <8-hex> profile folder with SGTA4* files. */
+    if (!dir_has_sgta4_files(default_dir)) {
+        DIR *pd = opendir(profiles_root);
+        if (pd) {
+            struct dirent *ent;
+            while ((ent = readdir(pd)) != NULL) {
+                if (!is_8hex_dir_name(ent->d_name)) continue;
+                char cand[1280];
+                struct stat st;
+                snprintf(cand, sizeof(cand), "%s/%s", profiles_root, ent->d_name);
+                if (stat(cand, &st) == 0 && S_ISDIR(st.st_mode) && dir_has_sgta4_files(cand)) {
+                    for (int i = 0; i < 8; ++i) {
+                        prof_id[i] = (char)toupper((unsigned char)ent->d_name[i]);
+                    }
+                    prof_id[8] = '\0';
+                    break;
+                }
+            }
+            closedir(pd);
+        }
+    }
+
+    snprintf(out_dir, cap, "%s/%s", profiles_root, prof_id);
+    if (create_if_missing) {
+        mkdir_p(out_dir);
+
+        /* Convenience bridge: <docs_dir>/savegames <-> Profiles/<prof_id> */
+        char link_path[1200];
+        char rel_target[128];
+        snprintf(link_path, sizeof(link_path), "%s/savegames", docs);
+        snprintf(rel_target, sizeof(rel_target), "Rockstar Games/GTA IV/Profiles/%s", prof_id);
+        struct stat lst;
+        if (lstat(link_path, &lst) != 0) {
+            (void)symlink(rel_target, link_path);
+        } else if (S_ISLNK(lst.st_mode)) {
+            char cur_target[512];
+            ssize_t rlen = readlink(link_path, cur_target, sizeof(cur_target) - 1u);
+            if (rlen >= 0) {
+                cur_target[rlen] = '\0';
+                if (strcmp(cur_target, rel_target) != 0) {
+                    unlink(link_path);
+                    (void)symlink(rel_target, link_path);
+                }
+            }
+        } else if (S_ISDIR(lst.st_mode)) {
+            /* If user placed SGTA4* files inside a real savegames/ folder, import missing slots into active profile. */
+            DIR *sd = opendir(link_path);
+            if (sd) {
+                struct dirent *ent;
+                while ((ent = readdir(sd)) != NULL) {
+                    if (strncasecmp(ent->d_name, "SGTA4", 5) != 0 || is_atomic_sidecar_name(ent->d_name)) continue;
+                    char src_f[1400], dst_f[1400];
+                    struct stat sst, dst;
+                    snprintf(src_f, sizeof(src_f), "%s/%s", link_path, ent->d_name);
+                    snprintf(dst_f, sizeof(dst_f), "%s/%s", out_dir, ent->d_name);
+                    if (stat(src_f, &sst) == 0 && S_ISREG(sst.st_mode) && stat(dst_f, &dst) != 0) {
+                        (void)copy_file_atomic(src_f, dst_f);
+                    }
+                }
+                closedir(sd);
+            }
+        }
+    }
+
+    if (out_prof_id8 && id_cap > 0u) snprintf(out_prof_id8, id_cap, "%s", prof_id);
     return out_dir;
 }
 
@@ -617,6 +826,45 @@ static void resolve_case_insensitive(const char *base_dir, const char *rel_path,
         }
 
         struct stat st;
+#ifdef __APPLE__
+        /* On case-insensitive APFS, stat() succeeds with caller casing; walk readdir for canonical d_name */
+        int matched = 0;
+        DIR *d = opendir(cur);
+        if (d) {
+            struct dirent *ent;
+            while ((ent = readdir(d)) != NULL) {
+                if (strcasecmp(ent->d_name, tok) == 0) {
+                    if (strcmp(cur, "/") == 0) {
+                        snprintf(cur, sizeof(cur), "/%s", ent->d_name);
+                    } else {
+                        size_t clen = strlen(cur);
+                        if (clen + 1 < sizeof(cur)) {
+                            snprintf(cur + clen, sizeof(cur) - clen, "/%s", ent->d_name);
+                        }
+                    }
+                    matched = 1;
+                    break;
+                }
+            }
+            closedir(d);
+        }
+        if (!matched && stat(cand, &st) == 0) {
+            snprintf(cur, sizeof(cur), "%s", cand);
+            matched = 1;
+        }
+        if (!matched) {
+            all_existed = 0;
+            snprintf(cur, sizeof(cur), "%s", cand);
+            if (for_write) {
+                char *rest = strtok_r(NULL, "", &saveptr);
+                if (rest) {
+                    size_t len = strlen(cur);
+                    snprintf(cur + len, sizeof(cur) - len, "/%s", rest);
+                }
+                break;
+            }
+        }
+#else
         if (stat(cand, &st) == 0) {
             snprintf(cur, sizeof(cur), "%s", cand);
         } else {
@@ -653,6 +901,7 @@ static void resolve_case_insensitive(const char *base_dir, const char *rel_path,
                 }
             }
         }
+#endif
         tok = strtok_r(NULL, "/", &saveptr);
     }
 
@@ -697,6 +946,10 @@ static const char *strip_game_prefix_rel(const char *win_path, int *out_is_abs) 
 static int is_update_overlay_rel(const char *norm_rel) {
     if (!norm_rel || !norm_rel[0] || norm_rel[0] == '/') return 0;
     if (strncasecmp(norm_rel, "update/", 7) == 0 || strcasecmp(norm_rel, "update") == 0) return 0;
+    const char *base = strrchr(norm_rel, '/');
+    base = base ? (base + 1) : norm_rel;
+    /* Skip update/frontend_menus.xml (ASI-dependent FusionFix options like PREF_RAWINPUT) */
+    if (strcasecmp(base, "frontend_menus.xml") == 0) return 0;
     return (strncasecmp(norm_rel, "common/", 7) == 0 || strcasecmp(norm_rel, "common") == 0 ||
             strncasecmp(norm_rel, "pc/", 3) == 0     || strcasecmp(norm_rel, "pc") == 0 ||
             strncasecmp(norm_rel, "tlad/", 5) == 0   || strcasecmp(norm_rel, "tlad") == 0 ||
@@ -731,6 +984,19 @@ int gta4_win32_resolve_path(const char *win_path, char *out_host, size_t cap, in
 
             char base_root[1056];
             const char *sub_after = NULL;
+            const char *ovr = gta4_win32_get_save_override_dir();
+            const char *prof_pos = (ovr && ovr[0]) ? strcasestr(after_norm, "Rockstar Games/GTA IV/Profiles/") : NULL;
+            if (prof_pos) {
+                const char *prof_after = prof_pos + strlen("Rockstar Games/GTA IV/Profiles/");
+                const char *slash = strchr(prof_after, '/');
+                if (!slash || slash[1] == '\0') {
+                    if (for_write) mkdir_p(ovr);
+                    snprintf(out_host, cap, "%s", ovr);
+                    return 0;
+                }
+                resolve_case_insensitive(ovr, slash + 1, out_host, cap, for_write, 0);
+                return 0;
+            }
             const char *app_loc = strcasestr(after_norm, "AppData/Local/");
             const char *docs_sub = strcasestr(after_norm, "Documents/");
             if (app_loc) {
@@ -1094,6 +1360,11 @@ typedef struct {
             int             is_audio_thread;
             int             has_affinity_mask;
             uint32_t        affinity_mask;
+            int             desired_prio;
+            int             qos_pending;
+            int             is_utility_named;
+            int             is_protected_thread;
+            int             pt_valid;
         } thread;
         struct {
             kobj_find_item_t *items;
@@ -1716,6 +1987,16 @@ typedef struct {
     uint32_t stack_size;
 } thread_boot_t;
 
+#ifdef __APPLE__
+__attribute__((weak)) int gta4_sched_is_protected_pthread(pthread_t pt) {
+    (void)pt;
+    return 0;
+}
+#else
+__attribute__((weak)) extern int gta4_sched_is_protected_pthread(pthread_t pt);
+#endif
+
+#ifndef __APPLE__
 static int win32_prio_to_nice(int prio) {
     if (prio <= -15) return 15;
     if (prio <= -2)  return 10;
@@ -1725,9 +2006,117 @@ static int win32_prio_to_nice(int prio) {
     if (prio == 2)   return -8;
     return -12;
 }
+#endif
 
 static void apply_win32_thread_priority(pid_t ktid, int prio) {
+#ifdef __APPLE__
+    if (ktid == 0) {
+        qos_class_t qos = QOS_CLASS_USER_INITIATED;
+        if (prio >= 2)       qos = QOS_CLASS_USER_INTERACTIVE;
+        else if (prio >= 0)  qos = QOS_CLASS_USER_INITIATED;
+        else                 qos = QOS_CLASS_UTILITY;
+        (void)pthread_set_qos_class_self_np(qos, 0);
+    }
+#else
     (void)setpriority(PRIO_PROCESS, (id_t)ktid, win32_prio_to_nice(prio));
+#endif
+}
+
+static inline int is_current_thread_protected(void) {
+    if (g_tls_main_exit_jmpbuf != NULL) return 1;
+    kobj_t *obj = g_tls_thread_obj;
+    if (obj && obj->kind == HOBJ_THREAD &&
+        (obj->u.thread.is_audio_thread || obj->u.thread.is_protected_thread)) {
+        return 1;
+    }
+    if (gta4_sched_is_protected_pthread && gta4_sched_is_protected_pthread(pthread_self())) {
+        return 1;
+    }
+    return 0;
+}
+
+static inline int is_thread_obj_protected_locked(const kobj_t *obj) {
+    if (!obj || obj->kind != HOBJ_THREAD) return 0;
+    if (obj->u.thread.is_audio_thread || obj->u.thread.is_protected_thread) return 1;
+    if (!obj->u.thread.exited &&
+        __atomic_load_n(&obj->u.thread.pt_valid, __ATOMIC_ACQUIRE) &&
+        gta4_sched_is_protected_pthread &&
+        gta4_sched_is_protected_pthread(obj->u.thread.pt)) {
+        return 1;
+    }
+    return 0;
+}
+
+static inline void flush_self_qos_if_pending(void) {
+#ifdef __APPLE__
+    kobj_t *obj = g_tls_thread_obj;
+    if (!obj || obj->kind != HOBJ_THREAD) return;
+    if (__builtin_expect(__atomic_load_n(&obj->u.thread.qos_pending, __ATOMIC_ACQUIRE) == 0, 1)) {
+        return;
+    }
+    pthread_mutex_lock(&obj->u.thread.mtx);
+    int pending  = __atomic_exchange_n(&obj->u.thread.qos_pending, 0, __ATOMIC_ACQ_REL);
+    int eff_prio = obj->u.thread.desired_prio;
+    int is_prot  = is_thread_obj_protected_locked(obj) || (g_tls_main_exit_jmpbuf != NULL);
+    int is_util  = obj->u.thread.is_utility_named;
+    pthread_mutex_unlock(&obj->u.thread.mtx);
+    if (pending) {
+        if (is_prot && eff_prio < 2) {
+            eff_prio = 2;
+        } else if (is_util && eff_prio < 2) {
+            eff_prio = -2;
+        }
+        g_tls_thread_priority = eff_prio;
+        apply_win32_thread_priority(0, eff_prio);
+    }
+#endif
+}
+
+static int str_contains_ci(const char *hay, const char *needle) {
+    if (!hay || !needle || !needle[0]) return 0;
+    size_t nlen = strlen(needle);
+    for (const char *p = hay; *p; ++p) {
+        size_t i = 0;
+        while (i < nlen && p[i] &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+            ++i;
+        }
+        if (i == nlen) return 1;
+    }
+    return 0;
+}
+
+static int thread_name_is_utility(const char *name) {
+    if (!name || !name[0]) return 0;
+    if (str_contains_ci(name, "Stream") ||
+        str_contains_ci(name, "Load") ||
+        str_contains_ci(name, "File") ||
+        str_contains_ci(name, "Bink")) {
+        return 1;
+    }
+    for (const char *p = name; p[0] && p[1]; ++p) {
+        if (tolower((unsigned char)p[0]) == 'i' && tolower((unsigned char)p[1]) == 'o') {
+            int prev_alpha = (p > name) && isalpha((unsigned char)p[-1]);
+            int next_alpha = isalpha((unsigned char)p[2]);
+            int camel_io   = isupper((unsigned char)p[0]) &&
+                             (isupper((unsigned char)p[1]) || !next_alpha || isupper((unsigned char)p[2]));
+            if ((!prev_alpha || camel_io) && (!prev_alpha || isupper((unsigned char)p[0]))) {
+                return 1;
+            }
+        }
+        if (tolower((unsigned char)p[0]) == 'i' && p[1] == '/' &&
+            tolower((unsigned char)p[2]) == 'o') {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int thread_name_is_protected(const char *name) {
+    if (!name || !name[0]) return 0;
+    return str_contains_ci(name, "Render") ||
+           str_contains_ci(name, "Audio") ||
+           str_contains_ci(name, "Sound");
 }
 
 static void guest_thread_release_resources(void) {
@@ -1775,7 +2164,7 @@ static void *guest_thread_trampoline(void *arg) {
     free(tb);
 
     pthread_mutex_lock(&obj->u.thread.mtx);
-#ifdef SYS_gettid
+#if defined(SYS_gettid) && !defined(__APPLE__)
     obj->u.thread.ktid = (pid_t)syscall(SYS_gettid);
 #endif
     while (obj->u.thread.suspended && !gta4_win32_is_shutting_down()) {
@@ -1786,19 +2175,22 @@ static void *guest_thread_trampoline(void *arg) {
         guest_thread_mark_exited(obj, 0u);
         return NULL;
     }
-    int init_prio = obj->u.thread.priority;
+    int init_prio = obj->u.thread.desired_prio;
     int is_audio  = obj->u.thread.is_audio_thread;
+    int is_util   = obj->u.thread.is_utility_named;
+    int is_prot   = is_thread_obj_protected_locked(obj);
     int has_aff   = obj->u.thread.has_affinity_mask;
     uint32_t aff_mask = obj->u.thread.affinity_mask;
     uint32_t tid      = obj->u.thread.tid;
     uint32_t start_va = obj->u.thread.start_va;
     uint32_t param    = obj->u.thread.param;
+    __atomic_store_n(&obj->u.thread.qos_pending, 0, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&obj->u.thread.mtx);
 
     g_tls_tid             = tid;
     g_tls_thread_obj      = obj;
     g_tls_thread_priority = init_prio;
-#if defined(__linux__) || defined(__ANDROID__)
+#if defined(__linux__) || defined(__ANDROID__) || defined(__APPLE__)
     {
         char tname[16];
         if (is_audio) {
@@ -1806,24 +2198,43 @@ static void *guest_thread_trampoline(void *arg) {
         } else {
             snprintf(tname, sizeof(tname), "GTA4_W32_%u", tid);
         }
+#ifdef __APPLE__
+        (void)pthread_setname_np(tname);
+#else
         (void)pthread_setname_np(pthread_self(), tname);
+#endif
     }
 #endif
     if (is_audio) {
         (void)gta4_sched_pin_role(GTA4_THREAD_AUDIO);
-#ifdef SYS_gettid
+#if defined(SYS_gettid) && !defined(__APPLE__)
         {
             int32_t ktid = (int32_t)syscall(SYS_gettid);
             if (ktid > 0) gta4_sched_attach_adpf_threads(&ktid, 1, 0LL);
         }
 #endif
     } else {
+#ifdef __APPLE__
+        if (is_util && !is_prot) {
+            (void)gta4_sched_pin_role(GTA4_THREAD_STREAMER);
+        }
+#else
         (void)gta4_sched_pin_role(GTA4_THREAD_STREAMER);
-#ifdef SYS_gettid
+#if defined(SYS_gettid)
         gta4_sched_register_worker_tid((int32_t)syscall(SYS_gettid));
 #endif
+#endif
     }
+#ifdef __APPLE__
+    {
+        int eff_prio = is_prot ? (init_prio < 2 ? 2 : init_prio)
+                               : (is_util && init_prio < 2 ? -2 : init_prio);
+        g_tls_thread_priority = eff_prio;
+        apply_win32_thread_priority(0, eff_prio);
+    }
+#else
     if (init_prio != 0) apply_win32_thread_priority(0, is_audio && init_prio < 2 ? 2 : init_prio);
+#endif
     if (has_aff && !is_audio) (void)gta4_sched_pin_guest_affinity_tid(0, aff_mask);
 
     uint32_t alloc_stack_size = stack_size ? stack_size : (2u * 1024u * 1024u);
@@ -1851,6 +2262,7 @@ static void *guest_thread_trampoline(void *arg) {
     jmp_buf worker_exit_jb;
     if (setjmp(worker_exit_jb) == 0) {
         g_tls_worker_exit_jmpbuf = &worker_exit_jb;
+        flush_self_qos_if_pending();
         /* __stdcall DWORD ThreadProc(LPVOID lpParameter) */
         push32(&cpu, param);
         push32(&cpu, 0x0EFFFFF0u);
@@ -1881,6 +2293,7 @@ static void make_abs_timeout(struct timespec *ts, uint32_t timeout_ms) {
 }
 
 uint32_t gta4_wait_handle(uint32_t handle, uint32_t timeout_ms) {
+    flush_self_qos_if_pending();
     if (gta4_win32_is_shutting_down()) {
         gta4_win32_maybe_unwind_worker();
         return GTA4_WAIT_FAILED;
@@ -1909,7 +2322,7 @@ uint32_t gta4_wait_handle(uint32_t handle, uint32_t timeout_ms) {
             }
             if (timeout_ms == 0u) { res = GTA4_WAIT_TIMEOUT; break; }
             int rc = has_deadline
-                ? pthread_cond_timedwait(&obj->u.event.cv, &obj->u.event.mtx, &deadline)
+                ? cond_timedwait_monotonic_abs(&obj->u.event.cv, &obj->u.event.mtx, &deadline)
                 : pthread_cond_wait(&obj->u.event.cv, &obj->u.event.mtx);
             if (rc == ETIMEDOUT) { res = GTA4_WAIT_TIMEOUT; break; }
         }
@@ -1926,7 +2339,7 @@ uint32_t gta4_wait_handle(uint32_t handle, uint32_t timeout_ms) {
                !gta4_win32_is_shutting_down()) {
             if (timeout_ms == 0u) { res = GTA4_WAIT_TIMEOUT; break; }
             int rc = has_deadline
-                ? pthread_cond_timedwait(&obj->u.mutex.cv, &obj->u.mutex.mtx, &deadline)
+                ? cond_timedwait_monotonic_abs(&obj->u.mutex.cv, &obj->u.mutex.mtx, &deadline)
                 : pthread_cond_wait(&obj->u.mutex.cv, &obj->u.mutex.mtx);
             if (rc == ETIMEDOUT) { res = GTA4_WAIT_TIMEOUT; break; }
         }
@@ -1941,7 +2354,7 @@ uint32_t gta4_wait_handle(uint32_t handle, uint32_t timeout_ms) {
         while (obj->u.sem.count <= 0 && !gta4_win32_is_shutting_down()) {
             if (timeout_ms == 0u) { res = GTA4_WAIT_TIMEOUT; break; }
             int rc = has_deadline
-                ? pthread_cond_timedwait(&obj->u.sem.cv, &obj->u.sem.mtx, &deadline)
+                ? cond_timedwait_monotonic_abs(&obj->u.sem.cv, &obj->u.sem.mtx, &deadline)
                 : pthread_cond_wait(&obj->u.sem.cv, &obj->u.sem.mtx);
             if (rc == ETIMEDOUT) { res = GTA4_WAIT_TIMEOUT; break; }
         }
@@ -1955,7 +2368,7 @@ uint32_t gta4_wait_handle(uint32_t handle, uint32_t timeout_ms) {
         while (!obj->u.thread.exited && !gta4_win32_is_shutting_down()) {
             if (timeout_ms == 0u) { res = GTA4_WAIT_TIMEOUT; break; }
             int rc = has_deadline
-                ? pthread_cond_timedwait(&obj->u.thread.cv, &obj->u.thread.mtx, &deadline)
+                ? cond_timedwait_monotonic_abs(&obj->u.thread.cv, &obj->u.thread.mtx, &deadline)
                 : pthread_cond_wait(&obj->u.thread.cv, &obj->u.thread.mtx);
             if (rc == ETIMEDOUT) { res = GTA4_WAIT_TIMEOUT; break; }
         }
@@ -1970,6 +2383,7 @@ uint32_t gta4_wait_handle(uint32_t handle, uint32_t timeout_ms) {
 }
 
 uint32_t gta4_wait_multiple(uint32_t count, const uint32_t *handles, int wait_all, uint32_t timeout_ms) {
+    flush_self_qos_if_pending();
     if (gta4_win32_is_shutting_down()) {
         gta4_win32_maybe_unwind_worker();
         return GTA4_WAIT_FAILED;
@@ -2033,7 +2447,10 @@ static void win32_handle_process_exit(uint32_t code) {
         if (g_tls_thread_obj) guest_thread_mark_exited(g_tls_thread_obj, code);
         pthread_exit(NULL);
     }
-    exit((int)code);
+    fflush(stderr);
+    fflush(stdout);
+    gta4_pgo_flush_profile();
+    _exit((int)code);
 }
 
 void gta4_win32_set_app_paused(int paused) {
@@ -2082,7 +2499,7 @@ void gta4_win32_shutdown(void) {
     make_abs_timeout(&deadline, 1500u);
     pthread_mutex_lock(&g_active_threads_lock);
     while (g_active_guest_threads > 0u) {
-        if (pthread_cond_timedwait(&g_active_threads_cv, &g_active_threads_lock, &deadline) == ETIMEDOUT) {
+        if (cond_timedwait_monotonic_abs(&g_active_threads_cv, &g_active_threads_lock, &deadline) == ETIMEDOUT) {
             break;
         }
     }
@@ -2201,7 +2618,7 @@ static void build_effective_cmdline(char *cmd, size_t cap) {
         if (ep == GTA4_EPISODE_TLAD) ep_flag = " --episode=tlad";
         else if (ep == GTA4_EPISODE_TBOGT) ep_flag = " --episode=tbogt";
         snprintf(cmd, cap,
-                 "\"%s\" -nomemrestrict -norestrictions -percentvidmem 100 -availablevidmem 2048 -noprecache -refreshrate 60%s",
+                 "\"%s\" -nomemrestrict -norestrictions -percentvidmem 100 -availablevidmem 2048 -width 1920 -height 1080 -refreshrate 60 -windowed%s",
                  g_exe_win, ep_flag);
     }
 }
@@ -2586,6 +3003,101 @@ static void k32_RaiseException(CPU *c) {
     uint32_t nargs   = GTA4_ARG(c, 2);
     uint32_t args_va = GTA4_ARG(c, 3);
     if (code == 0x406D1388u) { /* MS_VC_EXCEPTION SetThreadName */
+        int info_prot = 0;
+        if (nargs >= 3u && args_va >= 0x10000u &&
+            gta4_mem_query(args_va, NULL, NULL, &info_prot) == 1 &&
+            (info_prot & GTA4_PROT_READ) != 0) {
+            uint32_t dw_type = rd32(args_va + 0u);
+            uint32_t name_va = rd32(args_va + 4u);
+            uint32_t th_tid  = rd32(args_va + 8u);
+            int name_prot = 0;
+            if (dw_type == 0x1000u && name_va >= 0x10000u &&
+                gta4_mem_query(name_va, NULL, NULL, &name_prot) == 1 &&
+                (name_prot & GTA4_PROT_READ) != 0) {
+                char tname[64];
+                size_t len = 0u;
+                while (len < sizeof(tname) - 1u) {
+                    uint8_t ch = rd8(name_va + (uint32_t)len);
+                    if (ch == 0u) break;
+                    tname[len++] = (char)ch;
+                }
+                tname[len] = '\0';
+                if (len > 0u) {
+                    int is_util = thread_name_is_utility(tname);
+                    int is_prot = thread_name_is_protected(tname);
+                    uint32_t self_tid = current_tid(c);
+                    if (th_tid == 0xFFFFFFFFu || th_tid == 0u || th_tid == self_tid) {
+#ifdef __APPLE__
+                        (void)pthread_setname_np(tname);
+#endif
+                        kobj_t *self_obj = g_tls_thread_obj;
+                        int cur_prot = is_prot || is_current_thread_protected();
+                        if (self_obj && self_obj->kind == HOBJ_THREAD) {
+                            pthread_mutex_lock(&self_obj->u.thread.mtx);
+                            if (cur_prot) {
+                                self_obj->u.thread.is_protected_thread = 1;
+                                self_obj->u.thread.is_utility_named = 0;
+                                if (self_obj->u.thread.desired_prio < 2) {
+                                    self_obj->u.thread.desired_prio = 2;
+                                    self_obj->u.thread.priority = 2;
+                                }
+                            } else if (is_util) {
+                                self_obj->u.thread.is_utility_named = 1;
+                                self_obj->u.thread.desired_prio = -2;
+                                self_obj->u.thread.priority = -2;
+                            }
+                            int eff_prio = self_obj->u.thread.desired_prio;
+                            __atomic_store_n(&self_obj->u.thread.qos_pending, 0, __ATOMIC_RELEASE);
+                            pthread_mutex_unlock(&self_obj->u.thread.mtx);
+                            g_tls_thread_priority = eff_prio;
+                            if (cur_prot) {
+                                apply_win32_thread_priority(0, eff_prio < 2 ? 2 : eff_prio);
+                            } else if (is_util) {
+                                (void)gta4_sched_pin_role(GTA4_THREAD_STREAMER);
+                            } else {
+                                apply_win32_thread_priority(0, eff_prio);
+                            }
+                        } else if (cur_prot) {
+                            apply_win32_thread_priority(0, 2);
+                        } else if (is_util) {
+                            (void)gta4_sched_pin_role(GTA4_THREAD_STREAMER);
+                        }
+                    } else {
+                        kobj_t *target = NULL;
+                        pthread_mutex_lock(&g_htbl_lock);
+                        for (uint32_t i = 1u; i < GTA4_MAX_HANDLES; ++i) {
+                            if (g_htbl[i].in_use && !g_htbl[i].closed &&
+                                g_htbl[i].kind == HOBJ_THREAD &&
+                                g_htbl[i].u.thread.tid == th_tid) {
+                                target = &g_htbl[i];
+                                target->ref_cnt++;
+                                break;
+                            }
+                        }
+                        pthread_mutex_unlock(&g_htbl_lock);
+                        if (target) {
+                            pthread_mutex_lock(&target->u.thread.mtx);
+                            if (is_prot || is_thread_obj_protected_locked(target)) {
+                                target->u.thread.is_protected_thread = 1;
+                                target->u.thread.is_utility_named = 0;
+                                if (target->u.thread.desired_prio < 2) {
+                                    target->u.thread.desired_prio = 2;
+                                    target->u.thread.priority = 2;
+                                }
+                            } else if (is_util) {
+                                target->u.thread.is_utility_named = 1;
+                                target->u.thread.desired_prio = -2;
+                                target->u.thread.priority = -2;
+                            }
+                            __atomic_store_n(&target->u.thread.qos_pending, 1, __ATOMIC_RELEASE);
+                            pthread_mutex_unlock(&target->u.thread.mtx);
+                            htbl_release(target);
+                        }
+                    }
+                }
+            }
+        }
+        flush_self_qos_if_pending();
         GTA4_RET_STDCALL_VOID(c, 4);
         return;
     }
@@ -3460,6 +3972,7 @@ static void k32_WaitForMultipleObjects(CPU *c) {
 
 static void k32_Sleep(CPU *c) {
     uint32_t ms = GTA4_ARG(c, 0);
+    flush_self_qos_if_pending();
     if (gta4_win32_is_shutting_down()) gta4_win32_maybe_unwind_worker();
     if (ms == 0u) {
         struct timespec ts = { 0, 50000L };
@@ -3479,6 +3992,7 @@ static void k32_Sleep(CPU *c) {
 }
 
 static void k32_SwitchToThread(CPU *c) {
+    flush_self_qos_if_pending();
     if (gta4_win32_is_shutting_down()) gta4_win32_maybe_unwind_worker();
     struct timespec ts = { 0, 50000L };
     nanosleep(&ts, NULL);
@@ -3506,9 +4020,11 @@ static void k32_CreateThread(CPU *c) {
     obj->u.thread.open_handles = 1u;
     obj->u.thread.exit_code    = 259u;
     if (start_va == 0x01211C10u || start_va == 0x01211890u) {
-        obj->u.thread.is_audio_thread = 1;
-        obj->u.thread.priority        = 2; /* THREAD_PRIORITY_HIGHEST -> nice -8 */
+        obj->u.thread.is_audio_thread     = 1;
+        obj->u.thread.is_protected_thread = 1;
+        obj->u.thread.priority            = 2; /* THREAD_PRIORITY_HIGHEST -> nice -8 */
     }
+    obj->u.thread.desired_prio = obj->u.thread.priority;
 
     thread_boot_t *tb = (thread_boot_t *)malloc(sizeof(thread_boot_t));
     if (!tb) {
@@ -3527,7 +4043,21 @@ static void k32_CreateThread(CPU *c) {
     g_active_guest_threads++;
     pthread_mutex_unlock(&g_active_threads_lock);
 
-    if (pthread_create(&obj->u.thread.pt, NULL, guest_thread_trampoline, tb) != 0) {
+    pthread_attr_t pt_attr;
+    pthread_attr_t *pt_pattr = NULL;
+#ifdef __APPLE__
+    if (pthread_attr_init(&pt_attr) == 0) {
+        (void)pthread_attr_setstacksize(&pt_attr, 8u * 1024u * 1024u);
+        qos_class_t init_qos = obj->u.thread.is_audio_thread
+                                   ? QOS_CLASS_USER_INTERACTIVE
+                                   : QOS_CLASS_USER_INITIATED;
+        (void)pthread_attr_set_qos_class_np(&pt_attr, init_qos, 0);
+        pt_pattr = &pt_attr;
+    }
+#endif
+    int pt_rc = pthread_create(&obj->u.thread.pt, pt_pattr, guest_thread_trampoline, tb);
+    if (pt_pattr) pthread_attr_destroy(pt_pattr);
+    if (pt_rc != 0) {
         free(tb);
         pthread_mutex_lock(&g_active_threads_lock);
         if (g_active_guest_threads > 0u) g_active_guest_threads--;
@@ -3539,6 +4069,7 @@ static void k32_CreateThread(CPU *c) {
         GTA4_RET_STDCALL(c, 6, 0u);
         return;
     }
+    __atomic_store_n(&obj->u.thread.pt_valid, 1, __ATOMIC_RELEASE);
     pthread_detach(obj->u.thread.pt);
     GTA4_RET_STDCALL(c, 6, h);
 }
@@ -3584,23 +4115,54 @@ static void k32_SetThreadPriority(CPU *c) {
     uint32_t h = GTA4_ARG(c, 0);
     int prio = (int)(int32_t)GTA4_ARG(c, 1);
     if (h == 0xFFFFFFFEu) {
-        g_tls_thread_priority = prio;
-        apply_win32_thread_priority(0, prio);
+        int is_prot = is_current_thread_protected();
+        if (is_prot && prio < 2) {
+            prio = 2;
+        }
+        int eff_prio = prio;
+        kobj_t *self_obj = g_tls_thread_obj;
+        if (self_obj && self_obj->kind == HOBJ_THREAD) {
+            pthread_mutex_lock(&self_obj->u.thread.mtx);
+            if (is_prot) self_obj->u.thread.is_protected_thread = 1;
+            self_obj->u.thread.priority     = prio;
+            self_obj->u.thread.desired_prio = prio;
+            __atomic_store_n(&self_obj->u.thread.qos_pending, 0, __ATOMIC_RELEASE);
+            if (!is_prot && self_obj->u.thread.is_utility_named && eff_prio < 2) {
+                eff_prio = -2;
+            }
+            pthread_mutex_unlock(&self_obj->u.thread.mtx);
+        }
+        g_tls_thread_priority = eff_prio;
+        apply_win32_thread_priority(0, eff_prio);
         GTA4_RET_STDCALL(c, 2, 1u);
         return;
     }
     kobj_t *obj = htbl_acquire(h);
     if (obj && obj->kind == HOBJ_THREAD) {
         pthread_mutex_lock(&obj->u.thread.mtx);
-        if (obj->u.thread.is_audio_thread && prio < 2) {
+        int is_prot = is_thread_obj_protected_locked(obj);
+        if (is_prot && prio < 2) {
             prio = 2;
         }
-        obj->u.thread.priority = prio;
+        if (is_prot) obj->u.thread.is_protected_thread = 1;
+        obj->u.thread.priority     = prio;
+        obj->u.thread.desired_prio = prio;
+        int is_util = obj->u.thread.is_utility_named;
         pid_t ktid = obj->u.thread.ktid;
         int exited = obj->u.thread.exited;
+        if (obj != g_tls_thread_obj) {
+            __atomic_store_n(&obj->u.thread.qos_pending, 1, __ATOMIC_RELEASE);
+        } else {
+            __atomic_store_n(&obj->u.thread.qos_pending, 0, __ATOMIC_RELEASE);
+        }
         pthread_mutex_unlock(&obj->u.thread.mtx);
-        if (obj == g_tls_thread_obj) apply_win32_thread_priority(0, prio);
-        else if (!exited && ktid > 0) apply_win32_thread_priority(ktid, prio);
+        if (obj == g_tls_thread_obj) {
+            int eff_prio = (!is_prot && is_util && prio < 2) ? -2 : prio;
+            g_tls_thread_priority = eff_prio;
+            apply_win32_thread_priority(0, eff_prio);
+        } else if (!exited && ktid > 0) {
+            apply_win32_thread_priority(ktid, prio);
+        }
     }
     if (obj) htbl_release(obj);
     GTA4_RET_STDCALL(c, 2, 1u);
@@ -3903,6 +4465,8 @@ static void k32_ReadFile(CPU *c) {
     uint32_t read_va = GTA4_ARG(c, 3);
     uint32_t ovl_va  = GTA4_ARG(c, 4);
 
+    flush_self_qos_if_pending();
+
     kobj_t *obj = htbl_acquire(h);
     if (!obj || obj->kind != HOBJ_FILE) {
         if (obj) htbl_release(obj);
@@ -3939,6 +4503,15 @@ static void k32_ReadFile(CPU *c) {
 #if defined(POSIX_FADV_WILLNEED)
         if (nbytes >= 65536u && fd >= 0) {
             if (posix_fadvise(fd, (off_t)off, (off_t)nbytes, POSIX_FADV_WILLNEED) == 0) {
+                __atomic_fetch_add(&g_fadvise_willneed_count, 1u, __ATOMIC_RELAXED);
+            }
+        }
+#elif defined(__APPLE__) && defined(F_RDADVISE)
+        if (nbytes >= 65536u && fd >= 0) {
+            struct radvisory ra;
+            ra.ra_offset = (off_t)off;
+            ra.ra_count  = (int)(nbytes > (uint32_t)INT_MAX ? (uint32_t)INT_MAX : nbytes);
+            if (fcntl(fd, F_RDADVISE, &ra) == 0) {
                 __atomic_fetch_add(&g_fadvise_willneed_count, 1u, __ATOMIC_RELAXED);
             }
         }
@@ -4535,7 +5108,9 @@ static void find_scan_dir(kobj_t *obj, const char *dir_host, const char *pat_par
     if (!d) return;
     *any_source = 1;
     struct dirent *ent;
+    int hide_sidecars = (strcmp(pat_part, "*") == 0);
     while ((ent = readdir(d)) != NULL) {
+        if (hide_sidecars && is_atomic_sidecar_name(ent->d_name)) continue;
         if (fnmatch(pat_part, ent->d_name, FNM_CASEFOLD) == 0) {
             char full[1280];
             struct stat st;

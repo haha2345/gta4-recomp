@@ -8,6 +8,7 @@
 #include "native_overrides.h"
 #include "../core/mem.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstring>
 
@@ -1040,6 +1041,17 @@ extern "C" void gta4_native_grc_set_wvp_consts(CPU *c) {
     c->esp += 4u;
 }
 
+static std::atomic<uint32_t> g_sampler_shadow_epoch{1u};
+static uint32_t g_sampler_stage_epoch[288] = {};
+
+extern "C" void gta4_rage_bump_sampler_shadow_epoch(void) {
+    uint32_t next = g_sampler_shadow_epoch.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+    if (next == 0u) {
+        std::memset(g_sampler_stage_epoch, 0, sizeof(g_sampler_stage_epoch));
+        g_sampler_shadow_epoch.store(1u, std::memory_order_release);
+    }
+}
+
 static void grc_set_texture_and_samplers_impl(CPU *c, uint32_t stage, uint32_t tex_va,
                                               int32_t count, uint32_t pairs_va) {
     uint32_t dev_va = rd32(0x0217D8D8u);
@@ -1093,6 +1105,15 @@ static void grc_set_texture_and_samplers_impl(CPU *c, uint32_t stage, uint32_t t
     ss_vals[10] = c->eax & 0xFFu;
 
     uint32_t *cache = static_cast<uint32_t *>(GTA4_PTR(0x024DBC70u + stage * 0x34u));
+    if (stage < 288u) {
+        const uint32_t cur_epoch = g_sampler_shadow_epoch.load(std::memory_order_acquire);
+        if (cur_epoch == 0u || g_sampler_stage_epoch[stage] != cur_epoch) {
+            std::memset(cache, 0xCD, 0x30u);
+            if (cur_epoch != 0u) {
+                g_sampler_stage_epoch[stage] = cur_epoch;
+            }
+        }
+    }
     const uint32_t *enums = static_cast<const uint32_t *>(GTA4_PTR(0x019FB3ECu));
     for (int i = 0; i < 12; ++i) {
         uint32_t val = ss_vals[i];
@@ -1176,22 +1197,27 @@ static inline void grc_effect_bind_common(CPU *c, int is_ps) {
                 uint32_t dev_va = rd32(0x0217D8D8u);
                 uint32_t raw_dev = unwrap_immediate_d3d9_dev(dev_va);
                 if (c_type == 1u) {
-                    if (!raw_dev || !gta4_d3d9_try_fast_set_const_b ||
-                        !gta4_d3d9_try_fast_set_const_b(is_ps, raw_dev, reg,
-                                                        static_cast<const uint32_t *>(GTA4_PTR(data_va)), 1u)) {
-                        push32(c, 1u); push32(c, data_va); push32(c, reg); push32(c, dev_va);
-                        push32(c, is_ps ? 0x00DC73C2u : 0x00DC728Cu);
-                        dispatch_icall(c, rd32(rd32(dev_va) + (is_ps ? 0x1C4u : 0x188u)),
-                                       is_ps ? 0x30D9u : 0x3103u);
-                    }
-                } else if (c_type == 7u) {
+                    const int32_t *src_i = static_cast<const int32_t *>(GTA4_PTR(data_va));
                     if (!raw_dev || !gta4_d3d9_try_fast_set_const_i ||
-                        !gta4_d3d9_try_fast_set_const_i(is_ps, raw_dev, reg,
-                                                        static_cast<const int32_t *>(GTA4_PTR(data_va)), 1u)) {
+                        !gta4_d3d9_try_fast_set_const_i(is_ps, raw_dev, reg, src_i, 1u)) {
                         push32(c, 1u); push32(c, data_va); push32(c, reg); push32(c, dev_va);
                         push32(c, is_ps ? 0x00DC73C2u : 0x00DC728Cu);
                         dispatch_icall(c, rd32(rd32(dev_va) + (is_ps ? 0x1BCu : 0x180u)),
                                        is_ps ? 0x30CDu : 0x31F7u);
+                    } else if (raw_dev != dev_va && reg < 256u) {
+                        wr32((is_ps ? 0x021829E8u : 0x02184DE8u) + (reg << 2),
+                             static_cast<uint32_t>(src_i[0]));
+                    }
+                } else if (c_type == 7u) {
+                    const uint32_t *src_b = static_cast<const uint32_t *>(GTA4_PTR(data_va));
+                    if (!raw_dev || !gta4_d3d9_try_fast_set_const_b ||
+                        !gta4_d3d9_try_fast_set_const_b(is_ps, raw_dev, reg, src_b, 1u)) {
+                        push32(c, 1u); push32(c, data_va); push32(c, reg); push32(c, dev_va);
+                        push32(c, is_ps ? 0x00DC73AEu : 0x00DC7278u);
+                        dispatch_icall(c, rd32(rd32(dev_va) + (is_ps ? 0x1C4u : 0x188u)),
+                                       is_ps ? 0x30D9u : 0x3103u);
+                    } else if (raw_dev != dev_va && reg < 256u) {
+                        wr32((is_ps ? 0x021825E8u : 0x021851E8u) + (reg << 2), src_b[0]);
                     }
                 } else {
                     uint32_t mul = rd8(0x019FB558u + c_type);
@@ -1436,7 +1462,7 @@ extern "C" void gta4_native_grc_replay_cmdbuf_single(CPU *c) {
     wr32(0x024DBBF4u, 0u);
     wr32(0x024DBC68u, 0u);
     wr32(0x019FB4CCu, 0xFFFFFFFFu);
-    std::memset(GTA4_PTR(0x024DBC70u), 0xCD, 0x3A80u);
+    gta4_rage_bump_sampler_shadow_epoch();
     c->eax = 0x024DBC70u;
     c->esp += 4u;
 }
@@ -1464,7 +1490,8 @@ extern "C" void gta4_native_grc_replay_cmdbuf_multi(CPU *c) {
         wr32(0x024DBBF4u, 0u);
         wr32(0x024DBC68u, 0u);
         wr32(0x019FB4CCu, 0xFFFFFFFFu);
-        std::memset(GTA4_PTR(0x024DBC70u), 0xCD, 0x3A80u);
+        gta4_rage_bump_sampler_shadow_epoch();
+        c->eax = 0x024DBC70u;
     }
     c->esp += 12u;
 }

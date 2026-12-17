@@ -122,6 +122,12 @@ void gta4_input_set_rumble_callback(gta4_rumble_cb_t cb);
 void gta4_input_set_rumble_context(gta4_rumble_ctx_t ctx);
 
 /* SDL2 / Unified Readback APIs */
+typedef void (*gta4_mac_dispatch_fn_t)(void *ctx);
+void        gta4_mac_run_on_main_thread(gta4_mac_dispatch_fn_t fn, void *ctx);
+void        gta4_mac_init_main_thread_sdl(int headless);
+void        gta4_mac_run_main_event_loop(volatile int *guest_done_flag);
+void        gta4_mac_notify_guest_done(void);
+
 void        gta4_sdl_ensure_video(void);
 void       *gta4_sdl_create_window(uint32_t guest_hwnd, int width, int height, const char *title);
 void        gta4_sdl_resize_window(uint32_t guest_hwnd, int width, int height);
@@ -129,6 +135,22 @@ void        gta4_sdl_destroy_window(uint32_t guest_hwnd);
 void       *gta4_sdl_get_window(uint32_t guest_hwnd);
 void        gta4_sdl_pump_events(void);
 int         gta4_sdl_consume_quit(int remove_flag);
+int         gta4_sdl_get_desktop_pixel_size(uint32_t *out_w, uint32_t *out_h);
+int         gta4_sdl_get_window_logical_size(uint32_t guest_hwnd, uint32_t *out_w, uint32_t *out_h);
+
+void        gta4_sdl_set_mouse_enabled(int enabled);
+int         gta4_sdl_is_mouse_enabled(void);
+void        gta4_sdl_get_mouse_state2(uint8_t out_dimouse2[20]);
+void        gta4_sdl_set_mouse_coop_exclusive(uint32_t guest_hwnd, int exclusive);
+void        gta4_sdl_set_guest_cursor_visible(int visible);
+void        gta4_sdl_set_test_window_mode(int enabled, int width, int height);
+int         gta4_sdl_is_test_window_mode(void);
+void        gta4_sdl_set_use_metal_window(int enable);
+int         gta4_sdl_get_use_metal_window(void);
+void       *gta4_sdl_get_metal_layer(uint32_t guest_hwnd);
+void        gta4_sdl_set_metal_drawable_size(uint32_t guest_hwnd, uint32_t w, uint32_t h);
+void        gta4_sdl_get_vk_keyboard_state(uint8_t out_vk[256]);
+uint32_t    gta4_sdl_get_focus_guest_hwnd(void);
 
 void        gta4_sdl_get_keyboard_state(uint8_t out_dik[256]);
 void        gta4_sdl_get_gamepad_state(int pad_idx, const int32_t axis_min[6], const int32_t axis_max[6],
