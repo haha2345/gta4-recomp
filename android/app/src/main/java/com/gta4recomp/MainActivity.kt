@@ -16,6 +16,7 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.hardware.display.DisplayManager
 import android.hardware.input.InputManager
 import android.net.Uri
 import android.os.BatteryManager
@@ -30,6 +31,7 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import android.os.storage.StorageManager
 import android.provider.DocumentsContract
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.text.TextUtils
 import android.util.TypedValue
@@ -45,6 +47,7 @@ import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
@@ -58,10 +61,13 @@ import android.widget.Spinner
 import android.widget.TextView
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
+import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import kotlin.math.abs
+import kotlin.math.asin
+import kotlin.math.atan2
 
 /**
  * Retroid Pocket 6 (Snapdragon 8 Gen 2 / Adreno 740, arm64-v8a) Launcher & Game Activity
@@ -80,18 +86,34 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             System.loadLibrary("c++_shared")
             System.loadLibrary("openal")
             System.loadLibrary("SDL2")
-            System.loadLibrary("dxvk_d3d9")
             System.loadLibrary("gta4recomp")
         }
 
+        @Volatile private var dxvkLibraryLoaded = false
+
+        @Synchronized
+        private fun ensureDxvkLibraryLoaded(): Boolean {
+            if (dxvkLibraryLoaded) return true
+            return try {
+                System.loadLibrary("dxvk_d3d9")
+                dxvkLibraryLoaded = true
+                true
+            } catch (t: Throwable) {
+                android.util.Log.e("GTA4JNI", "On-demand loadLibrary(dxvk_d3d9) failed: ${t.message}")
+                false
+            }
+        }
+
         private const val PREFS_NAME = "gta4_recomp_rp6_prefs"
+        private const val DEFAULT_DIR_Y700 = "/sdcard/Download/GTAIV"
         private const val DEFAULT_DIR_DOWNLOAD = "/sdcard/Download/GTAIV-RP6"
         private const val DEFAULT_DIR_STORAGE = "/storage/emulated/0/GTAIV"
 
         private const val REQ_PICK_GAME_DIR = 2001
-        private const val REQ_PICK_DRIVER_ZIP = 2002
         private const val REQ_IMPORT_SAVE = 2003
         private const val REQ_EXPORT_SAVE = 2004
+        private const val REQ_EXPORT_TOUCH_CFG = 2005
+        private const val REQ_IMPORT_TOUCH_CFG = 2006
         private const val MAX_SAVE_BYTES = 16L * 1024L * 1024L
         private const val SUSPEND_GUARD_DELAY_MS = 30_000L
 
@@ -103,14 +125,34 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         )
 
         private val PRESET_LABELS = arrayOf(
-            "0: RP6 1080p60 最高画质 (<5W Eco)",
-            "1: 1080p60 Endurance (<5W Eco)",
-            "2: Custom"
+            "0: Y700 16:10 Flagship High (Auto-Bypass)",
+            "1: Y700 16:10 Eco Endurance (<4.8W)",
+            "2: Y700 16:10 Bypass Ultra (Max)"
+        )
+        private val TARGET_FPS_LABELS = arrayOf(
+            "60 Hz 丝滑稳帧 (120Hz 2:1 默认)",
+            "90 Hz 高刷",
+            "120 Hz 原生满帧",
+            "165 Hz",
+            "Unlocked (0)"
+        )
+        private val TARGET_FPS_VALUES = intArrayOf(60, 90, 120, 165, 0)
+        private val SCALE_PRESET_LABELS = arrayOf(
+            "0: Performance 50% (1520x952)",
+            "1: Balanced 63% (1920x1200 Default)",
+            "2: Quality 75% (2280x1428)",
+            "3: Native 100% (3040x1904)"
+        )
+        private val UPSCALER_LABELS = arrayOf(
+            "0: SGSR v2 时域超分 (Y700 默认推荐)",
+            "1: AMD FSR 1.0 (EASU+RCAS FP16)",
+            "2: SGSR v1 空间 5-Tap",
+            "3: Bilinear / Off"
         )
         private val UI_SCALE_LABELS = arrayOf(
-            "0: 1.0x (Original)",
-            "1: 1.25x (RP6 Default)",
-            "2: 1.40x (Large)"
+            "0: 1.0x (8.8\" Tablet Default)",
+            "1: 1.15x (Balanced)",
+            "2: 1.25x (Large)"
         )
         private val GLYPH_MODE_LABELS = arrayOf(
             "0: Auto [Follow FW]",
@@ -119,20 +161,32 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             "3: Original PC"
         )
         private val MICRO_HUD_LABELS = arrayOf("0: Off", "1: Compact", "2: Detailed")
-        private val DRIVER_PROFILES = arrayOf(
-            "Turnip v26.0.0-R8 (Verified Default)",
-            "Turnip v25.3.0-R11 (Fallback)",
-            "Custom .adrenotools.zip...",
-            "System Adreno Vulkan"
+        private val BACKEND_LABELS = arrayOf(
+            "0: System Adreno Vulkan + Native Backend (Y700 默认旗舰)",
+            "1: System Adreno Vulkan + DXVK-Native (调试回退)"
         )
         private val GPU_POWER_LABELS = arrayOf(
-            "0: Eco-ADPF (<5W 续航温控优先)",
-            "1: Balanced (Battery / Quiet Fan)",
-            "2: Max Turbo (KGSL Locked)"
+            "0: Eco 电池续航甜点 (<5.0W 60Hz)",
+            "1: Balanced ADPF 旗舰均衡 (默认)",
+            "2: Max Turbo 旁路满血高刷 (90/120Hz)"
         )
         private val AA_LABELS = arrayOf("0: Off", "1: FXAA 3.11 (<0.7ms)", "2: SMAA 1x")
         private val SHADOW_LABELS = arrayOf("0: Off", "1: 4-tap PCF (Default)", "2: 16-tap PCF")
-        private val TU_DEBUG_LABELS = arrayOf("sysmem (RP6 Deferred Fast)", "nolrzfc", "nolrz", "sysmem", "gmem", "noconform")
+        private val TEST_SCENE_LABELS = arrayOf(
+            "0: Normal (Continue Current Save)",
+            "1: Official 3D Benchmark (-benchmark, Skip Menus)",
+            "2: Scene R1 — Night Dock & Safehouse (SGTA410)",
+            "3: Scene R2 — Star Junction Heavy Rain (SGTA411)",
+            "4: Scene R3 — Helicopter & Skyline (SGTA412)",
+            "5: Scene R4 — City Street & Interior (SGTA413)",
+            "6: Scene R5/R6 — TLAD / TBoGT Action (SGTA414)"
+        )
+        private val TEST_SCENE_SAVES = arrayOf(
+            "", "", "SGTA410", "SGTA411", "SGTA412", "SGTA413", "SGTA414"
+        )
+        private val TEST_SCENE_EPISODES = intArrayOf(
+            0, 0, 0, 1, 0, 1, 2 // SGTA410=IV, SGTA411=TLAD, SGTA412=IV, SGTA413=TLAD, SGTA414=TBoGT
+        )
     }
 
     // Native JNI contract (android/app/src/main/cpp/jni_bridge.cpp)
@@ -150,6 +204,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
     private external fun nativeVerifyAssets(gameDir: String): String
 
     private external fun nativeSetDxvkConfigOverride(cfg: String)
+    private external fun nativeSetDxvkEnv(dxvkEnv: String)
 
     private external fun nativeStartGame(
         gameDir: String,
@@ -184,7 +239,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
     )
 
     private external fun nativeGetMicroHudStats(): String
-    private external fun nativeUpdateBatteryTelemetry(voltageMv: Int, currentUa: Int, plugged: Int)
+    private external fun nativeUpdateBatteryTelemetry(
+        voltageMv: Int,
+        currentUa: Int,
+        plugged: Int,
+        status: Int,
+        tempDeciC: Int
+    )
+    private external fun nativeSetActualDisplayHz(hz: Int)
+    private external fun nativeGetEffectiveTargetFps(): Int
     private external fun nativeGetRuntimeStatus(): String
     private external fun nativeSetRumbleEnabled(enabled: Boolean)
 
@@ -193,7 +256,25 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
     private external fun nativeOnPadPov(padIdx: Int, povHundredthsDeg: Int)
     private external fun nativeSetPadConnected(padIdx: Int, connected: Boolean)
     private external fun nativeOnKey(dikCode: Int, down: Boolean)
+    private external fun nativeOnKeyPhysical(dikCode: Int, down: Boolean)
     private external fun nativeOnImuGyro(pitchRateRadS: Float, yawRateRadS: Float, rollRateRadS: Float, timestampNs: Long)
+
+    private external fun nativeSetDisplayConfig(width: Int, height: Int, targetFps: Int, scalePreset: Int, upscalerMode: Int)
+    private external fun nativeGetTouchContextState(): Long
+    private external fun nativeGetActiveSaveDir(): String
+    private external fun nativeSetTouchActive(active: Boolean)
+    private external fun nativeOnTouchState(xbtns: Int, lx: Float, ly: Float, rx: Float, ry: Float, lt: Float, rt: Float)
+    private external fun nativeOnMouseDelta(dx: Float, dy: Float, buttonsMask: Int, wheelDelta: Float)
+    private external fun nativeOnDirectTouchCursor(normX: Float, normY: Float, action: Int, wheelDelta: Float)
+    private external fun nativeSetMouseEnabled(enabled: Boolean)
+    private external fun nativeSetMouseTune(sens: Float, invertY: Boolean)
+    private external fun nativeSetInputTune(
+        lsDz: Float, rsDz: Float, trigDz: Float, stickCurve: Int, rumbleScale: Float,
+        gyroMode: Int, gyroSensX: Float, gyroSensY: Float,
+        gyroInvX: Boolean, gyroInvY: Boolean, gyroDriving: Boolean
+    )
+    private external fun nativeSetPadRemap(padIdx: Int, btnRemap: ByteArray, axisRemap: ByteArray, axisInvert: ByteArray)
+    private external fun nativeSetKeyRemap(dikRemap256: ByteArray)
 
     // UI views
     private lateinit var rootFrame: FrameLayout
@@ -211,9 +292,23 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
 
     private val episodeCards = arrayOfNulls<LinearLayout>(3)
     private lateinit var presetSpinner: Spinner
+    private lateinit var targetFpsSpinner: Spinner
+    private lateinit var scalePresetSpinner: Spinner
+    private lateinit var upscalerSpinner: Spinner
     private lateinit var customPresetBox: LinearLayout
     private lateinit var aaSpinner: Spinner
     private lateinit var shadowSpinner: Spinner
+
+    private lateinit var touchOverlayView: TouchOverlayView
+    private lateinit var touchRestorePillView: TextView
+    private lateinit var touchEditorOverlay: TouchEditorOverlay
+    private lateinit var touchProfile: TouchControlProfile
+    private var pendingExportTouchProfile: TouchControlProfile? = null
+    private var pendingExportSaveFile: File? = null
+    private var gyroHoldOverride = false
+    private var rotVecSensor: Sensor? = null
+    private val rotMatrix = FloatArray(9)
+    private val orientVals = FloatArray(3)
 
     private lateinit var uiScaleSpinner: Spinner
     private lateinit var glyphModeSpinner: Spinner
@@ -225,30 +320,43 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
     private lateinit var gyroSensText: TextView
     private lateinit var touchShortcutsCheck: CheckBox
     private lateinit var rumbleCheck: CheckBox
+    private lateinit var skipIntroCheck: CheckBox
 
-    private lateinit var driverSpinner: Spinner
-    private lateinit var customZipLabel: TextView
+    private lateinit var backendSpinner: Spinner
     private lateinit var gpuPowerSpinner: Spinner
-    private lateinit var tuDebugSpinner: Spinner
+    private lateinit var bypassStatusText: TextView
 
-    private lateinit var btnInitDriver: Button
+    private lateinit var btnInitBackend: Button
     private lateinit var importSaveButton: Button
     private lateinit var exportSaveButton: Button
+    private lateinit var testSceneSpinner: Spinner
     private lateinit var launchButton: Button
+    private lateinit var runBenchmarkButton: Button
     private lateinit var stopButton: Button
     private lateinit var surfaceView: SurfaceView
 
     private var selectedEpisode = 0
     private var currentGameDir = DEFAULT_DIR_DOWNLOAD
-    private var customDriverZipPath = ""
     private var launchBenchmarkMode = false
     private var launchMaxFpsOverride = -1
     private var launchDxvkOverride = ""
+    private var launchDxvkEnvOverride = ""
+    private var launchLoadSaveOverride = ""
+    private var launchSkipIntroOverride: Boolean? = null
+    private var launchBackendOverride = -1
+    private var launchScalePresetOverride = -1
+    private var launchUpscalerOverride = -1
     private var gameRunning = false
     private var stoppingInProgress = false
     private var launcherOverlayVisible = true
     private var lowBatterySaveTriggered = false
     private val heldDikKeys = mutableSetOf<Int>()
+    private var lastBattVoltMv = 0
+    private var lastBattPlugged = 0
+    private var lastBattStatus = 0
+    private var lastBattTempDeciC = 0
+    private var lastBattStickyPollMs = 0L
+    private var lastGovernorEffCap = -1
 
     private var activeSurface: Surface? = null
     private var activeSurfaceW = 0
@@ -278,28 +386,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                     nativePause(true)
                 }
                 Intent.ACTION_BATTERY_CHANGED -> {
-                    val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
-                    val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
-                    val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
-                    val voltMv = intent.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0)
-                    val bm = getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
-                    val curUa = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) ?: 0
-                    nativeUpdateBatteryTelemetry(voltMv, curUa, plugged)
-                    val pct = (level * 100) / scale
-                    if (pct in 0..5 && plugged == 0) {
-                        lowBatteryBanner.visibility = View.VISIBLE
-                        lowBatteryBanner.text = "LOW BATTERY ($pct%): Emergency atomic save triggered!"
-                        if (gameRunning && !lowBatterySaveTriggered) {
-                            lowBatterySaveTriggered = true
-                            val res = nativeLowBatteryEmergencySave("low_battery_${pct}pct")
-                            statusText.text = "Battery Guard: $res"
-                        }
-                    } else {
-                        if (pct > 7 || plugged != 0) {
-                            lowBatterySaveTriggered = false
-                            lowBatteryBanner.visibility = View.GONE
-                        }
-                    }
+                    updateBatteryFromIntent(intent, triggerEmergencySave = true)
                 }
             }
         }
@@ -335,11 +422,22 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
     }
 
     private val padStates = arrayOf(PadSlotState(), PadSlotState())
+    private var displayManager: DisplayManager? = null
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) {}
+        override fun onDisplayRemoved(displayId: Int) {}
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId == android.view.Display.DEFAULT_DISPLAY) {
+                nativeSetActualDisplayHz(currentActiveDisplayRefreshHz())
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         ensureBundledAssetsExtracted()
+        touchProfile = TouchProfileStore.loadActive(this)
         currentGameDir = detectDefaultByogDir()
         buildHandheldUi()
         loadPrefs()
@@ -347,17 +445,27 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
 
         inputManager = getSystemService(Context.INPUT_SERVICE) as? InputManager
         inputManager?.registerInputDeviceListener(this, null)
+        displayManager = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        displayManager?.registerDisplayListener(displayListener, mainHandler)
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
         gyroSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+        rotVecSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
 
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_BATTERY_CHANGED)
         }
-        registerReceiver(systemEventReceiver, filter)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(systemEventReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(systemEventReceiver, filter)
+        }
+        pollStickyBatteryBroadcast(triggerEmergencySave = false)
 
         refreshConnectedPads()
         pushLiveUiConfig()
+        syncInputProfileToNative()
         nativeSetRumbleEnabled(rumbleCheck.isChecked)
         registerBackCallbackIfSupported()
         updateStoragePermissionBanner()
@@ -387,21 +495,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
     }
 
     private fun detectDefaultByogDir(): String {
+        if (File(DEFAULT_DIR_Y700, "GTAIV.exe").exists()) return DEFAULT_DIR_Y700
         if (File(DEFAULT_DIR_DOWNLOAD, "GTAIV.exe").exists()) return DEFAULT_DIR_DOWNLOAD
         if (File(DEFAULT_DIR_STORAGE, "GTAIV.exe").exists()) return DEFAULT_DIR_STORAGE
+        if (File(DEFAULT_DIR_Y700).isDirectory) return DEFAULT_DIR_Y700
         if (File(DEFAULT_DIR_DOWNLOAD).isDirectory) return DEFAULT_DIR_DOWNLOAD
         if (File(DEFAULT_DIR_STORAGE).isDirectory) return DEFAULT_DIR_STORAGE
-        return DEFAULT_DIR_DOWNLOAD
+        return DEFAULT_DIR_Y700
     }
 
     private fun ensureBundledAssetsExtracted() {
-        val drvDir = File(filesDir, "driver_zips").apply { mkdirs() }
-        val assetDrivers = try { assets.list("drivers") ?: emptyArray() } catch (_: Exception) { emptyArray() }
-        for (name in assetDrivers) {
-            if (!name.endsWith(".zip", ignoreCase = true)) continue
-            extractAssetIfMissing("drivers/$name", File(drvDir, name))
-        }
-
         val bakedDir = File(filesDir, "assets").apply { mkdirs() }
         for (name in arrayOf("rp6_fonts.pak", "rp6_font_metrics.bin", "rp6_buttons.pak")) {
             extractAssetIfMissing(name, File(bakedDir, name))
@@ -470,6 +573,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             backCallback = null
         }
         inputManager?.unregisterInputDeviceListener(this)
+        displayManager?.unregisterDisplayListener(displayListener)
         releaseHeldControls()
         nativeStopGame(true)
         gameRunning = false
@@ -478,8 +582,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
 
     // 200Hz IMU Gyroscope -> L2-gated nativeOnImuGyro
     private fun registerGyroListenerIfNeeded() {
-        if (gyroSensor != null && ::gyroCheck.isInitialized && gyroCheck.isChecked && gameRunning) {
+        if (!gameRunning) return
+        val needGyro = (gyroSensor != null && (::touchProfile.isInitialized && touchProfile.gyro.mode != GyroMode.OFF ||
+            (::gyroCheck.isInitialized && gyroCheck.isChecked)))
+        if (needGyro) {
             sensorManager?.registerListener(this, gyroSensor, 5000) // 200 Hz = 5000 us
+        }
+        if (rotVecSensor != null && ::touchProfile.isInitialized && touchProfile.driving.steeringMode == SteeringMode.TILT) {
+            sensorManager?.registerListener(this, rotVecSensor, 10000) // 100 Hz for tilt steering
         }
     }
 
@@ -487,11 +597,27 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         sensorManager?.unregisterListener(this)
     }
 
+    @Suppress("DEPRECATION")
+    private fun currentDisplayRotation(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display?.rotation ?: Surface.ROTATION_90
+        else windowManager.defaultDisplay.rotation
+
     override fun onSensorChanged(event: SensorEvent?) {
-        if (event == null || event.sensor.type != Sensor.TYPE_GYROSCOPE) return
-        if (!gameRunning || launcherOverlayVisible) return
-        // Axis remapping for landscape handheld: pitch=X, yaw=Y, roll=Z (rad/s)
-        nativeOnImuGyro(event.values[0], event.values[1], event.values[2], event.timestamp)
+        if (event == null || !gameRunning || launcherOverlayVisible) return
+        val rot = currentDisplayRotation()
+        val sign = if (rot == Surface.ROTATION_270) -1.0f else 1.0f
+        if (event.sensor.type == Sensor.TYPE_GYROSCOPE) {
+            // Axis remapping for landscape tablet: flip pitch/yaw signs when rotated 180 deg (ROTATION_270)
+            nativeOnImuGyro(event.values[0] * sign, event.values[1] * sign, event.values[2], event.timestamp)
+        } else if (event.sensor.type == Sensor.TYPE_GAME_ROTATION_VECTOR) {
+            SensorManager.getRotationMatrixFromVector(rotMatrix, event.values)
+            SensorManager.getOrientation(rotMatrix, orientVals)
+            // In landscape, pitch/roll index 1 gives left/right tilt in radians
+            val rollDeg = Math.toDegrees(orientVals[1].toDouble()).toFloat() * sign
+            if (::touchOverlayView.isInitialized) {
+                touchOverlayView.updateTiltRollDeg(rollDeg)
+            }
+        }
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
@@ -528,10 +654,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         val prev1 = padStates[1].deviceId
 
         val padDevices = mutableListOf<InputDevice>()
+        var hasMouse = false
         for (id in InputDevice.getDeviceIds()) {
             val dev = InputDevice.getDevice(id) ?: continue
             if (dev.isVirtual) continue
             val src = dev.sources
+            if ((src and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE) hasMouse = true
             val isPad = ((src and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD) ||
                 ((src and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK)
             if (isPad) padDevices.add(dev)
@@ -553,19 +681,24 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             padStates[1].deviceId = new1
         }
 
-        nativeSetPadConnected(0, new0 != -1 || padDevices.isEmpty())
+        nativeSetPadConnected(0, new0 != -1)
         nativeSetPadConnected(1, new1 != -1)
+        if (::touchOverlayView.isInitialized) {
+            touchOverlayView.physicalMouseAttached = hasMouse
+            touchOverlayView.onPhysicalPadInventoryChanged(new0 != -1)
+        }
         slotIsRetroidController[0] = isRetroidControllerDevice(slot0Dev)
         slotIsRetroidController[1] = isRetroidControllerDevice(slot1Dev)
 
         if (::padStatusText.isInitialized) {
-            val p1Name = slot0Dev?.name ?: "RP6 Built-in"
+            val p1Name = slot0Dev?.name ?: "Touch-First (No Physical Pad)"
             val fwTag = if (slotIsRetroidController[0]) {
                 if (retroidRetroFirmwareMode) " [FW: Retro]" else " [FW: Xbox]"
             } else ""
             val p2Name = slot1Dev?.name ?: "None"
             padStatusText.text = "P1: $p1Name$fwTag | P2: $p2Name"
         }
+        syncInputProfileToNative()
         pushLiveUiConfig()
     }
 
@@ -703,33 +836,54 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         val slot = resolvePadSlot(event.deviceId)
         val st = padStates[slot]
 
+        val customMapped = if (isGamepadSource && ::touchProfile.isInitialized) {
+            val dev = InputDevice.getDevice(event.deviceId)
+            val vp = if (dev != null) String.format("%04X:%04X", dev.vendorId, dev.productId) else "default"
+            touchProfile.gamepad.remapFor(vp).keyMap[keyCode]
+        } else null
+
+        if (isGamepadSource && ::touchOverlayView.isInitialized) {
+            touchOverlayView.notifyPhysicalGamepadActivity()
+        }
+
         if (isDown && event.repeatCount > 0) {
-            if (mapGamepadButton(keyCode) >= 0 || (isGamepadSource && isDpadKey(keyCode)) || mapAndroidKeyToDik(keyCode) != 0) {
+            if (customMapped != null || mapGamepadButton(keyCode) >= 0 || (isGamepadSource && isDpadKey(keyCode)) || mapAndroidKeyToDik(keyCode) != 0) {
                 return true
             }
             return super.dispatchKeyEvent(event)
         }
 
-        val btnIdx = mapGamepadButton(keyCode)
+        if (customMapped != null && customMapped in 100..103) {
+            when (customMapped) {
+                100 -> st.dpadUp = isDown
+                101 -> st.dpadRight = isDown
+                102 -> st.dpadDown = isDown
+                103 -> st.dpadLeft = isDown
+            }
+            updateGamepadPov(slot)
+            return true
+        }
+
+        val btnIdx = if (customMapped != null && customMapped in 0..11) customMapped else mapGamepadButton(keyCode)
         if (btnIdx >= 0) {
-            if (keyCode == KeyEvent.KEYCODE_BUTTON_SELECT) st.selectHeld = isDown
-            if (keyCode == KeyEvent.KEYCODE_BUTTON_START) st.startHeld = isDown
-            if (keyCode == KeyEvent.KEYCODE_BUTTON_L1) st.l1Held = isDown
+            if (btnIdx == 6) st.selectHeld = isDown
+            if (btnIdx == 7) st.startHeld = isDown
+            if (btnIdx == 4) st.l1Held = isDown
 
             if (slot == 0 && isDown && st.selectHeld && st.startHeld) {
                 showLauncherOverlay()
                 return true
             }
-            if (slot == 0 && isDown && st.selectHeld && keyCode == KeyEvent.KEYCODE_BUTTON_L1) {
+            if (slot == 0 && isDown && st.selectHeld && btnIdx == 4) {
                 cycleMicroHudMode()
                 return true
             }
 
             nativeOnPadButton(slot, btnIdx, isDown)
-            if (keyCode == KeyEvent.KEYCODE_BUTTON_L2) {
+            if (btnIdx == 10) {
                 st.digitalL2Down = isDown
                 nativeOnPadAxis(slot, 4, if (isDown) 1.0f else 0.0f)
-            } else if (keyCode == KeyEvent.KEYCODE_BUTTON_R2) {
+            } else if (btnIdx == 11) {
                 st.digitalR2Down = isDown
                 nativeOnPadAxis(slot, 5, if (isDown) 1.0f else 0.0f)
             }
@@ -749,7 +903,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         val dik = mapAndroidKeyToDik(keyCode)
         if (dik != 0) {
             if (isDown) heldDikKeys.add(dik) else heldDikKeys.remove(dik)
-            nativeOnKey(dik, isDown)
+            nativeOnKeyPhysical(dik, isDown)
             return true
         }
 
@@ -759,27 +913,52 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
         if (!gameRunning || launcherOverlayVisible) return super.dispatchGenericMotionEvent(event)
         val src = event.source
+        if ((src and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE) {
+            if (event.actionMasked == MotionEvent.ACTION_SCROLL) {
+                val vscroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                nativeOnMouseDelta(0f, 0f, event.buttonState, vscroll)
+                return true
+            }
+        }
         val isGamepadAxis = ((src and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK) ||
             ((src and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD)
         if (!isGamepadAxis || event.action != MotionEvent.ACTION_MOVE) {
             return super.dispatchGenericMotionEvent(event)
         }
 
+        if (::touchOverlayView.isInitialized) {
+            touchOverlayView.notifyPhysicalGamepadActivity()
+        }
+
         val slot = resolvePadSlot(event.deviceId)
         val st = padStates[slot]
+        val dev = InputDevice.getDevice(event.deviceId)
+        val vp = if (dev != null) String.format("%04X:%04X", dev.vendorId, dev.productId) else "default"
+        val customAxisMap = if (::touchProfile.isInitialized) touchProfile.gamepad.remapFor(vp).axisMap else emptyMap()
 
-        val lx = filterNoiseFloor(event.getAxisValue(MotionEvent.AXIS_X))
-        val ly = filterNoiseFloor(event.getAxisValue(MotionEvent.AXIS_Y))
-        val rx = filterNoiseFloor(pickDominantAxis(event.getAxisValue(MotionEvent.AXIS_Z), event.getAxisValue(MotionEvent.AXIS_RX)))
-        val ry = filterNoiseFloor(pickDominantAxis(event.getAxisValue(MotionEvent.AXIS_RZ), event.getAxisValue(MotionEvent.AXIS_RY)))
+        var lx = filterNoiseFloor(event.getAxisValue(MotionEvent.AXIS_X))
+        var ly = filterNoiseFloor(event.getAxisValue(MotionEvent.AXIS_Y))
+        var rx = filterNoiseFloor(pickDominantAxis(event.getAxisValue(MotionEvent.AXIS_Z), event.getAxisValue(MotionEvent.AXIS_RX)))
+        var ry = filterNoiseFloor(pickDominantAxis(event.getAxisValue(MotionEvent.AXIS_RZ), event.getAxisValue(MotionEvent.AXIS_RY)))
+        var lTrig = maxOf(event.getAxisValue(MotionEvent.AXIS_LTRIGGER), event.getAxisValue(MotionEvent.AXIS_BRAKE)).coerceIn(0f, 1f)
+        var rTrig = maxOf(event.getAxisValue(MotionEvent.AXIS_RTRIGGER), event.getAxisValue(MotionEvent.AXIS_GAS)).coerceIn(0f, 1f)
+
+        if (customAxisMap.isNotEmpty()) {
+            val outAxes = floatArrayOf(lx, ly, rx, ry, lTrig, rTrig)
+            for ((androidAxis, targetAxis) in customAxisMap) {
+                if (targetAxis in 0..5) {
+                    val v = filterNoiseFloor(event.getAxisValue(androidAxis))
+                    outAxes[targetAxis] = if (targetAxis >= 4) v.coerceIn(0f, 1f) else v
+                }
+            }
+            lx = outAxes[0]; ly = outAxes[1]; rx = outAxes[2]; ry = outAxes[3]
+            lTrig = outAxes[4]; rTrig = outAxes[5]
+        }
 
         nativeOnPadAxis(slot, 0, lx)
         nativeOnPadAxis(slot, 1, ly)
         nativeOnPadAxis(slot, 2, rx)
         nativeOnPadAxis(slot, 3, ry)
-
-        val lTrig = maxOf(event.getAxisValue(MotionEvent.AXIS_LTRIGGER), event.getAxisValue(MotionEvent.AXIS_BRAKE)).coerceIn(0f, 1f)
-        val rTrig = maxOf(event.getAxisValue(MotionEvent.AXIS_RTRIGGER), event.getAxisValue(MotionEvent.AXIS_GAS)).coerceIn(0f, 1f)
 
         if (!st.digitalL2Down) nativeOnPadAxis(slot, 4, if (lTrig < 0.03f) 0f else lTrig)
         if (!st.digitalR2Down) nativeOnPadAxis(slot, 5, if (rTrig < 0.03f) 0f else rTrig)
@@ -873,8 +1052,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
     private fun releaseHeldControls() {
         clearPadSlotInputs(0)
         clearPadSlotInputs(1)
-        for (dik in heldDikKeys.toList()) nativeOnKey(dik, false)
+        for (dik in heldDikKeys.toList()) {
+            nativeOnKey(dik, false)
+            nativeOnKeyPhysical(dik, false)
+        }
         heldDikKeys.clear()
+        if (::touchOverlayView.isInitialized) {
+            touchOverlayView.releaseAllActiveTouches()
+        }
     }
 
     private fun cycleMicroHudMode() {
@@ -891,28 +1076,136 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         microHudView.visibility = if (gameRunning && !launcherOverlayVisible && mode > 0) View.VISIBLE else View.GONE
     }
 
+    private fun readBatteryCurrentUa(): Int {
+        val bm = getSystemService(Context.BATTERY_SERVICE) as? BatteryManager ?: return 0
+        var curUa = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
+        if (curUa == 0 || curUa == Int.MIN_VALUE) {
+            val avg = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE)
+            if (avg != Int.MIN_VALUE) curUa = avg
+        }
+        return if (curUa == Int.MIN_VALUE) 0 else curUa
+    }
+
+    private fun updateBatteryFromIntent(intent: Intent, triggerEmergencySave: Boolean) {
+        val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+        val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
+        val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
+        val voltMv = intent.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0)
+        val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, 0)
+        val tempDeciC = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0)
+        if (voltMv > 0) lastBattVoltMv = voltMv
+        lastBattPlugged = plugged
+        if (status > 0) lastBattStatus = status
+        if (tempDeciC in 50..650) lastBattTempDeciC = tempDeciC
+        val curUa = readBatteryCurrentUa()
+        nativeUpdateBatteryTelemetry(lastBattVoltMv, curUa, lastBattPlugged, lastBattStatus, lastBattTempDeciC)
+        updateBypassStatusBadge(plugged, status, tempDeciC)
+        if (triggerEmergencySave) {
+            val pct = (level * 100) / scale
+            if (pct in 0..5 && plugged == 0) {
+                lowBatteryBanner.visibility = View.VISIBLE
+                lowBatteryBanner.text = "LOW BATTERY ($pct%): Emergency atomic save triggered!"
+                if (gameRunning && !lowBatterySaveTriggered) {
+                    lowBatterySaveTriggered = true
+                    val res = nativeLowBatteryEmergencySave("low_battery_${pct}pct")
+                    statusText.text = "Battery Guard: $res"
+                }
+            } else if (pct > 7 || plugged != 0) {
+                lowBatterySaveTriggered = false
+                lowBatteryBanner.visibility = View.GONE
+            }
+        }
+    }
+
+    @Suppress("UnspecifiedRegisterReceiverFlag")
+    private fun pollStickyBatteryBroadcast(triggerEmergencySave: Boolean) {
+        lastBattStickyPollMs = SystemClock.uptimeMillis()
+        val sticky = runCatching {
+            registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        }.getOrNull()
+        if (sticky != null) {
+            updateBatteryFromIntent(sticky, triggerEmergencySave)
+        } else {
+            val curUa = readBatteryCurrentUa()
+            nativeUpdateBatteryTelemetry(lastBattVoltMv, curUa, lastBattPlugged, lastBattStatus, lastBattTempDeciC)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun currentActiveDisplayRefreshHz(): Int {
+        val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display ?: windowManager.defaultDisplay
+        } else {
+            windowManager.defaultDisplay
+        }
+        return disp?.mode?.refreshRate?.let { kotlin.math.round(it).toInt() } ?: 120
+    }
+
+    private fun updateBypassStatusBadge(plugged: Int, status: Int, tempDeciC: Int) {
+        if (!::bypassStatusText.isInitialized) return
+        val tempStr = if (tempDeciC in 50..650) String.format("%.1f°C", tempDeciC / 10.0f) else "--°C"
+        val isBypass = (plugged != 0 && status == BatteryManager.BATTERY_STATUS_NOT_CHARGING)
+        when {
+            isBypass -> {
+                bypassStatusText.text = "供电状态：双 C 口旁路供电已激活 (Bypass Charging) · 电池温度 $tempStr · 推荐均衡/满血高画质"
+                bypassStatusText.setTextColor(Color.parseColor("#81C784"))
+            }
+            plugged != 0 -> {
+                bypassStatusText.text = "供电状态：外接充电中 (电池温度 $tempStr) · 开启系统旁路充电可降低机身发热"
+                bypassStatusText.setTextColor(Color.parseColor("#4FC3F7"))
+            }
+            else -> {
+                bypassStatusText.text = "供电状态：电池模式 (电池温度 $tempStr) · 推荐 60Hz 丝滑稳帧 / Eco 续航甜点"
+                bypassStatusText.setTextColor(Color.parseColor("#FFB74D"))
+            }
+        }
+    }
+
     private fun startMicroHudLoop() {
         val tick = object : Runnable {
             override fun run() {
+                if (gameRunning || launcherOverlayVisible) {
+                    val nowMs = SystemClock.uptimeMillis()
+                    if (nowMs - lastBattStickyPollMs >= 2000L) {
+                        pollStickyBatteryBroadcast(triggerEmergencySave = false)
+                    } else if (gameRunning) {
+                        val curUa = readBatteryCurrentUa()
+                        nativeUpdateBatteryTelemetry(
+                            lastBattVoltMv,
+                            curUa,
+                            lastBattPlugged,
+                            lastBattStatus,
+                            lastBattTempDeciC
+                        )
+                    }
+                }
                 if (gameRunning) {
-                    val bm = getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
-                    val curUa = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) ?: 0
-                    nativeUpdateBatteryTelemetry(0, curUa, -1)
+                    nativeSetActualDisplayHz(currentActiveDisplayRefreshHz())
+                    val effCap = nativeGetEffectiveTargetFps()
+                    if (effCap != lastGovernorEffCap) {
+                        lastGovernorEffCap = effCap
+                        applyPreferredDisplayRefreshRate(effCap)
+                    }
                 }
                 if (::microHudView.isInitialized && microHudView.visibility == View.VISIBLE) {
                     val cols = nativeGetMicroHudStats().split('\t')
                     val fps = cols.getOrNull(0) ?: "0.0"
                     val p99 = cols.getOrNull(1) ?: "0.0"
                     val watt = cols.getOrNull(2) ?: "0.0"
-                    val temp = cols.getOrNull(3) ?: "0.0"
+                    val skin = cols.getOrNull(3) ?: "0.0"
                     val cpu7 = cols.getOrNull(4) ?: "0"
                     val mem = cols.getOrNull(5) ?: "0"
-                    val prime = cols.getOrNull(6) ?: "0.0"
+                    val soc = cols.getOrNull(8) ?: "0"
+                    val gpuBusy = cols.getOrNull(9) ?: "0"
+                    val bypassFlag = cols.getOrNull(10)?.toIntOrNull() ?: 0
+                    val wattStr = if (bypassFlag == 1) "~${watt}W(旁路)" else "${watt}W"
+                    val skinVal = skin.toFloatOrNull() ?: -1f
+                    val skinStr = if (skinVal in 12.0f..65.0f) "机身${skin}°C" else "机身--°C"
                     val mode = microHudSpinner.selectedItemPosition
                     microHudView.text = if (mode >= 2) {
-                        "$fps FPS | ${p99}ms P99 | ${watt}W | ${temp}°C | CPU7 ${cpu7}MHz (${prime}%) | ${mem} MiB"
+                        "$fps FPS | ${p99}ms P99 | $wattStr | $skinStr/核${soc}°C | GPU ${gpuBusy}% | CPU7 ${cpu7}MHz | ${mem} MiB"
                     } else {
-                        "$fps FPS | ${p99}ms P99 | ${watt}W | ${temp}°C"
+                        "$fps FPS | ${p99}ms P99 | $wattStr | $skinStr"
                     }
                 }
                 mainHandler.postDelayed(this, 500L)
@@ -933,6 +1226,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         if (fullscreen) {
             launcherScroll.visibility = View.GONE
             launchButton.visibility = View.GONE
+            if (::runBenchmarkButton.isInitialized) runBenchmarkButton.visibility = View.GONE
             stopButton.visibility = View.GONE
             rootLayout.fitsSystemWindows = false
             rootLayout.setPadding(0, 0, 0, 0)
@@ -957,14 +1251,19 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                     )
             }
             applyEdgeGestureExclusion(true)
+            applyPreferredDisplayRefreshRate(resolveEffectiveTargetFps())
         } else {
             applyEdgeGestureExclusion(false)
             launcherScroll.visibility = View.VISIBLE
             launchButton.visibility = View.VISIBLE
+            if (::runBenchmarkButton.isInitialized) {
+                runBenchmarkButton.visibility = if (gameRunning) View.GONE else View.VISIBLE
+            }
             stopButton.visibility = if (gameRunning) View.VISIBLE else View.GONE
             launchButton.text = if (gameRunning) "RESUME GAME  [BACK / B]" else "LAUNCH GAME  [START]"
             rootLayout.fitsSystemWindows = true
-            rootLayout.setPadding(dp(16), dp(12), dp(16), dp(12))
+            rootLayout.setPadding(dp(20), dp(14), dp(20), dp(24))
+            rootLayout.requestApplyInsets()
             rightPane.setPadding(dp(12), 0, 0, 0)
             (surfaceView.layoutParams as LinearLayout.LayoutParams).bottomMargin = dp(12)
             surfaceView.requestLayout()
@@ -978,26 +1277,50 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             launchButton.requestFocus()
         }
         updateMicroHudVisibility()
+        if (::touchOverlayView.isInitialized) {
+            val editorOpen = ::touchEditorOverlay.isInitialized && touchEditorOverlay.visibility == View.VISIBLE
+            val wantTouchSession = gameRunning && fullscreen && !editorOpen && !launchBenchmarkMode
+            touchOverlayView.setGameSessionActive(wantTouchSession)
+            if (!wantTouchSession && ::touchRestorePillView.isInitialized) {
+                touchRestorePillView.visibility = View.GONE
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && ::surfaceView.isInitialized && ::touchProfile.isInitialized) {
+            if (gameRunning && fullscreen && touchProfile.kbm.pointerCapture && touchOverlayView.physicalMouseAttached) {
+                surfaceView.requestPointerCapture()
+            } else {
+                surfaceView.releasePointerCapture()
+            }
+        }
     }
 
     private fun applyEdgeGestureExclusion(enable: Boolean) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
-        rootLayout.post {
+        rootFrame.post {
             if (!enable) {
-                rootLayout.systemGestureExclusionRects = emptyList()
+                rootFrame.systemGestureExclusionRects = emptyList()
                 return@post
             }
-            val w = rootLayout.width
-            val h = rootLayout.height
+            val w = rootFrame.width
+            val h = rootFrame.height
             if (w <= 0 || h <= 0) return@post
-            val stripW = dp(32)
-            val maxStripH = dp(190).coerceAtMost(h)
-            val top = ((h - maxStripH) / 2).coerceAtLeast(0)
-            val bottom = (top + maxStripH).coerceAtMost(h)
-            rootLayout.systemGestureExclusionRects = listOf(
-                Rect(0, top, stripW, bottom),
-                Rect((w - stripW).coerceAtLeast(0), top, w, bottom)
-            )
+            val rects = if (::touchOverlayView.isInitialized) {
+                touchOverlayView.getGestureExclusionRects(w, h)
+            } else {
+                emptyList()
+            }
+            if (rects.isNotEmpty()) {
+                rootFrame.systemGestureExclusionRects = rects
+            } else {
+                val stripW = dp(32)
+                val maxStripH = dp(190).coerceAtMost(h)
+                val top = ((h - maxStripH) / 2).coerceAtLeast(0)
+                val bottom = (top + maxStripH).coerceAtMost(h)
+                rootFrame.systemGestureExclusionRects = listOf(
+                    Rect(0, top, stripW, bottom),
+                    Rect((w - stripW).coerceAtLeast(0), top, w, bottom)
+                )
+            }
         }
     }
 
@@ -1005,17 +1328,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         activeSurface = holder.surface
         activeSurfaceW = holder.surfaceFrame.width()
         activeSurfaceH = holder.surfaceFrame.height()
+        pushDisplayAndUpscalerConfig()
         nativeResumeSurface(holder.surface)
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         if (holder.surface === activeSurface && width == activeSurfaceW && height == activeSurfaceH) return
-        if (holder.surface === activeSurface && activeSurfaceW > 0 && activeSurfaceH > 0) {
-            activeSurfaceW = width; activeSurfaceH = height
-            return
-        }
         activeSurface = holder.surface
-        activeSurfaceW = width; activeSurfaceH = height
+        if (width > 0 && height > 0) {
+            activeSurfaceW = width
+            activeSurfaceH = height
+        }
+        pushDisplayAndUpscalerConfig()
         nativeResumeSurface(holder.surface)
     }
 
@@ -1035,7 +1359,23 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             orientation = LinearLayout.HORIZONTAL
             fitsSystemWindows = true
             setBackgroundColor(Color.parseColor("#0B0E14"))
-            setPadding(dp(16), dp(12), dp(16), dp(12))
+            setPadding(dp(20), dp(14), dp(20), dp(24))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                setOnApplyWindowInsetsListener { v, insets ->
+                    if (!gameRunning || launcherOverlayVisible) {
+                        val ins = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                        v.setPadding(
+                            maxOf(dp(20), ins.left + dp(8)),
+                            maxOf(dp(14), ins.top + dp(4)),
+                            maxOf(dp(20), ins.right + dp(8)),
+                            maxOf(dp(24), ins.bottom + dp(8))
+                        )
+                    } else {
+                        v.setPadding(0, 0, 0, 0)
+                    }
+                    insets
+                }
+            }
         }
 
         val launchId = View.generateViewId()
@@ -1046,17 +1386,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         }
         val form = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, 0, dp(12), dp(12))
+            setPadding(dp(4), 0, dp(12), dp(24))
         }
 
         form.addView(TextView(this).apply {
-            text = "GTA IV: TCE Recomp · RP6 (Adreno 740)"
+            text = "GTA IV: TCE Recomp · Legion Y700 Gen5 (8.8\" 3040×1904 16:10)"
             setTextColor(Color.WHITE)
             textSize = 18f
             typeface = Typeface.DEFAULT_BOLD
         })
         padStatusText = TextView(this).apply {
-            text = "P1: RP6 Built-in | P2: None"
+            text = "P1: Touch-First (No Physical Pad) | P2: None"
             setTextColor(Color.parseColor("#B0BEC5"))
             textSize = 12f
             setPadding(0, dp(2), 0, dp(2))
@@ -1111,8 +1451,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         form.addView(epRow)
         refreshEpisodeCardStyles()
 
-        // --- 2. Performance Preset (Single Row + Custom Drawer) ---
-        form.addView(makeSectionHeader("2. Performance Preset"))
+        // --- 2. Performance Preset & Separated 3K Upscaler ---
+        form.addView(makeSectionHeader("2. Display, 16:10 3D Scale & Upscaler"))
         presetSpinner = makeSpinner(PRESET_LABELS).apply {
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
@@ -1122,7 +1462,28 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                 override fun onNothingSelected(p: AdapterView<*>?) {}
             }
         }
+        targetFpsSpinner = makeSpinner(TARGET_FPS_LABELS).apply {
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) { pushDisplayAndUpscalerConfig() }
+                override fun onNothingSelected(p: AdapterView<*>?) {}
+            }
+        }
+        scalePresetSpinner = makeSpinner(SCALE_PRESET_LABELS).apply {
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) { pushDisplayAndUpscalerConfig() }
+                override fun onNothingSelected(p: AdapterView<*>?) {}
+            }
+        }
+        upscalerSpinner = makeSpinner(UPSCALER_LABELS).apply {
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) { pushDisplayAndUpscalerConfig() }
+                override fun onNothingSelected(p: AdapterView<*>?) {}
+            }
+        }
         form.addView(makeLabeledRow("Render Profile", presetSpinner))
+        form.addView(makeLabeledRow("Refresh Target", targetFpsSpinner))
+        form.addView(makeLabeledRow("3D Internal Scale", scalePresetSpinner))
+        form.addView(makeLabeledRow("3D->3K Upscaler", upscalerSpinner))
 
         customPresetBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1135,8 +1496,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         customPresetBox.addView(makeLabeledRow("Cascade Shadows", shadowSpinner))
         form.addView(customPresetBox)
 
-        // --- 3. 5.5" Ergonomics, Controls & Micro-HUD ---
-        form.addView(makeSectionHeader("3. 5.5\" Ergonomics, Glyphs & L2 Gyro"))
+        // --- 3. Tablet Controls, Keybindings & Micro-HUD ---
+        form.addView(makeSectionHeader("3. 8.8\" Tablet Controls, Touch Editor & Keybindings"))
         uiScaleSpinner = makeSpinner(UI_SCALE_LABELS).apply {
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) { pushLiveUiConfig() }
@@ -1174,9 +1535,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         rumbleCheck = makeCheckBox("Silver-Core Dual-Motor Haptic Rumble", true).apply {
             setOnCheckedChangeListener { _, checked -> nativeSetRumbleEnabled(checked) }
         }
+        skipIntroCheck = makeCheckBox("跳过开场动画 (Skip Intro Logos & Legal · 默认开启)", true)
         form.addView(swapAbxyCheck)
         form.addView(pillBackdropCheck)
         form.addView(gyroCheck)
+        form.addView(skipIntroCheck)
 
         gyroSensText = TextView(this).apply {
             text = "1.0x"
@@ -1210,30 +1573,36 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         form.addView(touchShortcutsCheck)
         form.addView(rumbleCheck)
 
-        // --- 4. Turnip Driver Manager ---
-        form.addView(makeSectionHeader("4. Mesa Turnip (.adrenotools.zip) & ADPF"))
-        driverSpinner = makeSpinner(DRIVER_PROFILES)
-        gpuPowerSpinner = makeSpinner(GPU_POWER_LABELS)
-        tuDebugSpinner = makeSpinner(TU_DEBUG_LABELS)
-        form.addView(makeLabeledRow("Vulkan Driver", driverSpinner))
-        customZipLabel = TextView(this).apply {
-            text = "Custom .adrenotools.zip: (none)"
-            setTextColor(Color.parseColor("#90A4AE"))
-            textSize = 11f
-            setPadding(0, dp(2), 0, dp(4))
+        val cfgRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(6), 0, dp(2))
         }
-        form.addView(customZipLabel)
-        val drvRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        drvRow.addView(makeButton("Pick .adrenotools.zip") { launchDriverZipPicker() },
+        cfgRow.addView(makeButton("编辑触控布局 (WYSIWYG)") { openTouchEditor(fromGame = false) },
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
-        btnInitDriver = makeButton("Init / Test Turnip") { persistPrefs(); runDriverInit() }
-        drvRow.addView(btnInitDriver, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        form.addView(drvRow)
+        cfgRow.addView(makeButton("实体手柄 / 键鼠设置") { openControllerRemapDialog() },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        form.addView(cfgRow)
+
+        // --- 4. Y700 Adreno 840 Graphics Backend & Bypass Charging ---
+        form.addView(makeSectionHeader("4. Y700 Adreno 840 渲染后端与旁路供电"))
+        backendSpinner = makeSpinner(BACKEND_LABELS)
+        gpuPowerSpinner = makeSpinner(GPU_POWER_LABELS)
+        form.addView(makeLabeledRow("Graphics Backend", backendSpinner))
         form.addView(makeLabeledRow("GPU Power Policy", gpuPowerSpinner))
-        form.addView(makeLabeledRow("TU_DEBUG", tuDebugSpinner))
+        bypassStatusText = TextView(this).apply {
+            text = "供电状态：检测中..."
+            setTextColor(Color.parseColor("#81C784"))
+            textSize = 11f
+            setPadding(0, dp(3), 0, dp(4))
+        }
+        form.addView(bypassStatusText)
+        btnInitBackend = makeButton("检测 System Adreno Vulkan 1.4 能力") { persistPrefs(); runDriverInit() }
+        form.addView(btnInitBackend, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(2) })
 
         // --- 5. BYOG Directory & Save Portability ---
-        form.addView(makeSectionHeader("5. BYOG Storage Health & PC <-> RP6 Saves"))
+        form.addView(makeSectionHeader("5. BYOG 游戏目录校验 & PC ↔ Mac ↔ Y700 存档互通"))
         gameDirText = TextView(this).apply {
             text = currentGameDir
             setTextColor(Color.WHITE)
@@ -1273,11 +1642,23 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(6), 0, dp(8))
         }
-        importSaveButton = makeButton("Import PC Save") { launchImportSavePicker() }
-        exportSaveButton = makeButton("Export RP6 Save") { launchExportSavePicker() }
+        importSaveButton = makeButton("导入 PC / Mac 存档") { launchImportSavePicker() }
+        exportSaveButton = makeButton("导出 Y700 存档") { launchExportSavePicker() }
         saveRow.addView(importSaveButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
         saveRow.addView(exportSaveButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         form.addView(saveRow)
+
+        testSceneSpinner = makeSpinner(TEST_SCENE_LABELS).apply {
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                    if (pos in 2..TEST_SCENE_EPISODES.lastIndex) {
+                        selectEpisode(TEST_SCENE_EPISODES[pos])
+                    }
+                }
+                override fun onNothingSelected(p: AdapterView<*>?) {}
+            }
+        }
+        form.addView(makeLabeledRow("Test Scene / Save Quick-Load", testSceneSpinner))
 
         launcherScroll.addView(form)
         rootLayout.addView(launcherScroll)
@@ -1309,6 +1690,20 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(8) })
 
+        runBenchmarkButton = makeButton("RUN 3D BENCHMARK") {
+            if (::testSceneSpinner.isInitialized) {
+                testSceneSpinner.setSelection(1)
+            }
+            launchBenchmarkMode = true
+            onLaunchClicked()
+        }.apply {
+            textSize = 13f
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+        }
+        rightPane.addView(runBenchmarkButton, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(8) })
+
         stopButton = makeButton("Stop Game") { onStopClicked() }.apply { visibility = View.GONE }
         rightPane.addView(stopButton, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -1316,6 +1711,107 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
 
         rootLayout.addView(rightPane)
         rootFrame.addView(rootLayout, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        ))
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            surfaceView.setOnCapturedPointerListener { _, ev ->
+                val dx = ev.getAxisValue(MotionEvent.AXIS_X)
+                val dy = ev.getAxisValue(MotionEvent.AXIS_Y)
+                val vscroll = ev.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                val btns = ev.buttonState
+                nativeOnMouseDelta(dx, dy, btns, vscroll)
+                true
+            }
+        }
+
+        touchOverlayView = TouchOverlayView(
+            context = this,
+            pollContextWord = { nativeGetTouchContextState() },
+            onTouchStateChanged = { xbtns, lx, ly, rx, ry, lt, rt ->
+                nativeOnTouchState(xbtns, lx, ly, rx, ry, lt, rt)
+            },
+            onTouchActiveChanged = { active -> nativeSetTouchActive(active) },
+            onInjectKey = { dik, down -> nativeOnKey(dik, down) },
+            onMouseDelta = { dx, dy, btns, wheel -> nativeOnMouseDelta(dx, dy, btns, wheel) },
+            onMouseEnabledChanged = { en -> nativeSetMouseEnabled(en) },
+            onOpenEditorRequested = { openTouchEditor(fromGame = true) },
+            onToggleSoftKeyboard = { toggleSoftKeyboardIme() },
+            onGyroHoldOverride = { held ->
+                if (gyroHoldOverride != held) {
+                    gyroHoldOverride = held
+                    syncInputProfileToNative()
+                }
+            },
+            onDirectTouchCursor = { nx, ny, act, wheel ->
+                nativeOnDirectTouchCursor(nx, ny, act, wheel)
+            }
+        ).apply {
+            visibility = View.GONE
+            profile = touchProfile
+            onPadAutoHideStateChanged = { showPill ->
+                if (::touchRestorePillView.isInitialized) {
+                    val editorOpen = ::touchEditorOverlay.isInitialized && touchEditorOverlay.visibility == View.VISIBLE
+                    touchRestorePillView.visibility =
+                        if (showPill && gameRunning && !launcherOverlayVisible && !editorOpen && !launchBenchmarkMode) {
+                            View.VISIBLE
+                        } else {
+                            View.GONE
+                        }
+                }
+            }
+        }
+        rootFrame.addView(touchOverlayView, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        ))
+
+        // Tiny bounded restore pill so physical-pad auto-hide does not keep a 3K MATCH_PARENT overlay alive
+        touchRestorePillView = TextView(this).apply {
+            visibility = View.GONE
+            text = "TOUCH"
+            setTextColor(Color.argb(180, 236, 239, 241))
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = GradientDrawable().apply {
+                setColor(Color.argb(80, 20, 25, 35))
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), Color.argb(110, 79, 195, 247))
+            }
+            setOnClickListener {
+                touchOverlayView.restoreFromPhysicalPadHide()
+            }
+        }
+        rootFrame.addView(touchRestorePillView, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.END
+        ).apply {
+            topMargin = dp(6)
+            rightMargin = dp(10)
+        })
+
+        touchEditorOverlay = TouchEditorOverlay(
+            context = this,
+            getUiScaleMode = { uiScaleSpinner.selectedItemPosition },
+            onProfileSaved = { updated ->
+                touchProfile = updated
+                TouchProfileStore.saveActive(this, updated)
+                touchOverlayView.profile = updated
+                syncInputProfileToNative()
+                pushLiveUiConfig()
+            },
+            onExportProfileJson = { prof -> launchTouchConfigExport(prof) },
+            onImportProfileJson = { launchTouchConfigImport() },
+            onCloseEditor = {
+                if (gameRunning && !launcherOverlayVisible) {
+                    touchOverlayView.visibility = View.VISIBLE
+                    touchOverlayView.setGameSessionActive(true)
+                }
+            }
+        ).apply {
+            visibility = View.GONE
+        }
+        rootFrame.addView(touchEditorOverlay, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
         ))
 
@@ -1390,15 +1886,206 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         }
     }
 
+    private fun resolveEffectiveTargetFps(): Int {
+        if (launchMaxFpsOverride >= 0) return launchMaxFpsOverride
+        if (!::targetFpsSpinner.isInitialized) return 60
+        val fpsIdx = targetFpsSpinner.selectedItemPosition.coerceIn(0, TARGET_FPS_VALUES.lastIndex)
+        return TARGET_FPS_VALUES[fpsIdx]
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getSupportedDisplayModes(): Array<android.view.Display.Mode>? {
+        val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display ?: windowManager.defaultDisplay
+        } else {
+            windowManager.defaultDisplay
+        }
+        return disp?.supportedModes
+    }
+
+    private fun isHighRefreshY700OrCapable(): Boolean {
+        if (Build.MODEL.contains("TB323", ignoreCase = true)) return true
+        val modes = getSupportedDisplayModes() ?: return false
+        return modes.any { it.refreshRate >= 119f }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applyPreferredDisplayRefreshRate(targetFps: Int) {
+        val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display ?: windowManager.defaultDisplay
+        } else {
+            windowManager.defaultDisplay
+        }
+        val modes = disp?.supportedModes
+        if (modes != null && modes.isNotEmpty()) {
+            val curMode = disp.mode
+            val nativeW = if (curMode != null) curMode.physicalWidth else 3040
+            val nativeH = if (curMode != null) curMode.physicalHeight else 1904
+            val nativeModes = modes.filter { m ->
+                (m.physicalWidth == nativeW && m.physicalHeight == nativeH) ||
+                    (m.physicalWidth == nativeH && m.physicalHeight == nativeW)
+            }.ifEmpty { modes.toList() }
+
+            val bestMode = if (targetFps == 60) {
+                // Keep 120 Hz panel (modeId=1, 8.33ms VSync) for 2:1 phase-locked 60 FPS via VK_GOOGLE_display_timing
+                nativeModes.firstOrNull { kotlin.math.abs(it.refreshRate - 120f) <= 2.0f }
+                    ?: nativeModes.minByOrNull { kotlin.math.abs(it.refreshRate - 60f) }
+            } else if (targetFps > 0) {
+                val want = targetFps.toFloat()
+                nativeModes.minByOrNull { kotlin.math.abs(it.refreshRate - want) }
+            } else {
+                nativeModes.maxByOrNull { it.refreshRate }
+            }
+
+            if (bestMode != null) {
+                val lp = window.attributes
+                if (lp.preferredDisplayModeId != bestMode.modeId) {
+                    lp.preferredDisplayModeId = bestMode.modeId
+                    window.attributes = lp
+                }
+            }
+        }
+
+        if (::surfaceView.isInitialized) {
+            val surf = surfaceView.holder.surface
+            if (surf != null && surf.isValid) {
+                val rateHz = if (targetFps > 0) targetFps.toFloat() else 0f
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val strategy = if (targetFps == 60) {
+                        Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS
+                    } else {
+                        Surface.CHANGE_FRAME_RATE_ALWAYS
+                    }
+                    surf.setFrameRate(
+                        rateHz,
+                        Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                        strategy
+                    )
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    surf.setFrameRate(rateHz, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+                }
+            }
+        }
+    }
+
+    private fun pushDisplayAndUpscalerConfig() {
+        if (!::targetFpsSpinner.isInitialized) return
+        val (sw, sh) = if (activeSurfaceW >= 1280 && activeSurfaceH >= 720) {
+            activeSurfaceW to activeSurfaceH
+        } else {
+            getScreenLandscapeDims()
+        }
+        val tfps = resolveEffectiveTargetFps()
+        applyPreferredDisplayRefreshRate(tfps)
+        nativeSetActualDisplayHz(currentActiveDisplayRefreshHz())
+        nativeSetDisplayConfig(
+            sw,
+            sh,
+            tfps,
+            scalePresetSpinner.selectedItemPosition.coerceIn(0, 3),
+            upscalerSpinner.selectedItemPosition.coerceIn(0, 3)
+        )
+    }
+
+    private fun syncInputProfileToNative() {
+        if (!::touchProfile.isInitialized) return
+        val gm = if (gyroHoldOverride) GyroMode.ALWAYS_ON.code else touchProfile.gyro.mode.code
+        val rScale = if (::rumbleCheck.isInitialized && !rumbleCheck.isChecked) 0.0f else touchProfile.gamepad.rumbleScale
+        nativeSetInputTune(
+            touchProfile.gamepad.lsDeadzone,
+            touchProfile.gamepad.rsDeadzone,
+            touchProfile.gamepad.trigDeadzone,
+            touchProfile.gamepad.stickCurve.code,
+            rScale,
+            gm,
+            touchProfile.gyro.sensX,
+            touchProfile.gyro.sensY,
+            touchProfile.gyro.invertX,
+            touchProfile.gyro.invertY,
+            touchProfile.gyro.inDriving
+        )
+        nativeSetMouseTune(touchProfile.kbm.mouseSens, touchProfile.kbm.mouseInvertY)
+        nativeSetKeyRemap(touchProfile.kbm.buildDikTable256())
+
+        val dev = if (padStates[0].deviceId > 0) InputDevice.getDevice(padStates[0].deviceId) else null
+        val vidPid = if (dev != null) String.format("%04X:%04X", dev.vendorId, dev.productId) else "default"
+        val remap = touchProfile.gamepad.remapFor(vidPid)
+        val aMap = ByteArray(6) { -1 }
+        val aInv = ByteArray(6) { 0 }
+        remap.axisMap.forEach { (src, dst) ->
+            if (src in 0..5 && dst in 0..5) {
+                aMap[src] = dst.toByte()
+                aInv[src] = if (remap.axisInvert.contains(src)) 1 else 0
+            }
+        }
+        nativeSetPadRemap(0, ByteArray(32) { -1 }, aMap, aInv)
+    }
+
+    private fun openTouchEditor(fromGame: Boolean) {
+        if (!::touchEditorOverlay.isInitialized) return
+        if (fromGame && ::touchOverlayView.isInitialized) {
+            touchOverlayView.setGameSessionActive(false)
+            touchOverlayView.visibility = View.GONE
+        }
+        val tab = if (fromGame) {
+            TouchConstants.editorTabForContext(TouchContextSnapshot.fromWord(nativeGetTouchContextState()).state)
+        } else {
+            TouchConstants.TAB_ON_FOOT
+        }
+        touchEditorOverlay.openWithProfile(touchProfile, tab)
+    }
+
+    private fun openControllerRemapDialog() {
+        val dev = if (padStates[0].deviceId > 0) InputDevice.getDevice(padStates[0].deviceId) else null
+        ControllerRemapDialog.show(
+            ctx = this,
+            profile = touchProfile,
+            activeDevice = dev,
+            mapAndroidKeyToDik = { kc -> mapAndroidKeyToDik(kc) }
+        ) { updated ->
+            touchProfile = updated
+            TouchProfileStore.saveActive(this, updated)
+            if (::glyphModeSpinner.isInitialized) {
+                glyphModeSpinner.setSelection(updated.gamepad.glyphMode.coerceIn(0, 3))
+            }
+            if (::swapAbxyCheck.isInitialized) {
+                swapAbxyCheck.isChecked = updated.gamepad.abxySwap
+            }
+            syncInputProfileToNative()
+            pushLiveUiConfig()
+            persistPrefs()
+        }
+    }
+
+    private fun toggleSoftKeyboardIme() {
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
+        rootFrame.post {
+            rootFrame.isFocusableInTouchMode = true
+            rootFrame.requestFocus()
+            @Suppress("DEPRECATION")
+            imm.toggleSoftInput(InputMethodManager.SHOW_FORCED, 0)
+        }
+    }
+
     private fun pushLiveUiConfig() {
         if (!::uiScaleSpinner.isInitialized) return
-        val gyroSens = 0.6f + gyroSensSeek.progress * 0.1f
+        val gyroSens = if (::touchProfile.isInitialized) touchProfile.gyro.sensX else (0.6f + gyroSensSeek.progress * 0.1f)
+        val effGlyph = if (::touchProfile.isInitialized) glyphModeSpinner.selectedItemPosition else 2
+        val effSwap = if (::touchProfile.isInitialized) {
+            touchProfile.gamepad.abxySwap = swapAbxyCheck.isChecked
+            touchProfile.gamepad.glyphMode = effGlyph
+            swapAbxyCheck.isChecked
+        } else swapAbxyCheck.isChecked
+        if (::touchOverlayView.isInitialized) {
+            touchOverlayView.uiScaleMode = uiScaleSpinner.selectedItemPosition
+            touchOverlayView.touchShortcutsEnabled = touchShortcutsCheck.isChecked
+        }
         nativeUpdateUiConfig(
             uiScaleSpinner.selectedItemPosition,
             pillBackdropCheck.isChecked,
-            glyphModeSpinner.selectedItemPosition,
+            effGlyph,
             retroidRetroFirmwareMode && slotIsRetroidController[0],
-            swapAbxyCheck.isChecked,
+            effSwap,
             gyroCheck.isChecked,
             gyroSens,
             touchShortcutsCheck.isChecked,
@@ -1407,17 +2094,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             aaSpinner.selectedItemPosition,
             shadowSpinner.selectedItemPosition
         )
+        pushDisplayAndUpscalerConfig()
         updateMicroHudVisibility()
     }
 
-    private fun resolveSelectedDriverZip(): Pair<Boolean, String> {
-        val driversRoot = File(filesDir, "driver_zips")
-        return when (driverSpinner.selectedItemPosition) {
-            0 -> true to File(driversRoot, "Turnip_v26.0.0_R8.zip").absolutePath
-            1 -> true to File(driversRoot, "Turnip_v25.3.0_R11.zip").absolutePath
-            2 -> true to customDriverZipPath
-            else -> false to ""
-        }
+    private fun resolveShouldUseDxvkBackend(): Boolean {
+        if (launchDxvkEnvOverride.contains("GTA4_BACKEND=dxvk", ignoreCase = true)) return true
+        if (launchDxvkEnvOverride.contains("GTA4_BACKEND=vulkan", ignoreCase = true)) return false
+        if (launchBackendOverride == 1) return true
+        if (launchBackendOverride == 0) return false
+        return ::backendSpinner.isInitialized && backendSpinner.selectedItemPosition == 1
     }
 
     private fun runDriverInit(): String {
@@ -1426,20 +2112,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             statusText.text = msg
             return msg
         }
-        val (useCustom, zipPath) = resolveSelectedDriverZip()
-        val tuDebug = when (val pos = tuDebugSpinner.selectedItemPosition) {
-            0, 3 -> "sysmem"
-            4 -> ""
-            else -> TU_DEBUG_LABELS[pos]
-        }
         val res = nativeInitDriver(
             applicationInfo.nativeLibraryDir,
             filesDir.absolutePath,
             cacheDir.absolutePath,
-            zipPath,
-            useCustom,
+            "",
+            false,
             gpuPowerSpinner.selectedItemPosition,
-            tuDebug,
+            "",
             ""
         )
         statusText.text = res
@@ -1485,22 +2165,50 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         val assetCheck = runAssetVerification()
         if (!assetCheck.startsWith("OK:")) return
 
+        nativeSetDxvkEnv(launchDxvkEnvOverride)
         val drvResult = runDriverInit()
         if (drvResult.startsWith("DRIVER_ERR:")) return
 
+        val useDxvk = resolveShouldUseDxvkBackend()
+        if (useDxvk && !ensureDxvkLibraryLoaded()) {
+            statusText.text = "ERROR: Failed to load libdxvk_d3d9.so on demand"
+            return
+        }
+
+        val (sceneMsg, loadSaveEnvVal) = stageTestSceneSaveIfNeeded()
+        val effectiveBench = launchBenchmarkMode || (::testSceneSpinner.isInitialized && testSceneSpinner.selectedItemPosition == 1)
+        val skipIntroEnabled = launchSkipIntroOverride ?: (if (::skipIntroCheck.isInitialized) skipIntroCheck.isChecked else true)
+        val effectiveEnvParts = mutableListOf<String>()
+        if (launchDxvkEnvOverride.isNotEmpty()) {
+            effectiveEnvParts.add(launchDxvkEnvOverride)
+        }
+        if (!launchDxvkEnvOverride.contains("GTA4_BACKEND=", ignoreCase = true)) {
+            effectiveEnvParts.add("GTA4_BACKEND=${if (useDxvk) "dxvk" else "vulkan"}")
+        }
+        if (!launchDxvkEnvOverride.contains("GTA4_SKIP_INTRO=")) {
+            effectiveEnvParts.add("GTA4_SKIP_INTRO=${if (skipIntroEnabled) "1" else "0"}")
+        }
+        if (loadSaveEnvVal.isNotEmpty() && !launchDxvkEnvOverride.contains("GTA4_LOAD_SAVE=")) {
+            effectiveEnvParts.add("GTA4_LOAD_SAVE=$loadSaveEnvVal")
+        }
+        val effectiveDxvkEnv = effectiveEnvParts.joinToString(";")
+
         pushLiveUiConfig()
+        syncInputProfileToNative()
         launcherOverlayVisible = false
         releaseHeldControls()
         setGameFullscreenMode(true)
         surfaceView.post {
+            pushDisplayAndUpscalerConfig()
             nativeSetDxvkConfigOverride(launchDxvkOverride)
+            nativeSetDxvkEnv(effectiveDxvkEnv)
             val started = nativeStartGame(
                 currentGameDir,
                 filesDir.absolutePath,
                 selectedEpisode,
                 presetSpinner.selectedItemPosition,
                 0,
-                launchBenchmarkMode,
+                effectiveBench,
                 launchMaxFpsOverride
             )
             if (started) {
@@ -1509,7 +2217,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                 refreshConnectedPads()
                 registerGyroListenerIfNeeded()
                 updateMicroHudVisibility()
-                statusText.text = "Launched (${EPISODE_TITLES[selectedEpisode]}) — $drvResult"
+                if (::touchOverlayView.isInitialized) {
+                    touchOverlayView.visibility = View.VISIBLE
+                    touchOverlayView.setGameSessionActive(true)
+                }
+                val suffix = if (sceneMsg.isNotEmpty()) " [$sceneMsg]" else ""
+                statusText.text = "Launched (${EPISODE_TITLES[selectedEpisode]}) — $drvResult$suffix"
                 pollGameLifecycle()
             } else {
                 launcherOverlayVisible = true
@@ -1570,10 +2283,89 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
 
     private fun updateActionButtonsEnabled() {
         val idle = !gameRunning && !stoppingInProgress
-        btnInitDriver.isEnabled = idle
+        btnInitBackend.isEnabled = idle
         importSaveButton.isEnabled = idle
         exportSaveButton.isEnabled = idle
+        if (::testSceneSpinner.isInitialized) testSceneSpinner.isEnabled = idle
+        if (::runBenchmarkButton.isInitialized) {
+            runBenchmarkButton.isEnabled = idle
+            runBenchmarkButton.visibility = if (gameRunning || !launcherOverlayVisible) View.GONE else View.VISIBLE
+        }
         launchButton.isEnabled = !stoppingInProgress
+    }
+
+    private fun stageTestSceneSaveIfNeeded(): Pair<String, String> {
+        val spinnerIdx = if (::testSceneSpinner.isInitialized) testSceneSpinner.selectedItemPosition else 0
+        val saveSpec = when {
+            launchLoadSaveOverride.isNotEmpty() -> launchLoadSaveOverride
+            spinnerIdx in 2..TEST_SCENE_SAVES.lastIndex -> TEST_SCENE_SAVES[spinnerIdx]
+            else -> ""
+        }
+        // Normal mode (no explicit --es load_save): keep manual saves & stop on frontend menu
+        if (saveSpec.isEmpty()) return "" to ""
+
+        val upperSpec = saveSpec.uppercase()
+        if (upperSpec == "CONTINUE" || upperSpec == "LATEST" || upperSpec == "AUTO") {
+            return "autoload continue" to "continue"
+        }
+
+        val specFile = File(saveSpec)
+        val srcFile = if (specFile.isAbsolute) {
+            specFile
+        } else {
+            val sub = File(File(currentGameDir, "test_saves"), saveSpec)
+            if (sub.exists()) sub else File(currentGameDir, saveSpec)
+        }
+        if (!srcFile.exists() || !srcFile.isFile) {
+            return "scene save missing: ${srcFile.name}" to ""
+        }
+
+        val targetDirs = linkedMapOf<String, File>()
+        val candidates = listOf(
+            getInternalSaveDir(),
+            File(filesDir, "gta4_docs/Rockstar Games/GTA IV/Profiles/F0000001"),
+            File(filesDir, "gta4_docs/Rockstar Games/GTA IV/savegames/Profiles/F0000001"),
+            File(filesDir, "gta4_docs/Rockstar Games/GTA IV/savegames/user_e000000000000001"),
+            File(filesDir, "gta4_writable/LocalAppData/Rockstar Games/GTA IV/savegames/user_e000000000000001"),
+            File(filesDir, "gta4_docs/Rockstar Games/GTA IV/savegames")
+        )
+        for (dir in candidates) {
+            if (!dir.mkdirs() && !dir.isDirectory) continue
+            val key = runCatching { dir.canonicalPath }.getOrDefault(dir.absolutePath)
+            targetDirs[key] = dir
+        }
+        if (targetDirs.isEmpty()) {
+            return "scene save dir unavailable" to ""
+        }
+
+        // Preserve original SGTA400..SGTA414 slot filename (L_01259670 only scans 0..14; map SGTA415 -> SGTA400).
+        val srcUpper = srcFile.name.uppercase()
+        val dstSlotName = if (Regex("^SGTA4(0[0-9]|1[0-4])$").matches(srcUpper)) {
+            srcUpper
+        } else {
+            "SGTA400"
+        }
+
+        for (dir in targetDirs.values) {
+            val existing = dir.listFiles { f -> f.isFile && Regex("^SGTA4(0[0-9]|1[0-4])$", RegexOption.IGNORE_CASE).matches(f.name) } ?: emptyArray()
+            var maxMtimeMs = System.currentTimeMillis()
+            for (oldFile in existing) {
+                if (oldFile.lastModified() > maxMtimeMs) {
+                    maxMtimeMs = oldFile.lastModified()
+                }
+            }
+            // Break 1-second FILETIME->SYSTEMTIME truncation cleanly (+2 full seconds above newest save).
+            val stampMs = ((maxMtimeMs / 1000L) + 2L) * 1000L
+            val dst = File(dir, dstSlotName)
+            val tmp = File(dir, "$dstSlotName.stage.tmp")
+            srcFile.copyTo(tmp, overwrite = true)
+            if (!tmp.renameTo(dst)) {
+                tmp.copyTo(dst, overwrite = true)
+                tmp.delete()
+            }
+            dst.setLastModified(stampMs)
+        }
+        return "staged ${srcFile.name}->$dstSlotName" to dstSlotName
     }
 
     private fun needsAllFilesAccess(path: String): Boolean {
@@ -1605,14 +2397,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
     }
 
     @Suppress("DEPRECATION")
-    private fun launchDriverZipPicker() {
-        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "*/*"
-        }, REQ_PICK_DRIVER_ZIP)
-    }
-
-    @Suppress("DEPRECATION")
     private fun launchImportSavePicker() {
         if (gameRunning || stoppingInProgress) {
             statusText.text = "Stop the game before importing save files"
@@ -1625,19 +2409,51 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
     }
 
     @Suppress("DEPRECATION")
-    private fun launchExportSavePicker() {
-        val saveDir = getInternalSaveDir()
-        val latest = saveDir.listFiles { f -> f.isFile && f.name.startsWith("SGTA4") && !f.name.endsWith(".bak") }
-            ?.maxByOrNull { it.lastModified() }
-        if (latest == null) {
-            statusText.text = "No RP6 SGTA4* save found yet to export"
-            return
-        }
+    private fun launchTouchConfigExport(prof: TouchControlProfile) {
+        pendingExportTouchProfile = prof
         startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
-            type = "application/octet-stream"
-            putExtra(Intent.EXTRA_TITLE, latest.name)
-        }, REQ_EXPORT_SAVE)
+            type = "application/json"
+            putExtra(Intent.EXTRA_TITLE, "touch_config_v1.json")
+        }, REQ_EXPORT_TOUCH_CFG)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun launchTouchConfigImport() {
+        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+        }, REQ_IMPORT_TOUCH_CFG)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun launchExportSavePicker() {
+        val saveDir = getInternalSaveDir()
+        val slots = saveDir.listFiles { f ->
+            f.isFile && Regex("^SGTA4(0[0-9]|1[0-5])$").matches(f.name)
+        }?.sortedByDescending { it.lastModified() } ?: emptyList()
+
+        if (slots.isEmpty()) {
+            statusText.text = "No SGTA400..SGTA415 save found yet in ${saveDir.absolutePath}"
+            return
+        }
+        fun startCreateDoc(slotFile: File) {
+            pendingExportSaveFile = slotFile
+            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "application/octet-stream"
+                putExtra(Intent.EXTRA_TITLE, slotFile.name)
+            }, REQ_EXPORT_SAVE)
+        }
+        if (slots.size == 1) {
+            startCreateDoc(slots[0])
+        } else {
+            val labels = slots.map { "${it.name} (${it.length() / 1024} KiB)" }.toTypedArray()
+            AlertDialog.Builder(this)
+                .setTitle("选择要导出的存档槽位 (SGTA400–SGTA415)")
+                .setItems(labels) { _, which -> startCreateDoc(slots[which]) }
+                .show()
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -1656,28 +2472,42 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                     runAssetVerification()
                 }
             }
-            REQ_PICK_DRIVER_ZIP -> {
-                val imported = importDriverZipToInternalStorage(uri)
-                if (imported != null) {
-                    customDriverZipPath = imported
-                    customZipLabel.text = "Custom .adrenotools.zip: ${File(imported).name}"
-                    driverSpinner.setSelection(2)
-                    persistPrefs()
-                }
-            }
             REQ_IMPORT_SAVE -> statusText.text = importSaveFromUri(uri)
             REQ_EXPORT_SAVE -> statusText.text = exportSaveToUri(uri)
+            REQ_EXPORT_TOUCH_CFG -> statusText.text = exportTouchConfigToUri(uri)
+            REQ_IMPORT_TOUCH_CFG -> statusText.text = importTouchConfigFromUri(uri)
         }
     }
 
-    private fun getInternalSaveDir(): File =
-        File(filesDir, "gta4_docs/Rockstar Games/GTA IV/savegames")
+    private fun getInternalSaveDir(): File {
+        val active = try { nativeGetActiveSaveDir().trim() } catch (_: Throwable) { "" }
+        if (active.isNotEmpty() && !active.startsWith(".")) {
+            val f = File(active)
+            if (f.isAbsolute) return f
+        }
+        return File(filesDir, "gta4_docs/Rockstar Games/GTA IV/Profiles/F0000001")
+    }
+
+    private fun queryUriDisplayName(uri: Uri): String? {
+        return try {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        } catch (_: Exception) { null }
+    }
 
     private fun importSaveFromUri(uri: Uri): String {
+        val detected = queryUriDisplayName(uri)?.trim()?.uppercase()
+        val slotPattern = Regex("^SGTA4(0[0-9]|1[0-5])$")
+        val targetSlot = if (detected != null && slotPattern.matches(detected)) detected else "SGTA400"
+        return commitImportedSave(uri, targetSlot)
+    }
+
+    private fun commitImportedSave(uri: Uri, slotName: String): String {
         return try {
             val saveDir = getInternalSaveDir().apply { mkdirs() }
-            val dst = File(saveDir, "SGTA400")
-            val tmp = File(saveDir, "SGTA400.import.tmp")
+            val dst = File(saveDir, slotName)
+            val tmp = File(saveDir, "$slotName.import.tmp")
             var total = 0L
             contentResolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(tmp).use { output ->
@@ -1693,13 +2523,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                 }
             } ?: return "ERROR: Cannot open selected save"
             if (dst.exists() && dst.length() > 0L) {
-                dst.copyTo(File(saveDir, "SGTA400.bak"), overwrite = true)
+                dst.copyTo(File(saveDir, "$slotName.bak"), overwrite = true)
             }
             if (!tmp.renameTo(dst)) {
                 tmp.copyTo(dst, overwrite = true)
                 tmp.delete()
             }
-            "Imported SGTA400 ($total bytes; 4-step atomic commit + .bak)"
+            "Imported $slotName -> ${saveDir.name}/ ($total bytes; 4-step atomic commit + .bak)"
         } catch (e: Exception) {
             "ERROR importing save: ${e.message}"
         }
@@ -1708,9 +2538,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
     private fun exportSaveToUri(uri: Uri): String {
         return try {
             val saveDir = getInternalSaveDir()
-            val src = saveDir.listFiles { f -> f.isFile && f.name.startsWith("SGTA4") && !f.name.endsWith(".bak") }
-                ?.maxByOrNull { it.lastModified() }
-                ?: return "No SGTA4* save found in ${saveDir.absolutePath}"
+            val src = pendingExportSaveFile ?: saveDir.listFiles { f ->
+                f.isFile && Regex("^SGTA4(0[0-9]|1[0-5])$").matches(f.name)
+            }?.maxByOrNull { it.lastModified() }
+                ?: return "No SGTA400..SGTA415 save found in ${saveDir.absolutePath}"
+            pendingExportSaveFile = null
             contentResolver.openOutputStream(uri)?.use { output ->
                 FileInputStream(src).use { it.copyTo(output) }
                 output.flush()
@@ -1721,16 +2553,35 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         }
     }
 
-    private fun importDriverZipToInternalStorage(uri: Uri): String? {
+    private fun exportTouchConfigToUri(uri: Uri): String {
         return try {
-            val outDir = File(filesDir, "driver_zips").apply { mkdirs() }
-            val outFile = File(outDir, "custom_turnip.adrenotools.zip")
-            contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(outFile).use { output -> input.copyTo(output) }
-            } ?: return null
-            outFile.absolutePath
-        } catch (_: Exception) {
-            null
+            val prof = pendingExportTouchProfile ?: touchProfile
+            pendingExportTouchProfile = null
+            contentResolver.openOutputStream(uri)?.use { out ->
+                out.write(prof.toJson().toString(2).toByteArray(Charsets.UTF_8))
+                out.flush()
+            } ?: return "ERROR: Cannot open destination JSON"
+            "Exported touch_config_v1.json (${prof.profileName})"
+        } catch (e: Exception) {
+            "ERROR exporting touch config: ${e.message}"
+        }
+    }
+
+    private fun importTouchConfigFromUri(uri: Uri): String {
+        return try {
+            val jsonText = contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
+                ?: return "ERROR: Cannot read touch config"
+            val loaded = TouchControlProfile.fromJson(JSONObject(jsonText))
+            touchProfile = loaded
+            TouchProfileStore.saveActive(this, loaded)
+            if (::touchOverlayView.isInitialized) touchOverlayView.profile = loaded
+            if (::touchEditorOverlay.isInitialized && touchEditorOverlay.visibility == View.VISIBLE) {
+                touchEditorOverlay.openWithProfile(loaded)
+            }
+            syncInputProfileToNative()
+            "Imported touch profile: ${loaded.profileName}"
+        } catch (e: Exception) {
+            "ERROR importing touch config: ${e.message}"
         }
     }
 
@@ -1786,6 +2637,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             launchBenchmarkMode = false
             launchMaxFpsOverride = -1
             launchDxvkOverride = ""
+            launchDxvkEnvOverride = ""
+            launchLoadSaveOverride = ""
+            launchSkipIntroOverride = null
+            launchBackendOverride = -1
+            launchScalePresetOverride = -1
+            launchUpscalerOverride = -1
             return false
         }
         if (launchIntent.hasExtra("gameDir")) {
@@ -1798,39 +2655,103 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             }
         }
         if (launchIntent.hasExtra("episode")) {
-            val ep = when (launchIntent.getStringExtra("episode")?.lowercase()) {
-                "tlad" -> 1; "tbogt" -> 2; else -> 0
+            val epInt = launchIntent.getIntExtra("episode", -1)
+            val ep = if (epInt in 0..2) {
+                epInt
+            } else {
+                when (launchIntent.getStringExtra("episode")?.lowercase()) {
+                    "tlad", "1" -> 1
+                    "tbogt", "2" -> 2
+                    else -> 0
+                }
             }
             selectEpisode(ep)
         }
         if (launchIntent.hasExtra("preset")) {
             presetSpinner.setSelection(launchIntent.getIntExtra("preset", 0).coerceIn(0, 2))
         }
-        if (launchIntent.hasExtra("driverProfile")) {
-            driverSpinner.setSelection(launchIntent.getIntExtra("driverProfile", 0).coerceIn(0, DRIVER_PROFILES.size - 1))
+        launchBackendOverride = when {
+            launchIntent.hasExtra("backend") -> {
+                val s = launchIntent.getStringExtra("backend")?.trim()?.lowercase()
+                when (s) {
+                    "dxvk", "1" -> 1
+                    "vulkan", "native", "0" -> 0
+                    else -> launchIntent.getIntExtra("backend", -1)
+                }
+            }
+            launchIntent.hasExtra("d3d9_backend") -> {
+                val s = launchIntent.getStringExtra("d3d9_backend")?.trim()?.lowercase()
+                when (s) {
+                    "dxvk", "1" -> 1
+                    "vulkan", "native", "0" -> 0
+                    else -> launchIntent.getIntExtra("d3d9_backend", -1)
+                }
+            }
+            else -> -1
         }
-        if (launchIntent.hasExtra("gpuPowerMode")) {
-            gpuPowerSpinner.setSelection(launchIntent.getIntExtra("gpuPowerMode", 0).coerceIn(0, GPU_POWER_LABELS.size - 1))
+        if (launchBackendOverride in 0..1 && ::backendSpinner.isInitialized) {
+            backendSpinner.setSelection(launchBackendOverride)
+        }
+        launchScalePresetOverride = when {
+            launchIntent.hasExtra("scale_preset") -> launchIntent.getIntExtra("scale_preset", -1)
+            launchIntent.hasExtra("scalePreset") -> launchIntent.getIntExtra("scalePreset", -1)
+            else -> -1
+        }
+        if (launchScalePresetOverride in 0..3 && ::scalePresetSpinner.isInitialized) {
+            scalePresetSpinner.setSelection(launchScalePresetOverride)
+        }
+        launchUpscalerOverride = when {
+            launchIntent.hasExtra("upscaler_mode") -> launchIntent.getIntExtra("upscaler_mode", -1)
+            launchIntent.hasExtra("upscalerMode") -> launchIntent.getIntExtra("upscalerMode", -1)
+            else -> -1
+        }
+        if (launchUpscalerOverride in 0..3 && ::upscalerSpinner.isInitialized) {
+            upscalerSpinner.setSelection(launchUpscalerOverride)
+        }
+        if (launchIntent.hasExtra("target_fps_idx")) {
+            targetFpsSpinner.setSelection(launchIntent.getIntExtra("target_fps_idx", 0).coerceIn(0, TARGET_FPS_LABELS.lastIndex))
+        }
+        if (launchIntent.hasExtra("gpu_power_mode")) {
+            gpuPowerSpinner.setSelection(launchIntent.getIntExtra("gpu_power_mode", 1).coerceIn(0, GPU_POWER_LABELS.size - 1))
+        } else if (launchIntent.hasExtra("gpuPowerMode")) {
+            gpuPowerSpinner.setSelection(launchIntent.getIntExtra("gpuPowerMode", 1).coerceIn(0, GPU_POWER_LABELS.size - 1))
         }
         if (launchIntent.hasExtra("microHud")) {
             microHudSpinner.setSelection(launchIntent.getIntExtra("microHud", 1).coerceIn(0, 2))
         }
-        if (launchIntent.hasExtra("tuDebug")) {
-            val td = launchIntent.getStringExtra("tuDebug")?.trim().orEmpty()
-            val pos = when (td.lowercase()) {
-                "", "default", "sysmem" -> 0
-                "nolrzfc" -> 1
-                "nolrz" -> 2
-                "gmem" -> 4
-                "noconform" -> 5
-                else -> 0
-            }
-            tuDebugSpinner.setSelection(pos)
-        }
         launchBenchmarkMode = launchIntent.getBooleanExtra("benchmark", false)
-        launchMaxFpsOverride = launchIntent.getIntExtra("maxFps", -1)
+        launchMaxFpsOverride = when {
+            launchIntent.hasExtra("maxFps") -> launchIntent.getIntExtra("maxFps", -1)
+            launchIntent.hasExtra("fps") -> launchIntent.getIntExtra("fps", -1)
+            else -> -1
+        }
+        if (launchMaxFpsOverride >= 0) {
+            val fpsIdxMatch = TARGET_FPS_VALUES.indexOf(launchMaxFpsOverride)
+            if (fpsIdxMatch >= 0) targetFpsSpinner.setSelection(fpsIdxMatch)
+        }
         launchDxvkOverride = launchIntent.getStringExtra("dxvkConfig")?.trim().orEmpty()
-        return launchIntent.getBooleanExtra("autoLaunch", false)
+        if (launchDxvkOverride.isEmpty()) {
+            launchDxvkOverride = launchIntent.getStringExtra("dxvk_override")?.trim().orEmpty()
+        }
+        launchDxvkEnvOverride = launchIntent.getStringExtra("dxvk_env")?.trim().orEmpty()
+        launchLoadSaveOverride = launchIntent.getStringExtra("load_save")?.trim().orEmpty()
+        launchSkipIntroOverride = when {
+            launchIntent.hasExtra("skip_intro") -> launchIntent.getBooleanExtra("skip_intro", true)
+            launchIntent.hasExtra("skipIntro") -> launchIntent.getBooleanExtra("skipIntro", true)
+            else -> null
+        }
+        if (launchLoadSaveOverride.isNotEmpty() && ::testSceneSpinner.isInitialized) {
+            val upper = launchLoadSaveOverride.uppercase()
+            val idx = TEST_SCENE_SAVES.indexOfFirst { it.isNotEmpty() && upper.endsWith(it) }
+            if (idx >= 0) {
+                testSceneSpinner.setSelection(idx)
+                if (!launchIntent.hasExtra("episode") && idx in 2..TEST_SCENE_EPISODES.lastIndex) {
+                    selectEpisode(TEST_SCENE_EPISODES[idx])
+                }
+            }
+        }
+        return launchIntent.getBooleanExtra("autoLaunch", false) ||
+            launchIntent.getBooleanExtra("auto_launch", false)
     }
 
     private fun persistPrefs() {
@@ -1838,6 +2759,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             putInt("episode", selectedEpisode)
             putString("gameDir", currentGameDir)
             putInt("preset", presetSpinner.selectedItemPosition)
+            putInt("targetFpsIdx", targetFpsSpinner.selectedItemPosition)
+            putInt("scalePreset", scalePresetSpinner.selectedItemPosition)
+            putInt("upscaler", upscalerSpinner.selectedItemPosition)
             putInt("aaMode", aaSpinner.selectedItemPosition)
             putInt("shadowFilter", shadowSpinner.selectedItemPosition)
             putInt("uiScale", uiScaleSpinner.selectedItemPosition)
@@ -1849,10 +2773,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             putInt("gyroSensProgress", gyroSensSeek.progress)
             putBoolean("touchShortcuts", touchShortcutsCheck.isChecked)
             putBoolean("rumbleEnabled", rumbleCheck.isChecked)
-            putInt("driverProfile", driverSpinner.selectedItemPosition)
-            putString("customDriverZipPath", customDriverZipPath)
+            putBoolean("skipIntro", skipIntroCheck.isChecked)
+            putInt("backendMode", backendSpinner.selectedItemPosition)
             putInt("gpuPowerMode", gpuPowerSpinner.selectedItemPosition)
-            putInt("tuDebug", tuDebugSpinner.selectedItemPosition)
             apply()
         }
     }
@@ -1865,11 +2788,32 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             currentGameDir = savedDir
         }
         gameDirText.text = currentGameDir
-        presetSpinner.setSelection(p.getInt("preset", 0))
+        val y700Capable = isHighRefreshY700OrCapable()
+        val savedPreset = p.getInt("preset", 0)
+        val defFpsIdx = if (!y700Capable || savedPreset == 1) 0 else 1
+        val defPowerIdx = if (y700Capable) 1 else 0
+        presetSpinner.setSelection(savedPreset)
+        if (!p.getBoolean("migrated_y700_60hz_v2", false)) {
+            targetFpsSpinner.setSelection(0) // Default locked 60 Hz on 120 Hz 2:1 cadence
+            p.edit()
+                .putInt("targetFpsIdx", 0)
+                .putInt("gpuPowerMode", defPowerIdx)
+                .putBoolean("migrated_y700_60hz_v2", true)
+                .commit()
+        } else {
+            targetFpsSpinner.setSelection(p.getInt("targetFpsIdx", 0).coerceIn(0, TARGET_FPS_LABELS.lastIndex))
+        }
+        if (!p.getBoolean("migrated_y700_vk_scale0", false)) {
+            scalePresetSpinner.setSelection(0) // Default 1520x952 -> 3K SGSR + Native 3K HUD
+            p.edit().putInt("scalePreset", 0).putBoolean("migrated_y700_vk_scale0", true).commit()
+        } else {
+            scalePresetSpinner.setSelection(p.getInt("scalePreset", 0).coerceIn(0, SCALE_PRESET_LABELS.lastIndex))
+        }
+        upscalerSpinner.setSelection(p.getInt("upscaler", 0).coerceIn(0, UPSCALER_LABELS.lastIndex))
         aaSpinner.setSelection(p.getInt("aaMode", 1))
         shadowSpinner.setSelection(p.getInt("shadowFilter", 1))
-        uiScaleSpinner.setSelection(p.getInt("uiScale", 1)) // Default 1.25x
-        glyphModeSpinner.setSelection(p.getInt("glyphMode", 0)) // Default Auto [Follow FW]
+        uiScaleSpinner.setSelection(p.getInt("uiScale", 0).coerceIn(0, UI_SCALE_LABELS.lastIndex)) // Default 1.0x for 8.8" tablet
+        glyphModeSpinner.setSelection(p.getInt("glyphMode", 2)) // Default Xbox ABXY
         microHudSpinner.setSelection(p.getInt("microHud", 1)) // Default Compact
         swapAbxyCheck.isChecked = p.getBoolean("swapAbxy", false)
         pillBackdropCheck.isChecked = p.getBoolean("pillBackdrop", true)
@@ -1878,18 +2822,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         gyroSensText.text = String.format("%.1fx", 0.6f + gyroSensSeek.progress * 0.1f)
         touchShortcutsCheck.isChecked = p.getBoolean("touchShortcuts", true)
         rumbleCheck.isChecked = p.getBoolean("rumbleEnabled", true)
-        driverSpinner.setSelection(p.getInt("driverProfile", 0))
-        customDriverZipPath = p.getString("customDriverZipPath", "") ?: ""
-        if (customDriverZipPath.isNotEmpty()) {
-            customZipLabel.text = "Custom .adrenotools.zip: ${File(customDriverZipPath).name}"
-        }
-        gpuPowerSpinner.setSelection(p.getInt("gpuPowerMode", 0))
-        if (!p.getBoolean("migrated_sysmem_stage6b", false)) {
-            tuDebugSpinner.setSelection(0)
-            p.edit().putInt("tuDebug", 0).putBoolean("migrated_sysmem_stage6b", true).commit()
+        skipIntroCheck.isChecked = p.getBoolean("skipIntro", true)
+        if (!p.getBoolean("migrated_y700_native_backend_v1", false)) {
+            backendSpinner.setSelection(0) // Default System Adreno Vulkan + Native Backend
+            p.edit().putInt("backendMode", 0).putBoolean("migrated_y700_native_backend_v1", true).commit()
         } else {
-            tuDebugSpinner.setSelection(p.getInt("tuDebug", 0).coerceIn(0, TU_DEBUG_LABELS.size - 1))
+            backendSpinner.setSelection(p.getInt("backendMode", 0).coerceIn(0, BACKEND_LABELS.lastIndex))
         }
+        gpuPowerSpinner.setSelection(p.getInt("gpuPowerMode", defPowerIdx).coerceIn(0, GPU_POWER_LABELS.lastIndex))
     }
 
     // ---- Dark AMOLED UI helpers ----

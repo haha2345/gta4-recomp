@@ -61,36 +61,89 @@ static gta4_edge_fifo_t g_pad_fifo[GTA4_INPUT_MAX_PADS];
 
 static pthread_mutex_t g_inj_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t         g_inj_keys[256];
+static uint8_t         g_kb_remap[256];
+static int             g_kb_remap_inited = 0;
 static gta4_inj_pad_t  g_inj_pads[GTA4_INPUT_MAX_PADS] = {
-#if defined(__ANDROID__)
-    { {0}, {0}, {0}, 0xFFFFFFFFu, 0u, 1, 0, {0, 0} },
-#else
     { {0}, {0}, {0}, 0xFFFFFFFFu, 0u, 0, 0, {0, 0} },
-#endif
     { {0}, {0}, {0}, 0xFFFFFFFFu, 0u, 0, 0, {0, 0} },
     { {0}, {0}, {0}, 0xFFFFFFFFu, 0u, 0, 0, {0, 0} },
     { {0}, {0}, {0}, 0xFFFFFFFFu, 0u, 0, 0, {0, 0} }
 };
+static int8_t          g_pad_btn_remap[GTA4_INPUT_MAX_PADS][32];
+static int8_t          g_pad_axis_remap[GTA4_INPUT_MAX_PADS][6];
+static int8_t          g_pad_axis_invert[GTA4_INPUT_MAX_PADS][6];
+static int             g_pad_remap_inited = 0;
 static uint8_t         g_trig_hyst[GTA4_INPUT_MAX_PADS][2];
 static uint32_t        g_xinput_packet_seq[GTA4_INPUT_MAX_PADS];
 
-/* RP6 Firmware swap, Aim Mode, & Rumble Shaping State (atomic-safe) */
-static int             g_hw_retro_mode   = 0;
-static int             g_user_swap       = 0;
-static int             g_driving_mode    = 0;
-static float           g_aim_sensitivity = 1.0f;
-static int             g_gyro_enabled    = 1;
-static float           g_gyro_sensitivity = 1.0f;
-static int             g_gyro_in_driving = 0;
+/* Lane B: Virtual Touch State (bypasses ABXY swap & physical Hall deadzone/S-curve) */
+typedef struct {
+    int      active;
+    uint32_t xbtns;
+    float    lx;
+    float    ly;
+    float    rx;
+    float    ry;
+    float    lt;
+    float    rt;
+} gta4_touch_state_t;
+static gta4_touch_state_t g_touch_state = {0, 0u, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+/* Config, Aim Mode, Stick/Trigger Tuning, Gyro, & Rumble Shaping State */
+static int             g_hw_retro_mode    = 0;
+static int             g_user_swap        = 0;
+static int             g_driving_mode     = 0;
+static float           g_aim_sensitivity  = 1.0f;
+static float           g_ls_deadzone      = GTA4_RP6_HALL_DEADZONE;
+static float           g_rs_deadzone      = GTA4_RP6_HALL_DEADZONE;
+static float           g_trig_deadzone    = 0.0f;
+static int             g_stick_curve      = GTA4_STICK_CURVE_SCURVE;
+static float           g_rumble_scale     = 1.0f;
+static int             g_gyro_mode        = GTA4_GYRO_AIM_ONLY;
+static float           g_gyro_sens_x      = 1.0f;
+static float           g_gyro_sens_y      = 1.0f;
+static int             g_gyro_inv_x       = 0;
+static int             g_gyro_inv_y       = 0;
+static int             g_gyro_in_driving  = 0;
+static float           g_mouse_sens       = 1.0f;
+static int             g_mouse_invert_y   = 0;
 
 /* Lock-free 200Hz IMU gyro sample */
-static float           g_gyro_pitch_rate = 0.0f;
-static float           g_gyro_yaw_rate   = 0.0f;
-static float           g_gyro_roll_rate  = 0.0f;
-static uint64_t        g_gyro_ts_ns      = 0ull;
+static float           g_gyro_pitch_rate  = 0.0f;
+static float           g_gyro_yaw_rate    = 0.0f;
+static float           g_gyro_roll_rate   = 0.0f;
+static uint64_t        g_gyro_ts_ns       = 0ull;
 
 static gta4_rumble_cb_t  g_rumble_cb  = NULL;
 static gta4_rumble_ctx_t g_rumble_ctx = GTA4_RUMBLE_CTX_GENERIC;
+
+static void ensure_remap_tables_locked(void) {
+    if (!g_kb_remap_inited) {
+        for (int i = 0; i < 256; ++i) g_kb_remap[i] = (uint8_t)i;
+        g_kb_remap_inited = 1;
+    }
+    if (!g_pad_remap_inited) {
+        memset(g_pad_btn_remap, -1, sizeof(g_pad_btn_remap));
+        memset(g_pad_axis_remap, -1, sizeof(g_pad_axis_remap));
+        memset(g_pad_axis_invert, 0, sizeof(g_pad_axis_invert));
+        g_pad_remap_inited = 1;
+    }
+}
+
+static uint32_t atomic_load_u32(const void *p) {
+    return __atomic_load_n((const uint32_t *)p, __ATOMIC_ACQUIRE);
+}
+static float atomic_load_f32(const float *p) {
+    uint32_t bits = atomic_load_u32(p);
+    float v;
+    memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+static void atomic_store_f32(float *p, float v) {
+    uint32_t bits;
+    memcpy(&bits, &v, sizeof(bits));
+    __atomic_store_n((uint32_t *)p, bits, __ATOMIC_RELEASE);
+}
 
 static uint32_t edge_now_ms(void) {
     struct timespec ts;
@@ -182,19 +235,94 @@ float gta4_input_get_aim_sensitivity(void) {
 }
 
 void gta4_input_set_gyro_enabled(int enabled) {
-    __atomic_store_n(&g_gyro_enabled, enabled ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_gyro_mode, enabled ? GTA4_GYRO_AIM_ONLY : GTA4_GYRO_OFF, __ATOMIC_RELEASE);
+}
+
+void gta4_input_set_gyro_mode(int mode) {
+    if (mode < GTA4_GYRO_OFF) mode = GTA4_GYRO_OFF;
+    if (mode > GTA4_GYRO_ALWAYS_ON) mode = GTA4_GYRO_ALWAYS_ON;
+    __atomic_store_n(&g_gyro_mode, mode, __ATOMIC_RELEASE);
 }
 
 void gta4_input_set_gyro_sensitivity(float sens) {
     if (sens < 0.1f) sens = 0.1f;
     if (sens > 4.0f) sens = 4.0f;
-    uint32_t bits;
-    memcpy(&bits, &sens, sizeof(bits));
-    __atomic_store_n((uint32_t *)&g_gyro_sensitivity, bits, __ATOMIC_RELEASE);
+    atomic_store_f32(&g_gyro_sens_x, sens);
+    atomic_store_f32(&g_gyro_sens_y, sens);
+}
+
+void gta4_input_set_gyro_axes_params(float sens_x, float sens_y, int invert_x, int invert_y) {
+    if (sens_x < 0.1f) sens_x = 0.1f;
+    if (sens_x > 4.0f) sens_x = 4.0f;
+    if (sens_y < 0.1f) sens_y = 0.1f;
+    if (sens_y > 4.0f) sens_y = 4.0f;
+    atomic_store_f32(&g_gyro_sens_x, sens_x);
+    atomic_store_f32(&g_gyro_sens_y, sens_y);
+    __atomic_store_n(&g_gyro_inv_x, invert_x ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_gyro_inv_y, invert_y ? 1 : 0, __ATOMIC_RELEASE);
 }
 
 void gta4_input_set_gyro_in_driving(int enabled) {
     __atomic_store_n(&g_gyro_in_driving, enabled ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+void gta4_input_set_tune_params(float ls_deadzone, float rs_deadzone, float trig_deadzone,
+                                int stick_curve, float rumble_scale,
+                                int gyro_mode, float gyro_sens_x, float gyro_sens_y,
+                                int gyro_inv_x, int gyro_inv_y, int gyro_in_driving) {
+    if (ls_deadzone < 0.0f) ls_deadzone = 0.0f;
+    if (ls_deadzone > 0.25f) ls_deadzone = 0.25f;
+    if (rs_deadzone < 0.0f) rs_deadzone = 0.0f;
+    if (rs_deadzone > 0.25f) rs_deadzone = 0.25f;
+    if (trig_deadzone < 0.0f) trig_deadzone = 0.0f;
+    if (trig_deadzone > 0.25f) trig_deadzone = 0.25f;
+    if (stick_curve < 0) stick_curve = 0;
+    if (stick_curve > 2) stick_curve = 2;
+    if (rumble_scale < 0.0f) rumble_scale = 0.0f;
+    if (rumble_scale > 1.0f) rumble_scale = 1.0f;
+
+    atomic_store_f32(&g_ls_deadzone, ls_deadzone);
+    atomic_store_f32(&g_rs_deadzone, rs_deadzone);
+    atomic_store_f32(&g_trig_deadzone, trig_deadzone);
+    __atomic_store_n(&g_stick_curve, stick_curve, __ATOMIC_RELEASE);
+    atomic_store_f32(&g_rumble_scale, rumble_scale);
+
+    gta4_input_set_gyro_mode(gyro_mode);
+    gta4_input_set_gyro_axes_params(gyro_sens_x, gyro_sens_y, gyro_inv_x, gyro_inv_y);
+    gta4_input_set_gyro_in_driving(gyro_in_driving);
+}
+
+void gta4_input_set_pad_remap(int pad_idx, const int8_t btn_remap[32],
+                              const int8_t axis_remap[6], const int8_t axis_invert[6]) {
+    if (pad_idx < 0 || pad_idx >= GTA4_INPUT_MAX_PADS) return;
+    pthread_mutex_lock(&g_inj_lock);
+    ensure_remap_tables_locked();
+    for (int i = 0; i < 32; ++i) {
+        g_pad_btn_remap[pad_idx][i] = btn_remap ? btn_remap[i] : -1;
+    }
+    for (int i = 0; i < 6; ++i) {
+        g_pad_axis_remap[pad_idx][i]  = axis_remap ? axis_remap[i] : -1;
+        g_pad_axis_invert[pad_idx][i] = axis_invert ? (axis_invert[i] ? 1 : 0) : 0;
+    }
+    pthread_mutex_unlock(&g_inj_lock);
+}
+
+void gta4_input_set_kb_remap(const uint8_t dik_remap[256]) {
+    pthread_mutex_lock(&g_inj_lock);
+    ensure_remap_tables_locked();
+    if (dik_remap) {
+        memcpy(g_kb_remap, dik_remap, 256u);
+    } else {
+        for (int i = 0; i < 256; ++i) g_kb_remap[i] = (uint8_t)i;
+    }
+    pthread_mutex_unlock(&g_inj_lock);
+}
+
+void gta4_input_set_mouse_tune(float sens, int invert_y) {
+    if (sens < 0.2f) sens = 0.2f;
+    if (sens > 4.0f) sens = 4.0f;
+    atomic_store_f32(&g_mouse_sens, sens);
+    __atomic_store_n(&g_mouse_invert_y, invert_y ? 1 : 0, __ATOMIC_RELEASE);
 }
 
 void gta4_input_push_imu_gyro(float pitch_rate_rad_s, float yaw_rate_rad_s,
@@ -227,13 +355,15 @@ static int16_t float_to_s16(double v) {
     return (int16_t)iv;
 }
 
-static void hall_radial_normalize(int16_t raw_x, int16_t raw_y, double *out_nx, double *out_ny, double *out_r) {
+static void hall_radial_normalize_dz(int16_t raw_x, int16_t raw_y, double dz_in,
+                                     double *out_nx, double *out_ny, double *out_r) {
     double nx = (raw_x < 0) ? ((double)raw_x / 32768.0) : ((double)raw_x / 32767.0);
     double ny = (raw_y < 0) ? ((double)raw_y / 32768.0) : ((double)raw_y / 32767.0);
     double r  = hypot(nx, ny);
-    const double dz_in  = (double)GTA4_RP6_HALL_DEADZONE;
     const double dz_out = (double)GTA4_RP6_HALL_OUTER_SAT;
-    if (r <= dz_in) {
+    if (dz_in < 0.0) dz_in = 0.0;
+    if (dz_in >= dz_out - 0.05) dz_in = dz_out - 0.05;
+    if (r <= dz_in || r < 1e-6) {
         *out_nx = 0.0;
         *out_ny = 0.0;
         *out_r  = 0.0;
@@ -246,10 +376,23 @@ static void hall_radial_normalize(int16_t raw_x, int16_t raw_y, double *out_nx, 
     *out_r  = r_scaled;
 }
 
+static double apply_stick_curve(double v, int curve_mode) {
+    double a = fabs(v);
+    double out = a;
+    if (curve_mode == GTA4_STICK_CURVE_SCURVE) {
+        out = 0.45 * a + 0.55 * a * a * a;
+    } else if (curve_mode == GTA4_STICK_CURVE_FAST) {
+        out = pow(a, 0.72);
+    }
+    return (v < 0.0) ? -out : out;
+}
+
 void gta4_rp6_shape_left_stick(int16_t raw_x, int16_t raw_y, int driving_mode,
                                int16_t *out_x, int16_t *out_y) {
     double ux = 0.0, uy = 0.0, r_scaled = 0.0;
-    hall_radial_normalize(raw_x, raw_y, &ux, &uy, &r_scaled);
+    double dz = (double)atomic_load_f32(&g_ls_deadzone);
+    int curve = __atomic_load_n(&g_stick_curve, __ATOMIC_ACQUIRE);
+    hall_radial_normalize_dz(raw_x, raw_y, dz, &ux, &uy, &r_scaled);
     if (r_scaled <= 0.0) {
         *out_x = 0;
         *out_y = 0;
@@ -263,54 +406,61 @@ void gta4_rp6_shape_left_stick(int16_t raw_x, int16_t raw_y, int driving_mode,
     double sy = clamp_unit(uy * scale);
 
     if (driving_mode) {
-        /* Driving S-curve on horizontal steering: gentle first 40%, smooth ramp to full lock */
-        double ax = fabs(sx);
-        double curved = 0.40 * ax + 0.60 * ax * ax * ax;
-        sx = (sx < 0.0) ? -curved : curved;
+        if (curve == GTA4_STICK_CURVE_SCURVE) {
+            double ax = fabs(sx);
+            double curved = 0.40 * ax + 0.60 * ax * ax * ax;
+            sx = (sx < 0.0) ? -curved : curved;
+        } else {
+            sx = apply_stick_curve(sx, curve);
+        }
     }
 
     *out_x = float_to_s16(sx);
     *out_y = float_to_s16(sy);
 }
 
+static void add_imu_gyro_delta(float lt_norm, int driving_mode, double *io_sx, double *io_sy) {
+    int gyro_mode = __atomic_load_n(&g_gyro_mode, __ATOMIC_ACQUIRE);
+    int gyro_drv  = __atomic_load_n(&g_gyro_in_driving, __ATOMIC_ACQUIRE);
+    int active = (gyro_mode == GTA4_GYRO_ALWAYS_ON) ||
+                 (gyro_mode == GTA4_GYRO_AIM_ONLY && lt_norm > GTA4_RP6_GYRO_L2_THRESH);
+    if (!active || (driving_mode && !gyro_drv)) return;
+
+    float pitch_r = atomic_load_f32(&g_gyro_pitch_rate);
+    float yaw_r   = atomic_load_f32(&g_gyro_yaw_rate);
+    float gsens_x = atomic_load_f32(&g_gyro_sens_x);
+    float gsens_y = atomic_load_f32(&g_gyro_sens_y);
+    double inv_x  = __atomic_load_n(&g_gyro_inv_x, __ATOMIC_ACQUIRE) ? -1.0 : 1.0;
+    double inv_y  = __atomic_load_n(&g_gyro_inv_y, __ATOMIC_ACQUIRE) ? -1.0 : 1.0;
+
+    *io_sx = clamp_unit(*io_sx + (double)yaw_r   * 0.35 * (double)gsens_x * inv_x);
+    *io_sy = clamp_unit(*io_sy + (double)pitch_r * 0.35 * (double)gsens_y * inv_y);
+}
+
 void gta4_rp6_shape_right_stick(int16_t raw_x, int16_t raw_y, float lt_norm,
                                 int driving_mode, int16_t *out_x, int16_t *out_y) {
     double ux = 0.0, uy = 0.0, r_scaled = 0.0;
-    hall_radial_normalize(raw_x, raw_y, &ux, &uy, &r_scaled);
+    double dz = (double)atomic_load_f32(&g_rs_deadzone);
+    int curve = __atomic_load_n(&g_stick_curve, __ATOMIC_ACQUIRE);
+    hall_radial_normalize_dz(raw_x, raw_y, dz, &ux, &uy, &r_scaled);
 
     double sx = ux * r_scaled;
     double sy = uy * r_scaled;
 
     if (driving_mode) {
-        double ax = fabs(sx), ay = fabs(sy);
-        double cx = 0.45 * ax + 0.55 * ax * ax * ax;
-        double cy = 0.45 * ay + 0.55 * ay * ay * ax;
-        sx = (sx < 0.0) ? -cx : cx;
-        sy = (sy < 0.0) ? -cy : cy;
+        sx = apply_stick_curve(sx, curve);
+        sy = apply_stick_curve(sy, curve);
     } else {
-        /* On-foot aiming: linear low-latency curve scaled by user aim sensitivity */
+        if (curve != GTA4_STICK_CURVE_SCURVE) {
+            sx = apply_stick_curve(sx, curve);
+            sy = apply_stick_curve(sy, curve);
+        }
         double sens = (double)gta4_input_get_aim_sensitivity();
         sx = clamp_unit(sx * sens);
         sy = clamp_unit(sy * sens);
     }
 
-    /* L2 > 0.25 200Hz IMU gyro fine-aiming delta */
-    int gyro_on = __atomic_load_n(&g_gyro_enabled, __ATOMIC_ACQUIRE);
-    int gyro_drv = __atomic_load_n(&g_gyro_in_driving, __ATOMIC_ACQUIRE);
-    if (gyro_on && lt_norm > GTA4_RP6_GYRO_L2_THRESH && (!driving_mode || gyro_drv)) {
-        uint32_t pb = __atomic_load_n((uint32_t *)&g_gyro_pitch_rate, __ATOMIC_ACQUIRE);
-        uint32_t yb = __atomic_load_n((uint32_t *)&g_gyro_yaw_rate, __ATOMIC_ACQUIRE);
-        uint32_t sb = __atomic_load_n((uint32_t *)&g_gyro_sensitivity, __ATOMIC_ACQUIRE);
-        float pitch_r, yaw_r, gsens;
-        memcpy(&pitch_r, &pb, sizeof(pitch_r));
-        memcpy(&yaw_r, &yb, sizeof(yaw_r));
-        memcpy(&gsens, &sb, sizeof(gsens));
-
-        /* Scale angular rate (rad/s) into normalized right-stick micro-delta */
-        const double rad_to_stick = 0.35 * (double)gsens;
-        sx = clamp_unit(sx + (double)yaw_r   * rad_to_stick);
-        sy = clamp_unit(sy + (double)pitch_r * rad_to_stick);
-    }
+    add_imu_gyro_delta(lt_norm, driving_mode, &sx, &sy);
 
     *out_x = float_to_s16(sx);
     *out_y = float_to_s16(sy);
@@ -328,26 +478,46 @@ void gta4_input_inject_key(uint8_t dik_code, int down) {
     pthread_mutex_unlock(&g_inj_lock);
 }
 
+void gta4_input_inject_key_physical(uint8_t dik_code, int down) {
+    uint8_t mapped = dik_code;
+    pthread_mutex_lock(&g_inj_lock);
+    ensure_remap_tables_locked();
+    if (dik_code != 0u) mapped = g_kb_remap[dik_code];
+    pthread_mutex_unlock(&g_inj_lock);
+    if (mapped != 0u) gta4_input_inject_key(mapped, down);
+}
+
 void gta4_input_inject_pad_button(int pad_idx, int btn, int pressed) {
     if (pad_idx < 0 || pad_idx >= GTA4_INPUT_MAX_PADS || btn < 0 || btn >= 32) return;
     uint8_t nv = pressed ? 0x80u : 0x00u;
     pthread_mutex_lock(&g_inj_lock);
+    ensure_remap_tables_locked();
+    int target_btn = (g_pad_btn_remap[pad_idx][btn] >= 0 && g_pad_btn_remap[pad_idx][btn] < 32)
+        ? (int)g_pad_btn_remap[pad_idx][btn] : btn;
     gta4_inj_pad_t *p = &g_inj_pads[pad_idx];
     p->connected = 1;
     p->ever      = 1;
-    int changed = (p->buttons[btn] != nv);
-    p->buttons[btn] = nv;
+    int changed = (p->buttons[target_btn] != nv);
+    p->buttons[target_btn] = nv;
     g_xinput_packet_seq[pad_idx]++;
     if (changed) {
-        edge_fifo_push(&g_pad_fifo[pad_idx], 0x30u + (uint32_t)map_abxy_btn_index(btn), (uint32_t)nv, edge_now_ms());
+        edge_fifo_push(&g_pad_fifo[pad_idx], 0x30u + (uint32_t)map_abxy_btn_index(target_btn), (uint32_t)nv, edge_now_ms());
     }
     pthread_mutex_unlock(&g_inj_lock);
 }
 
 void gta4_input_inject_pad_axis(int pad_idx, int axis, float value) {
     if (pad_idx < 0 || pad_idx >= GTA4_INPUT_MAX_PADS || axis < 0 || axis >= 6) return;
+    pthread_mutex_lock(&g_inj_lock);
+    ensure_remap_tables_locked();
+    int target_axis = (g_pad_axis_remap[pad_idx][axis] >= 0 && g_pad_axis_remap[pad_idx][axis] < 6)
+        ? (int)g_pad_axis_remap[pad_idx][axis] : axis;
+    int invert = g_pad_axis_invert[pad_idx][axis] ? 1 : 0;
+    if (invert) {
+        value = (target_axis >= 4) ? (1.0f - value) : -value;
+    }
     int16_t iv;
-    if (axis >= 4) {
+    if (target_axis >= 4) {
         if (value < 0.0f) value = 0.0f;
         if (value > 1.0f) value = 1.0f;
         iv = (int16_t)llround((double)value * 32767.0);
@@ -356,14 +526,63 @@ void gta4_input_inject_pad_axis(int pad_idx, int axis, float value) {
         if (value >  1.0f) value =  1.0f;
         iv = (int16_t)llround((double)value * 32767.0);
     }
-    pthread_mutex_lock(&g_inj_lock);
     gta4_inj_pad_t *p = &g_inj_pads[pad_idx];
-    p->connected         = 1;
-    p->ever              = 1;
-    p->axes[axis]        = iv;
-    p->axis_active[axis] = 1u;
+    p->connected                = 1;
+    p->ever                     = 1;
+    p->axes[target_axis]        = iv;
+    p->axis_active[target_axis] = 1u;
     g_xinput_packet_seq[pad_idx]++;
     pthread_mutex_unlock(&g_inj_lock);
+}
+
+void gta4_input_set_touch_active(int active) {
+    int nv = active ? 1 : 0;
+    pthread_mutex_lock(&g_inj_lock);
+    if (g_touch_state.active != nv) {
+        g_touch_state.active = nv;
+        if (!nv) {
+            g_touch_state.xbtns = 0u;
+            g_touch_state.lx = g_touch_state.ly = 0.0f;
+            g_touch_state.rx = g_touch_state.ry = 0.0f;
+            g_touch_state.lt = g_touch_state.rt = 0.0f;
+        }
+        g_xinput_packet_seq[0]++;
+    }
+    pthread_mutex_unlock(&g_inj_lock);
+}
+
+void gta4_input_touch_set(uint32_t xbtns, float lx, float ly, float rx, float ry, float lt, float rt) {
+    if (lx < -1.0f) lx = -1.0f; if (lx > 1.0f) lx = 1.0f;
+    if (ly < -1.0f) ly = -1.0f; if (ly > 1.0f) ly = 1.0f;
+    if (rx < -1.0f) rx = -1.0f; if (rx > 1.0f) rx = 1.0f;
+    if (ry < -1.0f) ry = -1.0f; if (ry > 1.0f) ry = 1.0f;
+    if (lt <  0.0f) lt =  0.0f; if (lt > 1.0f) lt = 1.0f;
+    if (rt <  0.0f) rt =  0.0f; if (rt > 1.0f) rt = 1.0f;
+
+    pthread_mutex_lock(&g_inj_lock);
+    g_touch_state.active = 1;
+    if (g_touch_state.xbtns != xbtns ||
+        g_touch_state.lx != lx || g_touch_state.ly != ly ||
+        g_touch_state.rx != rx || g_touch_state.ry != ry ||
+        g_touch_state.lt != lt || g_touch_state.rt != rt) {
+        g_touch_state.xbtns = xbtns;
+        g_touch_state.lx = lx;
+        g_touch_state.ly = ly;
+        g_touch_state.rx = rx;
+        g_touch_state.ry = ry;
+        g_touch_state.lt = lt;
+        g_touch_state.rt = rt;
+        g_xinput_packet_seq[0]++;
+    }
+    pthread_mutex_unlock(&g_inj_lock);
+}
+
+int gta4_input_get_phys_pad_connected(int pad_idx) {
+    if (pad_idx < 0 || pad_idx >= GTA4_INPUT_MAX_PADS) return 0;
+    pthread_mutex_lock(&g_inj_lock);
+    int c = g_inj_pads[pad_idx].connected;
+    pthread_mutex_unlock(&g_inj_lock);
+    return c;
 }
 
 void gta4_input_inject_pad_pov(int pad_idx, int pov_deg_x100) {
@@ -440,13 +659,17 @@ void gta4_input_clear_injected(void) {
         g_trig_hyst[pi][1] = 0u;
         g_xinput_packet_seq[pi]++;
     }
+    g_touch_state.xbtns = 0u;
+    g_touch_state.lx = g_touch_state.ly = 0.0f;
+    g_touch_state.rx = g_touch_state.ry = 0.0f;
+    g_touch_state.lt = g_touch_state.rt = 0.0f;
     pthread_mutex_unlock(&g_inj_lock);
 }
 
 int gta4_input_has_injected_gamepad(void) {
     pthread_mutex_lock(&g_inj_lock);
-    int used = 0;
-    for (int i = 0; i < GTA4_INPUT_MAX_PADS; ++i) {
+    int used = g_touch_state.active ? 1 : 0;
+    for (int i = 0; !used && i < GTA4_INPUT_MAX_PADS; ++i) {
         if (g_inj_pads[i].ever) { used = 1; break; }
     }
     pthread_mutex_unlock(&g_inj_lock);
@@ -1560,6 +1783,19 @@ int gta4_sdl_is_mouse_enabled(void) {
     return __atomic_load_n(&g_mouse_enabled, __ATOMIC_ACQUIRE);
 }
 
+void gta4_input_push_mouse_delta(float dx, float dy, uint8_t buttons_mask, float wheel_delta) {
+    float msens = atomic_load_f32(&g_mouse_sens);
+    int inv_y   = __atomic_load_n(&g_mouse_invert_y, __ATOMIC_ACQUIRE);
+    pthread_mutex_lock(&g_sdl_lock);
+    g_mouse_dx += (int32_t)llround((double)dx * (double)msens);
+    g_mouse_dy += (int32_t)llround((double)dy * (double)msens * (inv_y ? -1.0 : 1.0));
+    g_mouse_dz += (int32_t)llround((double)wheel_delta * 120.0);
+    for (int i = 0; i < 8; ++i) {
+        g_mouse_buttons[i] = (buttons_mask & (1u << i)) ? 0x80u : 0x00u;
+    }
+    pthread_mutex_unlock(&g_sdl_lock);
+}
+
 void gta4_sdl_get_mouse_state2(uint8_t out_dimouse2[20]) {
     if (!out_dimouse2) return;
     if (!gta4_sdl_is_mouse_enabled()) {
@@ -2126,6 +2362,14 @@ static void shape_and_push_rumble(int pad_idx, uint16_t low_freq, uint16_t high_
         }
     }
 
+    float rscale = atomic_load_f32(&g_rumble_scale);
+    if (rscale < 0.0f) rscale = 0.0f;
+    if (rscale > 1.0f) rscale = 1.0f;
+    sl = (uint32_t)llround((double)sl * (double)rscale);
+    sh = (uint32_t)llround((double)sh * (double)rscale);
+    if (sl > 65535u) sl = 65535u;
+    if (sh > 65535u) sh = 65535u;
+
     gta4_rumble_push((uint16_t)sl, (uint16_t)sh, sd);
 
     pthread_mutex_lock(&g_inj_lock);
@@ -2224,7 +2468,49 @@ void gta4_input_shutdown(void) {
 #else /* __ANDROID__ */
 
 __attribute__((weak)) extern void *gta4_android_get_native_window(void);
-static int g_android_quit_requested = 0;
+static int     g_android_quit_requested = 0;
+static int     g_android_mouse_enabled  = 0;
+static int32_t g_android_mouse_dx       = 0;
+static int32_t g_android_mouse_dy       = 0;
+static int32_t g_android_mouse_dz       = 0;
+static uint8_t g_android_mouse_btns[8]  = {0};
+
+static uint8_t android_dik_to_vk(uint8_t dik) {
+    switch (dik) {
+        case 0x01u: return 0x1Bu; /* VK_ESCAPE */
+        case 0x02u: return '1';   case 0x03u: return '2';   case 0x04u: return '3';
+        case 0x05u: return '4';   case 0x06u: return '5';   case 0x07u: return '6';
+        case 0x08u: return '7';   case 0x09u: return '8';   case 0x0Au: return '9';
+        case 0x0Bu: return '0';
+        case 0x0Eu: return 0x08u; /* VK_BACK */
+        case 0x0Fu: return 0x09u; /* VK_TAB */
+        case 0x10u: return 'Q';   case 0x11u: return 'W';   case 0x12u: return 'E';
+        case 0x13u: return 'R';   case 0x14u: return 'T';   case 0x15u: return 'Y';
+        case 0x16u: return 'U';   case 0x17u: return 'I';   case 0x18u: return 'O';
+        case 0x19u: return 'P';
+        case 0x1Cu: return 0x0Du; /* VK_RETURN */
+        case 0x1Du: return 0x11u; /* VK_CONTROL */
+        case 0x1Eu: return 'A';   case 0x1Fu: return 'S';   case 0x20u: return 'D';
+        case 0x21u: return 'F';   case 0x22u: return 'G';   case 0x23u: return 'H';
+        case 0x24u: return 'J';   case 0x25u: return 'K';   case 0x26u: return 'L';
+        case 0x2Au: case 0x36u: return 0x10u; /* VK_SHIFT */
+        case 0x2Cu: return 'Z';   case 0x2Du: return 'X';   case 0x2Eu: return 'C';
+        case 0x2Fu: return 'V';   case 0x30u: return 'B';   case 0x31u: return 'N';
+        case 0x32u: return 'M';
+        case 0x38u: return 0x12u; /* VK_MENU (Alt) */
+        case 0x39u: return 0x20u; /* VK_SPACE */
+        case 0x3Bu: return 0x70u; /* VK_F1 */ case 0x3Cu: return 0x71u;
+        case 0x3Du: return 0x72u; case 0x3Eu: return 0x73u;
+        case 0x3Fu: return 0x74u; case 0x40u: return 0x75u;
+        case 0x41u: return 0x76u; case 0x42u: return 0x77u;
+        case 0x43u: return 0x78u; case 0x44u: return 0x79u;
+        case 0xC8u: return 0x26u; /* VK_UP */
+        case 0xCBu: return 0x25u; /* VK_LEFT */
+        case 0xCDu: return 0x27u; /* VK_RIGHT */
+        case 0xD0u: return 0x28u; /* VK_DOWN */
+        default: return 0u;
+    }
+}
 
 /* Android JNI manages ANativeWindow and input injection; SDL video/pad init is a no-op. */
 void gta4_mac_run_on_main_thread(gta4_mac_dispatch_fn_t fn, void *ctx) {
@@ -2241,10 +2527,43 @@ int  gta4_sdl_get_desktop_pixel_size(uint32_t *out_w, uint32_t *out_h) {
 int  gta4_sdl_get_window_logical_size(uint32_t guest_hwnd, uint32_t *out_w, uint32_t *out_h) {
     (void)guest_hwnd; (void)out_w; (void)out_h; return -1;
 }
-void gta4_sdl_set_mouse_enabled(int enabled) { (void)enabled; }
-int  gta4_sdl_is_mouse_enabled(void) { return 0; }
+void gta4_sdl_set_mouse_enabled(int enabled) {
+    __atomic_store_n(&g_android_mouse_enabled, enabled ? 1 : 0, __ATOMIC_RELEASE);
+}
+int  gta4_sdl_is_mouse_enabled(void) {
+    return __atomic_load_n(&g_android_mouse_enabled, __ATOMIC_ACQUIRE);
+}
+void gta4_input_push_mouse_delta(float dx, float dy, uint8_t buttons_mask, float wheel_delta) {
+    float msens = atomic_load_f32(&g_mouse_sens);
+    int inv_y   = __atomic_load_n(&g_mouse_invert_y, __ATOMIC_ACQUIRE);
+    int32_t sdx = (int32_t)llround((double)dx * (double)msens);
+    int32_t sdy = (int32_t)llround((double)dy * (double)msens * (inv_y ? -1.0 : 1.0));
+    int32_t sdz = (int32_t)llround((double)wheel_delta * 120.0);
+
+    pthread_mutex_lock(&g_inj_lock);
+    g_android_mouse_dx += sdx;
+    g_android_mouse_dy += sdy;
+    g_android_mouse_dz += sdz;
+    for (int i = 0; i < 8; ++i) {
+        g_android_mouse_btns[i] = (buttons_mask & (1u << i)) ? 0x80u : 0x00u;
+    }
+    pthread_mutex_unlock(&g_inj_lock);
+}
 void gta4_sdl_get_mouse_state2(uint8_t out_dimouse2[20]) {
-    if (out_dimouse2) memset(out_dimouse2, 0, 20u);
+    if (!out_dimouse2) return;
+    if (!gta4_sdl_is_mouse_enabled()) {
+        memset(out_dimouse2, 0, 20u);
+        return;
+    }
+    pthread_mutex_lock(&g_inj_lock);
+    int32_t lx = g_android_mouse_dx; g_android_mouse_dx = 0;
+    int32_t ly = g_android_mouse_dy; g_android_mouse_dy = 0;
+    int32_t lz = g_android_mouse_dz; g_android_mouse_dz = 0;
+    memcpy(out_dimouse2 + 0,  &lx, 4u);
+    memcpy(out_dimouse2 + 4,  &ly, 4u);
+    memcpy(out_dimouse2 + 8,  &lz, 4u);
+    memcpy(out_dimouse2 + 12, g_android_mouse_btns, 8u);
+    pthread_mutex_unlock(&g_inj_lock);
 }
 void gta4_sdl_set_mouse_coop_exclusive(uint32_t guest_hwnd, int exclusive) {
     (void)guest_hwnd; (void)exclusive;
@@ -2261,7 +2580,16 @@ void gta4_sdl_set_metal_drawable_size(uint32_t guest_hwnd, uint32_t w, uint32_t 
     (void)guest_hwnd; (void)w; (void)h;
 }
 void gta4_sdl_get_vk_keyboard_state(uint8_t out_vk[256]) {
-    if (out_vk) memset(out_vk, 0, 256u);
+    if (!out_vk) return;
+    memset(out_vk, 0, 256u);
+    pthread_mutex_lock(&g_inj_lock);
+    for (int dik = 1; dik < 256; ++dik) {
+        if (g_inj_keys[dik]) {
+            uint8_t vk = android_dik_to_vk((uint8_t)dik);
+            if (vk) out_vk[vk] = 0x80u;
+        }
+    }
+    pthread_mutex_unlock(&g_inj_lock);
 }
 uint32_t gta4_sdl_get_focus_guest_hwnd(void) { return 0u; }
 
@@ -2325,8 +2653,9 @@ static void read_raw_pad_inputs(int pad_idx, int16_t *lx, int16_t *ly,
 int gta4_sdl_get_gamepad_count(void) {
     int count = 0;
     pthread_mutex_lock(&g_inj_lock);
+    if (g_touch_state.active) count = 1;
     for (int i = 0; i < GTA4_INPUT_MAX_PADS; ++i) {
-        if (g_inj_pads[i].connected) count = i + 1;
+        if (g_inj_pads[i].connected && (i + 1) > count) count = i + 1;
     }
     pthread_mutex_unlock(&g_inj_lock);
     return count;
@@ -2335,7 +2664,7 @@ int gta4_sdl_get_gamepad_count(void) {
 int gta4_sdl_is_gamepad_connected(int pad_idx) {
     if (pad_idx < 0 || pad_idx >= GTA4_INPUT_MAX_PADS) return 0;
     pthread_mutex_lock(&g_inj_lock);
-    int c = g_inj_pads[pad_idx].connected;
+    int c = g_inj_pads[pad_idx].connected || (pad_idx == 0 && g_touch_state.active);
     pthread_mutex_unlock(&g_inj_lock);
     return c;
 }
@@ -2346,17 +2675,26 @@ const char *gta4_sdl_get_gamepad_name(int pad_idx) {
 }
 
 void gta4_sdl_set_gamepad_rumble(int pad_idx, uint16_t low_freq, uint16_t high_freq, uint32_t duration_ms) {
-    gta4_rumble_push(low_freq, high_freq, duration_ms);
+    float rscale = atomic_load_f32(&g_rumble_scale);
+    if (rscale < 0.0f) rscale = 0.0f;
+    if (rscale > 1.0f) rscale = 1.0f;
+    uint16_t sl = (uint16_t)llround((double)low_freq * (double)rscale);
+    uint16_t sh = (uint16_t)llround((double)high_freq * (double)rscale);
+    gta4_rumble_push(sl, sh, duration_ms);
     pthread_mutex_lock(&g_inj_lock);
     gta4_rumble_cb_t cb = g_rumble_cb;
     pthread_mutex_unlock(&g_inj_lock);
-    if (cb) cb(pad_idx, low_freq, high_freq, duration_ms);
+    if (cb) cb(pad_idx, sl, sh, duration_ms);
 }
 
 void gta4_input_shutdown(void) {
     pthread_mutex_lock(&g_inj_lock);
     g_android_quit_requested = 0;
+    g_android_mouse_enabled  = 0;
+    g_android_mouse_dx = g_android_mouse_dy = g_android_mouse_dz = 0;
+    memset(g_android_mouse_btns, 0, sizeof(g_android_mouse_btns));
     pthread_mutex_unlock(&g_inj_lock);
+    gta4_input_set_touch_active(0);
     gta4_input_clear_injected();
     gta4_sdl_clear_edge_events();
     gta4_input_script_reset();
@@ -2364,7 +2702,33 @@ void gta4_input_shutdown(void) {
 
 #endif /* !defined(__ANDROID__) */
 
-/* ---- Unified DirectInput & XInput Shaped Readback ---- */
+static int16_t apply_trigger_deadzone_s16(int16_t raw_t) {
+    if (raw_t <= 0) return 0;
+    double dz = (double)atomic_load_f32(&g_trig_deadzone);
+    if (dz <= 0.0) return raw_t;
+    double t = (double)raw_t / 32767.0;
+    if (t <= dz) return 0;
+    double scaled = (t - dz) / (1.0 - dz);
+    if (scaled > 1.0) scaled = 1.0;
+    return (int16_t)llround(scaled * 32767.0);
+}
+
+static void snapshot_touch_lane(int pad_idx, gta4_touch_state_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (pad_idx != 0) return;
+    pthread_mutex_lock(&g_inj_lock);
+    *out = g_touch_state;
+    pthread_mutex_unlock(&g_inj_lock);
+}
+
+static int16_t clamp_add_s16(int32_t a, int32_t b) {
+    int32_t s = a + b;
+    if (s < -32768) s = -32768;
+    if (s >  32767) s =  32767;
+    return (int16_t)s;
+}
+
+/* ---- Unified DirectInput & XInput Shaped Readback (Lane A + Lane B Merge) ---- */
 void gta4_sdl_get_gamepad_state(int pad_idx, const int32_t axis_min[6], const int32_t axis_max[6],
                                 uint8_t *dst, uint32_t cb_data) {
     if (!dst || cb_data == 0u) return;
@@ -2375,14 +2739,57 @@ void gta4_sdl_get_gamepad_state(int pad_idx, const int32_t axis_min[6], const in
     uint8_t btns[32];
     int conn = 0;
     read_raw_pad_inputs(pad_idx, &lx, &ly, &rx, &ry, &lt, &rt, &pov, btns, &conn);
+    lt = apply_trigger_deadzone_s16(lt);
+    rt = apply_trigger_deadzone_s16(rt);
+
+    gta4_touch_state_t touch;
+    snapshot_touch_lane(pad_idx, &touch);
 
     int driving = gta4_input_get_aim_mode();
     int16_t lx_s = 0, ly_s = 0, rx_s = 0, ry_s = 0;
     gta4_rp6_shape_left_stick(lx, ly, driving, &lx_s, &ly_s);
     float lt_norm = (lt > 0) ? ((float)lt / 32767.0f) : 0.0f;
+    if (touch.active && touch.lt > lt_norm) lt_norm = touch.lt;
     gta4_rp6_shape_right_stick(rx, ry, lt_norm, driving, &rx_s, &ry_s);
 
     apply_abxy_swap_di(btns);
+
+    /* Merge Lane B (Touch) AFTER Lane A ABXY swap & Hall stick shaping */
+    if (touch.active) {
+        lx_s = clamp_add_s16(lx_s, float_to_s16(touch.lx));
+        ly_s = clamp_add_s16(ly_s, float_to_s16(touch.ly));
+        rx_s = clamp_add_s16(rx_s, float_to_s16(touch.rx));
+        ry_s = clamp_add_s16(ry_s, float_to_s16(touch.ry));
+        int16_t tlt = float_to_s16(touch.lt);
+        int16_t trt = float_to_s16(touch.rt);
+        if (tlt > lt) lt = tlt;
+        if (trt > rt) rt = trt;
+
+        if (touch.xbtns & GTA4_XINPUT_A)              btns[0] = 0x80u;
+        if (touch.xbtns & GTA4_XINPUT_B)              btns[1] = 0x80u;
+        if (touch.xbtns & GTA4_XINPUT_X)              btns[2] = 0x80u;
+        if (touch.xbtns & GTA4_XINPUT_Y)              btns[3] = 0x80u;
+        if (touch.xbtns & GTA4_XINPUT_LEFT_SHOULDER)  btns[4] = 0x80u;
+        if (touch.xbtns & GTA4_XINPUT_RIGHT_SHOULDER) btns[5] = 0x80u;
+        if (touch.xbtns & GTA4_XINPUT_BACK)           btns[6] = 0x80u;
+        if (touch.xbtns & GTA4_XINPUT_START)          btns[7] = 0x80u;
+        if (touch.xbtns & GTA4_XINPUT_LEFT_THUMB)     btns[8] = 0x80u;
+        if (touch.xbtns & GTA4_XINPUT_RIGHT_THUMB)    btns[9] = 0x80u;
+        if (pov == 0xFFFFFFFFu) {
+            int up = (touch.xbtns & GTA4_XINPUT_DPAD_UP) != 0u;
+            int rt_d = (touch.xbtns & GTA4_XINPUT_DPAD_RIGHT) != 0u;
+            int dn = (touch.xbtns & GTA4_XINPUT_DPAD_DOWN) != 0u;
+            int lf = (touch.xbtns & GTA4_XINPUT_DPAD_LEFT) != 0u;
+            if      (up && rt_d) pov = 4500u;
+            else if (dn && rt_d) pov = 13500u;
+            else if (dn && lf)   pov = 22500u;
+            else if (up && lf)   pov = 31500u;
+            else if (up)         pov = 0u;
+            else if (rt_d)       pov = 9000u;
+            else if (dn)         pov = 18000u;
+            else if (lf)         pov = 27000u;
+        }
+    }
 
     if (pad_idx >= 0 && pad_idx < GTA4_INPUT_MAX_PADS) {
         if (!g_trig_hyst[pad_idx][0] && lt > 9830) g_trig_hyst[pad_idx][0] = 1u;
@@ -2409,12 +2816,18 @@ int gta4_sdl_get_xinput_state(int pad_idx, gta4_xinput_state_t *out_state) {
     uint8_t btns[32];
     int conn = 0;
     read_raw_pad_inputs(pad_idx, &lx, &ly, &rx, &ry, &lt, &rt, &pov, btns, &conn);
-    if (!conn) return 0;
+    lt = apply_trigger_deadzone_s16(lt);
+    rt = apply_trigger_deadzone_s16(rt);
+
+    gta4_touch_state_t touch;
+    snapshot_touch_lane(pad_idx, &touch);
+    if (!conn && !touch.active) return 0;
 
     int driving = gta4_input_get_aim_mode();
     int16_t lx_s = 0, ly_s = 0, rx_s = 0, ry_s = 0;
     gta4_rp6_shape_left_stick(lx, ly, driving, &lx_s, &ly_s);
     float lt_norm = (lt > 0) ? ((float)lt / 32767.0f) : 0.0f;
+    if (touch.active && touch.lt > lt_norm) lt_norm = touch.lt;
     gta4_rp6_shape_right_stick(rx, ry, lt_norm, driving, &rx_s, &ry_s);
 
     apply_abxy_swap_di(btns);
@@ -2436,6 +2849,18 @@ int gta4_sdl_get_xinput_state(int pad_idx, gta4_xinput_state_t *out_state) {
         if (pov >= 4500u && pov <= 13500u) xbtns |= GTA4_XINPUT_DPAD_RIGHT;
         if (pov >= 13500u && pov <= 22500u) xbtns |= GTA4_XINPUT_DPAD_DOWN;
         if (pov >= 22500u && pov <= 31500u) xbtns |= GTA4_XINPUT_DPAD_LEFT;
+    }
+
+    if (touch.active) {
+        xbtns |= (uint16_t)(touch.xbtns & 0xFFFFu);
+        lx_s = clamp_add_s16(lx_s, float_to_s16(touch.lx));
+        ly_s = clamp_add_s16(ly_s, float_to_s16(touch.ly));
+        rx_s = clamp_add_s16(rx_s, float_to_s16(touch.rx));
+        ry_s = clamp_add_s16(ry_s, float_to_s16(touch.ry));
+        int16_t tlt = float_to_s16(touch.lt);
+        int16_t trt = float_to_s16(touch.rt);
+        if (tlt > lt) lt = tlt;
+        if (trt > rt) rt = trt;
     }
 
     /* XInput Y axis is positive UP (opposite to SDL/DirectInput positive DOWN) */

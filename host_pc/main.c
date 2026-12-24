@@ -774,6 +774,16 @@ int main(int argc, char **argv) {
             rp6_sim = 1;
         } else if (strcmp(argv[i], "--benchmark") == 0) {
             benchmark = 1;
+        } else if (strcmp(argv[i], "--skip-intro") == 0) {
+            setenv("GTA4_SKIP_INTRO", "1", 1);
+            gta4_fixes_set_skip_intro(1);
+        } else if (strcmp(argv[i], "--no-skip-intro") == 0) {
+            setenv("GTA4_SKIP_INTRO", "0", 1);
+            gta4_fixes_set_skip_intro(0);
+        } else if (strcmp(argv[i], "--load-save") == 0 && i + 1 < argc) {
+            setenv("GTA4_LOAD_SAVE", argv[++i], 1);
+        } else if (strncmp(argv[i], "--load-save=", 12) == 0) {
+            setenv("GTA4_LOAD_SAVE", argv[i] + 12, 1);
         } else if (strcmp(argv[i], "--no-auto-exit") == 0) {
             benchmark_auto_exit = 0;
         } else if (strcmp(argv[i], "--frame-pacer") == 0 ||

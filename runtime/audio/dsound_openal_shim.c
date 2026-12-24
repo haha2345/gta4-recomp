@@ -38,6 +38,13 @@
 #ifdef __APPLE__
 #include <mach/mach_time.h>
 #endif
+#ifdef __ANDROID__
+#include <aaudio/AAudio.h>
+#include <android/log.h>
+#ifndef ALC_SHORT_SOFT
+#define ALC_SHORT_SOFT 0x1402
+#endif
+#endif
 
 /* ---- Win32 / DirectSound constants ---- */
 #define DS_OK                       0x00000000u
@@ -97,6 +104,18 @@
 #endif
 #ifndef AL_SOURCE_RESAMPLER_SOFT
 #define AL_SOURCE_RESAMPLER_SOFT    0x1213
+#endif
+#ifndef ALC_FORMAT_CHANNELS_SOFT
+#define ALC_FORMAT_CHANNELS_SOFT    0x1990
+#endif
+#ifndef ALC_FORMAT_TYPE_SOFT
+#define ALC_FORMAT_TYPE_SOFT        0x1991
+#endif
+#ifndef ALC_FLOAT_SOFT
+#define ALC_FLOAT_SOFT              0x1996
+#endif
+#ifndef ALC_STEREO_SOFT
+#define ALC_STEREO_SOFT             0x1501
 #endif
 
 #ifndef M_PI
@@ -507,10 +526,214 @@ static void sync_source_efx_send_locked(ds_buffer_t *b) {
     }
 }
 
+#ifdef __ANDROID__
+typedef ALCdevice *(ALC_APIENTRY *pfn_alcLoopbackOpenDeviceSOFT)(const ALCchar *deviceName);
+typedef void       (ALC_APIENTRY *pfn_alcRenderSamplesSOFT)(ALCdevice *device, ALCvoid *buffer, ALCsizei samples);
+
+static pfn_alcLoopbackOpenDeviceSOFT p_alcLoopbackOpenDeviceSOFT = NULL;
+static pfn_alcRenderSamplesSOFT      p_alcRenderSamplesSOFT      = NULL;
+static AAudioStream                 *g_aaudio_stream             = NULL;
+static int                           g_aaudio_ready              = 0;
+static int                           g_aaudio_reopening          = 0;
+static int                           g_aaudio_sample_rate        = 48000;
+static int32_t                       g_aaudio_burst_frames       = 192;
+static int                           g_aaudio_is_i16             = 0;
+
+static aaudio_data_callback_result_t gta4_aaudio_data_cb(AAudioStream *stream,
+                                                         void *userData,
+                                                         void *audioData,
+                                                         int32_t numFrames) {
+    (void)stream; (void)userData;
+    if (!audioData || numFrames <= 0) return AAUDIO_CALLBACK_RESULT_CONTINUE;
+    if (__atomic_load_n(&g_al_paused, __ATOMIC_RELAXED) ||
+        !__atomic_load_n(&g_aaudio_ready, __ATOMIC_ACQUIRE) ||
+        !g_al_device || !p_alcRenderSamplesSOFT) {
+        const size_t sample_bytes = __atomic_load_n(&g_aaudio_is_i16, __ATOMIC_RELAXED)
+            ? sizeof(int16_t) : sizeof(float);
+        memset(audioData, 0, (size_t)numFrames * 2u * sample_bytes);
+        return AAUDIO_CALLBACK_RESULT_CONTINUE;
+    }
+    p_alcRenderSamplesSOFT(g_al_device, audioData, (ALCsizei)numFrames);
+    return AAUDIO_CALLBACK_RESULT_CONTINUE;
+}
+
+static void gta4_aaudio_error_cb(AAudioStream *stream, void *userData, aaudio_result_t error);
+
+static AAudioStream *try_open_aaudio_fmt(int req_rate, aaudio_format_t fmt) {
+    AAudioStreamBuilder *builder = NULL;
+    if (AAudio_createStreamBuilder(&builder) != AAUDIO_OK || !builder) return NULL;
+    AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
+    AAudioStreamBuilder_setUsage(builder, AAUDIO_USAGE_GAME);
+    AAudioStreamBuilder_setContentType(builder, AAUDIO_CONTENT_TYPE_MUSIC);
+    AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+    AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED);
+    AAudioStreamBuilder_setFormat(builder, fmt);
+    AAudioStreamBuilder_setChannelCount(builder, 2);
+    AAudioStreamBuilder_setSampleRate(builder, req_rate > 0 ? req_rate : 48000);
+    /* Leave framesPerDataCallback unspecified so AudioStreamTrack uses native FastMixer burst. */
+    AAudioStreamBuilder_setBufferCapacityInFrames(builder, 192 * 4);
+    AAudioStreamBuilder_setDataCallback(builder, gta4_aaudio_data_cb, NULL);
+    AAudioStreamBuilder_setErrorCallback(builder, gta4_aaudio_error_cb, NULL);
+
+    AAudioStream *stream = NULL;
+    aaudio_result_t rc = AAudioStreamBuilder_openStream(builder, &stream);
+    AAudioStreamBuilder_delete(builder);
+    if (rc != AAUDIO_OK || !stream) {
+        __android_log_print(ANDROID_LOG_WARN, "GTA4Audio",
+                            "[openal/aaudio] openStream fmt=%d failed rc=%d", (int)fmt, (int)rc);
+        return NULL;
+    }
+    return stream;
+}
+
+static AAudioStream *open_direct_aaudio_stream(int req_rate, int *out_actual_rate, int32_t *out_burst, int *out_is_i16) {
+    AAudioStream *stream = try_open_aaudio_fmt(req_rate, AAUDIO_FORMAT_PCM_FLOAT);
+    int is_i16 = 0;
+    if (!stream || AAudioStream_getPerformanceMode(stream) != AAUDIO_PERFORMANCE_MODE_LOW_LATENCY) {
+        AAudioStream *i16_stream = try_open_aaudio_fmt(req_rate, AAUDIO_FORMAT_PCM_I16);
+        if (i16_stream) {
+            if (!stream || AAudioStream_getPerformanceMode(i16_stream) == AAUDIO_PERFORMANCE_MODE_LOW_LATENCY) {
+                if (stream) AAudioStream_close(stream);
+                stream = i16_stream;
+                is_i16 = 1;
+            } else {
+                AAudioStream_close(i16_stream);
+            }
+        }
+    }
+    if (!stream) {
+        fprintf(stderr, "[openal/aaudio] openStream failed for both FLOAT and I16\n");
+        return NULL;
+    }
+    int actual_rate = AAudioStream_getSampleRate(stream);
+    int32_t burst = AAudioStream_getFramesPerBurst(stream);
+    if (out_actual_rate) *out_actual_rate = (actual_rate > 0) ? actual_rate : 48000;
+    if (out_burst) *out_burst = (burst > 0) ? burst : 192;
+    if (out_is_i16) *out_is_i16 = is_i16;
+    return stream;
+}
+
+static void *aaudio_reopen_thread_fn(void *arg) {
+    (void)arg;
+    struct timespec ts = { 0, 50000000L };
+    nanosleep(&ts, NULL);
+    pthread_mutex_lock(&g_al_lock);
+    if (!g_al_inited || !g_al_device) {
+        __atomic_store_n(&g_aaudio_reopening, 0, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&g_al_lock);
+        return NULL;
+    }
+    __atomic_store_n(&g_aaudio_ready, 0, __ATOMIC_RELEASE);
+    if (g_aaudio_stream) {
+        AAudioStream_close(g_aaudio_stream);
+        g_aaudio_stream = NULL;
+    }
+    int actual_rate = g_aaudio_sample_rate;
+    int32_t burst = 192;
+    int is_i16 = g_aaudio_is_i16;
+    AAudioStream *ns = open_direct_aaudio_stream(g_aaudio_sample_rate, &actual_rate, &burst, &is_i16);
+    if (ns) {
+        g_aaudio_stream = ns;
+        g_aaudio_burst_frames = burst;
+        __atomic_store_n(&g_aaudio_is_i16, is_i16, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_aaudio_ready, 1, __ATOMIC_RELEASE);
+        if (!__atomic_load_n(&g_al_paused, __ATOMIC_RELAXED)) {
+            AAudioStream_requestStart(ns);
+        }
+        __android_log_print(ANDROID_LOG_INFO, "GTA4Audio",
+                            "[openal/aaudio] Reopened fmt=%s rate=%d burst=%d cap=%d perf=%d sharing=%d",
+                            is_i16 ? "I16" : "FLOAT", actual_rate, (int)burst,
+                            (int)AAudioStream_getBufferCapacityInFrames(ns),
+                            (int)AAudioStream_getPerformanceMode(ns),
+                            (int)AAudioStream_getSharingMode(ns));
+    }
+    __atomic_store_n(&g_aaudio_reopening, 0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_al_lock);
+    return NULL;
+}
+
+static void gta4_aaudio_error_cb(AAudioStream *stream, void *userData, aaudio_result_t error) {
+    (void)stream; (void)userData;
+    if (error == AAUDIO_ERROR_DISCONNECTED) {
+        if (__atomic_exchange_n(&g_aaudio_reopening, 1, __ATOMIC_ACQ_REL) == 0) {
+            pthread_t pt;
+            if (pthread_create(&pt, NULL, aaudio_reopen_thread_fn, NULL) == 0) {
+                pthread_detach(pt);
+            } else {
+                __atomic_store_n(&g_aaudio_reopening, 0, __ATOMIC_RELEASE);
+            }
+        }
+    }
+}
+#endif
+
 static int ensure_al_locked(void) {
     if (g_al_inited) return 0;
 
     const char *forced = getenv("GTA4_OPENAL_DEVICE");
+#ifdef __ANDROID__
+    const char *dis_aa = getenv("GTA4_DISABLE_DIRECT_AAUDIO");
+    int use_direct_aaudio = !(dis_aa && dis_aa[0] && strcmp(dis_aa, "0") != 0) && !(forced && forced[0]);
+    if (use_direct_aaudio) {
+        p_alcLoopbackOpenDeviceSOFT = (pfn_alcLoopbackOpenDeviceSOFT)
+            alcGetProcAddress(NULL, "alcLoopbackOpenDeviceSOFT");
+        p_alcRenderSamplesSOFT = (pfn_alcRenderSamplesSOFT)
+            alcGetProcAddress(NULL, "alcRenderSamplesSOFT");
+        if (p_alcLoopbackOpenDeviceSOFT && p_alcRenderSamplesSOFT) {
+            int actual_rate = 48000;
+            int32_t burst = 192;
+            int is_i16 = 0;
+            AAudioStream *stream = open_direct_aaudio_stream(48000, &actual_rate, &burst, &is_i16);
+            if (stream) {
+                ALCdevice *lb = p_alcLoopbackOpenDeviceSOFT(NULL);
+                if (lb) {
+                    ALCint lb_attrs[] = {
+                        ALC_FREQUENCY, actual_rate,
+                        ALC_FORMAT_CHANNELS_SOFT, ALC_STEREO_SOFT,
+                        ALC_FORMAT_TYPE_SOFT, is_i16 ? ALC_SHORT_SOFT : ALC_FLOAT_SOFT,
+                        ALC_MONO_SOURCES, 256,
+                        ALC_STEREO_SOURCES, 64,
+                        0
+                    };
+                    ALCcontext *ctx = alcCreateContext(lb, lb_attrs);
+                    if (ctx && alcMakeContextCurrent(ctx)) {
+                        g_al_device = lb;
+                        g_al_ctx = ctx;
+                        g_al_sample_rate = actual_rate;
+                        g_aaudio_sample_rate = actual_rate;
+                        g_aaudio_stream = stream;
+                        g_aaudio_burst_frames = burst;
+                        __atomic_store_n(&g_aaudio_is_i16, is_i16, __ATOMIC_RELEASE);
+                        snprintf(g_al_dev_name, sizeof(g_al_dev_name), "AAudio-FastMixer-Loopback");
+                        init_efx_locked();
+                        alDistanceModel(AL_INVERSE_DISTANCE_CLAMPED);
+                        g_al_inited = 1;
+                        __atomic_store_n(&g_aaudio_ready, 1, __ATOMIC_RELEASE);
+                        aaudio_result_t src = AAudioStream_requestStart(stream);
+                        const int32_t cap = AAudioStream_getBufferCapacityInFrames(stream);
+                        const int perf_mode = (int)AAudioStream_getPerformanceMode(stream);
+                        const int sharing = (int)AAudioStream_getSharingMode(stream);
+                        const int usage = (int)AAudioStream_getUsage(stream);
+                        __android_log_print(
+                            ANDROID_LOG_INFO, "GTA4Audio",
+                            "[openal/aaudio] Stream active: fmt=%s rate=%d burst=%d cap=%d perfMode=%d (12=LOW_LATENCY) sharing=%d usage=%d startRc=%d (EFX=%d)",
+                            is_i16 ? "I16" : "FLOAT", actual_rate, (int)burst, (int)cap,
+                            perf_mode, sharing, usage, (int)src, g_efx_supported);
+                        fprintf(stderr,
+                                "[openal/aaudio] Stream active: fmt=%s rate=%d burst=%d cap=%d perfMode=%d sharing=%d usage=%d startRc=%d (EFX=%d)\n",
+                                is_i16 ? "I16" : "FLOAT", actual_rate, (int)burst, (int)cap,
+                                perf_mode, sharing, usage, (int)src, g_efx_supported);
+                        return 0;
+                    }
+                    if (ctx) alcDestroyContext(ctx);
+                    alcCloseDevice(lb);
+                }
+                AAudioStream_close(stream);
+            }
+        }
+        fprintf(stderr, "[openal/aaudio] Direct AAudio loopback unavailable; falling back to default OpenAL device\n");
+    }
+#endif
     if (forced && forced[0]) {
         g_al_device = alcOpenDevice(forced);
     }
@@ -579,6 +802,12 @@ void gta4_audio_set_paused(int paused) {
     g_al_paused = paused ? 1 : 0;
     if (g_al_inited && g_al_device) {
         alListenerf(AL_GAIN, g_al_paused ? 0.0f : 1.0f);
+#ifdef __ANDROID__
+        if (g_aaudio_stream) {
+            if (g_al_paused) AAudioStream_requestPause(g_aaudio_stream);
+            else             AAudioStream_requestStart(g_aaudio_stream);
+        } else
+#endif
         if (g_al_paused && p_alcDevicePauseSOFT) {
             p_alcDevicePauseSOFT(g_al_device);
         } else if (!g_al_paused && p_alcDeviceResumeSOFT) {
@@ -3379,6 +3608,14 @@ void gta4_audio_shutdown(void) {
         p_alDeleteEffects(1, &g_efx_reverb);
         g_efx_reverb = 0;
     }
+#ifdef __ANDROID__
+    __atomic_store_n(&g_aaudio_ready, 0, __ATOMIC_RELEASE);
+    if (g_aaudio_stream) {
+        AAudioStream_requestStop(g_aaudio_stream);
+        AAudioStream_close(g_aaudio_stream);
+        g_aaudio_stream = NULL;
+    }
+#endif
     if (g_al_ctx) {
         alcMakeContextCurrent(NULL);
         alcDestroyContext(g_al_ctx);

@@ -43,6 +43,7 @@ typedef struct {
     int   ui_scale_mode;               /* gta4_ui_scale_mode_t */
     int   pill_backdrop;               /* 1 = enabled */
     int   phone_enlarged;              /* 1 = 1.40x / 1.55x enlarged phone viewport */
+    int   skip_intro;                  /* 1 = skip legal/logo slides (not in-game TV Bink) */
 
     /* 60 FPS CTimer decoupling & loading guard */
     int   target_fps;                  /* 60 default */
@@ -54,6 +55,8 @@ typedef struct {
     int   recoil_fix;                  /* 1 -> 30 * dt */
     int   aiming_zoom_fix;             /* 1 -> 30 * dt */
     int   ped_death_anim_fix_tbogt;    /* 1 */
+    int   door_physics_fix;            /* 1 -> 30Hz push hold & substep guard */
+    int   cursor_speed_fix;            /* 1 -> whm mouse deadzone bypass & stick scaling */
 
     /* Console+ visual restoration & Adreno 740 @ 1080p60 budget */
     int   fix_auto_exposure;           /* 1 = Xbox 360 smooth adaptation */
@@ -91,6 +94,8 @@ void gta4_fixes_set_config(const gta4_rage_fixes_config_t *cfg);
 void gta4_fixes_get_config(gta4_rage_fixes_config_t *out_cfg);
 void gta4_fixes_set_ui_scale_mode(int mode);
 int  gta4_fixes_get_ui_scale_mode(void);
+void gta4_fixes_set_skip_intro(int enabled);
+int  gta4_fixes_get_skip_intro(void);
 void gta4_fixes_set_rp6_preset_mode(int preset_mode);
 int  gta4_fixes_get_rp6_preset_mode(void);
 void gta4_fixes_apply_guest_engine_preset(void);
@@ -107,8 +112,27 @@ int  gta4_fixes_is_loading_active(void);
 void gta4_fixes_set_paused(int paused);
 int  gta4_fixes_is_paused(void);
 void gta4_fixes_on_frame_present(void);
+void gta4_fixes_set_live_target_fps(int target_fps);
 int  gta4_fixes_get_active_fps_limit(void);
 float gta4_fixes_get_last_frame_dt(void);
+
+/* 64-bit lock-free 12-signal Touch Context snapshot (updated every Present frame) */
+#define GTA4_CTX_ON_FOOT          0u
+#define GTA4_CTX_AIM_OR_COVER     1u
+#define GTA4_CTX_VEHICLE_LAND     2u
+#define GTA4_CTX_VEHICLE_HELI_BOAT 3u
+#define GTA4_CTX_PARACHUTE        4u
+#define GTA4_CTX_PHONE_OR_CAMERA  5u
+#define GTA4_CTX_WHM_BROWSER      6u
+#define GTA4_CTX_PAUSE_MENU_MAP   7u
+#define GTA4_CTX_CUTSCENE_LOADING 8u
+#define GTA4_CTX_FRONTEND_MENU    9u
+
+uint64_t gta4_fixes_get_touch_context_word(void);
+
+/* Direct-touch guest cursor bridge for Pause Map & Tw@ browser
+ * action: 0=hover/down, 1=LMB drag, 2=LMB tap click, 3=RMB waypoint 3-frame click, 4=release */
+void gta4_fixes_on_direct_touch_cursor(float norm_x, float norm_y, int action, float wheel_delta);
 
 /* 60 FPS CTimer normalization helpers */
 float gta4_fixes_motorcycle_grip_scale(float dt);

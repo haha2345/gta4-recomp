@@ -89,6 +89,12 @@ __attribute__((weak)) int  gta4_rage_font_intercept_tex(uint32_t w, uint32_t h, 
 __attribute__((weak)) int  gta4_rage_font_upload_atlas(uint32_t tex_va, uint32_t w, uint32_t h, uint32_t pitch, void *bits);
 __attribute__((weak)) void gta4_sched_on_frame_present(void);
 __attribute__((weak)) void gta4_sched_on_frame_end(uint64_t frame_work_ns, int target_fps);
+__attribute__((weak)) void gta4_sched_on_frame_end_v2(uint64_t wall_work_ns, uint64_t cpu_work_ns, uint64_t gpu_work_ns, int target_fps);
+__attribute__((weak)) void gta4_sched_set_dxvk_active(int active);
+__attribute__((weak)) uint64_t gta4_vk_adreno_get_last_gpu_ns(void);
+__attribute__((weak)) uint64_t gta4_vk_adreno_get_last_gbuf_ns(void);
+__attribute__((weak)) uint64_t gta4_vk_adreno_get_last_present_wait_ns(void);
+__attribute__((weak)) uint64_t gta4_vk_adreno_get_last_enc_cpu_ns(void);
 __attribute__((weak)) int  gta4_sched_register_render_thread(void);
 __attribute__((weak)) void gta4_font_set_hud_draw_cb(void (*cb)(void));
 __attribute__((weak)) void gta4_host_pump_events(void);
@@ -193,6 +199,9 @@ static gta4_d3d9_backend_kind_t g_backend_mode = GTA4_BACKEND_AUTO;
 #ifdef __APPLE__
 static gta4_d3d9_upscaler_mode_t g_upscale_mode = GTA4_UPSCALER_METALFX;
 static int      g_upscale_hud_native = 1;
+#elif defined(__ANDROID__)
+static gta4_d3d9_upscaler_mode_t g_upscale_mode = GTA4_UPSCALER_SGSR2;
+static int      g_upscale_hud_native = 1;
 #else
 static gta4_d3d9_upscaler_mode_t g_upscale_mode = GTA4_UPSCALER_OFF;
 static int      g_upscale_hud_native = 0;
@@ -224,9 +233,12 @@ gta4_d3d9_backend_kind_t gta4_d3d9_get_backend_mode(void) {
         if (env && env[0]) {
             if (strcasecmp(env, "dxvk") == 0) return GTA4_BACKEND_DXVK;
             if (strcasecmp(env, "metal") == 0) return GTA4_BACKEND_METAL;
+            if (strcasecmp(env, "vulkan") == 0 || strcasecmp(env, "vk") == 0 || strcasecmp(env, "adreno") == 0) return GTA4_BACKEND_VULKAN;
         }
 #ifdef GTA4_ENABLE_METAL_BACKEND
         return GTA4_BACKEND_METAL;
+#elif defined(GTA4_ENABLE_VULKAN_BACKEND)
+        return GTA4_BACKEND_VULKAN;
 #elif defined(GTA4_ENABLE_DXVK_NATIVE)
         return GTA4_BACKEND_DXVK;
 #else
@@ -238,6 +250,16 @@ gta4_d3d9_backend_kind_t gta4_d3d9_get_backend_mode(void) {
 
 static const gta4_d3d9_backend_ops_t *d3d9_resolve_backend_ops(void) {
     gta4_d3d9_backend_kind_t mode = gta4_d3d9_get_backend_mode();
+    if (mode == GTA4_BACKEND_VULKAN) {
+#ifdef GTA4_ENABLE_VULKAN_BACKEND
+        return &g_gta4_vulkan_backend_ops;
+#elif defined(GTA4_ENABLE_DXVK_NATIVE)
+        fprintf(stderr, "[d3d9] WARNING: Vulkan backend requested but not compiled; falling back to DXVK\n");
+        return &g_gta4_dxvk_backend_ops;
+#else
+        return NULL;
+#endif
+    }
     if (mode == GTA4_BACKEND_DXVK) {
 #ifdef GTA4_ENABLE_DXVK_NATIVE
         return &g_gta4_dxvk_backend_ops;
@@ -260,6 +282,8 @@ static const gta4_d3d9_backend_ops_t *d3d9_resolve_backend_ops(void) {
     }
 #ifdef GTA4_ENABLE_METAL_BACKEND
     return &g_gta4_metal_backend_ops;
+#elif defined(GTA4_ENABLE_VULKAN_BACKEND)
+    return &g_gta4_vulkan_backend_ops;
 #elif defined(GTA4_ENABLE_DXVK_NATIVE)
     return &g_gta4_dxvk_backend_ops;
 #else
@@ -272,6 +296,28 @@ const char *gta4_d3d9_get_active_backend_name(void) {
     if (be && be->name) return be->name;
     const gta4_d3d9_backend_ops_t *resolved = d3d9_resolve_backend_ops();
     return (resolved && resolved->name) ? resolved->name : "stub";
+}
+
+void gta4_d3d9_wait_idle_for_surface_loss(void) {
+    const gta4_d3d9_backend_ops_t *be = gta4_be_active_fast();
+    if (be && be->wait_idle_for_surface_loss) {
+        be->wait_idle_for_surface_loss();
+    }
+}
+
+void gta4_d3d9_notify_surface_changed(uint32_t generation) {
+    const gta4_d3d9_backend_ops_t *be = gta4_be_active_fast();
+    if (be && be->notify_surface_changed) {
+        be->notify_surface_changed(generation);
+    }
+}
+
+uint32_t gta4_d3d9_hot_recreate_swapchain(uint32_t dev_va, uint32_t *out_elapsed_us) {
+    const gta4_d3d9_backend_ops_t *be = gta4_be_active_fast();
+    if (be && be->hot_recreate_swapchain) {
+        return be->hot_recreate_swapchain(dev_va, out_elapsed_us);
+    }
+    return 0u;
 }
 
 void gta4_d3d9_set_upscale_config(gta4_d3d9_upscaler_mode_t mode,
@@ -305,9 +351,24 @@ void gta4_d3d9_notify_hud_text_draw(void) {
     }
 }
 
+void gta4_d3d9_begin_ui_phase(void) {
+    const gta4_d3d9_backend_ops_t *be = gta4_be_active_fast();
+    if (be && be->begin_ui_phase) {
+        be->begin_ui_phase();
+    } else if (be && be->notify_hud_text_draw) {
+        be->notify_hud_text_draw();
+    }
+}
+
 static void d3d9_bind_active_backend(const gta4_d3d9_backend_ops_t *ops) {
     __atomic_store_n(&g_be, ops, __ATOMIC_RELEASE);
     if (!ops) return;
+#ifndef __APPLE__
+    if (gta4_sched_set_dxvk_active) {
+        int is_dxvk = (ops->name && strcmp(ops->name, "dxvk") == 0) ? 1 : 0;
+        gta4_sched_set_dxvk_active(is_dxvk);
+    }
+#endif
     if (ops->set_upscale_config) {
         ops->set_upscale_config(
             (int)__atomic_load_n(&g_upscale_mode, __ATOMIC_ACQUIRE),
@@ -446,12 +507,14 @@ static inline void claim_sc_render_thread(void) {
 }
 
 static inline int is_sc_render_thread(void) {
-    uint64_t rtid = __atomic_load_n(&g_render_thread_tid, __ATOMIC_ACQUIRE);
-    return (rtid != 0ull && get_sc_tid() == rtid);
+    uint64_t id = t_sc_tid;
+    if (__builtin_expect(id == 0ull, 0)) id = get_sc_tid();
+    uint64_t rtid = __atomic_load_n(&g_render_thread_tid, __ATOMIC_RELAXED);
+    return (rtid != 0ull && id == rtid);
 }
 
 static inline int d3d9_sc_is_sb_recording(void) {
-    return __atomic_load_n(&g_sc.in_sb_recording, __ATOMIC_ACQUIRE) != 0;
+    return __atomic_load_n(&g_sc.in_sb_recording, __ATOMIC_RELAXED) != 0;
 }
 
 static void d3d9_sc_reset_scrub_ring(void) {
@@ -648,17 +711,29 @@ static void d3d9_reset_shader_const_cache(void) {
 }
 
 static void flush_dirty_float_bank(int is_ps, float regs[][4], uint64_t dirty[4], const uint64_t valid[4], uint32_t max_regs) {
-    uint64_t d0 = dirty[0], d1 = dirty[1], d2 = dirty[2], d3 = dirty[3];
+    uint64_t d[4] = { dirty[0], dirty[1], dirty[2], dirty[3] };
     dirty[0] = dirty[1] = dirty[2] = dirty[3] = 0ull;
+    const gta4_d3d9_backend_ops_t *be = gta4_be_active_fast();
+    if (!be) return;
+    if (be->sync_dirty_consts_f) {
+        be->sync_dirty_consts_f(is_ps, (const float (*)[4])regs, d, max_regs);
+        if (!is_ps && (d[0] & 0xFull) && be->sync_hud_ortho) {
+            be->sync_hud_ortho(&regs[0][0]);
+        }
+#ifdef GTA4_D3D9_CONST_STATS
+        g_stat_const_flushes++;
+#endif
+        return;
+    }
     uint32_t reg = 0u;
     while (reg < max_regs) {
         uint32_t w = reg >> 6;
         uint32_t b = reg & 63u;
-        uint64_t dw = ((w == 0u) ? d0 : (w == 1u) ? d1 : (w == 2u) ? d2 : d3) & (~0ull << b);
+        uint64_t dw = d[w] & (~0ull << b);
         while (!dw) {
             w++;
             if (w >= 4u || (w << 6) >= max_regs) return;
-            dw = (w == 0u) ? d0 : (w == 1u) ? d1 : (w == 2u) ? d2 : d3;
+            dw = d[w];
         }
         uint32_t start_reg = (w << 6) + (uint32_t)__builtin_ctzll(dw);
         if (start_reg >= max_regs) return;
@@ -668,14 +743,14 @@ static void flush_dirty_float_bank(int is_ps, float regs[][4], uint64_t dirty[4]
         while (end_reg < max_regs) {
             uint32_t cw = end_reg >> 6;
             uint32_t cb = end_reg & 63u;
-            uint64_t cur_d = ((cw == 0u) ? d0 : (cw == 1u) ? d1 : (cw == 2u) ? d2 : d3) >> cb;
+            uint64_t cur_d = d[cw] >> cb;
             if (cur_d & 1ull) {
                 uint32_t run = (cur_d == ~0ull) ? (64u - cb) : (uint32_t)__builtin_ctzll(~cur_d);
                 if (end_reg + run > max_regs) run = max_regs - end_reg;
                 end_reg += run;
                 dirty_end = end_reg;
             } else {
-                uint32_t max_gap = 12u - (end_reg - dirty_end);
+                uint32_t max_gap = 4u - (end_reg - dirty_end);
                 if (max_gap == 0u) break;
                 uint32_t look = 0u;
                 int bridged = 0;
@@ -683,8 +758,7 @@ static void flush_dirty_float_bank(int is_ps, float regs[][4], uint64_t dirty[4]
                     uint32_t lw = (end_reg + look) >> 6;
                     uint32_t lb = (end_reg + look) & 63u;
                     uint64_t lm = 1ull << lb;
-                    uint64_t ld = (lw == 0u) ? d0 : (lw == 1u) ? d1 : (lw == 2u) ? d2 : d3;
-                    if (ld & lm) {
+                    if (d[lw] & lm) {
                         end_reg += look;
                         dirty_end = end_reg + 1u;
                         end_reg = dirty_end;
@@ -701,14 +775,13 @@ static void flush_dirty_float_bank(int is_ps, float regs[][4], uint64_t dirty[4]
         }
         uint32_t count = dirty_end - start_reg;
         if (count > 0u) {
-            const gta4_d3d9_backend_ops_t *be = gta4_be_active_fast();
-            if (be) {
-                be->set_shader_const_f(is_ps, start_reg, &regs[start_reg][0], count);
-                if (!is_ps && start_reg < 4u && be->sync_hud_ortho) {
-                    be->sync_hud_ortho(&regs[0][0]);
-                }
+            be->set_shader_const_f(is_ps, start_reg, &regs[start_reg][0], count);
+            if (!is_ps && start_reg < 4u && be->sync_hud_ortho) {
+                be->sync_hud_ortho(&regs[0][0]);
             }
+#ifdef GTA4_D3D9_CONST_STATS
             g_stat_const_flushes++;
+#endif
         }
         reg = dirty_end;
     }
@@ -782,6 +855,86 @@ void gta4_d3d9_get_const_coalesce_stats(uint64_t *out_writes, uint64_t *out_skip
 static int d3d9_sb_try_record_const(int kind, uint32_t start_reg,
                                     const void *data, uint32_t count, uint32_t elem_bytes);
 
+static inline void set_shader_const_f_rt_fast(int is_ps, uint32_t start_reg, const float *data, uint32_t vec4_count) {
+    uint32_t limit = is_ps ? 224u : 256u;
+    if (__builtin_expect(start_reg >= limit, 0)) return;
+    if (__builtin_expect(start_reg + vec4_count > limit, 0)) vec4_count = limit - start_reg;
+
+    float    (*dst)[4] = is_ps ? g_cc.ps_f       : g_cc.vs_f;
+    uint64_t *dirty    = is_ps ? g_cc.ps_dirty_f : g_cc.vs_dirty_f;
+    uint64_t *valid    = is_ps ? g_cc.ps_valid_f : g_cc.vs_valid_f;
+
+#ifdef GTA4_D3D9_CONST_STATS
+    g_stat_const_writes += vec4_count;
+#endif
+    if (__builtin_expect(vec4_count == 1u, 1)) {
+        uint32_t w = start_reg >> 6;
+        uint64_t m = 1ull << (start_reg & 63u);
+        if ((valid[w] & m) && simd_reg_eq16(dst[start_reg], data)) {
+#ifdef GTA4_D3D9_CONST_STATS
+            g_stat_const_skipped++;
+#endif
+            return;
+        }
+        simd_reg_copy16(dst[start_reg], data);
+        valid[w] |= m;
+        dirty[w] |= m;
+        return;
+    }
+    if (__builtin_expect(vec4_count == 4u && (start_reg & 63u) <= 60u, 1)) {
+        uint32_t w = start_reg >> 6;
+        uint32_t b = start_reg & 63u;
+        uint64_t vw = valid[w];
+        uint64_t changed = 0ull;
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            uint64_t m = 1ull << (b + i);
+            const float *src_vec = data + i * 4u;
+            if ((vw & m) && simd_reg_eq16(dst[start_reg + i], src_vec)) {
+#ifdef GTA4_D3D9_CONST_STATS
+                g_stat_const_skipped++;
+#endif
+                continue;
+            }
+            simd_reg_copy16(dst[start_reg + i], src_vec);
+            changed |= m;
+        }
+        if (changed) {
+            valid[w] = vw | changed;
+            dirty[w] |= changed;
+        }
+        return;
+    }
+    uint32_t r = start_reg;
+    uint32_t remaining = vec4_count;
+    const float *src_ptr = data;
+    while (remaining > 0u) {
+        uint32_t w = r >> 6;
+        uint32_t b = r & 63u;
+        uint32_t chunk = 64u - b;
+        if (chunk > remaining) chunk = remaining;
+        uint64_t vw = valid[w];
+        uint64_t changed = 0ull;
+        for (uint32_t i = 0u; i < chunk; ++i) {
+            uint64_t m = 1ull << (b + i);
+            if ((vw & m) && simd_reg_eq16(dst[r + i], src_ptr + i * 4u)) {
+#ifdef GTA4_D3D9_CONST_STATS
+                g_stat_const_skipped++;
+#endif
+                continue;
+            }
+            simd_reg_copy16(dst[r + i], src_ptr + i * 4u);
+            changed |= m;
+        }
+        if (changed) {
+            valid[w] = vw | changed;
+            dirty[w] |= changed;
+        }
+        r += chunk;
+        src_ptr += chunk * 4u;
+        remaining -= chunk;
+    }
+}
+
 void gta4_d3d9_set_shader_const_f(int is_ps, uint32_t start_reg, const float *data, uint32_t vec4_count) {
     if (!data || vec4_count == 0u) return;
     uint32_t limit = is_ps ? 224u : 256u;
@@ -803,39 +956,7 @@ void gta4_d3d9_set_shader_const_f(int is_ps, uint32_t start_reg, const float *da
         }
         return;
     }
-
-    float    (*dst)[4] = is_ps ? g_cc.ps_f       : g_cc.vs_f;
-    uint64_t *dirty    = is_ps ? g_cc.ps_dirty_f : g_cc.vs_dirty_f;
-    uint64_t *valid    = is_ps ? g_cc.ps_valid_f : g_cc.vs_valid_f;
-
-    g_stat_const_writes += vec4_count;
-    if (__builtin_expect(vec4_count == 1u, 1)) {
-        uint32_t w = start_reg >> 6;
-        uint64_t m = 1ull << (start_reg & 63u);
-        if ((valid[w] & m) && simd_reg_eq16(dst[start_reg], data)) {
-            g_stat_const_skipped++;
-            return;
-        }
-        simd_reg_copy16(dst[start_reg], data);
-        valid[w] |= m;
-        dirty[w] |= m;
-        return;
-    }
-    uint64_t skipped = 0ull;
-    for (uint32_t i = 0u; i < vec4_count; ++i) {
-        uint32_t r = start_reg + i;
-        uint32_t w = r >> 6;
-        uint64_t m = 1ull << (r & 63u);
-        const float *src_vec = data + i * 4u;
-        if ((valid[w] & m) && simd_reg_eq16(dst[r], src_vec)) {
-            skipped++;
-            continue;
-        }
-        simd_reg_copy16(dst[r], src_vec);
-        valid[w] |= m;
-        dirty[w] |= m;
-    }
-    g_stat_const_skipped += skipped;
+    set_shader_const_f_rt_fast(is_ps, start_reg, data, vec4_count);
 }
 
 void gta4_d3d9_set_shader_const_i(int is_ps, uint32_t start_reg, const int32_t *data, uint32_t vec4_count) {
@@ -947,6 +1068,14 @@ static uint32_t g_stat_ps          = 0;
 static uint32_t g_stat_vdecl       = 0;
 static uint32_t g_stat_draws       = 0;
 static uint32_t g_draws_this_frame = 0;
+static uint32_t g_frame_new_tex    = 0;
+static uint32_t g_frame_new_buf    = 0;
+static uint32_t g_frame_tex_locks  = 0;
+static uint32_t g_frame_buf_locks  = 0;
+static uint32_t g_last_new_tex     = 0;
+static uint32_t g_last_new_buf     = 0;
+static uint32_t g_last_tex_locks   = 0;
+static uint32_t g_last_buf_locks   = 0;
 static uint32_t g_last_frame_draws = 0;
 static uint32_t g_peak_frame_draws = 0;
 static uint32_t g_peak_frame_num   = 0;
@@ -1095,6 +1224,10 @@ void gta4_d3d9_set_pre_exit_hook(void (*cb)(void)) {
 
 uint32_t gta4_d3d9_get_frame_count(void) {
     return g_d3d9_frames;
+}
+
+uint32_t gta4_d3d9_get_last_frame_draws(void) {
+    return g_last_frame_draws;
 }
 
 void gta4_d3d9_set_dump_frame(uint32_t frame_num, const char *ppm_path) {
@@ -1401,7 +1534,7 @@ static uint32_t get_d3d9_vtbl(void);
 static uint32_t get_d3d9ex_vtbl(void);
 static uint32_t get_device_vtbl(void);
 
-#define GTA4_COM_FREELIST_CAP 16384u
+#define GTA4_COM_FREELIST_CAP 65536u
 static pthread_mutex_t g_com_fl_mtx = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t        g_com_freelist[GTA4_COM_FREELIST_CAP];
 static uint32_t        g_com_freelist_cnt = 0;
@@ -1684,6 +1817,10 @@ static void d3d9_present_pre_hook(uint32_t *out_frame, uint32_t *out_fdraws,
     if (gta4_prof_on_render_frame) gta4_prof_on_render_frame(frame);
 #endif
     uint32_t fdraws = __atomic_exchange_n(&g_draws_this_frame, 0u, __ATOMIC_RELAXED);
+    g_last_new_tex   = __atomic_exchange_n(&g_frame_new_tex, 0u, __ATOMIC_RELAXED);
+    g_last_new_buf   = __atomic_exchange_n(&g_frame_new_buf, 0u, __ATOMIC_RELAXED);
+    g_last_tex_locks = __atomic_exchange_n(&g_frame_tex_locks, 0u, __ATOMIC_RELAXED);
+    g_last_buf_locks = __atomic_exchange_n(&g_frame_buf_locks, 0u, __ATOMIC_RELAXED);
     g_stat_draws += fdraws;
     g_last_frame_draws = fdraws;
     if (fdraws > g_peak_frame_draws) {
@@ -1729,44 +1866,117 @@ static void d3d9_present_pre_hook(uint32_t *out_frame, uint32_t *out_fdraws,
     *out_pre_cpu  = t_pre_cpu;
 }
 
+uint64_t gta4_d3d9_get_last_gpu_duration_ns(void) {
+#if !defined(__APPLE__) && defined(GTA4_ENABLE_VULKAN_BACKEND)
+    const gta4_d3d9_backend_ops_t *be = gta4_be_active_fast();
+    if (be == &g_gta4_vulkan_backend_ops && gta4_vk_adreno_get_last_gpu_ns) {
+        return gta4_vk_adreno_get_last_gpu_ns();
+    }
+#endif
+    return 0ull;
+}
+
+uint64_t gta4_d3d9_get_last_gbuf_duration_ns(void) {
+#if !defined(__APPLE__) && defined(GTA4_ENABLE_VULKAN_BACKEND)
+    const gta4_d3d9_backend_ops_t *be = gta4_be_active_fast();
+    if (be == &g_gta4_vulkan_backend_ops && gta4_vk_adreno_get_last_gbuf_ns) {
+        return gta4_vk_adreno_get_last_gbuf_ns();
+    }
+#endif
+    return 0ull;
+}
+
 static void d3d9_present_post_hook(uint32_t frame, uint32_t fdraws,
                                    uint64_t t_pre_wall, uint64_t t_pre_cpu) {
     (void)t_pre_cpu;
     uint64_t t_gpu_done = gta4_now_ns(CLOCK_MONOTONIC);
-    if (gta4_d3d9_get_frame_pacer()) {
-        if (g_rage_fix_hooks.on_frame_present) {
-            g_rage_fix_hooks.on_frame_present(frame);
+    if (g_rage_fix_hooks.on_frame_present) {
+        g_rage_fix_hooks.on_frame_present(frame);
 #ifndef __APPLE__
-        } else if (gta4_rage_fixes_on_present) {
-            gta4_rage_fixes_on_present(frame);
+    } else if (gta4_rage_fixes_on_present) {
+        gta4_rage_fixes_on_present(frame);
 #endif
-        }
     }
     uint64_t t_post_wall = gta4_now_ns(CLOCK_MONOTONIC);
     uint64_t t_post_cpu  = gta4_now_ns(CLOCK_THREAD_CPUTIME_ID);
+    uint64_t t_post_proc_cpu = gta4_now_ns(CLOCK_PROCESS_CPUTIME_ID);
     if (g_first_present_ns == 0ull) g_first_present_ns = t_post_wall;
     g_last_present_end_ns = t_post_wall;
     g_last_present_end_cpu_ns = t_post_cpu;
     g_last_present_dur_ns = (t_gpu_done >= t_pre_wall) ? (t_gpu_done - t_pre_wall) : 0ull;
-    uint64_t work_ns = g_last_present_ns ? (t_post_wall - g_last_present_ns) : 16666666ull;
-    g_last_present_ns = t_post_wall;
-
     int target_fps = query_target_fps();
+    const uint64_t period_ns = (target_fps > 0) ? (1000000000ull / (uint64_t)target_fps) : 0ull;
+    const uint64_t raw_wall_ns = g_last_present_ns ? (t_post_wall - g_last_present_ns) : 16666666ull;
+    uint64_t work_ns = raw_wall_ns;
+    int vk_wait_deducted = 0;
+#if !defined(__APPLE__) && defined(GTA4_ENABLE_VULKAN_BACKEND)
+    {
+        const gta4_d3d9_backend_ops_t *be_w = gta4_be_active_fast();
+        if (be_w == &g_gta4_vulkan_backend_ops && gta4_vk_adreno_get_last_present_wait_ns) {
+            uint64_t vk_wait_ns = gta4_vk_adreno_get_last_present_wait_ns();
+            if (vk_wait_ns > 0ull &&
+                (period_ns == 0ull || raw_wall_ns <= period_ns + 1200000ull)) {
+                work_ns = (work_ns > vk_wait_ns + 500000ull) ? (work_ns - vk_wait_ns) : 500000ull;
+                vk_wait_deducted = 1;
+            }
+        }
+    }
+#endif
+    static uint64_t g_prev_adpf_cpu_ns = 0ull;
+    static uint64_t g_prev_adpf_proc_cpu_ns = 0ull;
+    uint64_t cpu_work_ns = (g_prev_adpf_cpu_ns && t_post_cpu >= g_prev_adpf_cpu_ns)
+        ? (t_post_cpu - g_prev_adpf_cpu_ns)
+        : (work_ns / 2ull);
+    g_prev_adpf_cpu_ns = t_post_cpu;
+    uint64_t proc_cpu_work_ns = (g_prev_adpf_proc_cpu_ns && t_post_proc_cpu >= g_prev_adpf_proc_cpu_ns)
+        ? (t_post_proc_cpu - g_prev_adpf_proc_cpu_ns)
+        : cpu_work_ns;
+    g_prev_adpf_proc_cpu_ns = t_post_proc_cpu;
+    uint64_t crit_wall_ns = vk_wait_deducted
+        ? work_ns
+        : ((work_ns > g_last_present_dur_ns)
+            ? (work_ns - g_last_present_dur_ns)
+            : cpu_work_ns);
+    uint64_t adpf_cpu_ns = (proc_cpu_work_ns < crit_wall_ns) ? proc_cpu_work_ns : crit_wall_ns;
+    if (adpf_cpu_ns < cpu_work_ns) adpf_cpu_ns = cpu_work_ns;
+#if !defined(__APPLE__) && defined(GTA4_ENABLE_VULKAN_BACKEND)
+    {
+        const gta4_d3d9_backend_ops_t *be_e = gta4_be_active_fast();
+        if (be_e == &g_gta4_vulkan_backend_ops && gta4_vk_adreno_get_last_enc_cpu_ns) {
+            uint64_t enc_cpu_ns = gta4_vk_adreno_get_last_enc_cpu_ns();
+            uint64_t pipe_cpu_ns = cpu_work_ns + enc_cpu_ns;
+            if (pipe_cpu_ns > raw_wall_ns) pipe_cpu_ns = raw_wall_ns;
+            if (pipe_cpu_ns > adpf_cpu_ns) adpf_cpu_ns = pipe_cpu_ns;
+        }
+    }
+#endif
+    if (adpf_cpu_ns > work_ns) work_ns = adpf_cpu_ns;
+    g_last_present_ns = t_post_wall;
     /* Uncap RAGE's internal 66.7 Hz frame-sync target (0x019C7950 -> 0x012F6A10)
        when uncapped or when the zero-power host frame pacer owns frame pacing. */
     int frame_sync_prot = 0;
     if (g_gta4_mem_base &&
         gta4_mem_query(0x019C7950u, NULL, NULL, &frame_sync_prot) == 1 &&
         (frame_sync_prot & GTA4_PROT_WRITE) != 0) {
+#ifdef __ANDROID__
+        /* On Android, SurfaceFlinger FIFO owns VSync pacing; never let RAGE's 66.7Hz Win32 Sleep loop reactivate. */
+        wrf32(0x019C7950u, 0.0f);
+#else
         wrf32(0x019C7950u, (target_fps == 0 || gta4_d3d9_get_frame_pacer()) ? 0.0f : 1.0f);
+#endif
     }
+    uint64_t real_gpu_ns = gta4_d3d9_get_last_gpu_duration_ns();
     if (g_sched_hooks.on_frame_present) {
         g_sched_hooks.on_frame_present();
+    } else if (g_sched_hooks.on_frame_end_v2) {
+        g_sched_hooks.on_frame_end_v2(work_ns, adpf_cpu_ns, real_gpu_ns, target_fps);
     } else if (g_sched_hooks.on_frame_end) {
         g_sched_hooks.on_frame_end(work_ns, target_fps);
 #ifndef __APPLE__
     } else if (gta4_sched_on_frame_present) {
         gta4_sched_on_frame_present();
+    } else if (gta4_sched_on_frame_end_v2) {
+        gta4_sched_on_frame_end_v2(work_ns, adpf_cpu_ns, real_gpu_ns, target_fps);
 #endif
     } else if (gta4_sched_on_frame_end) {
         gta4_sched_on_frame_end(work_ns, target_fps);
@@ -1790,6 +2000,22 @@ static void d3d9_present_post_hook(uint32_t frame, uint32_t fdraws,
         (g_d3d9_max_frames && frame >= g_d3d9_max_frames)) {
         fprintf(stderr, "[d3d9] Present() frame #%u (fdraws=%u total_draws=%u tex=%u vb=%u ib=%u vs=%u ps=%u)\n",
                 frame, fdraws, g_stat_draws, g_stat_tex, g_stat_vb, g_stat_ib, g_stat_vs, g_stat_ps);
+    }
+    if (__builtin_expect(frame >= 4450u && work_ns > 22000000ull, 0)) {
+        static uint32_t s_stutter_logs = 0u;
+        if (s_stutter_logs < 25u) {
+            ++s_stutter_logs;
+            fprintf(stderr,
+                    "[STUTTER_DIAG] frame=%u wall_ms=%.2f cpu_ms=%.2f acpu_ms=%.2f pres_ms=%.2f fdraws=%u "
+                    "new_tex=%u new_buf=%u tex_locks=%u buf_locks=%u\n",
+                    frame,
+                    (double)work_ns / 1e6,
+                    (double)cpu_work_ns / 1e6,
+                    (double)adpf_cpu_ns / 1e6,
+                    (double)g_last_present_dur_ns / 1e6,
+                    fdraws,
+                    g_last_new_tex, g_last_new_buf, g_last_tex_locks, g_last_buf_locks);
+        }
     }
     if (g_benchmark_auto_exit_frames > 0u && gta4_win32_get_benchmark_txt_written &&
         gta4_win32_get_benchmark_txt_written()) {
@@ -1844,6 +2070,7 @@ static void surf_LockRect(CPU *c) {
     uint32_t lr    = GTA4_ARG(c, 1);
     uint32_t rect  = GTA4_ARG(c, 2);
     uint32_t flags = GTA4_ARG(c, 3);
+    __atomic_fetch_add(&g_frame_tex_locks, 1u, __ATOMIC_RELAXED);
     const gta4_d3d9_backend_ops_t *be = gta4_be_active_fast();
     if (be) {
         GTA4_RET_STDCALL(c, 4, be->surf_lock_rect(self, lr, rect, flags));
@@ -2123,6 +2350,7 @@ static void tex_LockRect(CPU *c) {
     uint32_t lr    = GTA4_ARG(c, 2);
     uint32_t rect  = GTA4_ARG(c, 3);
     uint32_t flags = GTA4_ARG(c, 4);
+    __atomic_fetch_add(&g_frame_tex_locks, 1u, __ATOMIC_RELAXED);
     const gta4_d3d9_backend_ops_t *be = gta4_be_active_fast();
     if (be) {
         GTA4_RET_STDCALL(c, 5, be->tex_lock_rect(self, level, lr, rect, flags));
@@ -2455,6 +2683,7 @@ static void buf_Lock(CPU *c) {
     uint32_t size   = GTA4_ARG(c, 2);
     uint32_t ppdata = GTA4_ARG(c, 3);
     uint32_t flags  = GTA4_ARG(c, 4);
+    __atomic_fetch_add(&g_frame_buf_locks, 1u, __ATOMIC_RELAXED);
     const gta4_d3d9_backend_ops_t *be = gta4_be_active_fast();
     if (be) {
         GTA4_RET_STDCALL(c, 5, be->buf_lock(self, offset, size, ppdata, flags));
@@ -2635,22 +2864,22 @@ static void d3d9_sb_fallback_to_dxvk(uint32_t dev_va) {
                     (void)be->dev_set_indices(dev_va, op->a);
                     break;
                 case GTA4_SB_OP_VS_CONST_F:
-                    be->set_shader_const_f(0, op->a, (const float *)(g_sb_rec.const_buf + op->b), op->c);
+                    gta4_d3d9_set_shader_const_f(0, op->a, (const float *)(g_sb_rec.const_buf + op->b), op->c);
                     break;
                 case GTA4_SB_OP_PS_CONST_F:
-                    be->set_shader_const_f(1, op->a, (const float *)(g_sb_rec.const_buf + op->b), op->c);
+                    gta4_d3d9_set_shader_const_f(1, op->a, (const float *)(g_sb_rec.const_buf + op->b), op->c);
                     break;
                 case GTA4_SB_OP_VS_CONST_I:
-                    be->set_shader_const_i(0, op->a, (const int32_t *)(g_sb_rec.const_buf + op->b), op->c);
+                    gta4_d3d9_set_shader_const_i(0, op->a, (const int32_t *)(g_sb_rec.const_buf + op->b), op->c);
                     break;
                 case GTA4_SB_OP_PS_CONST_I:
-                    be->set_shader_const_i(1, op->a, (const int32_t *)(g_sb_rec.const_buf + op->b), op->c);
+                    gta4_d3d9_set_shader_const_i(1, op->a, (const int32_t *)(g_sb_rec.const_buf + op->b), op->c);
                     break;
                 case GTA4_SB_OP_VS_CONST_B:
-                    be->set_shader_const_b(0, op->a, (const uint32_t *)(g_sb_rec.const_buf + op->b), op->c);
+                    gta4_d3d9_set_shader_const_b(0, op->a, (const uint32_t *)(g_sb_rec.const_buf + op->b), op->c);
                     break;
                 case GTA4_SB_OP_PS_CONST_B:
-                    be->set_shader_const_b(1, op->a, (const uint32_t *)(g_sb_rec.const_buf + op->b), op->c);
+                    gta4_d3d9_set_shader_const_b(1, op->a, (const uint32_t *)(g_sb_rec.const_buf + op->b), op->c);
                     break;
                 case GTA4_SB_OP_VIEWPORT:
                     (void)be->dev_set_viewport_host(dev_va, g_sb_rec.const_buf + op->b);
@@ -3129,9 +3358,13 @@ int gta4_d3d9_is_fast_device(uint32_t dev_va) {
 }
 
 int gta4_d3d9_try_fast_set_const_f(int is_ps, uint32_t dev_va, uint32_t reg_idx, const float *src, uint32_t cnt) {
-    if (__builtin_expect(!dev_va || !g_vtbl_device || !src, 0)) return 0;
+    if (__builtin_expect(!dev_va || !g_vtbl_device || !src || cnt == 0u, 0)) return 0;
     if (__builtin_expect(rd32(dev_va) != g_vtbl_device, 0)) return 0;
     if (__builtin_expect(d3d9_sb_is_recording_userland(dev_va), 0)) return 0;
+    if (__builtin_expect(is_sc_render_thread() && !d3d9_sc_is_sb_recording(), 1)) {
+        set_shader_const_f_rt_fast(is_ps, reg_idx, src, cnt);
+        return 1;
+    }
     gta4_d3d9_set_shader_const_f(is_ps, reg_idx, src, cnt);
     return 1;
 }
@@ -3428,6 +3661,7 @@ static void dev_CreateTexture(CPU *c) {
     uint32_t levels = GTA4_ARG(c, 3), usage = GTA4_ARG(c, 4), fmt = GTA4_ARG(c, 5), pool = GTA4_ARG(c, 6);
     uint32_t out = GTA4_ARG(c, 7);
     __atomic_fetch_add(&g_stat_tex, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_frame_new_tex, 1u, __ATOMIC_RELAXED);
 
     int is_font_atlas = 0;
     uint32_t new_fmt = fmt;
@@ -3490,6 +3724,7 @@ static void dev_CreateVolumeTexture(CPU *c) {
     uint32_t levels = GTA4_ARG(c, 4), usage = GTA4_ARG(c, 5), fmt = GTA4_ARG(c, 6), pool = GTA4_ARG(c, 7);
     uint32_t out = GTA4_ARG(c, 8);
     __atomic_fetch_add(&g_stat_tex, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_frame_new_tex, 1u, __ATOMIC_RELAXED);
     const gta4_d3d9_backend_ops_t *be = gta4_be_active_fast();
     if (be) {
         uint32_t tex_va = 0;
@@ -3506,6 +3741,7 @@ static void dev_CreateCubeTexture(CPU *c) {
     uint32_t self = GTA4_ARG(c, 0), edge = GTA4_ARG(c, 1), levels = GTA4_ARG(c, 2);
     uint32_t usage = GTA4_ARG(c, 3), fmt = GTA4_ARG(c, 4), pool = GTA4_ARG(c, 5), out = GTA4_ARG(c, 6);
     __atomic_fetch_add(&g_stat_tex, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_frame_new_tex, 1u, __ATOMIC_RELAXED);
     const gta4_d3d9_backend_ops_t *be = gta4_be_active_fast();
     if (be) {
         uint32_t tex_va = 0;
@@ -3522,6 +3758,7 @@ static void dev_CreateVertexBuffer(CPU *c) {
     uint32_t self = GTA4_ARG(c, 0), len = GTA4_ARG(c, 1), usage = GTA4_ARG(c, 2);
     uint32_t fvf = GTA4_ARG(c, 3), pool = GTA4_ARG(c, 4), out = GTA4_ARG(c, 5);
     __atomic_fetch_add(&g_stat_vb, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_frame_new_buf, 1u, __ATOMIC_RELAXED);
     const gta4_d3d9_backend_ops_t *be = gta4_be_active_fast();
     if (be) {
         uint32_t vb_va = 0;
@@ -3538,6 +3775,7 @@ static void dev_CreateIndexBuffer(CPU *c) {
     uint32_t self = GTA4_ARG(c, 0), len = GTA4_ARG(c, 1), usage = GTA4_ARG(c, 2);
     uint32_t fmt = GTA4_ARG(c, 3), pool = GTA4_ARG(c, 4), out = GTA4_ARG(c, 5);
     __atomic_fetch_add(&g_stat_ib, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_frame_new_buf, 1u, __ATOMIC_RELAXED);
     const gta4_d3d9_backend_ops_t *be = gta4_be_active_fast();
     if (be) {
         uint32_t ib_va = 0;
@@ -3616,6 +3854,15 @@ static void dev_UpdateTexture(CPU *c) {
     if (is_valid_guest_com_va_c(src) && is_valid_guest_com_va_c(dst)) {
         uint32_t tag = __atomic_load_n((const uint32_t *)GTA4_PTR(src + 0x1Cu), __ATOMIC_RELAXED);
         __atomic_store_n((uint32_t *)GTA4_PTR(dst + 0x1Cu), tag, __ATOMIC_RELEASE);
+    }
+    GTA4_RET_STDCALL(c, 3, GTA4_S_OK);
+}
+static void dev_GetFrontBufferData(CPU *c) {
+    uint32_t dst_surf = GTA4_ARG(c, 2);
+    const gta4_d3d9_backend_ops_t *be = gta4_be_active_fast();
+    if (be && be->sc_get_front_buffer_data) {
+        GTA4_RET_STDCALL(c, 3, be->sc_get_front_buffer_data(0u, dst_surf));
+        return;
     }
     GTA4_RET_STDCALL(c, 3, GTA4_S_OK);
 }
@@ -4166,11 +4413,12 @@ static void dev_GetSamplerState(CPU *c) {
 }
 static uint32_t d3d9_exec_set_sampler_state(uint32_t self, uint32_t samp, uint32_t type, uint32_t val) {
     int slot = d3d9_sc_map_sampler(samp);
+    int can_cache = (slot >= 0) ? d3d9_sc_ready_owner(self) : 0;
     int inject_aniso = 0;
     uint32_t max_af = 16u;
 
     /* Anisotropic Filtering for multi-mip 2D world samplers (preserve POINT, VTF, RT/DS & single-mip textures) */
-    if (slot >= 0 && samp < 16u) {
+    if (can_cache && slot >= 0 && samp < 16u) {
         max_af = query_max_af();
         if ((g_sc.tex_rt_or_ds_mask | g_sc.tex_single_mip_mask) & (1u << (uint32_t)slot)) {
             if ((type == GTA4_D3DSAMP_MINFILTER || type == GTA4_D3DSAMP_MAGFILTER) &&
@@ -4199,17 +4447,15 @@ static uint32_t d3d9_exec_set_sampler_state(uint32_t self, uint32_t samp, uint32
         }
     }
 
-    int can_cache = 0;
-    if (slot >= 0 && type < 16u) {
-        can_cache = d3d9_sc_ready_owner(self);
-        if (can_cache) {
-            g_stat_state_calls++;
-            uint16_t mask = (uint16_t)(1u << type);
-            if ((g_sc.ss_valid[slot] & mask) && g_sc.ss_val[slot][type] == val) {
-                g_stat_state_hits++;
-                return GTA4_S_OK;
-            }
+    if (can_cache && slot >= 0 && type < 16u) {
+        g_stat_state_calls++;
+        uint16_t mask = (uint16_t)(1u << type);
+        if ((g_sc.ss_valid[slot] & mask) && g_sc.ss_val[slot][type] == val) {
+            g_stat_state_hits++;
+            return GTA4_S_OK;
         }
+    } else {
+        can_cache = 0;
     }
     uint32_t hr = GTA4_S_OK;
     const gta4_d3d9_backend_ops_t *be = gta4_be_active_fast();
@@ -4721,6 +4967,33 @@ static uint32_t d3d9_exec_draw_indexed_primitive(uint32_t self, uint32_t ptype, 
                                                  uint32_t start_idx, uint32_t prim_cnt) {
     g_draws_this_frame++;
     gta4_flush_dirty_shader_consts();
+    if (__builtin_expect(g_d3d9_frames >= 4800u && g_draws_this_frame == 250u, 0)) {
+        static int s_dumped_3d_vs_consts = 0;
+        if (!s_dumped_3d_vs_consts) {
+            const char *env = getenv("GTA4_D3D9_DUMP_VS_CONSTS");
+            s_dumped_3d_vs_consts = 1;
+            if (env && env[0] == '1') {
+                fprintf(stderr,
+                        "[d3d9/vs_const_dump_3d] frame=%u draw=%u vs=0x%08X ps=0x%08X prims=%u verts=%u\n",
+                        g_d3d9_frames, g_draws_this_frame,
+                        g_sc.vs_valid ? g_sc.vs_va : 0u,
+                        g_sc.ps_valid ? g_sc.ps_va : 0u,
+                        prim_cnt, num_verts);
+                for (uint32_t base = 0u; base < 32u; base += 4u) {
+                    const float *m = &g_cc.vs_f[base][0];
+                    int nz = 0;
+                    for (uint32_t k = 0u; k < 16u; ++k) if (m[k] != 0.0f) { nz = 1; break; }
+                    if (!nz) continue;
+                    fprintf(stderr,
+                            "[d3d9/vs_const_dump_3d] c%u..c%u: "
+                            "[%.4f %.4f %.4f %.4f | %.4f %.4f %.4f %.4f | %.4f %.4f %.4f %.4f | %.4f %.4f %.4f %.4f]\n",
+                            base, base + 3u,
+                            m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7],
+                            m[8], m[9], m[10], m[11], m[12], m[13], m[14], m[15]);
+                }
+            }
+        }
+    }
     const gta4_d3d9_backend_ops_t *be = gta4_be_active_fast();
     if (be) {
         return be->dev_draw_indexed_primitive(self, ptype, base_vtx, min_idx, num_verts, start_idx, prim_cnt);
@@ -4817,7 +5090,7 @@ static uint32_t get_device_vtbl(void) {
         dev_UpdateSurface,              /* 30  UpdateSurface(5) */
         dev_UpdateTexture,              /* 31  UpdateTexture(3) */
         dev_GetRenderTargetData,        /* 32  GetRenderTargetData(3) */
-        d3d_ok_3,                       /* 33  GetFrontBufferData(3) */
+        dev_GetFrontBufferData,         /* 33  GetFrontBufferData(3) */
         dev_StretchRect,                /* 34  StretchRect(6) */
         dev_ColorFill,                  /* 35  ColorFill(4) */
         dev_CreateOffscreenPlainSurface,/* 36  CreateOffscreenPlainSurface(7) */

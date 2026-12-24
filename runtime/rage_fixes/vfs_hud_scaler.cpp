@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -88,6 +89,65 @@ static inline float clamp_safe(float v) {
     return std::max(0.045f, std::min(0.955f, v));
 }
 
+static inline void query_hud_display_metrics(int scale_mode, float *out_aspect_comp, float *out_scale_mul) {
+    uint32_t dw = 0u, dh = 0u;
+    using PfnGetDispSize = void (*)(uint32_t *, uint32_t *);
+    static PfnGetDispSize get_disp_fn = reinterpret_cast<PfnGetDispSize>(
+        dlsym(RTLD_DEFAULT, "gta4_user32_get_display_size"));
+    if (get_disp_fn) {
+        get_disp_fn(&dw, &dh);
+    }
+    float aspect = 16.0f / 9.0f;
+    if (const char *aenv = std::getenv("GTA4_DISPLAY_ASPECT")) {
+        if (std::strcmp(aenv, "16:10") == 0) aspect = 1.6f;
+        else {
+            float parsed = std::strtof(aenv, nullptr);
+            if (parsed >= 1.2f && parsed <= 3.6f) aspect = parsed;
+        }
+#ifdef __ANDROID__
+    } else if (dw >= 320u && dh >= 200u) {
+        aspect = static_cast<float>(dw) / static_cast<float>(dh);
+#endif
+    }
+    /* Compensate circular HUD geometry on 16:10 (e.g. 3040x1904) vs nominal 16:9 authoring */
+    *out_aspect_comp = (aspect < 1.72f) ? ((16.0f / 9.0f) / aspect) : 1.0f;
+
+    /* Tablet (8.8"+ >=2560w) UI scale tiers: 1.0x or 1.15x relative to original, vs RP6 5.5" 1.25x/1.40x */
+#ifdef __ANDROID__
+    bool is_tablet = (dw >= 2560u && dh >= 1400u);
+#else
+    bool is_tablet = false;
+#endif
+    float mul = (scale_mode == GTA4_UI_SCALE_LARGE) ? 1.12f : 1.0f;
+    if (const char *tenv = std::getenv("GTA4_TABLET_HUD_SCALE")) {
+        if (std::strcmp(tenv, "1.0") == 0 || std::strcmp(tenv, "1") == 0) {
+            mul = 0.80f; /* 1.00x = 0.80 * 1.25x RP6 defaults */
+        } else if (std::strcmp(tenv, "1.15") == 0) {
+            mul = 0.92f; /* 1.15x = 0.92 * 1.25x RP6 defaults */
+        }
+    } else if (is_tablet) {
+        if (scale_mode == GTA4_UI_SCALE_ORIGINAL) mul = 0.80f;
+        else if (scale_mode == GTA4_UI_SCALE_RP6_DEFAULT) mul = 0.92f;
+        else if (scale_mode == GTA4_UI_SCALE_LARGE) mul = 1.00f;
+    }
+    *out_scale_mul = mul;
+}
+
+static inline bool is_aspect_circle_hud_item(const std::string &name) {
+    return (name == "HUD_RADAR" ||
+            name == "HUD_WEAPON_CROSSHAIR" ||
+            name == "HUD_WEAPON_DOT" ||
+            name == "HUD_WEAPON_HEALTH_TARGET" ||
+            name == "HUD_WEAPON_ARMOUR_TARGET");
+}
+
+static inline bool is_center_anchored_scope_hud_item(const std::string &name) {
+    return (name == "HUD_WEAPON_SCOPE" ||
+            name == "HUD_WEAPON_SCOPE_BIT_1" ||
+            name == "HUD_WEAPON_SCOPE_BIT_2" ||
+            name == "HUD_WEAPON_SCOPE_BIT_3");
+}
+
 static std::string normalize_rel_path(const char *p) {
     std::string s;
     if (!p) return s;
@@ -115,10 +175,13 @@ static std::string trim_copy(const std::string &in) {
 
 static std::string transform_hud_dat(const char *src, size_t len, int scale_mode) {
     std::string input(src, len);
-    if (scale_mode == GTA4_UI_SCALE_ORIGINAL) {
+    float aspect_comp = 1.0f;
+    float scale_mul   = 1.0f;
+    query_hud_display_metrics(scale_mode, &aspect_comp, &scale_mul);
+    if (scale_mode == GTA4_UI_SCALE_ORIGINAL && std::abs(aspect_comp - 1.0f) < 1e-4f) {
         return input;
     }
-    const float large_mul = (scale_mode == GTA4_UI_SCALE_LARGE) ? 1.12f : 1.0f;
+    const bool keep_orig_dims = (scale_mode == GTA4_UI_SCALE_ORIGINAL);
 
     std::istringstream iss(input);
     std::string out;
@@ -164,14 +227,47 @@ static std::string transform_hud_dat(const char *src, size_t len, int scale_mode
         }
 
         if (!found || col_tok.empty() || alpha_tok.empty()) {
+            if (!found && !col_tok.empty() && !alpha_tok.empty() &&
+                std::abs(aspect_comp - 1.0f) >= 1e-4f &&
+                (is_center_anchored_scope_hud_item(name) || is_aspect_circle_hud_item(name))) {
+                float opx = 0.0f, opy = 0.0f, osx = 0.0f, osy = 0.0f;
+                if (sscanf(pos_tok.c_str(), "%f,%f", &opx, &opy) == 2 &&
+                    sscanf(sz_tok.c_str(), "%f,%f", &osx, &osy) == 2) {
+                    if (is_center_anchored_scope_hud_item(name)) {
+                        opx = 0.5f + (opx - 0.5f) * aspect_comp;
+                        osx *= aspect_comp;
+                    } else {
+                        osx *= aspect_comp;
+                    }
+                    char buf[256];
+                    snprintf(buf, sizeof(buf), "%-28s %.4f,%.4f\t%.4f,%.4f\t%-20s %s",
+                             name.c_str(), opx, opy, osx, osy, col_tok.c_str(), alpha_tok.c_str());
+                    out += buf;
+                    out += (has_cr ? "\r\n" : "\n");
+                    continue;
+                }
+            }
             out += line + (has_cr ? "\r\n" : "\n");
             continue;
         }
 
         float px = found->px;
         float py = found->py;
-        float sx = found->sx * large_mul;
-        float sy = found->sy * large_mul;
+        float sx = found->sx * scale_mul;
+        float sy = found->sy * scale_mul;
+        if (keep_orig_dims) {
+            float opx = px, opy = py, osx = sx, osy = sy;
+            if (sscanf(pos_tok.c_str(), "%f,%f", &opx, &opy) == 2 &&
+                sscanf(sz_tok.c_str(), "%f,%f", &osx, &osy) == 2) {
+                px = opx;
+                py = opy;
+                sx = osx;
+                sy = osy;
+            }
+        }
+        if (is_aspect_circle_hud_item(name)) {
+            sx *= aspect_comp;
+        }
         if (scale_mode == GTA4_UI_SCALE_LARGE && found->clamp_pos) {
             px = clamp_safe(px);
             py = clamp_safe(py);
@@ -192,7 +288,10 @@ static std::string transform_pair_dat(const char *src, size_t len, int scale_mod
     if (scale_mode == GTA4_UI_SCALE_ORIGINAL) {
         return input;
     }
-    const float large_mul = (scale_mode == GTA4_UI_SCALE_LARGE) ? 1.12f : 1.0f;
+    float aspect_comp = 1.0f;
+    float scale_mul   = 1.0f;
+    query_hud_display_metrics(scale_mode, &aspect_comp, &scale_mul);
+    (void)aspect_comp;
 
     std::istringstream iss(input);
     std::string out;
@@ -237,15 +336,13 @@ static std::string transform_pair_dat(const char *src, size_t len, int scale_mod
 
         float v1 = found->v1;
         float v2 = found->v2;
-        if (scale_mode == GTA4_UI_SCALE_LARGE) {
-            if (found->scale_in_large) {
-                v1 *= large_mul;
-                v2 *= large_mul;
-            }
-            if (found->clamp_in_large) {
-                v1 = clamp_safe(v1);
-                v2 = clamp_safe(v2);
-            }
+        if (found->scale_in_large) {
+            v1 *= scale_mul;
+            v2 *= scale_mul;
+        }
+        if (scale_mode == GTA4_UI_SCALE_LARGE && found->clamp_in_large) {
+            v1 = clamp_safe(v1);
+            v2 = clamp_safe(v2);
         }
 
         char buf[192];

@@ -545,9 +545,9 @@ static void u32_EnumDisplayDevicesA(CPU *c) {
     wr32(dd_va + 164u, 0x00000005u); /* DISPLAY_DEVICE_ACTIVE | DISPLAY_DEVICE_PRIMARY_DEVICE */
     snprintf((char *)GTA4_PTR(dd_va + 168u), 128, "PCI\\VEN_106B&DEV_0001");
 #else
-    snprintf((char *)GTA4_PTR(dd_va + 36u),  128, "RP6 Adreno 740 Turnip");
+    snprintf((char *)GTA4_PTR(dd_va + 36u),  128, "Adreno Vulkan");
     wr32(dd_va + 164u, 0x00000005u); /* DISPLAY_DEVICE_ACTIVE | DISPLAY_DEVICE_PRIMARY_DEVICE */
-    snprintf((char *)GTA4_PTR(dd_va + 168u), 128, "PCI\\VEN_5143&DEV_0740");
+    snprintf((char *)GTA4_PTR(dd_va + 168u), 128, "PCI\\VEN_5143&DEV_0840");
 #endif
     GTA4_RET_STDCALL(c, 4, 1u);
 }

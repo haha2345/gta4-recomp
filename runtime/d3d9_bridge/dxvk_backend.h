@@ -97,6 +97,7 @@ typedef struct {
 typedef struct {
     void (*on_frame_present)(void);
     void (*on_frame_end)(uint64_t frame_work_ns, int target_fps);
+    void (*on_frame_end_v2)(uint64_t wall_work_ns, uint64_t cpu_work_ns, uint64_t gpu_work_ns, int target_fps);
 } gta4_d3d9_sched_hooks_t;
 
 void gta4_d3d9_set_window_hooks(const gta4_d3d9_window_hooks_t *hooks);
@@ -116,6 +117,7 @@ void     gta4_d3d9_set_max_frames(uint32_t max_frames);
 void     gta4_d3d9_set_benchmark_auto_exit(uint32_t post_frames);
 void     gta4_d3d9_set_pre_exit_hook(void (*cb)(void));
 uint32_t gta4_d3d9_get_frame_count(void);
+uint32_t gta4_d3d9_get_last_frame_draws(void);
 void     gta4_d3d9_set_frame_pacer(int enabled);
 int      gta4_d3d9_get_frame_pacer(void);
 int      gta4_d3d9_is_render_thread(void);

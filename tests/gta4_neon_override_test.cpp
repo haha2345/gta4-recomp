@@ -18,6 +18,7 @@
 #include "core/mem.h"
 #include "core/dispatch.h"
 #include "core/pe_loader.h"
+#include "rage_fixes/rage_fixes.h"
 
 #include <algorithm>
 #include <cmath>
@@ -49,6 +50,13 @@ void gta4_native_cr_skel_update_world_mats(CPU *c); void L_00DF6BE0_orig(CPU *c)
 void gta4_native_cr_anim_sibling_eval_a(CPU *c);    void L_00FCB8B0_orig(CPU *c);
 void gta4_native_aud_category_tree_walk(CPU *c);    void L_01228280_orig(CPU *c);
 void gta4_native_cr_anim_sibling_eval_b(CPU *c);    void L_00FD6E50_orig(CPU *c);
+void gta4_native_dequant_s16x3_vertex(CPU *c);
+void gta4_native_ring_slot_advance_or10(CPU *c);
+void gta4_native_timecycle_calc_alpha(CPU *c);
+void gta4_native_bitpack_read_field(CPU *c);
+void gta4_native_slot_table64_lookup_or_insert(CPU *c);
+void gta4_native_aud_ima_adpcm_decode(CPU *c);
+void gta4_native_pool_find_by_key8(CPU *c);
 }
 
 namespace {
@@ -1623,6 +1631,701 @@ static bool test_19_aud_category_tree_walk(TestEnv &env, uint32_t &worst_ulp) {
     return true;
 }
 
+/* 21. Phase 1 Task 1.6: rage_fixes 60+ FPS physics/QTE/camera/door/cursor hooks */
+static float g_rf_obs_9c = 0.0f;
+static float g_rf_obs_a0 = 0.0f;
+static float g_rf_obs_244 = 0.0f;
+static int   g_rf_mock_btn_val = 0;
+static float g_rf_mock_cam_fov_target = 50.0f;
+static float g_rf_mock_aim_2cc_target = 10.0f;
+static float g_rf_mock_aim_180_mode = 0.0f; /* 0 = return toward 45.0f */
+static int   g_rf_mock_door_reset = 0;
+static int32_t g_rf_mock_stick_vals[4] = {0, 0, 0, 0};
+
+static void mock_qte_btn(CPU *c) {
+    uint32_t ctx = rd32(c->esp + 4u);
+    uint32_t ret = rd32(ctx + 0u);
+    wr32(ret, static_cast<uint32_t>(g_rf_mock_btn_val));
+    c->esp += 4u;
+}
+static void mock_bike_phys(CPU *c) {
+    uint32_t h = rd32(c->ecx + 0xDC8u);
+    g_rf_obs_9c = u2f(rd32(h + 0x9Cu));
+    g_rf_obs_a0 = u2f(rd32(h + 0xA0u));
+    c->esp += 16u; /* ret 0xC */
+}
+static void mock_cam_scripted(CPU *c) {
+    c->esp += 4u;
+}
+static void mock_cam_final(CPU *c) {
+    c->esp += 4u;
+}
+static void mock_cam_fps_wpn(CPU *c) {
+    uint32_t cam = c->ecx;
+    float f = u2f(rd32(cam + 0x60u));
+    wr_f32(cam + 0x60u, g_rf_mock_cam_fov_target + (f - g_rf_mock_cam_fov_target) * 0.300000012f);
+    float v158 = u2f(rd32(cam + 0x158u));
+    float v15c = u2f(rd32(cam + 0x15Cu));
+    if (rd8(cam + 0x16Du) != 0u) {
+        v158 += 0.02f;
+        wr8(cam + 0x16Du, 0u);
+    }
+    v158 *= 0.330000013f;
+    v15c = v15c * 0.75f + v158;
+    wr_f32(cam + 0x158u, v158);
+    wr_f32(cam + 0x15Cu, v15c);
+    c->esp += 4u;
+}
+static void mock_cam_aim_wpn(CPU *c) {
+    uint32_t cam = c->ecx;
+    float z = u2f(rd32(cam + 0x2CCu));
+    wr_f32(cam + 0x2CCu, g_rf_mock_aim_2cc_target + (z - g_rf_mock_aim_2cc_target) * 0.5f);
+    float b = u2f(rd32(cam + 0x180u));
+    if (g_rf_mock_aim_180_mode == 0.0f) {
+        wr_f32(cam + 0x180u, b + (45.0f - b) * 0.1f);
+    }
+    wr_f32(cam + 0x60u, u2f(rd32(cam + 0x180u)) - u2f(rd32(cam + 0x2CCu)));
+    c->esp += 4u;
+}
+static void mock_obj_ctrl(CPU *c) {
+    uint32_t obj = c->ecx;
+    int8_t v = static_cast<int8_t>(rd8(obj + 0x249u));
+    if (g_rf_mock_door_reset) {
+        wr8(obj + 0x249u, 0x7Fu);
+    } else if (v > 0) {
+        wr8(obj + 0x249u, static_cast<uint8_t>(v - 1));
+    }
+    c->esp += 4u;
+}
+static void mock_obj_phys(CPU *c) {
+    g_rf_obs_244 = u2f(rd32(c->ecx + 0x244u));
+    c->esp += 16u; /* ret 0xC */
+}
+static void mock_get_mouse(CPU *c) {
+    uint32_t ctx = rd32(c->esp + 4u);
+    uint32_t args = rd32(ctx + 8u);
+    wr32(rd32(args + 0u), 0u);
+    wr32(rd32(args + 4u), 0u);
+    c->esp += 4u;
+}
+static void mock_get_sticks(CPU *c) {
+    uint32_t ctx = rd32(c->esp + 4u);
+    uint32_t args = rd32(ctx + 8u);
+    /* args[0] is padIndex by value (0) */
+    for (int i = 0; i < 4; ++i) {
+        wr32(rd32(args + 4u * static_cast<uint32_t>(i + 1)), static_cast<uint32_t>(g_rf_mock_stick_vals[i]));
+    }
+    c->esp += 4u;
+}
+
+static bool test_21_rage_fixes_60fps_hooks(TestEnv &env, uint32_t &worst_ulp) {
+    static constexpr uint32_t kHookVas[11] = {
+        0x01528490u, 0x01528450u, 0x0167CF20u, 0x015D7660u, 0x015D6560u,
+        0x015DBF30u, 0x013B6BC0u, 0x014A65D0u, 0x014A7000u, 0x015282E0u, 0x015283D0u
+    };
+    /* First confirm all 11 real lifted VAs exist in the TCE lifted table. */
+    for (uint32_t va : kHookVas) {
+        if (!gta4_dispatch_lookup(va)) {
+            std::fprintf(stderr, "[rage_fixes_hooks] missing lifted VA 0x%08X in dispatch table\n", va);
+            return false;
+        }
+    }
+
+    /* Install mock originals, then register rage_fixes overrides on top of them. */
+    gta4_dispatch_register_override(0x01528490u, mock_qte_btn);
+    gta4_dispatch_register_override(0x01528450u, mock_qte_btn);
+    gta4_dispatch_register_override(0x0167CF20u, mock_bike_phys);
+    gta4_dispatch_register_override(0x015D7660u, mock_cam_scripted);
+    gta4_dispatch_register_override(0x015D6560u, mock_cam_final);
+    gta4_dispatch_register_override(0x015DBF30u, mock_cam_fps_wpn);
+    gta4_dispatch_register_override(0x013B6BC0u, mock_cam_aim_wpn);
+    gta4_dispatch_register_override(0x014A65D0u, mock_obj_ctrl);
+    gta4_dispatch_register_override(0x014A7000u, mock_obj_phys);
+    gta4_dispatch_register_override(0x015282E0u, mock_get_mouse);
+    gta4_dispatch_register_override(0x015283D0u, mock_get_sticks);
+    gta4_register_rage_fixes();
+
+    ArenaCursor ac{env.arena_va};
+    uint32_t esp0 = env.stack_top - 0x400u;
+
+    /* 1. Safe cutscene FOV helper */
+    if (std::fabs(gta4_fixes_clamp_cutscene_fov(50.0f) - 50.0f) > 1e-5f ||
+        std::fabs(gta4_fixes_clamp_cutscene_fov(1.0f) - 5.0f) > 1e-5f ||
+        std::fabs(gta4_fixes_clamp_cutscene_fov(180.0f) - 130.0f) > 1e-5f ||
+        std::fabs(gta4_fixes_clamp_cutscene_fov(NAN) - 45.0f) > 1e-5f) {
+        std::fprintf(stderr, "[rage_fixes_hooks] clamp_cutscene_fov semantics failed\n");
+        return false;
+    }
+
+    /* 2. QTE pulse stretcher (60 FPS -> 2 frames, 120 FPS -> 4 frames in finalea; no-op in other scripts) */
+    uint32_t thr_va = ac.alloc(0x100u);
+    uint32_t ctx_va = ac.alloc(32u);
+    uint32_t ret_va = ac.alloc(16u);
+    uint32_t args_va = ac.alloc(32u);
+    wr32(0x025454DCu, thr_va);
+    wr32(ctx_va + 0u, ret_va);
+    wr32(ctx_va + 4u, 2u);
+    wr32(ctx_va + 8u, args_va);
+    wr32(args_va + 0u, 0u);
+    wr32(args_va + 4u, 14u);
+    wr32(0x01B03604u, 100u);
+    wr_f32(0x01B035CCu, 1.0f / 60.0f);
+    std::strcpy(static_cast<char *>(GTA4_PTR(thr_va + 0x70u)), "finalea");
+    auto call_qte = [&](int press, uint32_t frame) -> uint32_t {
+        wr32(0x01B03604u, frame);
+        g_rf_mock_btn_val = press;
+        wr32(esp0 + 0u, 0x01528500u);
+        wr32(esp0 + 4u, ctx_va);
+        CPU c = env.base_cpu(esp0);
+        gta4_dispatch_lookup(0x01528490u)(&c);
+        if (c.esp != esp0 + 4u) return 0xDEADBEEFu;
+        return rd32(ret_va);
+    };
+    if (call_qte(1, 100u) != 1u || call_qte(0, 101u) != 1u || call_qte(0, 102u) != 0u) {
+        std::fprintf(stderr, "[rage_fixes_hooks] QTE 60 FPS pulse stretch failed\n");
+        return false;
+    }
+    wr_f32(0x01B035CCu, 1.0f / 120.0f);
+    if (call_qte(1, 200u) != 1u || call_qte(0, 201u) != 1u || call_qte(0, 202u) != 1u ||
+        call_qte(0, 203u) != 1u || call_qte(0, 204u) != 0u) {
+        std::fprintf(stderr, "[rage_fixes_hooks] QTE 120 FPS pulse stretch failed\n");
+        return false;
+    }
+    std::strcpy(static_cast<char *>(GTA4_PTR(thr_va + 0x70u)), "roman1");
+    if (call_qte(1, 300u) != 1u || call_qte(0, 301u) != 0u) {
+        std::fprintf(stderr, "[rage_fixes_hooks] QTE leaked outside finalea/finaleb\n");
+        return false;
+    }
+
+    /* 3. CBike::ProcessPhysics (+0xDC8 -> +0x9C * scale, +0xA0 / scale, restored after call, ret 0xC)
+     *    ms_nNumTimeSlices (0x019CB694) == 2:
+     *      - 30 FPS (step_dt = 1/60s, eff_frame_dt = 1/30s): NO-OP
+     *      - 60 FPS (step_dt = 1/120s, eff_frame_dt = 1/60s): scale = sqrt(0.5) */
+    uint32_t bike_va = ac.alloc(0xF00u);
+    uint32_t h_va = ac.alloc(0x100u);
+    wr32(bike_va + 0xDC8u, h_va);
+    wr_f32(h_va + 0x9Cu, 0.25f);
+    wr_f32(h_va + 0xA0u, 4.0f);
+    wr32(0x019CB694u, 2u);
+    {
+        wr32(esp0 + 0u, 0x0167D000u);
+        wr_f32(esp0 + 4u, 1.0f / 60.0f);
+        CPU c = env.base_cpu(esp0);
+        c.ecx = bike_va;
+        gta4_dispatch_lookup(0x0167CF20u)(&c);
+        if (c.esp != esp0 + 16u ||
+            std::fabs(g_rf_obs_9c - 0.25f) > 1e-6f ||
+            std::fabs(g_rf_obs_a0 - 4.0f) > 1e-6f ||
+            std::fabs(u2f(rd32(h_va + 0x9Cu)) - 0.25f) > 1e-6f ||
+            std::fabs(u2f(rd32(h_va + 0xA0u)) - 4.0f) > 1e-6f) {
+            std::fprintf(stderr, "[rage_fixes_hooks] CBike 30FPS 2-slice no-op failed\n");
+            return false;
+        }
+    }
+    {
+        wr32(esp0 + 0u, 0x0167D000u);
+        wr_f32(esp0 + 4u, 1.0f / 120.0f);
+        CPU c = env.base_cpu(esp0);
+        c.ecx = bike_va;
+        gta4_dispatch_lookup(0x0167CF20u)(&c);
+        const float s = std::sqrt(0.5f);
+        if (c.esp != esp0 + 16u ||
+            std::fabs(g_rf_obs_9c - 0.25f * s) > 1e-5f ||
+            std::fabs(g_rf_obs_a0 - 4.0f / s) > 1e-5f ||
+            std::fabs(u2f(rd32(h_va + 0x9Cu)) - 0.25f) > 1e-6f ||
+            std::fabs(u2f(rd32(h_va + 0xA0u)) - 4.0f) > 1e-6f) {
+            std::fprintf(stderr, "[rage_fixes_hooks] CBike 60FPS 2-slice scale/restore failed\n");
+            return false;
+        }
+    }
+
+    /* 4. CCamFinal +0x60 clamped while +0x70 (m_fFarDOF == 150.0f) stays untouched */
+    uint32_t cam_va = ac.alloc(0x300u);
+    wr_f32(cam_va + 0x60u, 2.0f);
+    wr_f32(cam_va + 0x70u, 150.0f);
+    {
+        wr32(esp0 + 0u, 0x015D6600u);
+        CPU c = env.base_cpu(esp0);
+        c.ecx = cam_va;
+        gta4_dispatch_lookup(0x015D6560u)(&c);
+        if (c.esp != esp0 + 4u ||
+            std::fabs(u2f(rd32(cam_va + 0x60u)) - 5.0f) > 1e-5f ||
+            std::fabs(u2f(rd32(cam_va + 0x70u)) - 150.0f) > 1e-5f) {
+            std::fprintf(stderr, "[rage_fixes_hooks] CCamFinal clamp / FarDOF protection failed\n");
+            return false;
+        }
+    }
+
+    /* 5. CCamFpsWeapon recoil impulse + CCamAimWeapon Vector4 (+0x158) untouched */
+    wr_f32(0x01B035BCu, 1.0f / 60.0f);
+    wr_f32(cam_va + 0x60u, 45.0f);
+    wr_f32(cam_va + 0x158u, 0.0f);
+    wr_f32(cam_va + 0x15Cu, 0.0f);
+    wr8(cam_va + 0x16Du, 1u);
+    {
+        wr32(esp0 + 0u, 0x015DC000u);
+        CPU c = env.base_cpu(esp0);
+        c.ecx = cam_va;
+        gta4_dispatch_lookup(0x015DBF30u)(&c);
+        const float exp_158 = 0.02f * std::pow(0.330000013f, 0.5f);
+        const float exp_15c = exp_158 * 0.5f;
+        if (c.esp != esp0 + 4u ||
+            std::fabs(u2f(rd32(cam_va + 0x158u)) - exp_158) > 1e-5f ||
+            std::fabs(u2f(rd32(cam_va + 0x15Cu)) - exp_15c) > 1e-5f) {
+            std::fprintf(stderr, "[rage_fixes_hooks] CCamFpsWeapon recoil failed\n");
+            return false;
+        }
+    }
+    wr_f32(cam_va + 0x158u, 123.45f);
+    wr_f32(cam_va + 0x15Cu, 678.90f);
+    wr_f32(cam_va + 0x180u, 55.0f);
+    wr_f32(cam_va + 0x2CCu, 2.0f);
+    wr_f32(cam_va + 0x60u, 53.0f);
+    {
+        wr32(esp0 + 0u, 0x013B6C00u);
+        CPU c = env.base_cpu(esp0);
+        c.ecx = cam_va;
+        gta4_dispatch_lookup(0x013B6BC0u)(&c);
+        if (c.esp != esp0 + 4u ||
+            std::fabs(u2f(rd32(cam_va + 0x158u)) - 123.45f) > 1e-5f ||
+            std::fabs(u2f(rd32(cam_va + 0x15Cu)) - 678.90f) > 1e-5f) {
+            std::fprintf(stderr, "[rage_fixes_hooks] CCamAimWeapon Vector4 was corrupted\n");
+            return false;
+        }
+    }
+
+    /* 6. CObject doors (+0x249 30Hz decay + ret 0xC substep +0x244 guard) */
+    uint32_t obj_va = ac.alloc(0x300u);
+    wr8(obj_va + 0x22Bu, 1u);
+    wr8(obj_va + 0x249u, 20u);
+    wr_f32(obj_va + 0x240u, 1.5f);
+    wr_f32(obj_va + 0x244u, 0.25f);
+    wr_f32(0x01B035BCu, 1.0f / 60.0f);
+    g_rf_mock_door_reset = 0;
+    wr32(0x01B03604u, 400u);
+    {
+        wr32(esp0 + 0u, 0x014A6600u);
+        CPU c = env.base_cpu(esp0);
+        c.ecx = obj_va;
+        gta4_dispatch_lookup(0x014A65D0u)(&c);
+        if (c.esp != esp0 + 4u || rd8(obj_va + 0x249u) != 20u) {
+            std::fprintf(stderr, "[rage_fixes_hooks] CObject door 60Hz tick 1 failed (got %u)\n", rd8(obj_va + 0x249u));
+            return false;
+        }
+    }
+    wr32(0x01B03604u, 401u);
+    {
+        wr32(esp0 + 0u, 0x014A6600u);
+        CPU c = env.base_cpu(esp0);
+        c.ecx = obj_va;
+        gta4_dispatch_lookup(0x014A65D0u)(&c);
+        if (c.esp != esp0 + 4u || rd8(obj_va + 0x249u) != 19u) {
+            std::fprintf(stderr, "[rage_fixes_hooks] CObject door 60Hz tick 2 failed (got %u)\n", rd8(obj_va + 0x249u));
+            return false;
+        }
+    }
+    {
+        wr32(esp0 + 0u, 0x014A7050u);
+        wr_f32(esp0 + 4u, 1.0f / 60.0f);
+        wr32(esp0 + 8u, 0u);
+        wr32(esp0 + 12u, 1u); /* nSlice = 1 */
+        CPU c = env.base_cpu(esp0);
+        c.ecx = obj_va;
+        gta4_dispatch_lookup(0x014A7000u)(&c);
+        if (c.esp != esp0 + 16u ||
+            std::fabs(g_rf_obs_244 - 1.5f) > 1e-6f ||
+            std::fabs(u2f(rd32(obj_va + 0x244u)) - 0.25f) > 1e-6f) {
+            std::fprintf(stderr, "[rage_fixes_hooks] CObject ProcessPhysics substep guard failed\n");
+            return false;
+        }
+    }
+
+    /* 7. whm mouse bypass & analogue sticks (args[0] = padIndex 0 by value, error-diffusion remainder) */
+    wr8(0x024DBBE2u, 1u);
+    wr32(0x01B0E6DCu, 3u);
+    wr32(0x01B0E6E0u, static_cast<uint32_t>(-2));
+    uint32_t p_dx = ac.alloc(16u), p_dy = ac.alloc(16u);
+    wr32(ctx_va + 4u, 2u);
+    wr32(args_va + 0u, p_dx);
+    wr32(args_va + 4u, p_dy);
+    {
+        wr32(esp0 + 0u, 0x01528320u);
+        wr32(esp0 + 4u, ctx_va);
+        CPU c = env.base_cpu(esp0);
+        gta4_dispatch_lookup(0x015282E0u)(&c);
+        if (c.esp != esp0 + 4u || static_cast<int32_t>(rd32(p_dx)) != 3 || static_cast<int32_t>(rd32(p_dy)) != -2) {
+            std::fprintf(stderr, "[rage_fixes_hooks] GET_MOUSE_INPUT bypass failed\n");
+            return false;
+        }
+    }
+    uint32_t p_s[4] = { ac.alloc(8u), ac.alloc(8u), ac.alloc(8u), ac.alloc(8u) };
+    wr32(ctx_va + 4u, 5u);
+    wr32(args_va + 0u, 0u); /* padIndex = 0 BY VALUE — MUST NOT deref! */
+    for (int i = 0; i < 4; ++i) wr32(args_va + 4u * static_cast<uint32_t>(i + 1), p_s[i]);
+    wr_f32(0x01B035CCu, 1.0f / 60.0f);
+    g_rf_mock_stick_vals[0] = 1; g_rf_mock_stick_vals[1] = 0;
+    g_rf_mock_stick_vals[2] = 0; g_rf_mock_stick_vals[3] = 0;
+    {
+        wr32(esp0 + 0u, 0x01528400u);
+        wr32(esp0 + 4u, ctx_va);
+        CPU c1 = env.base_cpu(esp0);
+        gta4_dispatch_lookup(0x015283D0u)(&c1);
+        int32_t v1 = static_cast<int32_t>(rd32(p_s[0]));
+        CPU c2 = env.base_cpu(esp0);
+        gta4_dispatch_lookup(0x015283D0u)(&c2);
+        int32_t v2 = static_cast<int32_t>(rd32(p_s[0]));
+        if (c1.esp != esp0 + 4u || c2.esp != esp0 + 4u || v1 != 0 || v2 != 1) {
+            std::fprintf(stderr, "[rage_fixes_hooks] stick error diffusion failed (%d, %d)\n", v1, v2);
+            return false;
+        }
+    }
+    wr8(0x024DBBE2u, 0u);
+    env.reset_arena(ac.off);
+    worst_ulp = 0u;
+    return true;
+}
+
+/* 22. dequant_s16x3_vertex (0x010BFF30, ret 8) */
+static bool test_22_dequant_s16x3_vertex(TestEnv &env, uint32_t &worst_ulp) {
+    worst_ulp = 0u;
+    for (int t = 0; t < kTrials; ++t) {
+        ArenaCursor ac{env.arena_va};
+        uint32_t this_va = ac.alloc(0xC0u);
+        uint32_t out_va  = ac.alloc(0x10u);
+        uint32_t in_va   = ac.alloc(0x10u);
+        const float sx = env.rf(0.001f, 2.0f), sy = env.rf(0.001f, 2.0f), sz = env.rf(0.001f, 2.0f);
+        const float ox = env.rf(-100.0f, 100.0f), oy = env.rf(-100.0f, 100.0f), oz = env.rf(-100.0f, 100.0f);
+        wr_f32(this_va + 0x90u, sx); wr_f32(this_va + 0x94u, sy); wr_f32(this_va + 0x98u, sz);
+        wr_f32(this_va + 0xA0u, ox); wr_f32(this_va + 0xA4u, oy); wr_f32(this_va + 0xA8u, oz);
+        const int16_t v0 = static_cast<int16_t>(env.ri(-32768, 32767));
+        const int16_t v1 = static_cast<int16_t>(env.ri(-32768, 32767));
+        const int16_t v2 = static_cast<int16_t>(env.ri(-32768, 32767));
+        wr16(in_va + 0u, static_cast<uint16_t>(v0));
+        wr16(in_va + 2u, static_cast<uint16_t>(v1));
+        wr16(in_va + 4u, static_cast<uint16_t>(v2));
+
+        const uint32_t esp0 = env.stack_top - 0x400u;
+        wr32(esp0 + 0u, 0x010BFFA3u);
+        wr32(esp0 + 4u, out_va);
+        wr32(esp0 + 8u, in_va);
+        CPU c = env.base_cpu(esp0);
+        c.ecx = this_va;
+        gta4_native_dequant_s16x3_vertex(&c);
+
+        const float p0 = static_cast<float>(v0) * sx;
+        const float p1 = static_cast<float>(v1) * sy;
+        const float p2 = static_cast<float>(v2) * sz;
+        volatile float vp0 = p0, vp1 = p1, vp2 = p2;
+        const float e0 = static_cast<float>(vp0) + ox;
+        const float e1 = static_cast<float>(vp1) + oy;
+        const float e2 = static_cast<float>(vp2) + oz;
+        const uint32_t u = std::max({ ulp_diff_f32(u2f(rd32(out_va + 0u)), e0),
+                                      ulp_diff_f32(u2f(rd32(out_va + 4u)), e1),
+                                      ulp_diff_f32(u2f(rd32(out_va + 8u)), e2) });
+        worst_ulp = std::max(worst_ulp, u);
+        if (c.esp != esp0 + 12u || c.eax != out_va || c.ecx != static_cast<uint32_t>(static_cast<int32_t>(v2)) || u > 1u) {
+            std::fprintf(stderr, "[dequant_s16x3_vertex trial %d] mismatch esp=%u eax=%u ulp=%u\n", t, c.esp, c.eax, u);
+            return false;
+        }
+        env.reset_arena(ac.off);
+    }
+    return true;
+}
+
+/* 23. ring_slot_advance_or10 (0x012096C0, ret 4) */
+static bool test_23_ring_slot_advance_or10(TestEnv &env, uint32_t &worst_ulp) {
+    worst_ulp = 0u;
+    for (int t = 0; t < kTrials; ++t) {
+        ArenaCursor ac{env.arena_va};
+        uint32_t ring_va  = ac.alloc(0x20u);
+        uint32_t tbl_va   = ac.alloc(0x40u);
+        uint32_t entry_va = ac.alloc(0x20u);
+        const uint32_t cnt = static_cast<uint32_t>(env.ri(0, 12));
+        uint32_t arr_va   = ac.alloc(std::max(1u, cnt) * 4u);
+        uint32_t items[12]{};
+        for (uint32_t i = 0; i < cnt; ++i) {
+            items[i] = ac.alloc(0x10u);
+            wr8(items[i] + 4u, static_cast<uint8_t>(env.ri(0, 255) & ~0x10));
+            wr32(arr_va + i * 4u, items[i]);
+        }
+        wr32(entry_va + 0x0Cu, arr_va);
+        wr16(entry_va + 0x10u, static_cast<uint16_t>(cnt));
+        wr32(tbl_va + 4u, entry_va);
+        wr32(ring_va + 0x00u, tbl_va);
+        wr16(ring_va + 0x04u, 8u);
+        wr32(ring_va + 0x10u, 0u);
+
+        const uint32_t esp0 = env.stack_top - 0x400u;
+        wr32(esp0 + 0u, 0x01209766u);
+        wr32(esp0 + 4u, 0u);
+        CPU c = env.base_cpu(esp0);
+        c.ecx = ring_va;
+        gta4_native_ring_slot_advance_or10(&c);
+
+        if (c.esp != esp0 + 8u || c.eax != entry_va || rd32(ring_va + 0x10u) != 1u) {
+            std::fprintf(stderr, "[ring_slot_advance_or10 trial %d] header mismatch\n", t);
+            return false;
+        }
+        for (uint32_t i = 0; i < cnt; ++i) {
+            if ((rd8(items[i] + 4u) & 0x10u) == 0u) {
+                std::fprintf(stderr, "[ring_slot_advance_or10 trial %d] item %u missing bit 0x10\n", t, i);
+                return false;
+            }
+        }
+        env.reset_arena(ac.off);
+    }
+    return true;
+}
+
+/* 24. bitpack_read_field (0x01028950, ret 4) */
+static bool test_24_bitpack_read_field(TestEnv &env, uint32_t &worst_ulp) {
+    worst_ulp = 0u;
+    for (int t = 0; t < kTrials; ++t) {
+        ArenaCursor ac{env.arena_va};
+        uint32_t this_va = ac.alloc(0x10u);
+        uint32_t words   = 64u;
+        uint32_t data_va = ac.alloc(words * 4u);
+        for (uint32_t i = 0; i < words; ++i) {
+            wr32(data_va + i * 4u, static_cast<uint32_t>(env.ri(-0x7fffffff, 0x7fffffff)));
+        }
+        const uint32_t width = static_cast<uint32_t>(env.ri(1, 31));
+        const uint32_t max_idx = (words * 32u - width - 32u) / width;
+        const uint32_t idx = static_cast<uint32_t>(env.ri(0, static_cast<int>(max_idx)));
+        wr32(this_va + 0u, data_va);
+        wr32(this_va + 4u, width);
+
+        const uint32_t bit_pos = width * idx;
+        const uint32_t mask = 0xFFFFFFFFu >> (32u - width);
+        uint64_t pair = static_cast<uint64_t>(rd32(data_va + (bit_pos >> 5u) * 4u)) |
+                        (static_cast<uint64_t>(rd32(data_va + (bit_pos >> 5u) * 4u + 4u)) << 32);
+        const uint32_t exp_val = static_cast<uint32_t>((pair >> (bit_pos & 31u)) & mask);
+
+        const uint32_t esp0 = env.stack_top - 0x400u;
+        wr32(esp0 + 0u, 0x01028990u);
+        wr32(esp0 + 4u, idx);
+        CPU c = env.base_cpu(esp0);
+        c.ecx = this_va;
+        gta4_native_bitpack_read_field(&c);
+
+        if (c.esp != esp0 + 8u || c.eax != exp_val || c.ecx != (32u - width) || c.edx != mask ||
+            c.zf != (exp_val == 0u ? 1u : 0u)) {
+            std::fprintf(stderr, "[bitpack_read_field trial %d] mismatch w=%u idx=%u got=0x%X exp=0x%X\n",
+                         t, width, idx, c.eax, exp_val);
+            return false;
+        }
+        env.reset_arena(ac.off);
+    }
+    return true;
+}
+
+/* 25. slot_table64_lookup_or_insert (0x010C2B60, ret 8) */
+static bool test_25_slot_table64_lookup_or_insert(TestEnv &env, uint32_t &worst_ulp) {
+    worst_ulp = 0u;
+    for (int t = 0; t < kTrials; ++t) {
+        ArenaCursor ac{env.arena_va};
+        uint32_t this_va = ac.alloc(0x320u);
+        std::memset(GTA4_PTR(this_va), 0x5A, 0x320u);
+        for (uint32_t k = 0; k < 64u; ++k) {
+            wr16(this_va + 0x68u + k * 2u, static_cast<uint16_t>(env.ri(1, 7)));
+        }
+
+        /* Reset path: bx == 0xFFFF */
+        const uint32_t esp0 = env.stack_top - 0x400u;
+        wr32(esp0 + 0u, 0x010C2BC8u);
+        wr32(esp0 + 4u, 0x0000FFFFu);
+        wr32(esp0 + 8u, 0u);
+        CPU c = env.base_cpu(esp0);
+        c.ecx = this_va;
+        gta4_native_slot_table64_lookup_or_insert(&c);
+        if (c.esp != esp0 + 12u || (c.eax & 0xFFu) != 1u || c.edx != 0u || rd32(this_va + 0x2F4u) != 0u) {
+            std::fprintf(stderr, "[slot_table64 trial %d] reset header mismatch\n", t);
+            return false;
+        }
+        for (uint32_t k = 0; k < 64u; ++k) {
+            if (rd16(this_va + 0xF4u + k * 2u) != 0xFFFFu || rd32(this_va + 0x174u + k * 4u) != 0u ||
+                rd16(this_va + 0x274u + k * 2u) != 0u || rd16(this_va + 0x6Au + k * 2u) != 0u) {
+                std::fprintf(stderr, "[slot_table64 trial %d] reset slot %u mismatch\n", t, k);
+                return false;
+            }
+        }
+
+        /* Insert slot 0 & slot 1, then hit slot 1 */
+        for (uint32_t k = 0; k < 64u; ++k) {
+            wr16(this_va + 0x6Au + k * 2u, static_cast<uint16_t>(env.ri(1, 7)));
+        }
+        const uint16_t k0 = static_cast<uint16_t>(env.ri(1, 500));
+        const uint16_t k1 = static_cast<uint16_t>(k0 + 1u);
+        const uint32_t p0 = 0x11110000u + static_cast<uint32_t>(t);
+        const uint32_t p1 = 0x22220000u + static_cast<uint32_t>(t);
+        wr32(esp0 + 4u, k0); wr32(esp0 + 8u, p0);
+        c = env.base_cpu(esp0); c.ecx = this_va;
+        gta4_native_slot_table64_lookup_or_insert(&c);
+        if ((c.eax & 0xFFu) != 1u || rd32(this_va + 0x2F4u) != 0u || c.edx != this_va) {
+            std::fprintf(stderr, "[slot_table64 trial %d] insert0 mismatch\n", t);
+            return false;
+        }
+        wr32(esp0 + 4u, k1); wr32(esp0 + 8u, p1);
+        c = env.base_cpu(esp0); c.ecx = this_va;
+        gta4_native_slot_table64_lookup_or_insert(&c);
+        const uint16_t exp_off1 = static_cast<uint16_t>(rd16(this_va + 0x274u) + rd16(this_va + 0x6Au));
+        if ((c.eax & 0xFFu) != 1u || rd32(this_va + 0x2F4u) != 1u || rd16(this_va + 0x276u) != exp_off1) {
+            std::fprintf(stderr, "[slot_table64 trial %d] insert1 mismatch\n", t);
+            return false;
+        }
+        wr32(esp0 + 4u, k1); wr32(esp0 + 8u, p1);
+        c = env.base_cpu(esp0); c.ecx = this_va;
+        gta4_native_slot_table64_lookup_or_insert(&c);
+        if ((c.eax & 0xFFu) != 0u || rd32(this_va + 0x2F4u) != 1u || c.edx != this_va) {
+            std::fprintf(stderr, "[slot_table64 trial %d] hit1 mismatch\n", t);
+            return false;
+        }
+        /* Fill remaining 62 slots and verify full-table returns 0 with 0xFFFFFFFF */
+        for (uint32_t s = 2u; s < 64u; ++s) {
+            wr32(esp0 + 4u, k1 + s); wr32(esp0 + 8u, p1 + s);
+            c = env.base_cpu(esp0); c.ecx = this_va;
+            gta4_native_slot_table64_lookup_or_insert(&c);
+            if ((c.eax & 0xFFu) != 1u || rd32(this_va + 0x2F4u) != s) {
+                std::fprintf(stderr, "[slot_table64 trial %d] fill %u mismatch\n", t, s);
+                return false;
+            }
+        }
+        wr32(esp0 + 4u, 0x9999u); wr32(esp0 + 8u, 0xDEADBEEFu);
+        c = env.base_cpu(esp0); c.ecx = this_va;
+        gta4_native_slot_table64_lookup_or_insert(&c);
+        if ((c.eax & 0xFFu) != 0u || rd32(this_va + 0x2F4u) != 0xFFFFFFFFu || c.edx != this_va) {
+            std::fprintf(stderr, "[slot_table64 trial %d] full mismatch\n", t);
+            return false;
+        }
+        env.reset_arena(ac.off);
+    }
+    return true;
+}
+
+/* 26. aud_ima_adpcm_decode (0x01227440, ret 0x10) */
+static bool test_26_aud_ima_adpcm_decode(TestEnv &env, uint32_t &worst_ulp) {
+    worst_ulp = 0u;
+    static const uint16_t kStepTable[89] = {
+        7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+        50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230,
+        253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963,
+        1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327,
+        3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442,
+        11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794,
+        32767
+    };
+    static const int32_t kIndexTable[8] = { -1, -1, -1, -1, 2, 4, 6, 8 };
+    for (int i = 0; i < 89; ++i) wr16(0x01808EB0u + static_cast<uint32_t>(i) * 2u, kStepTable[i]);
+    for (int i = 0; i < 8; ++i)  wr32(0x01808F64u + static_cast<uint32_t>(i) * 4u, static_cast<uint32_t>(kIndexTable[i]));
+
+    for (int t = 0; t < kTrials; ++t) {
+        ArenaCursor ac{env.arena_va};
+        uint32_t state_va = ac.alloc(16u);
+        uint32_t src_base = ac.alloc(256u);
+        uint32_t count_dw = (t == 0) ? 0u : static_cast<uint32_t>(env.ri(1, 64));
+        uint32_t dst_va   = ac.alloc(std::max<uint32_t>(16u, count_dw * 4u + 16u));
+        for (uint32_t i = 0; i < 256u; ++i) wr8(src_base + i, static_cast<uint8_t>(env.ri(0, 255)));
+
+        int16_t init_pred = (t == 1) ? -32700 : (t == 2) ? 32700 : static_cast<int16_t>(env.ri(-32768, 32767));
+        uint8_t init_idx  = (t == 1) ? 88u : (t == 2) ? 0u : static_cast<uint8_t>(env.ri(0, 88));
+        wr16(state_va, static_cast<uint16_t>(init_pred));
+        wr8(state_va + 2u, init_idx);
+
+        int32_t bit_off_i = (t % 3 == 0) ? env.ri(-16, -1) : env.ri(0, 31);
+        uint32_t src_arg  = src_base + 32u;
+
+        /* Reference decode */
+        int32_t r_pred = static_cast<int32_t>(init_pred);
+        int32_t r_idx  = static_cast<int32_t>(init_idx);
+        uint32_t r_src = src_arg + static_cast<uint32_t>(bit_off_i >> 3);
+        uint32_t r_bo  = static_cast<uint32_t>(bit_off_i);
+        std::vector<int16_t> expected(count_dw * 2u, 0);
+        for (uint32_t s = 0u; s < count_dw * 2u; ++s) {
+            uint32_t nib = rd8(r_src);
+            if (r_bo & 4u) { nib >>= 4u; ++r_src; }
+            int32_t step = static_cast<int32_t>(kStepTable[r_idx]);
+            r_idx += kIndexTable[nib & 7u];
+            if (r_idx < 0) r_idx = 0; else if (r_idx > 88) r_idx = 88;
+            int32_t diff = step >> 3;
+            if (nib & 4u) diff += step;
+            if (nib & 2u) diff += (step >> 1);
+            if (nib & 1u) diff += (step >> 2);
+            if (nib & 8u) r_pred -= diff; else r_pred += diff;
+            if (r_pred < -32768) r_pred = -32768; else if (r_pred > 32767) r_pred = 32767;
+            expected[s] = static_cast<int16_t>(r_pred);
+            r_bo ^= 4u;
+        }
+
+        const uint32_t esp0 = env.stack_top - 0x400u;
+        wr32(esp0 + 0u,  0x01227520u);
+        wr32(esp0 + 4u,  dst_va);
+        wr32(esp0 + 8u,  src_arg);
+        wr32(esp0 + 12u, static_cast<uint32_t>(bit_off_i));
+        wr32(esp0 + 16u, count_dw);
+        CPU c = env.base_cpu(esp0);
+        c.ecx = state_va;
+        gta4_native_aud_ima_adpcm_decode(&c);
+
+        if (c.esp != esp0 + 20u || c.eax != count_dw * 4u ||
+            static_cast<int16_t>(rd16(state_va)) != static_cast<int16_t>(r_pred) ||
+            rd8(state_va + 2u) != static_cast<uint8_t>(r_idx)) {
+            std::fprintf(stderr, "[aud_ima_adpcm_decode trial %d] header mismatch eax=%u pred=%d/%d idx=%u/%d\n",
+                         t, c.eax, static_cast<int16_t>(rd16(state_va)), r_pred, rd8(state_va + 2u), r_idx);
+            return false;
+        }
+        for (uint32_t s = 0u; s < count_dw * 2u; ++s) {
+            if (static_cast<int16_t>(rd16(dst_va + s * 2u)) != expected[s]) {
+                std::fprintf(stderr, "[aud_ima_adpcm_decode trial %d sample %u] mismatch\n", t, s);
+                return false;
+            }
+        }
+        env.reset_arena(ac.off);
+    }
+    return true;
+}
+
+/* 27. pool_find_by_key8 (0x01352710, cdecl ret) */
+static bool test_27_pool_find_by_key8(TestEnv &env, uint32_t &worst_ulp) {
+    worst_ulp = 0u;
+    for (int t = 0; t < kTrials; ++t) {
+        ArenaCursor ac{env.arena_va};
+        uint32_t pool_va = ac.alloc(0x20u);
+        int32_t cap = (t == 0) ? 0 : (t == 1) ? -5 : env.ri(1, 64);
+        uint32_t stride = static_cast<uint32_t>(env.ri(3, 8)) * 4u;
+        uint32_t storage_va = ac.alloc(std::max<uint32_t>(16u, static_cast<uint32_t>(std::max(0, cap)) * stride));
+        uint32_t flags_va   = ac.alloc(std::max<uint32_t>(16u, static_cast<uint32_t>(std::max(0, cap))));
+        uint32_t key = static_cast<uint32_t>(env.ri(1, 1000));
+        uint32_t exp_idx = 0xFFFFFFFFu;
+        for (int32_t i = 0; i < cap; ++i) {
+            uint8_t fl = (env.ri(0, 1) == 0) ? 0x80u : 0x01u;
+            wr8(flags_va + static_cast<uint32_t>(i), fl);
+            uint32_t elem_va = storage_va + static_cast<uint32_t>(i) * stride;
+            uint32_t ek = (env.ri(0, 7) == 0) ? key : static_cast<uint32_t>(env.ri(1001, 5000));
+            wr32(elem_va + 8u, ek);
+            if (exp_idx == 0xFFFFFFFFu && (fl & 0x80u) == 0u && elem_va != 0u && ek == key) {
+                exp_idx = static_cast<uint32_t>(i);
+            }
+        }
+        wr32(pool_va + 0u,  storage_va);
+        wr32(pool_va + 4u,  flags_va);
+        wr32(pool_va + 8u,  static_cast<uint32_t>(cap));
+        wr32(pool_va + 12u, stride);
+        wr32(0x0206D5D0u, pool_va);
+
+        const uint32_t esp0 = env.stack_top - 0x400u;
+        wr32(esp0 + 0u, 0x01352760u);
+        wr32(esp0 + 4u, key);
+        CPU c = env.base_cpu(esp0);
+        gta4_native_pool_find_by_key8(&c);
+        if (c.esp != esp0 + 4u || c.eax != exp_idx) {
+            std::fprintf(stderr, "[pool_find_by_key8 trial %d] mismatch cap=%d got=0x%X exp=0x%X\n",
+                         t, cap, c.eax, exp_idx);
+            return false;
+        }
+        env.reset_arena(ac.off);
+    }
+    return true;
+}
+
 } /* namespace */
 
 int main() {
@@ -1655,6 +2358,13 @@ int main() {
         { "18_cr_anim_sibling_eval_a",    [](TestEnv &e, uint32_t &u) { return test_18_20_cr_anim_sibling(e, u, false); } },
         { "19_aud_category_tree_walk",    test_19_aud_category_tree_walk },
         { "20_cr_anim_sibling_eval_b",    [](TestEnv &e, uint32_t &u) { return test_18_20_cr_anim_sibling(e, u, true); } },
+        { "21_rage_fixes_60fps_hooks",    test_21_rage_fixes_60fps_hooks },
+        { "22_dequant_s16x3_vertex",      test_22_dequant_s16x3_vertex },
+        { "23_ring_slot_advance_or10",    test_23_ring_slot_advance_or10 },
+        { "24_bitpack_read_field",        test_24_bitpack_read_field },
+        { "25_slot_table64_lookup_or_insert", test_25_slot_table64_lookup_or_insert },
+        { "26_aud_ima_adpcm_decode",      test_26_aud_ima_adpcm_decode },
+        { "27_pool_find_by_key8",         test_27_pool_find_by_key8 },
     };
 
     bool all_ok = true;
@@ -1671,6 +2381,6 @@ int main() {
     if (!all_ok) {
         return 1;
     }
-    std::printf("ALL 20 NEON OVERRIDES PASSED (%d total cases)\n", 20 * kTrials);
+    std::printf("ALL 27 TEST SUITES PASSED (%d NEON + rage_fixes 60fps hooks)\n", 26 * kTrials);
     return 0;
 }

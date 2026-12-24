@@ -728,7 +728,8 @@ class GTA4Lifter(Lifter):
                     for tv in sorted(set(self.jumptables[last_ins.address])):
                         if tv in addr_to_idx:
                             succs[b].append(idx_to_block[addr_to_idx[tv]])
-                    exit_mask_b[b] |= ALL_FLAGS
+                        else:
+                            exit_mask_b[b] |= ext_target_live(tv)
                 else:
                     exit_mask_b[b] |= ALL_FLAGS
             elif (m.startswith("j") and self._cond(m) is not None) or m in (
@@ -1222,17 +1223,17 @@ class GTA4Lifter(Lifter):
             if vec == 3:
                 return ["/* int3 */"]
 
-        # Indirect call / indirect tail-call jmp -> 16384-slot per-thread Inline Cache (GTA4_CALL_IC)
+        # Indirect call / indirect tail-call jmp -> 4096-slot per-thread L1D-fit Inline Cache (GTA4_CALL_IC)
         if m == "call" and ops and ops[0].type != X86_OP_IMM:
             if not (ops[0].type == X86_OP_MEM and ops[0].size == 6):
                 tgt = self._target(insn, ops[0])
-                site_id = (ea ^ (ea >> 14)) & 0x3FFF
+                site_id = ((ea * 0x9E3779B1) >> 20) & 0xFFF
                 self.stat_icall_sites += 1
                 return [f"{{ uint32_t _ct = {tgt}; push32(c, 0x{nxt:08X}u); GTA4_CALL_IC(c, 0x{site_id:04X}u, _ct); }}"]
         if m == "jmp" and ops and ops[0].type != X86_OP_IMM and ea not in self.jumptables:
             if not (ops[0].type == X86_OP_MEM and ops[0].size == 6):
                 tgt = self._target(insn, ops[0])
-                site_id = (ea ^ (ea >> 14)) & 0x3FFF
+                site_id = ((ea * 0x9E3779B1) >> 20) & 0xFFF
                 self.stat_icall_sites += 1
                 return [f"{{ uint32_t _ct = {tgt}; GTA4_CALL_IC(c, 0x{site_id:04X}u, _ct); return; }}"]
 
@@ -1421,8 +1422,10 @@ class GTA4Lifter(Lifter):
         out = []
         out.append(f"void {fn_name}(CPU * __restrict c)")
         out.append("{")
+        out.append("#if !defined(__aarch64__) || !defined(GTA4_LIFTED_FIXED_X28)")
         out.append("    uint8_t * const _gta4_m = g_gta4_mem_base;")
         out.append("    (void)_gta4_m;")
+        out.append("#endif")
 
         if insns and insns[0].address != start:
             if start in insn_addrs:
@@ -1731,8 +1734,8 @@ def solve_interproc_eflags(lifter, ir_map, addr_taken_set, iat_slot_vas):
                     for tv in sorted(set(jumptables[last_ins.address])):
                         if tv in addr_to_idx:
                             succs[b].append(idx_to_block[addr_to_idx[tv]])
-                    static_exit[b] |= ALL_FLAGS
-                    has_plain_ext_exit[b] = True
+                        else:
+                            add_ext_edge(b, tv)
                 else:
                     static_exit[b] |= ALL_FLAGS
                     has_plain_ext_exit[b] = True

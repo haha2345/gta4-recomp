@@ -1372,6 +1372,7 @@ enum MtlSpscOp : uint16_t {
     SPSC_QUERY_END,
     SPSC_FLUSH_CB,
     SPSC_HUD_TEXT_NOTIFY,
+    SPSC_BEGIN_UI_PHASE,
     SPSC_UPSCALE_CONFIG,
     SPSC_DRS_MODE,
     SPSC_BARRIER_DRAIN,
@@ -2685,7 +2686,7 @@ static constexpr uint32_t kConstRingTotalBytes = kNumFramesInFlight * kConstRing
 static constexpr uint32_t kConstOvChunkBytes  = 4u * 1024u * 1024u;
 static constexpr uint32_t kEncSysSlotBytes    = 2u * 1024u * 1024u;
 static constexpr uint32_t kEncSysTotalBytes   = kNumFramesInFlight * kEncSysSlotBytes;
-static constexpr uint32_t kVisMaxQueries      = 1024u;
+static constexpr uint32_t kVisMaxQueries      = 4096u;
 static constexpr uint32_t kCbResTableSize     = 4096u;
 static constexpr uint32_t kDrsNumTiers        = 4u;
 static constexpr uint32_t kDrsScaleNum[4]     = { 1u, 7u, 3u, 2u };
@@ -2819,6 +2820,7 @@ struct MtlDevice : MtlObjHeader {
     bool                        enc_depth_unknown{false};
     bool                        enc_stencil_unknown{false};
     bool                        enc_has_native_depth{false};
+    id<MTLBuffer>               enc_vis_buf{nil};
     uint32_t                    enc_color_tier{0u};
     uint32_t                    enc_depth_tier{0u};
     MtlSurface                 *enc_color_surf[4]{};
@@ -3019,6 +3021,7 @@ struct MtlDevice : MtlObjHeader {
     bool                 seen_postfx_on_bb{false};
     bool                 hud_phase_started{false};
     bool                 hud_text_notified{false};
+    bool                 force_ui_phase{false};
 
     /* Closed-loop 60 FPS DRS governor & perf telemetry */
     double               gpu_ema_ms{0.0};
@@ -3932,6 +3935,7 @@ static void end_render_encoder(MtlDevice *dev, bool discard_color_on_clear = fal
         dev->enc_depth_unknown = false;
         dev->enc_stencil_unknown = false;
         dev->enc_has_native_depth = false;
+        dev->enc_vis_buf = nil;
         set_bound_obj(dev->enc_depth_surf, static_cast<MtlSurface *>(nullptr));
         [dev->render_enc endEncoding];
         dev->render_enc = nil;
@@ -4592,16 +4596,17 @@ static void check_and_trigger_hud_split(MtlDevice *dev, bool hud_ortho_match = f
 
     bool on_bb = (dev->rt_va[0] == dev->primary_sc->bb_surf_va ||
                   (dev->rt_surf[0] && dev->rt_surf[0] == dev->primary_sc->bb_surf));
-    if (!on_bb) return;
-    if (dev->rs[G_D3DRS_ZENABLE] != 0u) return;
+    if (!on_bb && !dev->force_ui_phase) return;
+    if (dev->rs[G_D3DRS_ZENABLE] != 0u && !dev->force_ui_phase) return;
 
     bool fs_rt = is_fullscreen_rt_bound(dev);
-    if (fs_rt) {
+    if (fs_rt && !dev->force_ui_phase) {
         dev->seen_postfx_on_bb = true;
         return;
     }
 
-    if ((dev->seen_postfx_on_bb && !fs_rt) || hud_ortho_match || matches_hud_ortho(dev) || dev->hud_text_notified) {
+    if ((dev->seen_postfx_on_bb && !fs_rt) || hud_ortho_match || matches_hud_ortho(dev) ||
+        dev->hud_text_notified || dev->force_ui_phase) {
         encode_upscale_to_native_composite(dev);
         dev->hud_phase_started = true;
         dev->rp_dirty = true;
@@ -4717,6 +4722,10 @@ static MTLSamplerAddressMode map_addr_mode(uint32_t m) {
         case G_D3DTADDRESS_MIRRORONCE: return MTLSamplerAddressModeMirrorClampToEdge;
         default:                       return MTLSamplerAddressModeRepeat;
     }
+}
+
+static inline bool hud_needs_depth_stencil(const MtlDevice *dev) {
+    return dev && (dev->rs[G_D3DRS_ZENABLE] != 0u || dev->rs[G_D3DRS_STENCILENABLE] != 0u);
 }
 
 static id<MTLDepthStencilState> get_or_create_dss(MtlDevice *dev, bool force_z_off) {
@@ -5869,7 +5878,7 @@ static id<MTLRenderPipelineState> get_or_create_pso(MtlDevice *dev, uint32_t pri
         }
     }
     if (is_using_native_hud_target(dev)) {
-        key.ds_fmt = (dev->rs[G_D3DRS_ZENABLE] != 0u && dev->native_depth_tex)
+        key.ds_fmt = (hud_needs_depth_stencil(dev) && dev->native_depth_tex)
             ? static_cast<uint32_t>(MTLPixelFormatDepth32Float_Stencil8) : 0u;
     } else if (dev->ds_surf) {
         id<MTLTexture> dt = resolve_ds_tex(dev);
@@ -5904,6 +5913,7 @@ static id<MTLRenderPipelineState> get_or_create_pso(MtlDevice *dev, uint32_t pri
         matches_hud_ortho(dev) ||
         dev->hud_text_notified ||
         (dev->rs[G_D3DRS_ZENABLE] == 0u) ||
+        ((dev->rs[G_D3DRS_ZENABLE] != 0u) && (dev->rs[G_D3DRS_ZWRITEENABLE] != 0u)) ||
         (prim_count <= 4u) ||
         is_fullscreen_or_downsample_rt_or_ds_bound(dev) ||
         is_non_bb_rt_no_zwrite(dev);
@@ -6102,7 +6112,8 @@ static void update_active_rt_dims(MtlDevice *dev) {
 }
 
 static void apply_viewport_and_scissor(MtlDevice *dev, id<MTLRenderCommandEncoder> enc,
-                                       float *out_inv_vp_w, float *out_inv_vp_h) {
+                                       float *out_inv_vp_w, float *out_inv_vp_h,
+                                       bool use_rhw_passthru = false) {
     update_active_rt_dims(dev);
     uint32_t rt_w = std::max(1u, dev->active_rt_w);
     uint32_t rt_h = std::max(1u, dev->active_rt_h);
@@ -6112,6 +6123,7 @@ static void apply_viewport_and_scissor(MtlDevice *dev, id<MTLRenderCommandEncode
     float sy = static_cast<float>(rt_h) / static_cast<float>(gh);
 
     double vx = 0.0, vy = 0.0, vw = static_cast<double>(rt_w), vh = static_cast<double>(rt_h);
+    double guest_vw = static_cast<double>(gw), guest_vh = static_cast<double>(gh);
     double zmin = 0.0, zmax = 1.0;
 
     if (dev->vp_set) {
@@ -6119,6 +6131,8 @@ static void apply_viewport_and_scissor(MtlDevice *dev, id<MTLRenderCommandEncode
         vy = static_cast<double>(dev->vp.Y) * sy;
         vw = std::max(1.0, static_cast<double>(dev->vp.Width) * sx);
         vh = std::max(1.0, static_cast<double>(dev->vp.Height) * sy);
+        guest_vw = std::max(1.0, static_cast<double>(dev->vp.Width));
+        guest_vh = std::max(1.0, static_cast<double>(dev->vp.Height));
         zmin = dev->vp.MinZ;
         zmax = dev->vp.MaxZ;
         if (zmin < 0.0) zmin = 0.0;
@@ -6132,8 +6146,8 @@ static void apply_viewport_and_scissor(MtlDevice *dev, id<MTLRenderCommandEncode
         dev->bound_vp = mvp;
         dev->bound_vp_valid = true;
     }
-    if (out_inv_vp_w) *out_inv_vp_w = static_cast<float>(1.0 / vw);
-    if (out_inv_vp_h) *out_inv_vp_h = static_cast<float>(1.0 / vh);
+    if (out_inv_vp_w) *out_inv_vp_w = static_cast<float>(1.0 / (use_rhw_passthru ? guest_vw : vw));
+    if (out_inv_vp_h) *out_inv_vp_h = static_cast<float>(1.0 / (use_rhw_passthru ? guest_vh : vh));
 
     MTLScissorRect msr{ 0, 0, rt_w, rt_h };
     if (dev->rs[G_D3DRS_SCISSORTESTENABLE] != 0u && dev->scissor_set) {
@@ -6159,7 +6173,7 @@ static void apply_viewport_and_scissor(MtlDevice *dev, id<MTLRenderCommandEncode
 
 static id<MTLRenderCommandEncoder> ensure_render_encoder(MtlDevice *dev) {
     if (dev->render_enc && is_using_native_hud_target(dev)) {
-        bool want_depth = (dev->rs[G_D3DRS_ZENABLE] != 0u && dev->native_depth_tex != nil);
+        bool want_depth = (hud_needs_depth_stencil(dev) && dev->native_depth_tex != nil);
         if (dev->enc_has_native_depth != want_depth) {
             dev->rp_dirty = true;
         }
@@ -6200,17 +6214,19 @@ static id<MTLRenderCommandEncoder> ensure_render_encoder(MtlDevice *dev) {
         rpd.colorAttachments[0].clearColor = MTLClearColorMake(cr, cg, cbv, ca);
         mark_cb_mtl_ptr_used(dev, (__bridge const void *)dev->native_composite_tex);
 
-        if (dev->rs[G_D3DRS_ZENABLE] != 0u) {
+        if (hud_needs_depth_stencil(dev) || (dev->pending_clear_flags & (G_D3DCLEAR_ZBUFFER | G_D3DCLEAR_STENCIL)) != 0u) {
             if (!dev->native_depth_tex) ensure_native_depth_tex(dev);
             if (dev->native_depth_tex) {
+                bool clr_z = !dev->native_depth_cleared || ((dev->pending_clear_flags & G_D3DCLEAR_ZBUFFER) != 0u);
+                bool clr_s = !dev->native_depth_cleared || ((dev->pending_clear_flags & G_D3DCLEAR_STENCIL) != 0u);
                 rpd.depthAttachment.texture = dev->native_depth_tex;
-                rpd.depthAttachment.loadAction = !dev->native_depth_cleared ? MTLLoadActionClear : MTLLoadActionLoad;
+                rpd.depthAttachment.loadAction = clr_z ? MTLLoadActionClear : MTLLoadActionLoad;
                 rpd.depthAttachment.storeAction = MTLStoreActionStore;
-                rpd.depthAttachment.clearDepth = 1.0;
+                rpd.depthAttachment.clearDepth = (dev->pending_clear_flags & G_D3DCLEAR_ZBUFFER) ? dev->pending_clear_z : 1.0;
                 rpd.stencilAttachment.texture = dev->native_depth_tex;
-                rpd.stencilAttachment.loadAction = !dev->native_depth_cleared ? MTLLoadActionClear : MTLLoadActionLoad;
+                rpd.stencilAttachment.loadAction = clr_s ? MTLLoadActionClear : MTLLoadActionLoad;
                 rpd.stencilAttachment.storeAction = MTLStoreActionStore;
-                rpd.stencilAttachment.clearStencil = 0;
+                rpd.stencilAttachment.clearStencil = (dev->pending_clear_flags & G_D3DCLEAR_STENCIL) ? dev->pending_clear_stencil : 0;
                 dev->native_depth_cleared = true;
                 dev->enc_has_native_depth = true;
                 mark_cb_mtl_ptr_used(dev, (__bridge const void *)dev->native_depth_tex);
@@ -6268,6 +6284,21 @@ static id<MTLRenderCommandEncoder> ensure_render_encoder(MtlDevice *dev) {
         }
     }
 
+    uint32_t vis_fslot = dev->active_occ_query
+        ? dev->active_occ_query->enc_vis_frame_slot
+        : static_cast<uint32_t>(dev->frame_seq % kNumFramesInFlight);
+    if (vis_fslot < kNumFramesInFlight) {
+        if (!dev->slots[vis_fslot].vis_buf) {
+            dev->slots[vis_fslot].vis_buf = [dev->mtl_dev newBufferWithLength:kVisMaxQueries * 8u
+                                                                   options:MTLResourceStorageModeShared];
+        }
+        rpd.visibilityResultBuffer = dev->slots[vis_fslot].vis_buf;
+        if (rpd.visibilityResultBuffer) {
+            mark_cb_mtl_ptr_used(dev, (__bridge const void *)rpd.visibilityResultBuffer);
+        }
+    }
+    dev->enc_vis_buf = rpd.visibilityResultBuffer;
+
     dev->pending_clear_flags = 0u;
     dev->rp_dirty = false;
     dev->rp_has_draws = false;
@@ -6304,7 +6335,7 @@ static bool bind_draw_state(MtlDevice *dev, uint32_t prim_type, uint32_t prim_co
                             const MtlSnapStream *snap_streams, uint32_t snap_stream_count,
                             id<MTLRenderCommandEncoder> *out_enc) {
     check_and_trigger_hud_split(dev, hud_ortho_match);
-    if (is_using_native_hud_target(dev) && dev->rs[G_D3DRS_ZENABLE] != 0u && !dev->native_depth_tex) {
+    if (is_using_native_hud_target(dev) && hud_needs_depth_stencil(dev) && !dev->native_depth_tex) {
         ensure_native_depth_tex(dev);
     }
 
@@ -6434,7 +6465,7 @@ static bool bind_draw_state(MtlDevice *dev, uint32_t prim_type, uint32_t prim_co
     }
 
     float inv_vp_w = 1.0f / 640.0f, inv_vp_h = 1.0f / 480.0f;
-    apply_viewport_and_scissor(dev, enc, &inv_vp_w, &inv_vp_h);
+    apply_viewport_and_scissor(dev, enc, &inv_vp_w, &inv_vp_h, use_rhw_passthru);
 
     /* Bind vertex buffers (streams 0..15) using snapshotted offsets */
     if (!is_up) {
@@ -7827,6 +7858,7 @@ static void exec_present_enc(MtlDevice *dev, MtlSwapChain *sc, uint32_t frame_nu
     dev->seen_postfx_on_bb = false;
     dev->hud_phase_started = false;
     dev->hud_text_notified = false;
+    dev->force_ui_phase = false;
     dev->native_depth_cleared = false;
     dev->pso_dirty |= PSO_DIRTY_TARGETS;
     dev->dss_dirty = true;
@@ -10171,9 +10203,6 @@ static uint32_t mtl_dev_get_depth_stencil_surface(uint32_t dev_va, uint32_t *out
 
 static void exec_begin_scene_enc(MtlDevice *dev) {
     if (!dev) return;
-    dev->seen_postfx_on_bb = false;
-    dev->hud_phase_started = false;
-    dev->hud_text_notified = false;
     dev->pso_dirty |= PSO_DIRTY_TARGETS;
     dev->dss_dirty = true;
     dev->ps_samp_dirty_mask = 0xFFFFu;
@@ -10188,9 +10217,6 @@ static uint32_t mtl_dev_begin_scene(uint32_t dev_va) {
         maybe_handoff_spsc_producer(dev);
         maybe_emit_offthread_drain(dev);
         ensure_frame_started_prod(dev);
-        dev->prod_seen_postfx_on_bb = false;
-        dev->prod_hud_phase_started = false;
-        dev->prod_hud_text_notified = false;
         MtlSpscHdr pkt{ SPSC_BEGIN_SCENE, sizeof(MtlSpscHdr), 0u };
         spsc_emit_or_inline(dev, &pkt, sizeof(pkt));
     }
@@ -10235,8 +10261,7 @@ static void exec_clear_enc(MtlDevice *dev, const MtlCmdClear *cmd) {
     uint32_t rect_cnt = use_one_rect ? 1u : count;
 
     bool is_hud = is_using_native_hud_target(dev);
-    if (is_hud && (flags & (G_D3DCLEAR_ZBUFFER | G_D3DCLEAR_STENCIL)) != 0u &&
-        dev->rs[G_D3DRS_ZENABLE] != 0u && !dev->native_depth_tex) {
+    if (is_hud && (flags & (G_D3DCLEAR_ZBUFFER | G_D3DCLEAR_STENCIL)) != 0u && !dev->native_depth_tex) {
         ensure_native_depth_tex(dev);
     }
     id<MTLRenderCommandEncoder> enc = ensure_render_encoder(dev);
@@ -10248,7 +10273,8 @@ static void exec_clear_enc(MtlDevice *dev, const MtlCmdClear *cmd) {
     if (is_hud) {
         ckey.rt_fmts[0] = static_cast<uint32_t>(MTLPixelFormatBGRA8Unorm);
         ckey.write_mask[0] = (flags & G_D3DCLEAR_TARGET) ? 0xFu : 0u;
-        if (dev->rs[G_D3DRS_ZENABLE] != 0u && dev->native_depth_tex) {
+        if ((hud_needs_depth_stencil(dev) || (flags & (G_D3DCLEAR_ZBUFFER | G_D3DCLEAR_STENCIL)) != 0u) &&
+            dev->native_depth_tex) {
             ckey.ds_fmt = static_cast<uint32_t>(MTLPixelFormatDepth32Float_Stencil8);
         }
     } else {
@@ -12476,11 +12502,14 @@ static void exec_query_begin_enc(MtlDevice *dev, const MtlCmdQueryBegin &cmd) {
             fs.vis_buf = [dev->mtl_dev newBufferWithLength:kVisMaxQueries * 8u
                                                    options:MTLResourceStorageModeShared];
         }
+        if (dev->render_enc && fs.vis_buf && dev->enc_vis_buf != fs.vis_buf) {
+            end_render_encoder(dev, false, false, false);
+        }
         q->enc_vis_frame_slot = cmd.vis_frame_slot;
         q->enc_vis_slot = cmd.vis_slot;
         q->draws_in_query = 0u;
         set_bound_obj(dev->active_occ_query, q);
-        if (dev->render_enc && fs.vis_buf) {
+        if (dev->render_enc && fs.vis_buf && dev->enc_vis_buf == fs.vis_buf) {
             [dev->render_enc setVisibilityResultMode:MTLVisibilityResultModeCounting
                                               offset:static_cast<NSUInteger>(cmd.vis_slot) * 8u];
         }
@@ -12657,6 +12686,7 @@ static void enc_dispatch_cmd(MtlDevice *dev, const MtlSpscHdr *hdr) {
             dev->seen_postfx_on_bb = false;
             dev->hud_phase_started = false;
             dev->hud_text_notified = false;
+            dev->force_ui_phase = false;
             dev->bound_vs_f_buf = nil;
             dev->bound_vs_f_spsc_buf = nil;
             dev->bound_vs_f_spsc_off = 0u;
@@ -12944,6 +12974,11 @@ static void enc_dispatch_cmd(MtlDevice *dev, const MtlSpscHdr *hdr) {
                 dev->hud_text_notified = true;
             }
             break;
+        case SPSC_BEGIN_UI_PHASE:
+            dev->hud_text_notified = true;
+            dev->force_ui_phase = true;
+            check_and_trigger_hud_split(dev, true);
+            break;
         case SPSC_UPSCALE_CONFIG: {
             dev->ps_samp_dirty_mask = 0xFFFFu;
             dev->vs_samp_dirty_mask = 0xFu;
@@ -13030,6 +13065,18 @@ void gta4_metal_notify_hud_text_draw(void) {
     os_unfair_lock_unlock(&g_prod_state_lock);
     if (on_bb && is_spsc_producer(dev)) {
         MtlSpscHdr pkt{ SPSC_HUD_TEXT_NOTIFY, sizeof(MtlSpscHdr), 0u };
+        spsc_emit_or_inline(dev, &pkt, sizeof(pkt));
+    }
+}
+
+void gta4_metal_begin_ui_phase(void) {
+    MtlDevice *dev = g_active_dev.load(std::memory_order_acquire);
+    if (!dev || !dev->primary_sc) return;
+    os_unfair_lock_lock(&g_prod_state_lock);
+    dev->prod_hud_text_notified = true;
+    os_unfair_lock_unlock(&g_prod_state_lock);
+    if (is_spsc_producer(dev)) {
+        MtlSpscHdr pkt{ SPSC_BEGIN_UI_PHASE, sizeof(MtlSpscHdr), 0u };
         spsc_emit_or_inline(dev, &pkt, sizeof(pkt));
     }
 }
@@ -13318,7 +13365,9 @@ const gta4_d3d9_backend_ops_t g_gta4_metal_backend_ops = {
     mtl_query_get_data,
     gta4_metal_notify_hud_text_draw,
     gta4_metal_set_upscale_config,
-    mtl_sync_hud_ortho
+    mtl_sync_hud_ortho,
+    gta4_metal_begin_ui_phase,
+    nullptr
 };
 
 } /* extern "C" */

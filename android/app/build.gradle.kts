@@ -7,19 +7,19 @@ plugins {
 
 android {
     namespace = "com.gta4recomp"
-    compileSdk = 34
-    ndkVersion = "27.2.12479018"
+    compileSdk = 36
+    ndkVersion = "28.2.13676358"
 
     val prebuiltJniLibsDir = providers.gradleProperty("gta4PrebuiltJniLibs").orNull
 
     defaultConfig {
         applicationId = "com.gta4recomp"
         minSdk = 29
-        targetSdk = 34
+        targetSdk = 36
         versionCode = 1
-        versionName = "1.0.0-rp6"
+        versionName = "1.0.0-y700"
 
-        // Retroid Pocket 6 (Snapdragon 8 Gen 2 / Adreno 740) is strictly arm64-v8a.
+        // Lenovo Legion Y700 Gen5 (SM8850P / Adreno 840) is strictly arm64-v8a.
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -40,8 +40,8 @@ android {
                         "-DGTA4_LINK_LIFTED_ARCHIVE=ON",
                         "-DGTA4_LINK_RUNTIME=ON"
                     )
-                    cFlags("-O3", "-march=armv8.2-a+crypto+fp16+dotprod", "-mcpu=cortex-x3")
-                    cppFlags("-O3", "-std=c++20", "-march=armv8.2-a+crypto+fp16+dotprod", "-mcpu=cortex-x3")
+                    cFlags("-O3", "-march=armv8.6-a+crypto+fp16+dotprod+rcpc+i8mm+bf16", "-mtune=cortex-x4")
+                    cppFlags("-O3", "-std=c++20", "-march=armv8.6-a+crypto+fp16+dotprod+rcpc+i8mm+bf16", "-mtune=cortex-x4")
                 }
             }
         }

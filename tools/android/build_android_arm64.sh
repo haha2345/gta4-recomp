@@ -2,37 +2,59 @@
 # tools/android/build_android_arm64.sh
 #
 # Cross-compiles all lifted GTA IV functions (256 chunks + gta4_lifted_table.c = 257 objects)
-# to Android arm64-v8a (aarch64-linux-android29, Cortex-X3 + ThinLTO for Snapdragon 8 Gen 2 / RP6)
-# inside WSL2 native ext4 (/tmp/gta4_android_build) and archives them into:
+# to Android arm64-v8a (aarch64-linux-android35, Oryon-1 probe or ARMv8.6-A + cortex-x4 + ThinLTO for SM8850P / Y700 Gen5)
+# using /tmp/gta4_lifted_arm64_objs for scratch objects and archives them into:
 #   build/android_arm64/libgta4_lifted_arm64.a
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-NDK_HOME="${ANDROID_NDK_HOME:-/opt/android-ndk/current}"
-TOOLCHAIN_BIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
-CLANG_BIN="${GTA4_ANDROID_CLANG:-$TOOLCHAIN_BIN/aarch64-linux-android29-clang}"
-AR_BIN="${GTA4_ANDROID_AR:-$TOOLCHAIN_BIN/llvm-ar}"
-READELF_BIN="${GTA4_ANDROID_READELF:-$TOOLCHAIN_BIN/llvm-readelf}"
+# shellcheck source=_env.sh
+source "$SCRIPT_DIR/_env.sh"
+
+CLANG_BIN="${GTA4_ANDROID_CLANG:-$NDK_TOOLCHAIN_BIN/aarch64-linux-android35-clang}"
+AR_BIN="${GTA4_ANDROID_AR:-$NDK_TOOLCHAIN_BIN/llvm-ar}"
+NM_BIN="${GTA4_ANDROID_NM:-$NDK_TOOLCHAIN_BIN/llvm-nm}"
+READELF_BIN="${GTA4_ANDROID_READELF:-$NDK_TOOLCHAIN_BIN/llvm-readelf}"
+OBJDUMP_BIN="${GTA4_ANDROID_OBJDUMP:-$NDK_TOOLCHAIN_BIN/llvm-objdump}"
 
 CHUNKS_DIR="$REPO_ROOT/generated/chunks"
 BUILD_DIR="$REPO_ROOT/build/android_arm64"
-WORK_ROOT="${GTA4_ANDROID_WORK:-/tmp/gta4_android_build}"
-OBJ_DIR="$WORK_ROOT/lifted_obj"
-LOG_DIR="$WORK_ROOT/lifted_logs"
+WORK_ROOT="${GTA4_ANDROID_WORK:-/tmp/gta4_lifted_arm64_objs}"
+OBJ_DIR="$WORK_ROOT/obj"
+LOG_DIR="$WORK_ROOT/logs"
 ARCHIVE_PATH="$BUILD_DIR/libgta4_lifted_arm64.a"
-JOBS="${GTA4_JOBS:-16}"
+JOBS="${GTA4_JOBS}"
 OPT_LEVEL="${GTA4_OPT_LEVEL:--O3}"
-ARCH_FLAGS="${GTA4_ARCH_FLAGS:--march=armv8.5-a+crypto+fp16+dotprod+rcpc+i8mm+bf16 -mtune=cortex-x3 -fomit-frame-pointer}"
+if [[ -n "${GTA4_ARCH_FLAGS:-}" ]]; then
+    ARCH_FLAGS="$GTA4_ARCH_FLAGS"
+elif [[ -x "$CLANG_BIN" ]] && "$CLANG_BIN" -x c -c -mcpu=oryon-1 -O3 -o /dev/null - </dev/null >/dev/null 2>&1; then
+    ARCH_FLAGS="-mcpu=oryon-1 -fomit-frame-pointer -ffixed-x28 -DGTA4_LIFTED_FIXED_X28=1"
+else
+    # Verified SIGILL-free on Y700 Gen5 (TB323FU / SM8850P): rcpc3 OK, CSSC/MOPS SIGILL; +nosve keeps binary clean NEON
+    ARCH_FLAGS="-march=armv9.2-a+crypto+fp16+dotprod+rcpc3+i8mm+bf16+nosve -mtune=cortex-x4 -fomit-frame-pointer -ffixed-x28 -DGTA4_LIFTED_FIXED_X28=1"
+fi
 ENABLE_THINLTO="${GTA4_ENABLE_THINLTO:-1}"
 LTO_FLAGS=""
 if [[ "$ENABLE_THINLTO" == "1" || "$ENABLE_THINLTO" == "ON" ]]; then
     LTO_FLAGS="-flto=thin"
 fi
+PGO_MODE="${GTA4_PGO_MODE:-}"
+PGO_PROFDATA="${GTA4_PGO_PROFDATA:-}"
+PGO_FLAGS=""
+if [[ "$PGO_MODE" == "gen" ]]; then
+    PGO_FLAGS="-fprofile-generate -fprofile-update=atomic -mllvm -vp-counters-per-site=6"
+elif [[ "$PGO_MODE" == "use" ]]; then
+    if [[ -z "$PGO_PROFDATA" || ! -f "$PGO_PROFDATA" ]]; then
+        echo "[ERR] GTA4_PGO_MODE=use requires valid GTA4_PGO_PROFDATA (got: '$PGO_PROFDATA')" >&2
+        exit 1
+    fi
+    PGO_FLAGS="-fprofile-use=$PGO_PROFDATA -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled -mllvm -enable-ext-tsp-block-placement=1 -mllvm -hot-cold-split=true -mllvm -icp-max-prom=4"
+fi
 
 if [[ ! -x "$CLANG_BIN" ]]; then
-    echo "[ERR] Android NDK clang not found at: $CLANG_BIN" >&2
+    echo "[ERR] Android NDK clang not found at: $CLANG_BIN (NDK_HOME=$NDK_HOME)" >&2
     exit 1
 fi
 
@@ -42,16 +64,18 @@ if [[ ! -d "$CHUNKS_DIR" ]]; then
     exit 1
 fi
 
-SRC_COUNT="$(find "$CHUNKS_DIR" -maxdepth 1 -name 'gta4_*.c' | wc -l)"
+SRC_COUNT="$(find "$CHUNKS_DIR" -maxdepth 1 -name 'gta4_*.c' | wc -l | tr -d ' ')"
 if [[ "$SRC_COUNT" -eq 0 ]]; then
     echo "[ERR] No gta4_*.c files found in $CHUNKS_DIR" >&2
     exit 1
 fi
 
 echo "=== GTA4-Recomp Android ARM64 Lifted Cross-Compilation ==="
+echo "Host OS:  $GTA4_HOST_OS ($NDK_HOST_TAG)"
 echo "NDK:      $NDK_HOME"
 echo "Compiler: $CLANG_BIN"
-echo "Flags:    $OPT_LEVEL -std=c11 $ARCH_FLAGS -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections -fstrict-aliasing $LTO_FLAGS"
+echo "Flags:    $OPT_LEVEL -std=c11 $ARCH_FLAGS -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections -fstrict-aliasing $LTO_FLAGS $PGO_FLAGS"
+echo "PGO Mode: ${PGO_MODE:-off}${PGO_PROFDATA:+ ($PGO_PROFDATA)}"
 echo "Sources:  $SRC_COUNT C files in $CHUNKS_DIR"
 echo "WorkDir:  $OBJ_DIR"
 echo "Jobs:     $JOBS"
@@ -60,9 +84,9 @@ echo ""
 rm -rf "$OBJ_DIR" "$LOG_DIR"
 mkdir -p "$OBJ_DIR" "$LOG_DIR" "$BUILD_DIR"
 
-START_NS="$(date +%s%N)"
+START_MS="$(gta4_now_ms)"
 
-export CLANG_BIN REPO_ROOT CHUNKS_DIR OBJ_DIR LOG_DIR OPT_LEVEL ARCH_FLAGS LTO_FLAGS
+export CLANG_BIN REPO_ROOT CHUNKS_DIR OBJ_DIR LOG_DIR OPT_LEVEL ARCH_FLAGS LTO_FLAGS PGO_FLAGS
 find "$CHUNKS_DIR" -maxdepth 1 -name 'gta4_*.c' -print0 | sort -z | \
     xargs -0 -P "$JOBS" -I {} bash -c '
         set -euo pipefail
@@ -74,6 +98,7 @@ find "$CHUNKS_DIR" -maxdepth 1 -name 'gta4_*.c' -print0 | sort -z | \
             -ffunction-sections -fdata-sections \
             -fstrict-aliasing \
             $LTO_FLAGS \
+            $PGO_FLAGS \
             -I"$REPO_ROOT/runtime/core" \
             -I"$CHUNKS_DIR" \
             -Wno-unused-label \
@@ -82,10 +107,10 @@ find "$CHUNKS_DIR" -maxdepth 1 -name 'gta4_*.c' -print0 | sort -z | \
             -c "$src" -o "$OBJ_DIR/$base.o" 2>"$LOG_DIR/$base.stderr"
     ' _ {}
 
-COMPILE_END_NS="$(date +%s%N)"
-COMPILE_MS="$(( (COMPILE_END_NS - START_NS) / 1000000 ))"
+COMPILE_END_MS="$(gta4_now_ms)"
+COMPILE_MS="$(( COMPILE_END_MS - START_MS ))"
 
-OBJ_COUNT="$(find "$OBJ_DIR" -maxdepth 1 -name '*.o' | wc -l)"
+OBJ_COUNT="$(find "$OBJ_DIR" -maxdepth 1 -name '*.o' | wc -l | tr -d ' ')"
 WARN_LINES="$(cat "$LOG_DIR"/*.stderr 2>/dev/null | grep -c . || true)"
 
 echo "[1/3] Compiled $OBJ_COUNT/$SRC_COUNT objects in ${COMPILE_MS} ms (stderr lines: $WARN_LINES)"
@@ -97,9 +122,9 @@ echo "[2/3] Archiving $ARCHIVE_PATH via $AR_BIN..."
 rm -f "$ARCHIVE_PATH"
 find "$OBJ_DIR" -maxdepth 1 -name '*.o' | sort | xargs "$AR_BIN" rcs "$ARCHIVE_PATH"
 
-TOTAL_END_NS="$(date +%s%N)"
-TOTAL_MS="$(( (TOTAL_END_NS - START_NS) / 1000000 ))"
-ARCHIVE_SIZE="$(stat -c '%s' "$ARCHIVE_PATH")"
+TOTAL_END_MS="$(gta4_now_ms)"
+TOTAL_MS="$(( TOTAL_END_MS - START_MS ))"
+ARCHIVE_SIZE="$(gta4_stat_bytes "$ARCHIVE_PATH")"
 
 if [[ -n "$LTO_FLAGS" ]]; then
     echo "[3/3] ThinLTO enabled ($LTO_FLAGS): archive contains LLVM bitcode objects ($OBJ_COUNT members)."
@@ -114,9 +139,19 @@ else
     fi
 fi
 
+# Verify wired native override _orig symbols are present
+ORIG_COUNT="$("$NM_BIN" --defined-only "$ARCHIVE_PATH" 2>/dev/null | grep -cE '^[-0-9a-fA-F]+ T L_[0-9A-Fa-f]+_orig$' || true)"
+HAS_01241F50="$("$NM_BIN" --defined-only "$ARCHIVE_PATH" 2>/dev/null | grep -c ' L_01241F50_orig$' || true)"
+SVE_TOTAL=0
+if [[ -z "$LTO_FLAGS" && -x "$OBJDUMP_BIN" ]]; then
+    SVE_TOTAL="$("$OBJDUMP_BIN" -d "$ARCHIVE_PATH" 2>/dev/null | grep -cE '\bz[0-9]+\.' || true)"
+fi
+
 echo ""
 echo "[OK] Built $ARCHIVE_PATH"
 echo "     Objects:     $OBJ_COUNT ($AARCH64_COUNT verified)"
+echo "     _orig syms:  $ORIG_COUNT (L_01241F50_orig=$HAS_01241F50)"
+echo "     SVE_TOTAL:   $SVE_TOTAL"
 echo "     Size:        $ARCHIVE_SIZE bytes ($(awk "BEGIN { printf \"%.2f MiB\", $ARCHIVE_SIZE / 1048576 }"))"
 echo "     Compile:     ${COMPILE_MS} ms"
 echo "     Total time:  ${TOTAL_MS} ms"

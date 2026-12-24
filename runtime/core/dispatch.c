@@ -60,9 +60,7 @@ static uint32_t           g_com_method_count = 0u;
 
 static pthread_mutex_t g_reg_lock = PTHREAD_MUTEX_INITIALIZER;
 
-/* ---- Per-thread 32-entry call / IAT / COM breadcrumb ring buffer ---- */
-#define GTA4_BC_RING_SIZE 32u
-
+/* ---- Per-thread 32-entry call / IAT / COM breadcrumb ring buffer (debug only) ---- */
 typedef enum {
     GTA4_BC_NONE = 0,
     GTA4_BC_CALL = 1,
@@ -71,6 +69,9 @@ typedef enum {
     GTA4_BC_IAT  = 4,
     GTA4_BC_COM  = 5
 } gta4_bc_kind_t;
+
+#if defined(GTA4_DEBUG_BREADCRUMBS)
+#define GTA4_BC_RING_SIZE 32u
 
 typedef struct {
     uint32_t    seq;
@@ -116,6 +117,22 @@ static const char *bc_kind_str(uint8_t kind) {
         default:              return "NONE";
     }
 }
+#else
+static inline void record_breadcrumb(uint8_t kind, uint32_t target_va, uint32_t ret_va,
+                                     uint32_t esp, const char *tag1, const char *tag2) {
+    (void)kind;
+    (void)target_va;
+    (void)ret_va;
+    (void)esp;
+    (void)tag1;
+    (void)tag2;
+}
+
+static inline uint32_t safe_peek_ret_va(const CPU *c) {
+    (void)c;
+    return 0u;
+}
+#endif
 
 void gta4_dispatch_set_trace(int enabled) {
     g_disp_hot.trace_imports = enabled;
@@ -176,8 +193,9 @@ void gta4_crt_native_memset(CPU *c) {
 static gta4_lifted_fn lookup_lifted_fn(uint32_t va) {
     fn_slot_t *tbl = g_disp_hot.table;
     if (!tbl || !va) return NULL;
+    uint32_t cap = g_disp_hot.mask + 1u;
     uint32_t idx = hash_va(va);
-    while (tbl[idx].va != 0u) {
+    for (uint32_t probes = 0u; probes < cap && tbl[idx].va != 0u; ++probes) {
         if (tbl[idx].va == va) return tbl[idx].fn;
         idx = (idx + 1u) & g_disp_hot.mask;
     }
@@ -187,17 +205,22 @@ static gta4_lifted_fn lookup_lifted_fn(uint32_t va) {
 int gta4_dispatch_register_override(uint32_t va, gta4_lifted_fn fn) {
     fn_slot_t *tbl = g_disp_hot.table;
     if (!tbl || !va || !fn) return -1;
+    uint32_t cap = g_disp_hot.mask + 1u;
     uint32_t idx = hash_va(va);
-    while (tbl[idx].va != 0u) {
+    for (uint32_t probes = 0u; probes < cap; ++probes) {
         if (tbl[idx].va == va) {
+            tbl[idx].fn = fn;
+            return 0;
+        }
+        if (tbl[idx].va == 0u) {
+            tbl[idx].va = va;
             tbl[idx].fn = fn;
             return 0;
         }
         idx = (idx + 1u) & g_disp_hot.mask;
     }
-    tbl[idx].va = va;
-    tbl[idx].fn = fn;
-    return 0;
+    fprintf(stderr, "[dispatch] ERROR: lookup table full registering 0x%08X\n", va);
+    return -1;
 }
 
 gta4_lifted_fn gta4_dispatch_lookup(uint32_t va) {
@@ -224,9 +247,9 @@ int gta4_dispatch_init(void) {
     }
 
     uint32_t count = g_gta4_lifted_count;
-    uint32_t cap = 64u;
-    uint32_t bits = 6u;
-    while (cap < count * 3u + 64u) {
+    uint32_t cap = 1024u;
+    uint32_t bits = 10u;
+    while (cap < count * 3u + 512u) {
         cap <<= 1;
         bits++;
     }
@@ -367,6 +390,7 @@ uint32_t gta4_com_build_vtable(const char *iface_name, const char *const *method
 }
 
 GTA4_COLD void gta4_dispatch_dump_breadcrumbs(void *file_ptr) {
+#if defined(GTA4_DEBUG_BREADCRUMBS)
     FILE *out = file_ptr ? (FILE *)file_ptr : stderr;
     uint32_t total = g_bc_seq;
     uint32_t count = (total < GTA4_BC_RING_SIZE) ? total : GTA4_BC_RING_SIZE;
@@ -383,6 +407,9 @@ GTA4_COLD void gta4_dispatch_dump_breadcrumbs(void *file_ptr) {
                     e->seq, bc_kind_str(e->kind), e->target_va, e->ret_va, e->esp);
         }
     }
+#else
+    (void)file_ptr;
+#endif
 }
 
 void gta4_dispatch_dump_crash_info(int fd, const CPU *c) {
@@ -412,6 +439,7 @@ void gta4_dispatch_dump_crash_info(int fd, const CPU *c) {
         if (n > 0) (void)write(fd, buf, (size_t)n);
     }
 
+#if defined(GTA4_DEBUG_BREADCRUMBS)
     uint32_t total = g_bc_seq;
     uint32_t count = (total < GTA4_BC_RING_SIZE) ? total : GTA4_BC_RING_SIZE;
     int hdr_n = snprintf(buf, sizeof(buf), "[CRASH] Last %u dispatch/IAT/COM breadcrumbs:\n", count);
@@ -434,6 +462,7 @@ void gta4_dispatch_dump_crash_info(int fd, const CPU *c) {
             if (blen > 0) (void)write(fd, buf, (size_t)blen);
         }
     }
+#endif
 }
 
 GTA4_COLD void gta4_dump_cpu(const CPU *c, const char *reason, uint32_t target_va) {
@@ -472,10 +501,34 @@ void gta4_fastfail(CPU *c, uint32_t code) {
     abort();
 }
 
+static inline void gta4_call_lifted_x28(gta4_lifted_fn fn, CPU *c) {
+#if defined(__aarch64__)
+    register uint64_t _r_fn __asm__("x16") = (uint64_t)(uintptr_t)fn;
+    register uint64_t _r_c  __asm__("x0")  = (uint64_t)(uintptr_t)c;
+    register uint64_t _r_b  __asm__("x17") = (uint64_t)(uintptr_t)g_gta4_mem_base;
+    __asm__ volatile(
+        "str x28, [sp, #-16]!\n\t"
+        "mov x28, %2\n\t"
+        "blr %0\n\t"
+        "ldr x28, [sp], #16\n\t"
+        : "+r"(_r_fn), "+r"(_r_c), "+r"(_r_b)
+        :
+        : "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9",
+          "x10", "x11", "x12", "x13", "x14", "x15", "x30",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+          "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31",
+          "cc", "memory"
+    );
+#else
+    fn(c);
+#endif
+}
+
 static GTA4_NOINLINE GTA4_COLD void trace_call_and_exec(uint8_t kind, CPU *c, uint32_t target_va,
                                                          gta4_lifted_fn fn) {
     record_breadcrumb(kind, target_va, safe_peek_ret_va(c), c->esp, NULL, NULL);
-    fn(c);
+    gta4_call_lifted_x28(fn, c);
 }
 
 static GTA4_NOINLINE GTA4_COLD void trace_iat_and_exec(CPU *c, uint32_t target_va,
@@ -569,7 +622,7 @@ static GTA4_NOINLINE GTA4_COLD void dispatch_slow(CPU *c, uint32_t target_va, gt
                 ic_slot->fn = fn;
                 ic_slot->va = target_va;
             }
-            fn(c);
+            gta4_call_lifted_x28(fn, c);
             return;
         }
     }
@@ -578,7 +631,7 @@ static GTA4_NOINLINE GTA4_COLD void dispatch_slow(CPU *c, uint32_t target_va, gt
     exit(1);
 }
 
-GTA4_COLD void gta4_dispatch_ic_slow(CPU *c, uint32_t target_va, gta4_ic_slot_t *slot) {
+void gta4_dispatch_ic_slow(CPU *c, uint32_t target_va, gta4_ic_slot_t *slot) {
     if (GTA4_LIKELY(target_va != 0u && target_va < GTA4_IAT_THUNK_BASE)) {
         gta4_lifted_fn fn = lookup_lifted_fn(target_va);
         if (GTA4_LIKELY(fn != NULL)) {
@@ -590,7 +643,7 @@ GTA4_COLD void gta4_dispatch_ic_slow(CPU *c, uint32_t target_va, gta4_ic_slot_t 
                 slot->fn = fn;
                 slot->va = target_va;
             }
-            fn(c);
+            gta4_call_lifted_x28(fn, c);
             return;
         }
     } else if (target_va >= GTA4_COM_THUNK_BASE && target_va < GTA4_COM_THUNK_END) {
@@ -641,7 +694,7 @@ void dispatch(CPU *c, uint32_t target_va) {
                     trace_call_and_exec(GTA4_BC_CALL, c, target_va, tbl[idx].fn);
                     return;
                 }
-                tbl[idx].fn(c);
+                gta4_call_lifted_x28(tbl[idx].fn, c);
                 return;
             }
             uint32_t mask = g_disp_hot.mask;
@@ -652,7 +705,7 @@ void dispatch(CPU *c, uint32_t target_va) {
                         trace_call_and_exec(GTA4_BC_CALL, c, target_va, tbl[idx].fn);
                         return;
                     }
-                    tbl[idx].fn(c);
+                    gta4_call_lifted_x28(tbl[idx].fn, c);
                     return;
                 }
             }

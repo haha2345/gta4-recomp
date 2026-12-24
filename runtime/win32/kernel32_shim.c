@@ -33,6 +33,7 @@
 #include <strings.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
@@ -438,6 +439,8 @@ static int vfs_try_open_memory(const char *win_path, const char *host_path,
  * ============================================================================ */
 static void mkdir_p(const char *path) {
     if (!path || !path[0]) return;
+    struct stat st;
+    if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) return;
     char tmp[1024];
     snprintf(tmp, sizeof(tmp), "%s", path);
     for (char *p = tmp + 1; *p; ++p) {
@@ -448,6 +451,33 @@ static void mkdir_p(const char *path) {
         }
     }
     mkdir(tmp, 0755);
+}
+
+static pthread_mutex_t g_dir_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+static int  g_docs_dir_ready = 0;
+static char g_cached_docs_dir[1024] = "";
+static char g_cached_docs_env[1024] = "";
+static int  g_save_dir_ready = 0;
+static char g_cached_save_dir[1024] = "";
+static int  g_prof_dir_ready = 0;
+static int  g_prof_dir_created = 0;
+static char g_cached_prof_dir[1280] = "";
+static char g_cached_prof_id8[16] = "";
+static char g_cached_prof_env[1024] = "";
+
+static void invalidate_dir_cache(void) {
+    pthread_mutex_lock(&g_dir_cache_lock);
+    g_docs_dir_ready = 0;
+    g_cached_docs_dir[0] = '\0';
+    g_cached_docs_env[0] = '\0';
+    g_save_dir_ready = 0;
+    g_cached_save_dir[0] = '\0';
+    g_prof_dir_ready = 0;
+    g_prof_dir_created = 0;
+    g_cached_prof_dir[0] = '\0';
+    g_cached_prof_id8[0] = '\0';
+    g_cached_prof_env[0] = '\0';
+    pthread_mutex_unlock(&g_dir_cache_lock);
 }
 
 void gta4_win32_set_game_dir(const char *dir) {
@@ -468,6 +498,7 @@ void gta4_win32_set_game_dir(const char *dir) {
         snprintf(g_game_writable_dir, sizeof(g_game_writable_dir), "%s", g_game_dir);
 #endif
     }
+    invalidate_dir_cache();
     gta4_win32_invalidate_path_cache();
 }
 
@@ -478,6 +509,7 @@ void gta4_win32_set_writable_base_dir(const char *dir) {
     size_t n = strlen(g_game_writable_dir);
     while (n > 1u && g_game_writable_dir[n - 1u] == '/') g_game_writable_dir[--n] = '\0';
     mkdir_p(g_game_writable_dir);
+    invalidate_dir_cache();
 }
 
 const char *gta4_win32_get_game_dir(void) { return g_game_dir; }
@@ -491,11 +523,22 @@ void gta4_win32_set_docs_dir(const char *dir) {
     } else {
         g_docs_dir[0] = '\0';
     }
+    invalidate_dir_cache();
 }
 
 const char *gta4_win32_get_docs_dir(char *out_dir, size_t cap) {
     if (!out_dir || cap == 0u) return NULL;
-    const char *env_docs = g_docs_dir[0] ? g_docs_dir : getenv("GTA4_DOCS_DIR");
+    const char *env_raw = (g_docs_dir[0] == '\0') ? getenv("GTA4_DOCS_DIR") : NULL;
+    const char *env_chk = (env_raw && env_raw[0]) ? env_raw : "";
+    pthread_mutex_lock(&g_dir_cache_lock);
+    if (g_docs_dir_ready && strcmp(g_cached_docs_env, env_chk) == 0) {
+        snprintf(out_dir, cap, "%s", g_cached_docs_dir);
+        pthread_mutex_unlock(&g_dir_cache_lock);
+        return out_dir;
+    }
+    pthread_mutex_unlock(&g_dir_cache_lock);
+
+    const char *env_docs = g_docs_dir[0] ? g_docs_dir : env_raw;
     if (env_docs && env_docs[0]) {
         snprintf(out_dir, cap, "%s", env_docs);
     } else {
@@ -511,6 +554,11 @@ const char *gta4_win32_get_docs_dir(char *out_dir, size_t cap) {
 #endif
     }
     mkdir_p(out_dir);
+    pthread_mutex_lock(&g_dir_cache_lock);
+    snprintf(g_cached_docs_dir, sizeof(g_cached_docs_dir), "%s", out_dir);
+    snprintf(g_cached_docs_env, sizeof(g_cached_docs_env), "%s", env_chk);
+    g_docs_dir_ready = 1;
+    pthread_mutex_unlock(&g_dir_cache_lock);
     return out_dir;
 }
 
@@ -518,10 +566,24 @@ static int copy_file_atomic(const char *src_path, const char *dst_path);
 
 const char *gta4_win32_get_save_dir(char *out_dir, size_t cap) {
     if (!out_dir || cap == 0u) return NULL;
+    const char *env_raw = (g_docs_dir[0] == '\0') ? getenv("GTA4_DOCS_DIR") : NULL;
+    const char *env_chk = (env_raw && env_raw[0]) ? env_raw : "";
+    pthread_mutex_lock(&g_dir_cache_lock);
+    if (g_save_dir_ready && g_docs_dir_ready && strcmp(g_cached_docs_env, env_chk) == 0) {
+        snprintf(out_dir, cap, "%s", g_cached_save_dir);
+        pthread_mutex_unlock(&g_dir_cache_lock);
+        return out_dir;
+    }
+    pthread_mutex_unlock(&g_dir_cache_lock);
+
     char docs[1024];
     if (!gta4_win32_get_docs_dir(docs, sizeof(docs))) return NULL;
     snprintf(out_dir, cap, "%s/Rockstar Games/GTA IV", docs);
     mkdir_p(out_dir);
+    pthread_mutex_lock(&g_dir_cache_lock);
+    snprintf(g_cached_save_dir, sizeof(g_cached_save_dir), "%s", out_dir);
+    g_save_dir_ready = 1;
+    pthread_mutex_unlock(&g_dir_cache_lock);
     return out_dir;
 }
 
@@ -536,6 +598,7 @@ void gta4_win32_set_save_override_dir(const char *dir) {
     } else {
         g_save_override_dir[0] = '\0';
     }
+    invalidate_dir_cache();
     gta4_win32_invalidate_path_cache();
 }
 
@@ -585,8 +648,22 @@ const char *gta4_win32_get_profile_save_dir(char *out_dir, size_t cap,
                                             char *out_prof_id8, size_t id_cap,
                                             int create_if_missing) {
     if (!out_dir || cap == 0u) return NULL;
-    char prof_id[16] = "F0000001";
     const char *ovr = gta4_win32_get_save_override_dir();
+    const char *ovr_chk = (ovr && ovr[0]) ? ovr : "";
+    const char *docs_env_raw = (g_docs_dir[0] == '\0') ? getenv("GTA4_DOCS_DIR") : NULL;
+    const char *docs_env_chk = (docs_env_raw && docs_env_raw[0]) ? docs_env_raw : "";
+    pthread_mutex_lock(&g_dir_cache_lock);
+    if (g_prof_dir_ready && (!create_if_missing || g_prof_dir_created) &&
+        strcmp(g_cached_prof_env, ovr_chk) == 0 &&
+        strcmp(g_cached_docs_env, docs_env_chk) == 0) {
+        snprintf(out_dir, cap, "%s", g_cached_prof_dir);
+        if (out_prof_id8 && id_cap > 0u) snprintf(out_prof_id8, id_cap, "%s", g_cached_prof_id8);
+        pthread_mutex_unlock(&g_dir_cache_lock);
+        return out_dir;
+    }
+    pthread_mutex_unlock(&g_dir_cache_lock);
+
+    char prof_id[16] = "F0000001";
     if (ovr && ovr[0]) {
         snprintf(out_dir, cap, "%s", ovr);
         size_t n = strlen(out_dir);
@@ -595,6 +672,14 @@ const char *gta4_win32_get_profile_save_dir(char *out_dir, size_t cap,
         }
         if (create_if_missing) mkdir_p(out_dir);
         if (out_prof_id8 && id_cap > 0u) snprintf(out_prof_id8, id_cap, "%s", prof_id);
+        pthread_mutex_lock(&g_dir_cache_lock);
+        snprintf(g_cached_prof_dir, sizeof(g_cached_prof_dir), "%s", out_dir);
+        snprintf(g_cached_prof_id8, sizeof(g_cached_prof_id8), "%s", prof_id);
+        snprintf(g_cached_prof_env, sizeof(g_cached_prof_env), "%s", ovr_chk);
+        snprintf(g_cached_docs_env, sizeof(g_cached_docs_env), "%s", docs_env_chk);
+        g_prof_dir_ready = 1;
+        if (create_if_missing) g_prof_dir_created = 1;
+        pthread_mutex_unlock(&g_dir_cache_lock);
         return out_dir;
     }
 
@@ -672,6 +757,13 @@ const char *gta4_win32_get_profile_save_dir(char *out_dir, size_t cap,
     }
 
     if (out_prof_id8 && id_cap > 0u) snprintf(out_prof_id8, id_cap, "%s", prof_id);
+    pthread_mutex_lock(&g_dir_cache_lock);
+    snprintf(g_cached_prof_dir, sizeof(g_cached_prof_dir), "%s", out_dir);
+    snprintf(g_cached_prof_id8, sizeof(g_cached_prof_id8), "%s", prof_id);
+    snprintf(g_cached_prof_env, sizeof(g_cached_prof_env), "%s", ovr_chk);
+    g_prof_dir_ready = 1;
+    if (create_if_missing) g_prof_dir_created = 1;
+    pthread_mutex_unlock(&g_dir_cache_lock);
     return out_dir;
 }
 
@@ -693,6 +785,10 @@ void gta4_win32_set_command_line(const char *cmdline) {
         g_cmdline_a_va = 0u;
         g_cmdline_w_va = 0u;
     }
+}
+
+const char *gta4_win32_get_command_line(void) {
+    return g_cmdline_override;
 }
 
 void gta4_trilogy_set_episode(gta4_episode_t ep) {
@@ -1073,6 +1169,25 @@ int gta4_win32_resolve_path(const char *win_path, char *out_host, size_t cap, in
         if (!for_write && is_update_overlay_rel(norm)) {
             char upd_rel[1080];
             char cand_u[1024];
+            static int s_prefer_vanilla_shaders = -1;
+            if (s_prefer_vanilla_shaders < 0) {
+                const char *env = getenv("GTA4_PREFER_VANILLA_SHADERS");
+                s_prefer_vanilla_shaders = (env && env[0] == '0') ? 0 : 1;
+                fprintf(stderr,
+                        "[win32/vfs] GTA4_PREFER_VANILLA_SHADERS=%d "
+                        "(1=vanilla win32_30_* Early-Z/LRZ preserved, update/ fallback only for missing .fxc)\n",
+                        s_prefer_vanilla_shaders);
+            }
+            const int is_win32_30_shader = (strncasecmp(norm, "common/shaders/win32_30_", 24) == 0);
+            if (is_win32_30_shader && s_prefer_vanilla_shaders) {
+                char cand_v[1024];
+                struct stat st_v;
+                resolve_case_insensitive(base_dir, norm, cand_v, sizeof(cand_v), 0, 1);
+                if (stat(cand_v, &st_v) == 0 && S_ISREG(st_v.st_mode)) {
+                    snprintf(out_host, cap, "%s", cand_v);
+                    return 0;
+                }
+            }
             snprintf(upd_rel, sizeof(upd_rel), "update/%s", norm);
             resolve_case_insensitive(g_game_dir, upd_rel, cand_u, sizeof(cand_u), 0, 1);
             struct stat st_u;
@@ -1081,7 +1196,7 @@ int gta4_win32_resolve_path(const char *win_path, char *out_host, size_t cap, in
                 return 0;
             }
             /* Map shader variant folders (win32_30_atidx10, win32_30_nv8, etc.) to update/common/shaders/win32_30/ */
-            if (strncasecmp(norm, "common/shaders/win32_30_", 24) == 0) {
+            if (is_win32_30_shader) {
                 const char *sub = strchr(norm + 24, '/');
                 if (sub && sub[1]) {
                     snprintf(upd_rel, sizeof(upd_rel), "update/common/shaders/win32_30/%s", sub + 1);
@@ -1297,13 +1412,14 @@ typedef struct {
     hobj_kind_t kind;
     int         in_use;
     int         closed;
-    uint32_t    ref_cnt;
+    uint32_t    state_ref;
     union {
         struct {
             int      fd;
             int      is_std;
             int      writable;
             int      is_overlapped;
+            int32_t  inflight_io;
             int      is_mem_vfs;
             uint8_t *mem_buf;
             size_t   mem_size;
@@ -1365,6 +1481,8 @@ typedef struct {
             int             is_utility_named;
             int             is_protected_thread;
             int             pt_valid;
+            uint32_t        real_start_va;
+            int             dedicated_role; /* 0=none, 1=render, 2=audio, 3=rage_job, 4=bg */
         } thread;
         struct {
             kobj_find_item_t *items;
@@ -1375,12 +1493,36 @@ typedef struct {
     } u;
 } kobj_t;
 
-#define GTA4_MAX_HANDLES 8192
-#define GTA4_HANDLE_BASE 0x00010000u
+#define GTA4_MAX_HANDLES   8192
+#define GTA4_HANDLE_BASE   0x00010000u
+#define KOBJ_STATE_LIVE    0x80000000u
+#define KOBJ_STATE_CLOSING 0x40000000u
+#define KOBJ_REF_MASK      0x3FFFFFFFu
 
-static pthread_mutex_t g_htbl_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_htbl_lock   = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t        g_htbl_roving = 1u;
 static kobj_t g_htbl[GTA4_MAX_HANDLES];
 static _Thread_local kobj_t *g_tls_thread_obj = NULL;
+
+static pthread_mutex_t g_multi_wait_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_multi_wait_cv;
+static pthread_once_t  g_multi_wait_cv_once = PTHREAD_ONCE_INIT;
+static uint64_t        g_multi_wait_seq     = 0ull;
+static uint32_t        g_multi_waiters      = 0u;
+
+static void multi_wait_init_cv_once(void) { init_monotonic_cond(&g_multi_wait_cv); }
+static inline void multi_wait_ensure_cv_init(void) { pthread_once(&g_multi_wait_cv_once, multi_wait_init_cv_once); }
+
+static inline void notify_multi_waiters(void) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__builtin_expect(__atomic_load_n(&g_multi_waiters, __ATOMIC_RELAXED) != 0u, 0)) {
+        multi_wait_ensure_cv_init();
+        pthread_mutex_lock(&g_multi_wait_mtx);
+        __atomic_fetch_add(&g_multi_wait_seq, 1ull, __ATOMIC_RELEASE);
+        pthread_cond_broadcast(&g_multi_wait_cv);
+        pthread_mutex_unlock(&g_multi_wait_mtx);
+    }
+}
 
 static const char *bench_val_after_sep(const char *line) {
     if (!line) return "";
@@ -1562,15 +1704,21 @@ static void file_finalize_before_close_locked(kobj_t *obj) {
 
 static uint32_t htbl_alloc(hobj_kind_t kind, kobj_t **out_obj) {
     pthread_mutex_lock(&g_htbl_lock);
-    for (uint32_t i = 1; i < GTA4_MAX_HANDLES; ++i) {
-        if (!g_htbl[i].in_use) {
+    uint32_t start = g_htbl_roving;
+    if (start == 0u || start >= GTA4_MAX_HANDLES) start = 1u;
+    for (uint32_t n = 0; n < GTA4_MAX_HANDLES - 1u; ++n) {
+        uint32_t i = start + n;
+        if (i >= GTA4_MAX_HANDLES) i -= (GTA4_MAX_HANDLES - 1u);
+        if (!g_htbl[i].in_use &&
+            __atomic_load_n(&g_htbl[i].state_ref, __ATOMIC_ACQUIRE) == 0u) {
             memset(&g_htbl[i], 0, sizeof(g_htbl[i]));
             g_htbl[i].in_use  = 1;
             g_htbl[i].kind    = kind;
             g_htbl[i].closed  = 0;
-            g_htbl[i].ref_cnt = 0u;
             if (kind == HOBJ_FILE) g_htbl[i].u.file.fd = -1;
             if (kind == HOBJ_MAPPING) g_htbl[i].u.mapping.fd = -1;
+            __atomic_store_n(&g_htbl[i].state_ref, KOBJ_STATE_LIVE, __ATOMIC_RELEASE);
+            g_htbl_roving = (i + 1u >= GTA4_MAX_HANDLES) ? 1u : (i + 1u);
             if (out_obj) *out_obj = &g_htbl[i];
             pthread_mutex_unlock(&g_htbl_lock);
             return GTA4_HANDLE_BASE + i;
@@ -1623,29 +1771,35 @@ static void kobj_destroy_locked(kobj_t *obj) {
     obj->in_use  = 0;
     obj->kind    = HOBJ_NONE;
     obj->closed  = 0;
-    obj->ref_cnt = 0u;
+    __atomic_store_n(&obj->state_ref, 0u, __ATOMIC_RELEASE);
 }
 
-static kobj_t *htbl_acquire(uint32_t h) {
-    if (h < GTA4_HANDLE_BASE) return NULL;
+static inline kobj_t *htbl_acquire(uint32_t h) {
+    if (__builtin_expect(h < GTA4_HANDLE_BASE, 0)) return NULL;
     uint32_t idx = h - GTA4_HANDLE_BASE;
-    if (idx == 0 || idx >= GTA4_MAX_HANDLES) return NULL;
-    pthread_mutex_lock(&g_htbl_lock);
+    if (__builtin_expect(idx == 0u || idx >= GTA4_MAX_HANDLES, 0)) return NULL;
     kobj_t *obj = &g_htbl[idx];
-    if (!obj->in_use || obj->closed) {
-        pthread_mutex_unlock(&g_htbl_lock);
-        return NULL;
+    uint32_t sr = __atomic_load_n(&obj->state_ref, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (__builtin_expect((sr & (KOBJ_STATE_LIVE | KOBJ_STATE_CLOSING)) != KOBJ_STATE_LIVE, 0)) {
+            return NULL;
+        }
+        if (__atomic_compare_exchange_n(&obj->state_ref, &sr, sr + 1u, 1,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return obj;
+        }
     }
-    obj->ref_cnt++;
-    pthread_mutex_unlock(&g_htbl_lock);
-    return obj;
 }
 
-static void htbl_release(kobj_t *obj) {
-    if (!obj) return;
+static inline void htbl_release(kobj_t *obj) {
+    if (__builtin_expect(!obj, 0)) return;
+    uint32_t prev = __atomic_fetch_sub(&obj->state_ref, 1u, __ATOMIC_ACQ_REL);
+    if (__builtin_expect((prev & KOBJ_STATE_CLOSING) == 0u || (prev & KOBJ_REF_MASK) != 1u, 1)) {
+        return;
+    }
     pthread_mutex_lock(&g_htbl_lock);
-    if (obj->ref_cnt > 0u) obj->ref_cnt--;
-    if (obj->in_use && obj->closed && obj->ref_cnt == 0u) {
+    uint32_t cur = __atomic_load_n(&obj->state_ref, __ATOMIC_ACQUIRE);
+    if (obj->in_use && obj->closed && (cur & KOBJ_REF_MASK) == 0u) {
         if (obj->kind != HOBJ_THREAD || obj->u.thread.cleanup_ready) {
             kobj_destroy_locked(obj);
         }
@@ -1677,6 +1831,7 @@ static void win32_wake_all_waiters(void) {
         }
     }
     pthread_mutex_unlock(&g_htbl_lock);
+    notify_multi_waiters();
 }
 
 /* ============================================================================
@@ -1794,7 +1949,7 @@ static void cs_delete(uint32_t guest_va) {
 /* ============================================================================
  * VirtualAlloc & MapViewOfFile tracking tables
  * ============================================================================ */
-#define GTA4_MAX_VALLOCS 4096
+#define GTA4_INIT_VALLOCS 4096
 typedef struct {
     int      used;
     uint32_t base_va;     /* 4 KiB aligned guest VA returned to caller */
@@ -1805,8 +1960,24 @@ typedef struct {
     int      committed;
 } valloc_entry_t;
 
-static pthread_mutex_t g_valloc_lock = PTHREAD_MUTEX_INITIALIZER;
-static valloc_entry_t  g_vallocs[GTA4_MAX_VALLOCS];
+static pthread_mutex_t g_valloc_lock  = PTHREAD_MUTEX_INITIALIZER;
+static valloc_entry_t *g_vallocs      = NULL;
+static int             g_vallocs_cap  = 0;
+
+static int ensure_valloc_capacity_locked(int min_cap) {
+    if (g_vallocs && g_vallocs_cap >= min_cap) return 1;
+    int new_cap = g_vallocs_cap ? g_vallocs_cap : GTA4_INIT_VALLOCS;
+    while (new_cap < min_cap) {
+        if (new_cap > INT_MAX / 2) return 0;
+        new_cap *= 2;
+    }
+    valloc_entry_t *grown = (valloc_entry_t *)realloc(g_vallocs, (size_t)new_cap * sizeof(valloc_entry_t));
+    if (!grown) return 0;
+    memset(grown + g_vallocs_cap, 0, (size_t)(new_cap - g_vallocs_cap) * sizeof(valloc_entry_t));
+    g_vallocs     = grown;
+    g_vallocs_cap = new_cap;
+    return 1;
+}
 
 #define GTA4_MAX_MAP_VIEWS 512
 typedef struct {
@@ -2088,10 +2259,7 @@ static int str_contains_ci(const char *hay, const char *needle) {
 
 static int thread_name_is_utility(const char *name) {
     if (!name || !name[0]) return 0;
-    if (str_contains_ci(name, "Stream") ||
-        str_contains_ci(name, "Load") ||
-        str_contains_ci(name, "File") ||
-        str_contains_ci(name, "Bink")) {
+    if (str_contains_ci(name, "Bink")) {
         return 1;
     }
     for (const char *p = name; p[0] && p[1]; ++p) {
@@ -2135,15 +2303,26 @@ static void guest_thread_release_resources(void) {
 
 static void guest_thread_mark_exited(kobj_t *obj, uint32_t exit_code) {
     if (obj && obj->kind == HOBJ_THREAD) {
+        pid_t exited_ktid = 0;
         pthread_mutex_lock(&obj->u.thread.mtx);
         obj->u.thread.exit_code = exit_code;
         obj->u.thread.exited    = 1;
+        exited_ktid = obj->u.thread.ktid;
         pthread_cond_broadcast(&obj->u.thread.cv);
         pthread_mutex_unlock(&obj->u.thread.mtx);
+        notify_multi_waiters();
+#if defined(__linux__) || defined(__ANDROID__)
+        if (exited_ktid > 0) {
+            gta4_sched_unregister_worker_tid((int32_t)exited_ktid);
+        }
+#else
+        (void)exited_ktid;
+#endif
 
         pthread_mutex_lock(&g_htbl_lock);
         obj->u.thread.cleanup_ready = 1;
-        if (obj->in_use && obj->kind == HOBJ_THREAD && obj->closed && obj->ref_cnt == 0u) {
+        uint32_t cur = __atomic_load_n(&obj->state_ref, __ATOMIC_ACQUIRE);
+        if (obj->in_use && obj->kind == HOBJ_THREAD && obj->closed && (cur & KOBJ_REF_MASK) == 0u) {
             kobj_destroy_locked(obj);
         }
         pthread_mutex_unlock(&g_htbl_lock);
@@ -2183,7 +2362,22 @@ static void *guest_thread_trampoline(void *arg) {
     uint32_t aff_mask = obj->u.thread.affinity_mask;
     uint32_t tid      = obj->u.thread.tid;
     uint32_t start_va = obj->u.thread.start_va;
+    uint32_t real_fn  = obj->u.thread.real_start_va ? obj->u.thread.real_start_va : start_va;
     uint32_t param    = obj->u.thread.param;
+    /* Classify RAGE thread roles AFTER waking from CREATE_SUSPENDED so SetThreadPriority has run! */
+    int ded_role = 0;
+    if (real_fn == 0x0126A370u) {
+        ded_role = 1; /* grcDevice Render thread -> CPU 6 */
+        is_prot  = 1;
+        obj->u.thread.is_protected_thread = 1;
+    } else if (is_audio) {
+        ded_role = 2; /* Audio mixer / controller / stream -> CPU 0..1, nice -8 */
+    } else if (!is_util && ((real_fn == 0x00D9F080u && init_prio >= 0) || real_fn == 0x012006D0u)) {
+        ded_role = 3; /* Primary Fork-Join Job / phSimulator solver worker -> CPU 2..4, nice -6 */
+    } else {
+        ded_role = 4; /* Zlib streamer / low-prio pool / I/O / pathfinder / bg -> CPU 0..1, nice 0 */
+    }
+    obj->u.thread.dedicated_role = ded_role;
     __atomic_store_n(&obj->u.thread.qos_pending, 0, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&obj->u.thread.mtx);
 
@@ -2193,10 +2387,14 @@ static void *guest_thread_trampoline(void *arg) {
 #if defined(__linux__) || defined(__ANDROID__) || defined(__APPLE__)
     {
         char tname[16];
-        if (is_audio) {
-            snprintf(tname, sizeof(tname), "GTA4_AudMix_%u", tid);
+        if (ded_role == 1) {
+            snprintf(tname, sizeof(tname), "GTA4_Render");
+        } else if (ded_role == 2) {
+            snprintf(tname, sizeof(tname), "GTA4_Aud_%u", tid);
+        } else if (ded_role == 3) {
+            snprintf(tname, sizeof(tname), "GTA4_Job_%u", tid);
         } else {
-            snprintf(tname, sizeof(tname), "GTA4_W32_%u", tid);
+            snprintf(tname, sizeof(tname), "GTA4_Bg_%u", tid);
         }
 #ifdef __APPLE__
         (void)pthread_setname_np(tname);
@@ -2205,25 +2403,30 @@ static void *guest_thread_trampoline(void *arg) {
 #endif
     }
 #endif
-    if (is_audio) {
+    if (ded_role == 1) {
+        (void)gta4_sched_register_render_thread();
+    } else if (ded_role == 2) {
         (void)gta4_sched_pin_role(GTA4_THREAD_AUDIO);
 #if defined(SYS_gettid) && !defined(__APPLE__)
         {
-            int32_t ktid = (int32_t)syscall(SYS_gettid);
-            if (ktid > 0) gta4_sched_attach_adpf_threads(&ktid, 1, 0LL);
+            const char *leg = getenv("GTA4_ADPF_LEGACY_SESSION");
+            if (leg && leg[0] == '1') {
+                int32_t ktid = (int32_t)syscall(SYS_gettid);
+                if (ktid > 0) gta4_sched_attach_adpf_threads(&ktid, 1, 0LL);
+            }
         }
 #endif
-    } else {
+    } else if (ded_role == 3) {
 #ifdef __APPLE__
-        if (is_util && !is_prot) {
-            (void)gta4_sched_pin_role(GTA4_THREAD_STREAMER);
-        }
+        (void)gta4_sched_pin_role(GTA4_THREAD_PHYSICS);
 #else
-        (void)gta4_sched_pin_role(GTA4_THREAD_STREAMER);
+        (void)gta4_sched_pin_role(GTA4_THREAD_PHYSICS);
 #if defined(SYS_gettid)
         gta4_sched_register_worker_tid((int32_t)syscall(SYS_gettid));
 #endif
 #endif
+    } else {
+        (void)gta4_sched_pin_role(GTA4_THREAD_BACKGROUND);
     }
 #ifdef __APPLE__
     {
@@ -2233,9 +2436,15 @@ static void *guest_thread_trampoline(void *arg) {
         apply_win32_thread_priority(0, eff_prio);
     }
 #else
-    if (init_prio != 0) apply_win32_thread_priority(0, is_audio && init_prio < 2 ? 2 : init_prio);
+    if (ded_role == 2) {
+        apply_win32_thread_priority(0, 2); /* nice -8 */
+    } else if (ded_role == 1 || ded_role == 3) {
+        (void)setpriority(PRIO_PROCESS, 0, -6);
+    } else if (init_prio != 0 && ded_role == 0) {
+        apply_win32_thread_priority(0, init_prio);
+    }
 #endif
-    if (has_aff && !is_audio) (void)gta4_sched_pin_guest_affinity_tid(0, aff_mask);
+    if (has_aff && !is_audio && ded_role == 0) (void)gta4_sched_pin_guest_affinity_tid(0, aff_mask);
 
     uint32_t alloc_stack_size = stack_size ? stack_size : (2u * 1024u * 1024u);
     uint32_t stack_bottom = 0u;
@@ -2251,12 +2460,22 @@ static void *guest_thread_trampoline(void *arg) {
     g_tls_stack_bottom = stack_bottom;
     g_tls_stack_size   = alloc_stack_size;
 
-    CPU cpu;
-    memset(&cpu, 0, sizeof(cpu));
-    cpu.esp     = stack_top;
-    cpu.fs_base = tib_va;
-    gta4_tls_set_current_cpu(&cpu);
-    gta4_tls_run_callbacks(&cpu, GTA4_DLL_THREAD_ATTACH);
+    void *cpu_raw = NULL;
+    if (posix_memalign(&cpu_raw, 64u, sizeof(CPU)) != 0 || !cpu_raw) {
+        if (tib_va) gta4_tib_free(tib_va);
+        if (stack_bottom) gta4_stack_free(stack_bottom, alloc_stack_size);
+        g_tls_tib_va       = 0u;
+        g_tls_stack_bottom = 0u;
+        g_tls_stack_size   = 0u;
+        guest_thread_mark_exited(obj, 1u);
+        return NULL;
+    }
+    CPU * const cpu = (CPU *)cpu_raw;
+    memset(cpu, 0, sizeof(*cpu));
+    cpu->esp     = stack_top;
+    cpu->fs_base = tib_va;
+    gta4_tls_set_current_cpu(cpu);
+    gta4_tls_run_callbacks(cpu, GTA4_DLL_THREAD_ATTACH);
 
     volatile int unwound_on_shutdown = 0;
     jmp_buf worker_exit_jb;
@@ -2264,9 +2483,9 @@ static void *guest_thread_trampoline(void *arg) {
         g_tls_worker_exit_jmpbuf = &worker_exit_jb;
         flush_self_qos_if_pending();
         /* __stdcall DWORD ThreadProc(LPVOID lpParameter) */
-        push32(&cpu, param);
-        push32(&cpu, 0x0EFFFFF0u);
-        dispatch(&cpu, start_va);
+        push32(cpu, param);
+        push32(cpu, 0x0EFFFFF0u);
+        dispatch(cpu, start_va);
         g_tls_worker_exit_jmpbuf = NULL;
     } else {
         g_tls_worker_exit_jmpbuf = NULL;
@@ -2274,10 +2493,12 @@ static void *guest_thread_trampoline(void *arg) {
     }
 
     if (!unwound_on_shutdown) {
-        gta4_tls_run_callbacks(&cpu, GTA4_DLL_THREAD_DETACH);
+        gta4_tls_run_callbacks(cpu, GTA4_DLL_THREAD_DETACH);
     }
+    uint32_t exit_code = unwound_on_shutdown ? 0u : cpu->eax;
     guest_thread_release_resources();
-    guest_thread_mark_exited(obj, unwound_on_shutdown ? 0u : cpu.eax);
+    free(cpu);
+    guest_thread_mark_exited(obj, exit_code);
     return NULL;
 }
 
@@ -2304,8 +2525,8 @@ uint32_t gta4_wait_handle(uint32_t handle, uint32_t timeout_ms) {
     if (!obj) return GTA4_WAIT_FAILED;
 
     struct timespec deadline;
-    int has_deadline = (timeout_ms != 0xFFFFFFFFu);
-    if (has_deadline) make_abs_timeout(&deadline, timeout_ms);
+    const int has_deadline = (timeout_ms != 0u && timeout_ms != 0xFFFFFFFFu);
+    int deadline_ready = 0;
 
     uint32_t res = GTA4_WAIT_OBJECT_0;
     if (obj->kind == HOBJ_EVENT) {
@@ -2321,6 +2542,7 @@ uint32_t gta4_wait_handle(uint32_t handle, uint32_t timeout_ms) {
                 return GTA4_WAIT_OBJECT_0;
             }
             if (timeout_ms == 0u) { res = GTA4_WAIT_TIMEOUT; break; }
+            if (has_deadline && !deadline_ready) { make_abs_timeout(&deadline, timeout_ms); deadline_ready = 1; }
             int rc = has_deadline
                 ? cond_timedwait_monotonic_abs(&obj->u.event.cv, &obj->u.event.mtx, &deadline)
                 : pthread_cond_wait(&obj->u.event.cv, &obj->u.event.mtx);
@@ -2338,6 +2560,7 @@ uint32_t gta4_wait_handle(uint32_t handle, uint32_t timeout_ms) {
         while (obj->u.mutex.owner_tid != 0u && obj->u.mutex.owner_tid != self_tid &&
                !gta4_win32_is_shutting_down()) {
             if (timeout_ms == 0u) { res = GTA4_WAIT_TIMEOUT; break; }
+            if (has_deadline && !deadline_ready) { make_abs_timeout(&deadline, timeout_ms); deadline_ready = 1; }
             int rc = has_deadline
                 ? cond_timedwait_monotonic_abs(&obj->u.mutex.cv, &obj->u.mutex.mtx, &deadline)
                 : pthread_cond_wait(&obj->u.mutex.cv, &obj->u.mutex.mtx);
@@ -2353,6 +2576,7 @@ uint32_t gta4_wait_handle(uint32_t handle, uint32_t timeout_ms) {
         pthread_mutex_lock(&obj->u.sem.mtx);
         while (obj->u.sem.count <= 0 && !gta4_win32_is_shutting_down()) {
             if (timeout_ms == 0u) { res = GTA4_WAIT_TIMEOUT; break; }
+            if (has_deadline && !deadline_ready) { make_abs_timeout(&deadline, timeout_ms); deadline_ready = 1; }
             int rc = has_deadline
                 ? cond_timedwait_monotonic_abs(&obj->u.sem.cv, &obj->u.sem.mtx, &deadline)
                 : pthread_cond_wait(&obj->u.sem.cv, &obj->u.sem.mtx);
@@ -2367,6 +2591,7 @@ uint32_t gta4_wait_handle(uint32_t handle, uint32_t timeout_ms) {
         pthread_mutex_lock(&obj->u.thread.mtx);
         while (!obj->u.thread.exited && !gta4_win32_is_shutting_down()) {
             if (timeout_ms == 0u) { res = GTA4_WAIT_TIMEOUT; break; }
+            if (has_deadline && !deadline_ready) { make_abs_timeout(&deadline, timeout_ms); deadline_ready = 1; }
             int rc = has_deadline
                 ? cond_timedwait_monotonic_abs(&obj->u.thread.cv, &obj->u.thread.mtx, &deadline)
                 : pthread_cond_wait(&obj->u.thread.cv, &obj->u.thread.mtx);
@@ -2408,24 +2633,56 @@ uint32_t gta4_wait_multiple(uint32_t count, const uint32_t *handles, int wait_al
         return GTA4_WAIT_OBJECT_0;
     }
 
-    uint64_t start = gta4_monotonic_ms();
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (gta4_wait_handle(handles[i], 0u) == GTA4_WAIT_OBJECT_0) {
+            return GTA4_WAIT_OBJECT_0 + i;
+        }
+    }
+    if (timeout_ms == 0u) return GTA4_WAIT_TIMEOUT;
+
+    multi_wait_ensure_cv_init();
+    uint64_t start = (timeout_ms != 0xFFFFFFFFu) ? gta4_monotonic_ms() : 0ull;
+    uint32_t out_res = GTA4_WAIT_TIMEOUT;
+    __atomic_add_fetch(&g_multi_waiters, 1u, __ATOMIC_SEQ_CST);
     for (;;) {
         if (gta4_win32_is_shutting_down()) {
-            gta4_win32_maybe_unwind_worker();
-            return GTA4_WAIT_FAILED;
+            out_res = GTA4_WAIT_FAILED;
+            break;
         }
+        uint64_t seen_seq = __atomic_load_n(&g_multi_wait_seq, __ATOMIC_SEQ_CST);
+        int found = 0;
         for (uint32_t i = 0u; i < count; ++i) {
             if (gta4_wait_handle(handles[i], 0u) == GTA4_WAIT_OBJECT_0) {
-                return GTA4_WAIT_OBJECT_0 + i;
+                out_res = GTA4_WAIT_OBJECT_0 + i;
+                found = 1;
+                break;
             }
         }
-        if (timeout_ms == 0u) return GTA4_WAIT_TIMEOUT;
-        if (timeout_ms != 0xFFFFFFFFu && (gta4_monotonic_ms() - start) >= (uint64_t)timeout_ms) {
-            return GTA4_WAIT_TIMEOUT;
+        if (found) break;
+        uint32_t slice_ms = 5u;
+        if (timeout_ms != 0xFFFFFFFFu) {
+            uint64_t elapsed = gta4_monotonic_ms() - start;
+            if (elapsed >= (uint64_t)timeout_ms) {
+                out_res = GTA4_WAIT_TIMEOUT;
+                break;
+            }
+            uint64_t rem = (uint64_t)timeout_ms - elapsed;
+            if (rem < (uint64_t)slice_ms) slice_ms = (uint32_t)rem;
         }
-        struct timespec ts = { 0, 500000L }; /* 0.5 ms poll slice */
-        nanosleep(&ts, NULL);
+        struct timespec slice_dl;
+        make_abs_timeout(&slice_dl, slice_ms);
+        pthread_mutex_lock(&g_multi_wait_mtx);
+        if (__atomic_load_n(&g_multi_wait_seq, __ATOMIC_ACQUIRE) == seen_seq &&
+            !gta4_win32_is_shutting_down()) {
+            (void)cond_timedwait_monotonic_abs(&g_multi_wait_cv, &g_multi_wait_mtx, &slice_dl);
+        }
+        pthread_mutex_unlock(&g_multi_wait_mtx);
     }
+    __atomic_sub_fetch(&g_multi_waiters, 1u, __ATOMIC_SEQ_CST);
+    if (out_res == GTA4_WAIT_FAILED && gta4_win32_is_shutting_down()) {
+        gta4_win32_maybe_unwind_worker();
+    }
+    return out_res;
 }
 
 /* ============================================================================
@@ -2487,9 +2744,12 @@ void gta4_win32_set_main_exit_jmpbuf(void *jmpbuf_ptr, int valid) {
     }
 }
 
+static void async_io_shutdown(void);
+
 void gta4_win32_shutdown(void) {
     __atomic_store_n(&g_shutting_down, 1, __ATOMIC_SEQ_CST);
     gta4_win32_set_app_paused(0);
+    async_io_shutdown();
     g_tls_main_exit_jmpbuf = NULL;
     __atomic_store_n(&g_has_main_exit_jmpbuf, 0, __ATOMIC_RELEASE);
     win32_wake_all_waiters();
@@ -2511,11 +2771,15 @@ void gta4_win32_shutdown(void) {
         if (!g_htbl[i].in_use) continue;
         if (remaining > 0u && g_htbl[i].kind == HOBJ_THREAD && !g_htbl[i].u.thread.cleanup_ready) {
             g_htbl[i].closed = 1;
+            __atomic_or_fetch(&g_htbl[i].state_ref, KOBJ_STATE_CLOSING, __ATOMIC_ACQ_REL);
             continue;
         }
         kobj_destroy_locked(&g_htbl[i]);
     }
-    if (remaining == 0u) memset(g_htbl, 0, sizeof(g_htbl));
+    if (remaining == 0u) {
+        memset(g_htbl, 0, sizeof(g_htbl));
+        g_htbl_roving = 1u;
+    }
     pthread_mutex_unlock(&g_htbl_lock);
 
     if (remaining == 0u) {
@@ -2528,7 +2792,11 @@ void gta4_win32_shutdown(void) {
     }
 
     pthread_mutex_lock(&g_valloc_lock);
-    memset(g_vallocs, 0, sizeof(g_vallocs));
+    if (g_vallocs) {
+        free(g_vallocs);
+        g_vallocs = NULL;
+    }
+    g_vallocs_cap = 0;
     pthread_mutex_unlock(&g_valloc_lock);
 
     pthread_mutex_lock(&g_mapview_lock);
@@ -2543,6 +2811,7 @@ void gta4_win32_shutdown(void) {
     pthread_mutex_unlock(&g_mod_lock);
 
     gta4_vfs_clear_virtual_files();
+    invalidate_dir_cache();
     gta4_win32_invalidate_path_cache();
     g_cmdline_a_va        = 0u;
     g_cmdline_w_va        = 0u;
@@ -3069,8 +3338,7 @@ static void k32_RaiseException(CPU *c) {
                             if (g_htbl[i].in_use && !g_htbl[i].closed &&
                                 g_htbl[i].kind == HOBJ_THREAD &&
                                 g_htbl[i].u.thread.tid == th_tid) {
-                                target = &g_htbl[i];
-                                target->ref_cnt++;
+                                target = htbl_acquire(GTA4_HANDLE_BASE + i);
                                 break;
                             }
                         }
@@ -3199,7 +3467,7 @@ static void k32_VirtualAlloc(CPU *c) {
     if (lp_addr != 0u) {
         uint32_t aligned_in = lp_addr & ~4095u;
         pthread_mutex_lock(&g_valloc_lock);
-        for (int i = 0; i < GTA4_MAX_VALLOCS; ++i) {
+        for (int i = 0; i < g_vallocs_cap; ++i) {
             if (g_vallocs[i].used &&
                 aligned_in >= g_vallocs[i].base_va &&
                 aligned_in < g_vallocs[i].base_va + g_vallocs[i].req_size) {
@@ -3242,8 +3510,16 @@ static void k32_VirtualAlloc(CPU *c) {
     uint32_t aligned_va = (raw_va + 4095u) & ~4095u;
     pthread_mutex_lock(&g_valloc_lock);
     int slot = -1;
-    for (int i = 0; i < GTA4_MAX_VALLOCS; ++i) {
-        if (!g_vallocs[i].used) { slot = i; break; }
+    if (ensure_valloc_capacity_locked(GTA4_INIT_VALLOCS)) {
+        for (int i = 0; i < g_vallocs_cap; ++i) {
+            if (!g_vallocs[i].used) { slot = i; break; }
+        }
+        if (slot < 0) {
+            int old_cap = g_vallocs_cap;
+            if (ensure_valloc_capacity_locked(old_cap + 1)) {
+                slot = old_cap;
+            }
+        }
     }
     if (slot >= 0) {
         g_vallocs[slot].used      = 1;
@@ -3277,7 +3553,7 @@ static void k32_VirtualFree(CPU *c) {
     int found = 0;
 
     pthread_mutex_lock(&g_valloc_lock);
-    for (int i = 0; i < GTA4_MAX_VALLOCS; ++i) {
+    for (int i = 0; i < g_vallocs_cap; ++i) {
         if (g_vallocs[i].used && g_vallocs[i].base_va == lp_addr) {
             found = 1;
             if (free_type & 0x8000u) { /* MEM_RELEASE */
@@ -3325,7 +3601,7 @@ static void k32_VirtualQuery(CPU *c) {
 
     int found = 0;
     pthread_mutex_lock(&g_valloc_lock);
-    for (int i = 0; i < GTA4_MAX_VALLOCS; ++i) {
+    for (int i = 0; i < g_vallocs_cap; ++i) {
         if (g_vallocs[i].used &&
             lp_addr >= g_vallocs[i].base_va &&
             lp_addr < g_vallocs[i].base_va + g_vallocs[i].req_size) {
@@ -3840,6 +4116,7 @@ void gta4_kernel32_signal_event(uint32_t handle) {
     obj->u.event.signaled = 1;
     pthread_cond_broadcast(&obj->u.event.cv);
     pthread_mutex_unlock(&obj->u.event.mtx);
+    notify_multi_waiters();
     htbl_release(obj);
 }
 
@@ -3868,6 +4145,7 @@ static void k32_SetEvent(CPU *c) {
     obj->u.event.signaled = 1;
     pthread_cond_broadcast(&obj->u.event.cv);
     pthread_mutex_unlock(&obj->u.event.mtx);
+    notify_multi_waiters();
     htbl_release(obj);
     GTA4_RET_STDCALL(c, 1, 1u);
 }
@@ -3906,15 +4184,18 @@ static void k32_ReleaseMutex(CPU *c) {
         GTA4_RET_STDCALL(c, 1, 0u);
         return;
     }
+    int freed = 0;
     pthread_mutex_lock(&obj->u.mutex.mtx);
     if (obj->u.mutex.owner_tid == current_tid(c) && obj->u.mutex.lock_count > 0) {
         obj->u.mutex.lock_count--;
         if (obj->u.mutex.lock_count == 0) {
             obj->u.mutex.owner_tid = 0u;
             pthread_cond_signal(&obj->u.mutex.cv);
+            freed = 1;
         }
     }
     pthread_mutex_unlock(&obj->u.mutex.mtx);
+    if (freed) notify_multi_waiters();
     htbl_release(obj);
     GTA4_RET_STDCALL(c, 1, 1u);
 }
@@ -3947,6 +4228,7 @@ static void k32_ReleaseSemaphore(CPU *c) {
         pthread_cond_broadcast(&obj->u.sem.cv);
     }
     pthread_mutex_unlock(&obj->u.sem.mtx);
+    if (ok) notify_multi_waiters();
     htbl_release(obj);
     if (prev_va) wr32(prev_va, (uint32_t)old);
     GTA4_RET_STDCALL(c, 3, (uint32_t)ok);
@@ -3970,17 +4252,42 @@ static void k32_WaitForMultipleObjects(CPU *c) {
     GTA4_RET_STDCALL(c, 4, gta4_wait_multiple(count, handles, wait_all != 0u, timeout));
 }
 
+static void sleep_wait_while_paused_worker(void) {
+    if (!g_tls_worker_exit_jmpbuf || g_tls_main_exit_jmpbuf != NULL) return;
+    pause_ensure_cv_init();
+    while (gta4_win32_is_app_paused()) {
+        if (gta4_win32_is_shutting_down()) gta4_win32_maybe_unwind_worker();
+        struct timespec dl;
+        make_abs_timeout(&dl, 50u);
+        pthread_mutex_lock(&g_pause_lock);
+        if (gta4_win32_is_app_paused() && !gta4_win32_is_shutting_down()) {
+            (void)cond_timedwait_monotonic_abs(&g_pause_cv, &g_pause_lock, &dl);
+        }
+        pthread_mutex_unlock(&g_pause_lock);
+    }
+    if (gta4_win32_is_shutting_down()) gta4_win32_maybe_unwind_worker();
+}
+
 static void k32_Sleep(CPU *c) {
     uint32_t ms = GTA4_ARG(c, 0);
     flush_self_qos_if_pending();
     if (gta4_win32_is_shutting_down()) gta4_win32_maybe_unwind_worker();
+    sleep_wait_while_paused_worker();
     if (ms == 0u) {
         struct timespec ts = { 0, 50000L };
         nanosleep(&ts, NULL);
-    } else if (ms != 0xFFFFFFFFu) {
+    } else if (ms == 0xFFFFFFFFu) {
+        for (;;) {
+            if (gta4_win32_is_shutting_down()) gta4_win32_maybe_unwind_worker();
+            sleep_wait_while_paused_worker();
+            struct timespec ts = { 0, 50000000L };
+            nanosleep(&ts, NULL);
+        }
+    } else {
         uint32_t rem = ms;
         while (rem > 0u) {
             if (gta4_win32_is_shutting_down()) gta4_win32_maybe_unwind_worker();
+            sleep_wait_while_paused_worker();
             uint32_t slice = (rem > 50u) ? 50u : rem;
             struct timespec ts = { 0, (long)slice * 1000000L };
             nanosleep(&ts, NULL);
@@ -4019,7 +4326,17 @@ static void k32_CreateThread(CPU *c) {
     obj->u.thread.suspended    = (flags & 0x04u) ? 1 : 0;
     obj->u.thread.open_handles = 1u;
     obj->u.thread.exit_code    = 259u;
-    if (start_va == 0x01211C10u || start_va == 0x01211890u) {
+    uint32_t real_fn = start_va;
+    if (start_va == 0x00D93D40u && param >= 0x10000u) {
+        int pprot = 0;
+        if (gta4_mem_query(param, NULL, NULL, &pprot) == 1 && (pprot & GTA4_PROT_READ) != 0) {
+            real_fn = rd32(param);
+        }
+    }
+    obj->u.thread.real_start_va = real_fn;
+    if (real_fn == 0x01211C10u || real_fn == 0x01211890u ||
+        real_fn == 0x01225360u || real_fn == 0x012513B0u ||
+        real_fn == 0x012134A0u) {
         obj->u.thread.is_audio_thread     = 1;
         obj->u.thread.is_protected_thread = 1;
         obj->u.thread.priority            = 2; /* THREAD_PRIORITY_HIGHEST -> nice -8 */
@@ -4052,6 +4369,11 @@ static void k32_CreateThread(CPU *c) {
                                    ? QOS_CLASS_USER_INTERACTIVE
                                    : QOS_CLASS_USER_INITIATED;
         (void)pthread_attr_set_qos_class_np(&pt_attr, init_qos, 0);
+        pt_pattr = &pt_attr;
+    }
+#elif defined(__ANDROID__) || defined(__linux__)
+    if (pthread_attr_init(&pt_attr) == 0) {
+        (void)pthread_attr_setstacksize(&pt_attr, 4u * 1024u * 1024u);
         pt_pattr = &pt_attr;
     }
 #endif
@@ -4102,6 +4424,8 @@ static void k32_OpenThread(CPU *c) {
             g_htbl[i].u.thread.tid == tid) {
             g_htbl[i].u.thread.open_handles++;
             g_htbl[i].closed = 0;
+            __atomic_and_fetch(&g_htbl[i].state_ref, ~KOBJ_STATE_CLOSING, __ATOMIC_ACQ_REL);
+            __atomic_or_fetch(&g_htbl[i].state_ref, KOBJ_STATE_LIVE, __ATOMIC_RELEASE);
             pthread_mutex_unlock(&g_htbl_lock);
             GTA4_RET_STDCALL(c, 3, GTA4_HANDLE_BASE + i);
             return;
@@ -4212,8 +4536,9 @@ static void k32_SetThreadAffinityMask(CPU *c) {
     pid_t ktid = obj->u.thread.ktid;
     int exited = obj->u.thread.exited;
     int is_audio = obj->u.thread.is_audio_thread;
+    int ded_role = obj->u.thread.dedicated_role;
     pthread_mutex_unlock(&obj->u.thread.mtx);
-    if (!is_audio) {
+    if (!is_audio && ded_role == 0) {
         if (obj == g_tls_thread_obj) {
             (void)gta4_sched_pin_guest_affinity_tid(0, mask);
         } else if (!exited && ktid > 0) {
@@ -4264,11 +4589,13 @@ static void k32_CloseHandle(CPU *c) {
         if (obj->u.thread.open_handles > 0u) obj->u.thread.open_handles--;
         if (obj->u.thread.open_handles == 0u) {
             obj->closed = 1;
-            if (obj->ref_cnt == 0u && obj->u.thread.cleanup_ready) kobj_destroy_locked(obj);
+            uint32_t cur = __atomic_or_fetch(&obj->state_ref, KOBJ_STATE_CLOSING, __ATOMIC_ACQ_REL);
+            if ((cur & KOBJ_REF_MASK) == 0u && obj->u.thread.cleanup_ready) kobj_destroy_locked(obj);
         }
     } else {
         obj->closed = 1;
-        if (obj->ref_cnt == 0u) kobj_destroy_locked(obj);
+        uint32_t cur = __atomic_or_fetch(&obj->state_ref, KOBJ_STATE_CLOSING, __ATOMIC_ACQ_REL);
+        if ((cur & KOBJ_REF_MASK) == 0u) kobj_destroy_locked(obj);
     }
     pthread_mutex_unlock(&g_htbl_lock);
     GTA4_RET_STDCALL(c, 1, 1u);
@@ -4385,6 +4712,15 @@ static uint32_t open_win32_file(CPU *c, const char *win_path, uint32_t access,
     obj->u.file.fd            = fd;
     obj->u.file.writable      = is_writable_open;
     obj->u.file.is_overlapped = (flags_attrs & 0x40000000u) ? 1 : 0;
+#if defined(POSIX_FADV_RANDOM)
+    if (!is_writable_open && fd >= 0) {
+        size_t hlen = strlen(host_path);
+        if (hlen > 4u && (strcasecmp(host_path + hlen - 4u, ".rpf") == 0 ||
+                          strcasecmp(host_path + hlen - 4u, ".img") == 0)) {
+            (void)posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+        }
+    }
+#endif
     if (is_writable_open &&
         (strstr(host_path, "/Benchmarks/") != NULL || strstr(host_path, "/benchmarks/") != NULL)) {
         size_t hlen = strlen(host_path);
@@ -4453,8 +4789,131 @@ static void signal_overlapped_event(uint32_t ovl_va) {
             ev->u.event.signaled = 1;
             pthread_cond_broadcast(&ev->u.event.cv);
             pthread_mutex_unlock(&ev->u.event.mtx);
+            notify_multi_waiters();
         }
         if (ev) htbl_release(ev);
+    }
+}
+
+#ifndef GTA4_ERROR_IO_PENDING
+#define GTA4_ERROR_IO_PENDING 997u
+#endif
+#define GTA4_ASYNC_IO_CAP 256u
+#define GTA4_ASYNC_IO_WORKERS 2
+
+typedef struct {
+    kobj_t   *obj;
+    int       fd;
+    uint8_t  *dst;
+    size_t    nbytes;
+    uint64_t  off;
+    uint32_t  ovl_va;
+} gta4_async_io_job_t;
+
+static pthread_mutex_t     g_async_io_mtx     = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t      g_async_io_cv      = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t      g_async_io_done_cv = PTHREAD_COND_INITIALIZER;
+static gta4_async_io_job_t g_async_io_q[GTA4_ASYNC_IO_CAP];
+static uint32_t            g_async_io_head    = 0u;
+static uint32_t            g_async_io_tail    = 0u;
+static int                 g_async_io_started = 0;
+static int                 g_async_io_stop    = 0;
+static pthread_t           g_async_io_threads[GTA4_ASYNC_IO_WORKERS];
+
+static ssize_t pread_chunk_fast(int fd, void *buf, size_t len, uint64_t off) {
+#if (defined(__ANDROID__) || defined(__linux__)) && defined(SYS_preadv2)
+    struct iovec iov;
+    iov.iov_base = buf;
+    iov.iov_len  = len;
+    ssize_t r = syscall(SYS_preadv2, fd, &iov, 1,
+                        (unsigned long)(off & 0xFFFFFFFFull),
+                        (unsigned long)(off >> 32), 0);
+    if (r >= 0 || errno != ENOSYS) return r;
+#endif
+    return pread(fd, buf, len, (off_t)off);
+}
+
+static void *async_io_worker_main(void *arg) {
+    int idx = (int)(intptr_t)arg;
+    char tname[16];
+    snprintf(tname, sizeof(tname), "GTA4_AsyncIO%d", idx);
+#if defined(__linux__) || defined(__ANDROID__)
+    (void)pthread_setname_np(pthread_self(), tname);
+#elif defined(__APPLE__)
+    (void)pthread_setname_np(tname);
+#endif
+    (void)gta4_sched_pin_role(GTA4_THREAD_STREAMER);
+
+    for (;;) {
+        pthread_mutex_lock(&g_async_io_mtx);
+        while (g_async_io_head == g_async_io_tail && !g_async_io_stop) {
+            pthread_cond_wait(&g_async_io_cv, &g_async_io_mtx);
+        }
+        if (g_async_io_head == g_async_io_tail && g_async_io_stop) {
+            pthread_mutex_unlock(&g_async_io_mtx);
+            break;
+        }
+        gta4_async_io_job_t job = g_async_io_q[g_async_io_tail % GTA4_ASYNC_IO_CAP];
+        g_async_io_tail++;
+        pthread_mutex_unlock(&g_async_io_mtx);
+
+        size_t done = 0u;
+        int err = 0;
+        while (done < job.nbytes) {
+            ssize_t r = pread_chunk_fast(job.fd, job.dst + done, job.nbytes - done, job.off + done);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                err = 1;
+                break;
+            }
+            if (r == 0) break;
+            done += (size_t)r;
+        }
+        wr32(job.ovl_va + 4u, (uint32_t)done);
+        __atomic_store_n((uint32_t *)GTA4_PTR(job.ovl_va + 0u),
+                         err ? 0xC0000001u : 0u, __ATOMIC_RELEASE);
+        __atomic_sub_fetch(&job.obj->u.file.inflight_io, 1, __ATOMIC_ACQ_REL);
+        pthread_mutex_lock(&g_async_io_mtx);
+        pthread_cond_broadcast(&g_async_io_done_cv);
+        pthread_mutex_unlock(&g_async_io_mtx);
+        signal_overlapped_event(job.ovl_va);
+        htbl_release(job.obj);
+    }
+    return NULL;
+}
+
+static void async_io_ensure_started(void) {
+    pthread_mutex_lock(&g_async_io_mtx);
+    if (!g_async_io_started && !g_async_io_stop) {
+        g_async_io_started = 1;
+        for (int i = 0; i < GTA4_ASYNC_IO_WORKERS; ++i) {
+            if (pthread_create(&g_async_io_threads[i], NULL, async_io_worker_main, (void *)(intptr_t)i) != 0) {
+                g_async_io_started = 0;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_async_io_mtx);
+}
+
+static void async_io_shutdown(void) {
+    int started = 0;
+    pthread_mutex_lock(&g_async_io_mtx);
+    started = g_async_io_started;
+    g_async_io_stop = 1;
+    pthread_cond_broadcast(&g_async_io_cv);
+    pthread_cond_broadcast(&g_async_io_done_cv);
+    pthread_mutex_unlock(&g_async_io_mtx);
+    if (started) {
+        for (int i = 0; i < GTA4_ASYNC_IO_WORKERS; ++i) {
+            pthread_join(g_async_io_threads[i], NULL);
+        }
+        pthread_mutex_lock(&g_async_io_mtx);
+        g_async_io_started = 0;
+        g_async_io_stop = 0;
+        g_async_io_head = 0u;
+        g_async_io_tail = 0u;
+        pthread_mutex_unlock(&g_async_io_mtx);
     }
 }
 
@@ -4497,27 +4956,54 @@ static void k32_ReadFile(CPU *c) {
         } else {
             obj->u.file.mem_pos = pos + done;
         }
-    } else if (ovl_va) {
-        int fd = obj->u.file.fd;
+    } else if (ovl_va && obj->u.file.is_overlapped && nbytes > 0u && obj->u.file.fd >= 0) {
         uint64_t off = ((uint64_t)rd32(ovl_va + 12u) << 32) | (uint64_t)rd32(ovl_va + 8u);
-#if defined(POSIX_FADV_WILLNEED)
-        if (nbytes >= 65536u && fd >= 0) {
-            if (posix_fadvise(fd, (off_t)off, (off_t)nbytes, POSIX_FADV_WILLNEED) == 0) {
-                __atomic_fetch_add(&g_fadvise_willneed_count, 1u, __ATOMIC_RELAXED);
+        async_io_ensure_started();
+        kobj_t *job_ref = htbl_acquire(h);
+        if (job_ref) {
+            uint32_t hev = rd32(ovl_va + 16u);
+            if (hev) {
+                kobj_t *ev = htbl_acquire(hev);
+                if (ev && ev->kind == HOBJ_EVENT) {
+                    pthread_mutex_lock(&ev->u.event.mtx);
+                    ev->u.event.signaled = 0;
+                    pthread_mutex_unlock(&ev->u.event.mtx);
+                }
+                if (ev) htbl_release(ev);
             }
-        }
-#elif defined(__APPLE__) && defined(F_RDADVISE)
-        if (nbytes >= 65536u && fd >= 0) {
-            struct radvisory ra;
-            ra.ra_offset = (off_t)off;
-            ra.ra_count  = (int)(nbytes > (uint32_t)INT_MAX ? (uint32_t)INT_MAX : nbytes);
-            if (fcntl(fd, F_RDADVISE, &ra) == 0) {
-                __atomic_fetch_add(&g_fadvise_willneed_count, 1u, __ATOMIC_RELAXED);
+            wr32(ovl_va + 4u, 0u);
+            __atomic_store_n((uint32_t *)GTA4_PTR(ovl_va + 0u), 0x00000103u, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&job_ref->u.file.inflight_io, 1, __ATOMIC_ACQ_REL);
+            int queued = 0;
+            pthread_mutex_lock(&g_async_io_mtx);
+            if (g_async_io_started && !g_async_io_stop &&
+                (g_async_io_head - g_async_io_tail) < GTA4_ASYNC_IO_CAP) {
+                gta4_async_io_job_t *slot = &g_async_io_q[g_async_io_head % GTA4_ASYNC_IO_CAP];
+                slot->obj = job_ref;
+                slot->fd = job_ref->u.file.fd;
+                slot->dst = dst;
+                slot->nbytes = (size_t)nbytes;
+                slot->off = off;
+                slot->ovl_va = ovl_va;
+                g_async_io_head++;
+                pthread_cond_signal(&g_async_io_cv);
+                queued = 1;
             }
+            pthread_mutex_unlock(&g_async_io_mtx);
+            if (queued) {
+                htbl_release(obj);
+                if (read_va) wr32(read_va, 0u);
+                gta4_set_last_error(c, GTA4_ERROR_IO_PENDING);
+                GTA4_RET_STDCALL(c, 5, 0u);
+                return;
+            }
+            __atomic_sub_fetch(&job_ref->u.file.inflight_io, 1, __ATOMIC_ACQ_REL);
+            htbl_release(job_ref);
         }
-#endif
+        /* Queue full fallback: synchronous preadv2 (no redundant WILLNEED fadvise) */
+        int fd = obj->u.file.fd;
         while (done < (size_t)nbytes) {
-            ssize_t r = pread(fd, dst + done, (size_t)nbytes - done, (off_t)(off + done));
+            ssize_t r = pread_chunk_fast(fd, dst + done, (size_t)nbytes - done, off + done);
             if (r < 0) {
                 if (errno == EINTR) continue;
                 saved_errno = errno;
@@ -4528,8 +5014,27 @@ static void k32_ReadFile(CPU *c) {
             done += (size_t)r;
         }
         if (!err) {
-            wr32(ovl_va + 0u, 0u);
             wr32(ovl_va + 4u, (uint32_t)done);
+            __atomic_store_n((uint32_t *)GTA4_PTR(ovl_va + 0u), 0u, __ATOMIC_RELEASE);
+            signal_overlapped_event(ovl_va);
+        }
+    } else if (ovl_va) {
+        int fd = obj->u.file.fd;
+        uint64_t off = ((uint64_t)rd32(ovl_va + 12u) << 32) | (uint64_t)rd32(ovl_va + 8u);
+        while (done < (size_t)nbytes) {
+            ssize_t r = pread_chunk_fast(fd, dst + done, (size_t)nbytes - done, off + done);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                saved_errno = errno;
+                err = 1;
+                break;
+            }
+            if (r == 0) break;
+            done += (size_t)r;
+        }
+        if (!err) {
+            wr32(ovl_va + 4u, (uint32_t)done);
+            __atomic_store_n((uint32_t *)GTA4_PTR(ovl_va + 0u), 0u, __ATOMIC_RELEASE);
             signal_overlapped_event(ovl_va);
         }
     } else {
@@ -4570,15 +5075,28 @@ static void k32_GetOverlappedResult(CPU *c) {
         GTA4_RET_STDCALL(c, 4, 0u);
         return;
     }
-    uint32_t internal = rd32(ovl_va + 0u);
-    if (internal == 0x00000103u) { /* STATUS_PENDING */
+    uint32_t internal = __atomic_load_n((uint32_t *)GTA4_PTR(ovl_va + 0u), __ATOMIC_ACQUIRE);
+    while (internal == 0x00000103u) { /* STATUS_PENDING */
         uint32_t hev = rd32(ovl_va + 16u);
         if (!bwait) {
             gta4_set_last_error(c, GTA4_ERROR_IO_INCOMPLETE);
             GTA4_RET_STDCALL(c, 4, 0u);
             return;
         }
-        if (hev) (void)gta4_wait_handle(hev, 0xFFFFFFFFu);
+        if (hev) {
+            (void)gta4_wait_handle(hev, 0xFFFFFFFFu);
+        }
+        internal = __atomic_load_n((uint32_t *)GTA4_PTR(ovl_va + 0u), __ATOMIC_ACQUIRE);
+        if (internal == 0x00000103u) {
+            pthread_mutex_lock(&g_async_io_mtx);
+            while (__atomic_load_n((uint32_t *)GTA4_PTR(ovl_va + 0u), __ATOMIC_ACQUIRE) == 0x00000103u &&
+                   !g_async_io_stop) {
+                pthread_cond_wait(&g_async_io_done_cv, &g_async_io_mtx);
+            }
+            pthread_mutex_unlock(&g_async_io_mtx);
+            internal = __atomic_load_n((uint32_t *)GTA4_PTR(ovl_va + 0u), __ATOMIC_ACQUIRE);
+            if (g_async_io_stop) break;
+        }
     }
     uint32_t bytes = rd32(ovl_va + 4u);
     if (xfer_va) wr32(xfer_va, bytes);

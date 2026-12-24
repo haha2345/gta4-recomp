@@ -32,7 +32,7 @@ static void ensure_swap_defaults_locked(void) {
             g_hw_retro_swap = (atoi(env) != 0) ? 1 : 0;
         } else {
 #if defined(__ANDROID__)
-            g_hw_retro_swap = 1; /* RP6 default firmware is Retro */
+            g_hw_retro_swap = 0; /* Android handheld/tablet (Y700 Gen5) Xbox ABXY default; set GTA4_HW_RETRO_SWAP=1 for Retro */
 #else
             g_hw_retro_swap = 0; /* Desktop default is Xbox/PC layout unless --rp6-sim sets it */
 #endif

@@ -1,0 +1,2768 @@
+/*
+ * runtime/d3d9_bridge/vulkan_adreno_core.cpp
+ *
+ * Native Android Vulkan 1.3/1.4 core engine for Qualcomm Adreno 840 (0.842.31+):
+ *   - Dynamic libvulkan.so symbol resolution (no hard link dependency on newer APIs)
+ *   - Explicit memory tiering (Device-Local, WC rings, Host-Cached, QCOM Heap[2] tile mem)
+ *   - Dedicated QF[1] async DMA transfer queue + timeline semaphore uploader
+ *   - Non-blocking async PSO cache with 3 background compiler threads (CPU 0..3)
+ *   - Persistent VkPipelineCache load/save & built-in helper SPIR-V shader modules
+ *   - ANativeWindow swapchain lifecycle capped to max(minImageCount, 3)
+ */
+#ifdef GTA4_ENABLE_VULKAN_BACKEND
+
+#include "vulkan_adreno_backend.h"
+#include "sm3_ir.h"
+#include "../vcomp/sched_rp6.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <dlfcn.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#ifdef __ANDROID__
+#include <android/log.h>
+#define VK_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "GTA4VkAdreno", __VA_ARGS__)
+#define VK_LOGW(...) __android_log_print(ANDROID_LOG_WARN, "GTA4VkAdreno", __VA_ARGS__)
+#define VK_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "GTA4VkAdreno", __VA_ARGS__)
+#else
+#define VK_LOGI(...) do { std::fprintf(stderr, "[GTA4VkAdreno] " __VA_ARGS__); std::fputc('\n', stderr); } while (0)
+#define VK_LOGW(...) do { std::fprintf(stderr, "[GTA4VkAdreno WARN] " __VA_ARGS__); std::fputc('\n', stderr); } while (0)
+#define VK_LOGE(...) do { std::fprintf(stderr, "[GTA4VkAdreno ERR] " __VA_ARGS__); std::fputc('\n', stderr); } while (0)
+#endif
+
+extern "C" {
+__attribute__((weak)) void *gta4_android_get_vk_instance_proc_addr(void);
+}
+
+namespace gta4::vk {
+
+namespace {
+
+static constexpr uint32_t mk_fcc(char a, char b, char c, char d) {
+    return static_cast<uint32_t>(static_cast<uint8_t>(a)) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(b)) << 8) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(c)) << 16) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(d)) << 24);
+}
+
+static bool env_flag(const char *name) {
+    const char *v = std::getenv(name);
+    return v && v[0] && v[0] != '0';
+}
+
+static uint64_t hash_mix64(uint64_t h, uint64_t v) {
+    h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h;
+}
+
+static bool has_ext(const std::vector<VkExtensionProperties> &exts, const char *name) {
+    for (const auto &e : exts) {
+        if (std::strcmp(e.extensionName, name) == 0) return true;
+    }
+    return false;
+}
+
+} /* namespace */
+
+/* ============================================================================
+ * D3D9 -> Vulkan Format & Swizzle Mapping (Adreno 840 UBWC + D24S8 rules)
+ * ============================================================================ */
+VkFormatInfo map_d3d9_format(uint32_t d3d_fmt) {
+    VkFormatInfo r{};
+    switch (d3d_fmt) {
+        case 21u: /* A8R8G8B8 */
+            r.vk_fmt = VK_FORMAT_B8G8R8A8_UNORM;
+            r.srgb_fmt = VK_FORMAT_B8G8R8A8_SRGB;
+            r.block_bytes = 4u;
+            break;
+        case 22u: /* X8R8G8B8 */
+            r.vk_fmt = VK_FORMAT_B8G8R8A8_UNORM;
+            r.srgb_fmt = VK_FORMAT_B8G8R8A8_SRGB;
+            r.swizzle = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,
+                         VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_ONE};
+            r.block_bytes = 4u;
+            break;
+        case 32u: /* A8B8G8R8 */
+            r.vk_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+            r.srgb_fmt = VK_FORMAT_R8G8B8A8_SRGB;
+            r.block_bytes = 4u;
+            break;
+        case 33u: /* X8B8G8R8 */
+            r.vk_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+            r.srgb_fmt = VK_FORMAT_R8G8B8A8_SRGB;
+            r.swizzle = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,
+                         VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_ONE};
+            r.block_bytes = 4u;
+            break;
+        case 23u: /* R5G6B5 */
+            r.vk_fmt = VK_FORMAT_R5G6B5_UNORM_PACK16;
+            r.block_bytes = 2u;
+            break;
+        case 24u: /* X1R5G5B5 */
+            r.vk_fmt = VK_FORMAT_A1R5G5B5_UNORM_PACK16;
+            r.swizzle = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,
+                         VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_ONE};
+            r.block_bytes = 2u;
+            break;
+        case 25u: /* A1R5G5B5 */
+            r.vk_fmt = VK_FORMAT_A1R5G5B5_UNORM_PACK16;
+            r.block_bytes = 2u;
+            break;
+        case 26u: /* A4R4G4B4 */
+            r.vk_fmt = VK_FORMAT_R4G4B4A4_UNORM_PACK16;
+            r.swizzle = {VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B,
+                         VK_COMPONENT_SWIZZLE_A, VK_COMPONENT_SWIZZLE_R};
+            r.block_bytes = 2u;
+            break;
+        case 30u: /* X4R4G4B4 */
+            r.vk_fmt = VK_FORMAT_R4G4B4A4_UNORM_PACK16;
+            r.swizzle = {VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B,
+                         VK_COMPONENT_SWIZZLE_A, VK_COMPONENT_SWIZZLE_ONE};
+            r.block_bytes = 2u;
+            break;
+        case 28u: /* A8 */
+            r.vk_fmt = VK_FORMAT_R8_UNORM;
+            r.swizzle = {VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO,
+                         VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_R};
+            r.block_bytes = 1u;
+            break;
+        case 50u: /* L8 */
+            r.vk_fmt = VK_FORMAT_R8_UNORM;
+            r.swizzle = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R,
+                         VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_ONE};
+            r.block_bytes = 1u;
+            break;
+        case 51u: /* A8L8 */
+            r.vk_fmt = VK_FORMAT_R8G8_UNORM;
+            r.swizzle = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R,
+                         VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G};
+            r.block_bytes = 2u;
+            break;
+        case 31u: /* A2B10G10R10 */
+        case 35u: /* A2R10G10B10 */
+            r.vk_fmt = (d3d_fmt == 35u) ? VK_FORMAT_A2R10G10B10_UNORM_PACK32
+                                        : VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+            r.block_bytes = 4u;
+            break;
+        case 34u: /* G16R16 */
+            r.vk_fmt = VK_FORMAT_R16G16_UNORM;
+            r.swizzle = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,
+                         VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_ONE};
+            r.block_bytes = 4u;
+            break;
+        case 36u: /* A16B16G16R16 */
+            r.vk_fmt = VK_FORMAT_R16G16B16A16_UNORM;
+            r.block_bytes = 8u;
+            break;
+        case 60u: /* V8U8 */
+            r.vk_fmt = VK_FORMAT_R8G8_SNORM;
+            r.swizzle = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,
+                         VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_ONE};
+            r.block_bytes = 2u;
+            break;
+        case 63u: /* Q8W8V8U8 */
+            r.vk_fmt = VK_FORMAT_R8G8B8A8_SNORM;
+            r.block_bytes = 4u;
+            break;
+        case 81u: /* L16 */
+            r.vk_fmt = VK_FORMAT_R16_UNORM;
+            r.swizzle = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R,
+                         VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_ONE};
+            r.block_bytes = 2u;
+            break;
+        case 111u: /* R16F */
+            r.vk_fmt = VK_FORMAT_R16_SFLOAT;
+            r.swizzle = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_ONE,
+                         VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_ONE};
+            r.block_bytes = 2u;
+            break;
+        case 112u: /* G16R16F */
+            r.vk_fmt = VK_FORMAT_R16G16_SFLOAT;
+            r.swizzle = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,
+                         VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_ONE};
+            r.block_bytes = 4u;
+            break;
+        case 113u: /* A16B16G16R16F */
+            r.vk_fmt = VK_FORMAT_R16G16B16A16_SFLOAT;
+            r.block_bytes = 8u;
+            break;
+        case 114u: /* R32F */
+            r.vk_fmt = VK_FORMAT_R32_SFLOAT;
+            r.swizzle = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_ONE,
+                         VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_ONE};
+            r.block_bytes = 4u;
+            break;
+        case 115u: /* G32R32F */
+            r.vk_fmt = VK_FORMAT_R32G32_SFLOAT;
+            r.swizzle = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,
+                         VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_ONE};
+            r.block_bytes = 8u;
+            break;
+        case 116u: /* A32B32G32R32F */
+            r.vk_fmt = VK_FORMAT_R32G32B32A32_SFLOAT;
+            r.block_bytes = 16u;
+            break;
+        /* Always prefer D24_UNORM_S8_UINT on Adreno 840 (4 B/px vs 8 B/px D32S8!) */
+        case 75u: /* D24S8 */
+        case 77u: /* D24X8 */
+        case 79u: /* D24X4S4 */
+        case mk_fcc('I', 'N', 'T', 'Z'):
+        case mk_fcc('D', 'F', '2', '4'):
+            r.vk_fmt = VK_FORMAT_D24_UNORM_S8_UINT;
+            r.aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+            r.swizzle = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R,
+                         VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R};
+            r.block_bytes = 4u;
+            r.is_depth = true;
+            r.is_stencil = true;
+            break;
+        case 80u: /* D16 */
+        case 70u: /* D16_LOCKABLE */
+        case mk_fcc('D', 'F', '1', '6'):
+            r.vk_fmt = VK_FORMAT_D16_UNORM;
+            r.aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+            r.swizzle = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R,
+                         VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R};
+            r.block_bytes = 2u;
+            r.is_depth = true;
+            break;
+        case 71u: /* D32 */
+        case 82u: /* D32F_LOCKABLE */
+            r.vk_fmt = VK_FORMAT_D32_SFLOAT;
+            r.aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+            r.swizzle = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R,
+                         VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R};
+            r.block_bytes = 4u;
+            r.is_depth = true;
+            break;
+        case mk_fcc('D', 'X', 'T', '1'):
+            r.vk_fmt = VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+            r.srgb_fmt = VK_FORMAT_BC1_RGBA_SRGB_BLOCK;
+            r.block_w = 4u; r.block_h = 4u; r.block_bytes = 8u; r.is_bc = true;
+            break;
+        case mk_fcc('D', 'X', 'T', '2'):
+        case mk_fcc('D', 'X', 'T', '3'):
+            r.vk_fmt = VK_FORMAT_BC2_UNORM_BLOCK;
+            r.srgb_fmt = VK_FORMAT_BC2_SRGB_BLOCK;
+            r.block_w = 4u; r.block_h = 4u; r.block_bytes = 16u; r.is_bc = true;
+            break;
+        case mk_fcc('D', 'X', 'T', '4'):
+        case mk_fcc('D', 'X', 'T', '5'):
+            r.vk_fmt = VK_FORMAT_BC3_UNORM_BLOCK;
+            r.srgb_fmt = VK_FORMAT_BC3_SRGB_BLOCK;
+            r.block_w = 4u; r.block_h = 4u; r.block_bytes = 16u; r.is_bc = true;
+            break;
+        case mk_fcc('A', 'T', 'I', '1'):
+            r.vk_fmt = VK_FORMAT_BC4_UNORM_BLOCK;
+            r.swizzle = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R,
+                         VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_ONE};
+            r.block_w = 4u; r.block_h = 4u; r.block_bytes = 8u; r.is_bc = true;
+            break;
+        case mk_fcc('A', 'T', 'I', '2'):
+            r.vk_fmt = VK_FORMAT_BC5_UNORM_BLOCK;
+            /* D3D9 ATI2 / 3Dc normal maps expect (G, R, 1, 1) matching metal_backend.mm */
+            r.swizzle = {VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R,
+                         VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_ONE};
+            r.block_w = 4u; r.block_h = 4u; r.block_bytes = 16u; r.is_bc = true;
+            break;
+        default:
+            r.vk_fmt = VK_FORMAT_B8G8R8A8_UNORM;
+            r.block_bytes = 4u;
+            break;
+    }
+    return r;
+}
+
+/* ============================================================================
+ * Linear Ring & PSO Key Hashing
+ * ============================================================================ */
+bool VkLinearRing::alloc(VkDeviceSize bytes, VkDeviceSize align, VkDeviceSize *out_off, uint8_t **out_ptr) {
+    if (!mapped || size == 0 || bytes > size) return false;
+    VkDeviceSize aligned = (align > 1) ? ((head + align - 1) & ~(align - 1)) : head;
+    if (aligned + bytes > size) return false;
+    head = aligned + bytes;
+    if (out_off) *out_off = aligned;
+    if (out_ptr) *out_ptr = mapped + aligned;
+    return true;
+}
+
+bool VkAdrenoPsoKey::operator==(const VkAdrenoPsoKey &o) const {
+    return vs_hash == o.vs_hash && ps_hash == o.ps_hash && vdecl_hash == o.vdecl_hash &&
+           rt_count == o.rt_count && ds_fmt == o.ds_fmt && topology == o.topology &&
+           blend_key == o.blend_key && write_mask_key == o.write_mask_key && flags == o.flags &&
+           std::memcmp(rt_fmts, o.rt_fmts, sizeof(rt_fmts)) == 0;
+}
+
+size_t VkAdrenoPsoKeyHash::operator()(const VkAdrenoPsoKey &k) const {
+    uint64_t h = 0x517cc1b727220a95ULL;
+    h = hash_mix64(h, k.vs_hash);
+    h = hash_mix64(h, k.ps_hash);
+    h = hash_mix64(h, k.vdecl_hash);
+    for (int i = 0; i < 6; ++i) h = hash_mix64(h, k.rt_fmts[i]);
+    h = hash_mix64(h, (static_cast<uint64_t>(k.rt_count) << 32) | k.ds_fmt);
+    h = hash_mix64(h, (static_cast<uint64_t>(k.topology) << 32) | k.blend_key);
+    h = hash_mix64(h, (static_cast<uint64_t>(k.write_mask_key) << 32) | k.flags);
+    return static_cast<size_t>(h);
+}
+
+/* ============================================================================
+ * Symbol Loader, Instance, Device, Memory Tiering
+ * ============================================================================ */
+bool VkAdrenoContext::load_vulkan_symbols() {
+    if (gta4_android_get_vk_instance_proc_addr) {
+        vk.gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(gta4_android_get_vk_instance_proc_addr());
+    }
+    if (!vk.gipa) {
+        vk.vulkan_so = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+        if (vk.vulkan_so) {
+            vk.gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(vk.vulkan_so, "vkGetInstanceProcAddr"));
+        }
+    }
+    if (!vk.gipa) {
+        VK_LOGE("Failed to resolve vkGetInstanceProcAddr");
+        return false;
+    }
+    vk.CreateInstance = reinterpret_cast<PFN_vkCreateInstance>(vk.gipa(VK_NULL_HANDLE, "vkCreateInstance"));
+    vk.EnumerateInstanceExtensionProperties = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
+        vk.gipa(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties"));
+    return vk.CreateInstance != nullptr;
+}
+
+bool VkAdrenoContext::create_instance() {
+    VkApplicationInfo app{};
+    app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    app.pApplicationName = "gta4-recomp";
+    app.applicationVersion = VK_MAKE_VERSION(1, 0, 0);
+    app.pEngineName = "gta4-vk-adreno";
+    app.engineVersion = VK_MAKE_VERSION(1, 0, 0);
+    app.apiVersion = VK_MAKE_VERSION(1, 3, 0);
+
+    const char *exts[] = {
+        VK_KHR_SURFACE_EXTENSION_NAME,
+#ifdef __ANDROID__
+        VK_KHR_ANDROID_SURFACE_EXTENSION_NAME,
+#endif
+    };
+    VkInstanceCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ci.pApplicationInfo = &app;
+    ci.enabledExtensionCount = static_cast<uint32_t>(sizeof(exts) / sizeof(exts[0]));
+    ci.ppEnabledExtensionNames = exts;
+
+    if (vk.CreateInstance(&ci, nullptr, &instance) != VK_SUCCESS) {
+        VK_LOGE("vkCreateInstance failed");
+        return false;
+    }
+#define LOAD_I(fn) vk.fn = reinterpret_cast<PFN_vk##fn>(vk.gipa(instance, "vk" #fn))
+    LOAD_I(DestroyInstance);
+    LOAD_I(EnumeratePhysicalDevices);
+    LOAD_I(GetPhysicalDeviceProperties);
+    LOAD_I(GetPhysicalDeviceProperties2);
+    LOAD_I(GetPhysicalDeviceFeatures2);
+    LOAD_I(GetPhysicalDeviceMemoryProperties);
+    LOAD_I(GetPhysicalDeviceFormatProperties);
+    LOAD_I(GetPhysicalDeviceQueueFamilyProperties);
+    LOAD_I(EnumerateDeviceExtensionProperties);
+    LOAD_I(CreateDevice);
+    LOAD_I(DestroySurfaceKHR);
+    LOAD_I(GetPhysicalDeviceSurfaceSupportKHR);
+    LOAD_I(GetPhysicalDeviceSurfaceCapabilitiesKHR);
+    LOAD_I(GetPhysicalDeviceSurfaceFormatsKHR);
+    LOAD_I(GetPhysicalDeviceSurfacePresentModesKHR);
+#ifdef __ANDROID__
+    LOAD_I(CreateAndroidSurfaceKHR);
+#endif
+#undef LOAD_I
+    return vk.EnumeratePhysicalDevices && vk.CreateDevice;
+}
+
+bool VkAdrenoContext::pick_physical_device_and_create_device() {
+    uint32_t cnt = 0;
+    vk.EnumeratePhysicalDevices(instance, &cnt, nullptr);
+    if (cnt == 0) { VK_LOGE("No Vulkan physical devices"); return false; }
+    std::vector<VkPhysicalDevice> devs(cnt);
+    vk.EnumeratePhysicalDevices(instance, &cnt, devs.data());
+    phys_dev = devs[0];
+
+    VkPhysicalDeviceProperties props{};
+    vk.GetPhysicalDeviceProperties(phys_dev, &props);
+    caps.api_version = props.apiVersion;
+    caps.driver_version = props.driverVersion;
+    caps.vendor_id = props.vendorID;
+    caps.device_id = props.deviceID;
+    std::memcpy(caps.pipeline_cache_uuid, props.pipelineCacheUUID, 16u);
+    caps.timestamp_period_ns = props.limits.timestampPeriod;
+    caps.disable_fp16_env = env_flag("GTA4_VK_DISABLE_FP16");
+    caps.disable_tile_mem_env = env_flag("GTA4_VK_DISABLE_TILE_MEM");
+    caps.keep_odepth_env = env_flag("GTA4_VK_KEEP_ODEPTH");
+    caps.enable_fdm_env = env_flag("GTA4_VK_ENABLE_FDM");
+    caps.relaxed_fp16_env = !caps.disable_fp16_env && !env_flag("GTA4_VK_STRICT_FP16");
+
+    /* Queue families: QF[0] graphics + dedicated async DMA (COMPUTE+TRANSFER without GRAPHICS) */
+    uint32_t qfc = 0;
+    vk.GetPhysicalDeviceQueueFamilyProperties(phys_dev, &qfc, nullptr);
+    std::vector<VkQueueFamilyProperties> qfs(qfc);
+    vk.GetPhysicalDeviceQueueFamilyProperties(phys_dev, &qfc, qfs.data());
+    caps.qf_graphics = 0u;
+    caps.qf_async_dma = UINT32_MAX;
+    for (uint32_t i = 0; i < qfc; ++i) {
+        if (qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
+            caps.qf_graphics = i;
+            caps.timestamp_valid_bits = qfs[i].timestampValidBits;
+            break;
+        }
+    }
+    for (uint32_t i = 0; i < qfc; ++i) {
+        if (i != caps.qf_graphics &&
+            (qfs[i].queueFlags & VK_QUEUE_TRANSFER_BIT) &&
+            !(qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
+            caps.qf_async_dma = i;
+            caps.has_dma_compute = (qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0u;
+            break;
+        }
+    }
+
+    /* Probe extensions */
+    uint32_t exc = 0;
+    vk.EnumerateDeviceExtensionProperties(phys_dev, nullptr, &exc, nullptr);
+    std::vector<VkExtensionProperties> avail_exts(exc);
+    vk.EnumerateDeviceExtensionProperties(phys_dev, nullptr, &exc, avail_exts.data());
+
+    std::vector<const char *> en_exts;
+    if (has_ext(avail_exts, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) en_exts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    const bool ext_lr   = has_ext(avail_exts, VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME);
+    const bool ext_tmh  = !caps.disable_tile_mem_env && has_ext(avail_exts, VK_QCOM_TILE_MEMORY_HEAP_EXTENSION_NAME);
+    const bool ext_fdm  = has_ext(avail_exts, VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME);
+    const bool ext_fdmo = has_ext(avail_exts, VK_QCOM_FRAGMENT_DENSITY_MAP_OFFSET_EXTENSION_NAME);
+    const bool ext_m5   = has_ext(avail_exts, VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+    const bool ext_dt   = has_ext(avail_exts, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+    if (ext_lr)   en_exts.push_back(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME);
+    if (ext_tmh)  en_exts.push_back(VK_QCOM_TILE_MEMORY_HEAP_EXTENSION_NAME);
+    if (ext_fdm)  en_exts.push_back(VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME);
+    if (ext_fdmo) en_exts.push_back(VK_QCOM_FRAGMENT_DENSITY_MAP_OFFSET_EXTENSION_NAME);
+    if (ext_m5)   en_exts.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+    if (ext_dt)   en_exts.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+
+    /* Feature chain */
+    VkPhysicalDeviceVulkan13Features f13{}; f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+    VkPhysicalDeviceVulkan12Features f12{}; f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    VkPhysicalDeviceDynamicRenderingLocalReadFeatures flr{};
+    flr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES;
+    VkPhysicalDeviceTileMemoryHeapFeaturesQCOM ftmh{};
+    ftmh.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_MEMORY_HEAP_FEATURES_QCOM;
+    VkPhysicalDeviceMaintenance5FeaturesKHR fm5{};
+    fm5.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR;
+    VkPhysicalDeviceFragmentDensityMapFeaturesEXT ffdm{};
+    ffdm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT;
+
+    void **tail = &f13.pNext;
+    *tail = &f12; tail = &f12.pNext;
+    if (ext_lr)  { *tail = &flr;  tail = &flr.pNext; }
+    if (ext_tmh) { *tail = &ftmh; tail = &ftmh.pNext; }
+    if (ext_m5)  { *tail = &fm5;  tail = &fm5.pNext; }
+    if (ext_fdm) { *tail = &ffdm; tail = &ffdm.pNext; }
+
+    VkPhysicalDeviceFeatures2 f2{};
+    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    f2.pNext = &f13;
+    vk.GetPhysicalDeviceFeatures2(phys_dev, &f2);
+
+    caps.has_local_read       = ext_lr  && flr.dynamicRenderingLocalRead;
+    caps.has_tile_memory_heap = ext_tmh && ftmh.tileMemoryHeap;
+    caps.has_maintenance5     = ext_m5  && fm5.maintenance5;
+    caps.has_fdm              = ext_fdm && ffdm.fragmentDensityMap && ffdm.fragmentDensityMapNonSubsampledImages;
+    if (ext_fdm && vk.GetPhysicalDeviceProperties2) {
+        VkPhysicalDeviceFragmentDensityMapPropertiesEXT fp{};
+        fp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_PROPERTIES_EXT;
+        VkPhysicalDeviceProperties2 p2{};
+        p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        p2.pNext = &fp;
+        vk.GetPhysicalDeviceProperties2(phys_dev, &p2);
+        if (fp.minFragmentDensityTexelSize.width > 0u)  caps.fdm_min_texel_w = fp.minFragmentDensityTexelSize.width;
+        if (fp.minFragmentDensityTexelSize.height > 0u) caps.fdm_min_texel_h = fp.minFragmentDensityTexelSize.height;
+        if (fp.maxFragmentDensityTexelSize.width > 0u)  caps.fdm_max_texel_w = fp.maxFragmentDensityTexelSize.width;
+        if (fp.maxFragmentDensityTexelSize.height > 0u) caps.fdm_max_texel_h = fp.maxFragmentDensityTexelSize.height;
+    }
+#ifdef __ANDROID__
+    {
+        const char *fdm_env = std::getenv("GTA4_VK_ENABLE_FDM");
+        const bool fdm_want = (fdm_env == nullptr) ? true : (fdm_env[0] == '1');
+        caps.enable_fdm_env = caps.has_fdm && !env_flag("GTA4_VK_DISABLE_FDM") && fdm_want;
+    }
+#else
+    caps.enable_fdm_env = caps.has_fdm && env_flag("GTA4_VK_ENABLE_FDM") && !env_flag("GTA4_VK_DISABLE_FDM");
+#endif
+    caps.has_float16          = !caps.disable_fp16_env && f12.shaderFloat16;
+    caps.has_cache_control    = f13.pipelineCreationCacheControl != 0;
+    caps.has_precise_occlusion = f2.features.occlusionQueryPrecise != 0;
+    caps.has_host_query_reset  = f12.hostQueryReset != 0;
+    caps.has_timeline_sem      = f12.timelineSemaphore != 0;
+    caps.has_clip_distance     = f2.features.shaderClipDistance != 0;
+    caps.has_large_points      = f2.features.largePoints != 0;
+    caps.has_display_timing    = ext_dt;
+    caps.point_size_min        = std::max(1.0f, props.limits.pointSizeRange[0]);
+    caps.point_size_max        = std::max(1.0f, props.limits.pointSizeRange[1]);
+    {
+        const char *tf_env = std::getenv("GTA4_VK_ENABLE_TILE_FUSION");
+        const bool tf_want = (tf_env == nullptr) ? true : (tf_env[0] == '1');
+        caps.enable_tile_fusion_env = caps.has_local_read && !caps.keep_odepth_env &&
+                                      !caps.disable_tile_mem_env &&
+                                      !env_flag("GTA4_VK_DISABLE_TILE_FUSION") && tf_want;
+    }
+
+    /* Select explicit memory types */
+    VkPhysicalDeviceMemoryProperties mp{};
+    vk.GetPhysicalDeviceMemoryProperties(phys_dev, &mp);
+    for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+        const VkMemoryPropertyFlags pf = mp.memoryTypes[i].propertyFlags;
+        const VkMemoryHeapFlags hf = mp.memoryHeaps[mp.memoryTypes[i].heapIndex].flags;
+        if ((hf & VK_MEMORY_HEAP_TILE_MEMORY_BIT_QCOM) && caps.mem_type_tile_qcom == UINT32_MAX) {
+            caps.mem_type_tile_qcom = i;
+            caps.tile_heap_bytes = mp.memoryHeaps[mp.memoryTypes[i].heapIndex].size;
+        }
+        if ((pf & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) &&
+            (pf & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+            !(hf & VK_MEMORY_HEAP_TILE_MEMORY_BIT_QCOM) &&
+            caps.mem_type_lazily_alloc == UINT32_MAX) {
+            caps.mem_type_lazily_alloc = i;
+        }
+        if ((pf & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && !(pf & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+            !(hf & VK_MEMORY_HEAP_TILE_MEMORY_BIT_QCOM) && caps.mem_type_device_local == UINT32_MAX) {
+            caps.mem_type_device_local = i;
+        }
+        if ((pf & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+            (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+            if (!(pf & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) && caps.mem_type_wc_upload == UINT32_MAX) {
+                caps.mem_type_wc_upload = i;
+            }
+            if ((pf & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) && caps.mem_type_host_cached == UINT32_MAX) {
+                caps.mem_type_host_cached = i;
+            }
+        }
+    }
+    if (caps.mem_type_wc_upload == UINT32_MAX) caps.mem_type_wc_upload = caps.mem_type_host_cached;
+    if (caps.mem_type_host_cached == UINT32_MAX) caps.mem_type_host_cached = caps.mem_type_wc_upload;
+
+    const float qprio = 1.0f;
+    VkDeviceQueueCreateInfo qcis[2]{};
+    uint32_t qci_cnt = 1u;
+    qcis[0].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    qcis[0].queueFamilyIndex = caps.qf_graphics;
+    qcis[0].queueCount = 1u;
+    qcis[0].pQueuePriorities = &qprio;
+    if (caps.qf_async_dma != UINT32_MAX) {
+        qcis[1].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qcis[1].queueFamilyIndex = caps.qf_async_dma;
+        qcis[1].queueCount = 1u;
+        qcis[1].pQueuePriorities = &qprio;
+        qci_cnt = 2u;
+    }
+
+    VkDeviceCreateInfo dci{};
+    dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    dci.pNext = &f2;
+    dci.queueCreateInfoCount = qci_cnt;
+    dci.pQueueCreateInfos = qcis;
+    dci.enabledExtensionCount = static_cast<uint32_t>(en_exts.size());
+    dci.ppEnabledExtensionNames = en_exts.data();
+
+    if (vk.CreateDevice(phys_dev, &dci, nullptr, &device) != VK_SUCCESS) {
+        VK_LOGE("vkCreateDevice failed");
+        return false;
+    }
+    vk.gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(vk.gipa(instance, "vkGetDeviceProcAddr"));
+    if (!vk.gdpa) return false;
+
+#define LOAD_D(fn) vk.fn = reinterpret_cast<PFN_vk##fn>(vk.gdpa(device, "vk" #fn))
+    LOAD_D(DestroyDevice);
+    LOAD_D(GetDeviceQueue);
+    LOAD_D(DeviceWaitIdle);
+    LOAD_D(QueueSubmit);
+    LOAD_D(QueueWaitIdle);
+    LOAD_D(QueuePresentKHR);
+    LOAD_D(AllocateMemory);
+    LOAD_D(FreeMemory);
+    LOAD_D(MapMemory);
+    LOAD_D(UnmapMemory);
+    LOAD_D(FlushMappedMemoryRanges);
+    LOAD_D(InvalidateMappedMemoryRanges);
+    LOAD_D(CreateBuffer);
+    LOAD_D(DestroyBuffer);
+    LOAD_D(GetBufferMemoryRequirements);
+    LOAD_D(BindBufferMemory);
+    LOAD_D(CreateImage);
+    LOAD_D(DestroyImage);
+    LOAD_D(GetImageMemoryRequirements);
+    LOAD_D(GetImageMemoryRequirements2);
+    LOAD_D(BindImageMemory);
+    LOAD_D(CreateImageView);
+    LOAD_D(DestroyImageView);
+    LOAD_D(CreateSampler);
+    LOAD_D(DestroySampler);
+    LOAD_D(CreateShaderModule);
+    LOAD_D(DestroyShaderModule);
+    LOAD_D(CreateDescriptorSetLayout);
+    LOAD_D(DestroyDescriptorSetLayout);
+    LOAD_D(CreateDescriptorPool);
+    LOAD_D(DestroyDescriptorPool);
+    LOAD_D(ResetDescriptorPool);
+    LOAD_D(AllocateDescriptorSets);
+    LOAD_D(UpdateDescriptorSets);
+    LOAD_D(CreatePipelineLayout);
+    LOAD_D(DestroyPipelineLayout);
+    LOAD_D(CreatePipelineCache);
+    LOAD_D(DestroyPipelineCache);
+    LOAD_D(GetPipelineCacheData);
+    LOAD_D(CreateGraphicsPipelines);
+    LOAD_D(DestroyPipeline);
+    LOAD_D(CreateCommandPool);
+    LOAD_D(DestroyCommandPool);
+    LOAD_D(ResetCommandPool);
+    LOAD_D(AllocateCommandBuffers);
+    LOAD_D(BeginCommandBuffer);
+    LOAD_D(EndCommandBuffer);
+    LOAD_D(CreateFence);
+    LOAD_D(DestroyFence);
+    LOAD_D(WaitForFences);
+    LOAD_D(ResetFences);
+    LOAD_D(CreateSemaphore);
+    LOAD_D(DestroySemaphore);
+    LOAD_D(WaitSemaphores);
+    LOAD_D(GetSemaphoreCounterValue);
+    LOAD_D(CreateQueryPool);
+    LOAD_D(DestroyQueryPool);
+    LOAD_D(ResetQueryPool);
+    LOAD_D(GetQueryPoolResults);
+    LOAD_D(CreateSwapchainKHR);
+    LOAD_D(DestroySwapchainKHR);
+    LOAD_D(GetSwapchainImagesKHR);
+    LOAD_D(AcquireNextImageKHR);
+    LOAD_D(CmdBeginRendering);
+    LOAD_D(CmdEndRendering);
+    LOAD_D(CmdPipelineBarrier2);
+    LOAD_D(CmdBindPipeline);
+    LOAD_D(CmdBindDescriptorSets);
+    LOAD_D(CmdPushConstants);
+    LOAD_D(CmdSetViewport);
+    LOAD_D(CmdSetScissor);
+    LOAD_D(CmdSetCullMode);
+    LOAD_D(CmdSetFrontFace);
+    LOAD_D(CmdSetDepthTestEnable);
+    LOAD_D(CmdSetDepthWriteEnable);
+    LOAD_D(CmdSetDepthCompareOp);
+    LOAD_D(CmdSetStencilTestEnable);
+    LOAD_D(CmdSetStencilCompareMask);
+    LOAD_D(CmdSetStencilWriteMask);
+    LOAD_D(CmdSetStencilReference);
+    LOAD_D(CmdSetStencilOp);
+    LOAD_D(CmdSetDepthBias);
+    LOAD_D(CmdSetBlendConstants);
+    LOAD_D(CmdBindVertexBuffers);
+    LOAD_D(CmdBindIndexBuffer);
+    LOAD_D(CmdDraw);
+    LOAD_D(CmdDrawIndexed);
+    LOAD_D(CmdCopyBuffer);
+    LOAD_D(CmdCopyImage);
+    LOAD_D(CmdCopyBufferToImage);
+    LOAD_D(CmdCopyImageToBuffer);
+    LOAD_D(CmdBlitImage);
+    LOAD_D(CmdClearColorImage);
+    LOAD_D(CmdClearDepthStencilImage);
+    LOAD_D(CmdClearAttachments);
+    LOAD_D(CmdBeginQuery);
+    LOAD_D(CmdEndQuery);
+    LOAD_D(CmdResetQueryPool);
+    LOAD_D(CmdWriteTimestamp2);
+#undef LOAD_D
+    if (caps.has_local_read) {
+        vk.CmdSetRenderingAttachmentLocations = reinterpret_cast<PFN_vkCmdSetRenderingAttachmentLocationsKHR>(
+            vk.gdpa(device, "vkCmdSetRenderingAttachmentLocationsKHR"));
+        vk.CmdSetRenderingInputAttachmentIndices = reinterpret_cast<PFN_vkCmdSetRenderingInputAttachmentIndicesKHR>(
+            vk.gdpa(device, "vkCmdSetRenderingInputAttachmentIndicesKHR"));
+    }
+    if (caps.has_tile_memory_heap) {
+        vk.CmdBindTileMemoryQCOM = reinterpret_cast<PFN_vkCmdBindTileMemoryQCOM>(
+            vk.gdpa(device, "vkCmdBindTileMemoryQCOM"));
+    }
+    if (caps.has_display_timing) {
+        vk.GetRefreshCycleDurationGOOGLE = reinterpret_cast<PFN_vkGetRefreshCycleDurationGOOGLE>(
+            vk.gdpa(device, "vkGetRefreshCycleDurationGOOGLE"));
+        vk.GetPastPresentationTimingGOOGLE = reinterpret_cast<PFN_vkGetPastPresentationTimingGOOGLE>(
+            vk.gdpa(device, "vkGetPastPresentationTimingGOOGLE"));
+        caps.has_display_timing = (vk.GetRefreshCycleDurationGOOGLE != nullptr &&
+                                   vk.GetPastPresentationTimingGOOGLE != nullptr);
+    }
+
+    vk.GetDeviceQueue(device, caps.qf_graphics, 0u, &gfx_queue);
+    if (caps.qf_async_dma != UINT32_MAX) {
+        vk.GetDeviceQueue(device, caps.qf_async_dma, 0u, &dma_queue);
+    }
+
+    VK_LOGI("Initialized %s (Vulkan %u.%u.%u) local_read=%d maint5=%d tile_heap=%d(%.2f MiB,type=%u,lazy=%u) "
+            "tile_fusion=%d disp_timing=%d fdm=%d qf_dma=%u fp16=%d relaxed_fp16=%d mem[dl=%u wc=%u hc=%u] max_allocs=%u bc=%d indep_blend=%d",
+            props.deviceName,
+            VK_VERSION_MAJOR(props.apiVersion), VK_VERSION_MINOR(props.apiVersion), VK_VERSION_PATCH(props.apiVersion),
+            caps.has_local_read ? 1 : 0,
+            caps.has_maintenance5 ? 1 : 0,
+            caps.has_tile_memory_heap ? 1 : 0,
+            static_cast<double>(caps.tile_heap_bytes) / 1048576.0,
+            caps.mem_type_tile_qcom,
+            caps.mem_type_lazily_alloc,
+            caps.enable_tile_fusion_env ? 1 : 0,
+            caps.has_display_timing ? 1 : 0,
+            caps.has_fdm ? 1 : 0,
+            caps.qf_async_dma,
+            caps.has_float16 ? 1 : 0,
+            caps.relaxed_fp16_env ? 1 : 0,
+            caps.mem_type_device_local, caps.mem_type_wc_upload, caps.mem_type_host_cached,
+            props.limits.maxMemoryAllocationCount,
+            f2.features.textureCompressionBC ? 1 : 0,
+            f2.features.independentBlend ? 1 : 0);
+    return true;
+}
+
+bool VkAdrenoContext::alloc_memory(const VkMemoryRequirements &reqs, uint32_t preferred_type,
+                                   VkMemoryPropertyFlags fallback_flags, VkDeviceMemory *out_mem,
+                                   uint32_t *out_type_idx) {
+    uint32_t chosen = UINT32_MAX;
+    if (preferred_type != UINT32_MAX && ((reqs.memoryTypeBits >> preferred_type) & 1u)) {
+        chosen = preferred_type;
+    } else {
+        VkPhysicalDeviceMemoryProperties mp{};
+        vk.GetPhysicalDeviceMemoryProperties(phys_dev, &mp);
+        for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+            if (((reqs.memoryTypeBits >> i) & 1u) &&
+                (mp.memoryTypes[i].propertyFlags & fallback_flags) == fallback_flags) {
+                chosen = i;
+                break;
+            }
+        }
+    }
+    if (chosen == UINT32_MAX) return false;
+    VkMemoryAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize = reqs.size;
+    ai.memoryTypeIndex = chosen;
+    VkResult avr = vk.AllocateMemory(device, &ai, nullptr, out_mem);
+    if (avr != VK_SUCCESS) {
+        stat_alloc_fails.fetch_add(1u, std::memory_order_relaxed);
+        VK_LOGE("vkAllocateMemory failed vr=%d size=%llu type=%u",
+                static_cast<int>(avr), static_cast<unsigned long long>(reqs.size), chosen);
+        return false;
+    }
+    if (out_type_idx) *out_type_idx = chosen;
+    return true;
+}
+
+bool VkAdrenoContext::suballoc(uint32_t pool_id, const VkMemoryRequirements &reqs,
+                               VkMemoryPropertyFlags fallback_flags, VkSubAlloc *out) {
+    if (!out || reqs.size == 0u) return false;
+    *out = VkSubAlloc{};
+
+    const VkDeviceSize kPoolSizes[kSlabPoolCount] = {
+        32ull * 1024ull * 1024ull, /* kSlabPoolDlBuf */
+        32ull * 1024ull * 1024ull, /* kSlabPoolWcBuf */
+        64ull * 1024ull * 1024ull  /* kSlabPoolDlImg */
+    };
+    const uint32_t preferred_type = (pool_id == kSlabPoolWcBuf)
+        ? caps.mem_type_wc_upload
+        : caps.mem_type_device_local;
+    const bool want_map = (pool_id == kSlabPoolWcBuf);
+
+    uint32_t eff_type = preferred_type;
+    if (eff_type == UINT32_MAX || ((reqs.memoryTypeBits >> eff_type) & 1u) == 0u) {
+        eff_type = UINT32_MAX;
+        VkPhysicalDeviceMemoryProperties mp{};
+        vk.GetPhysicalDeviceMemoryProperties(phys_dev, &mp);
+        for (uint32_t i = 0u; i < mp.memoryTypeCount; ++i) {
+            if (((reqs.memoryTypeBits >> i) & 1u) &&
+                (mp.memoryTypes[i].propertyFlags & fallback_flags) == fallback_flags) {
+                eff_type = i;
+                break;
+            }
+        }
+    }
+
+    const bool use_dedicated =
+        (pool_id >= kSlabPoolCount) ||
+        (reqs.size > kPoolSizes[pool_id] / 2u) ||
+        (eff_type == UINT32_MAX);
+
+    if (use_dedicated) {
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        if (!alloc_memory(reqs, preferred_type, fallback_flags, &mem)) {
+            return false;
+        }
+        uint8_t *mp = nullptr;
+        if (want_map) {
+            void *p = nullptr;
+            if (vk.MapMemory(device, mem, 0u, reqs.size, 0u, &p) == VK_SUCCESS && p) {
+                mp = static_cast<uint8_t *>(p);
+            }
+        }
+        out->memory  = mem;
+        out->offset  = 0u;
+        out->size    = reqs.size;
+        out->mapped  = mp;
+        out->pool_id = kSlabPoolDedicated;
+        out->slab_id = UINT32_MAX;
+        stat_ded_allocs.fetch_add(1u, std::memory_order_relaxed);
+        return true;
+    }
+
+    const VkDeviceSize align = std::max<VkDeviceSize>(reqs.alignment, 256u);
+    const VkDeviceSize need  = reqs.size;
+    auto align_up = [](VkDeviceSize v, VkDeviceSize a) -> VkDeviceSize {
+        return (v + a - 1u) & ~(a - 1u);
+    };
+
+    std::lock_guard<std::mutex> lk(slab_mtx);
+    auto &slabs = slab_pools[pool_id];
+
+    auto try_slab = [&](uint32_t sidx) -> bool {
+        VkMemSlab &slab = slabs[sidx];
+        if (slab.mem_type != eff_type) return false;
+        for (size_t i = 0; i < slab.free_spans.size(); ++i) {
+            const VkFreeSpan sp = slab.free_spans[i];
+            const VkDeviceSize aligned_off = align_up(sp.offset, align);
+            if (aligned_off < sp.offset || aligned_off + need > sp.offset + sp.size) continue;
+            const VkDeviceSize lead = aligned_off - sp.offset;
+            const VkDeviceSize trail = (sp.offset + sp.size) - (aligned_off + need);
+            if (lead == 0u && trail == 0u) {
+                slab.free_spans.erase(slab.free_spans.begin() + static_cast<ptrdiff_t>(i));
+            } else if (lead > 0u && trail == 0u) {
+                slab.free_spans[i].size = lead;
+            } else if (lead == 0u && trail > 0u) {
+                slab.free_spans[i].offset = aligned_off + need;
+                slab.free_spans[i].size = trail;
+            } else {
+                slab.free_spans[i].size = lead;
+                slab.free_spans.insert(slab.free_spans.begin() + static_cast<ptrdiff_t>(i + 1u),
+                                       VkFreeSpan{aligned_off + need, trail});
+            }
+            out->memory  = slab.memory;
+            out->offset  = aligned_off;
+            out->size    = need;
+            out->mapped  = slab.mapped ? (slab.mapped + aligned_off) : nullptr;
+            out->pool_id = pool_id;
+            out->slab_id = sidx;
+            return true;
+        }
+        return false;
+    };
+
+    for (uint32_t sidx = 0u; sidx < static_cast<uint32_t>(slabs.size()); ++sidx) {
+        if (try_slab(sidx)) return true;
+    }
+
+    /* Allocate a new slab */
+    const VkDeviceSize slab_sz = kPoolSizes[pool_id];
+    VkMemoryAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize = slab_sz;
+    ai.memoryTypeIndex = eff_type;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkResult avr = vk.AllocateMemory(device, &ai, nullptr, &mem);
+    if (avr != VK_SUCCESS) {
+        stat_alloc_fails.fetch_add(1u, std::memory_order_relaxed);
+        VK_LOGE("Slab AllocateMemory failed pool=%u vr=%d slab_sz=%llu type=%u slabs=%zu",
+                pool_id, static_cast<int>(avr), static_cast<unsigned long long>(slab_sz),
+                eff_type, slabs.size());
+        return false;
+    }
+    uint8_t *mapped = nullptr;
+    if (want_map) {
+        void *p = nullptr;
+        if (vk.MapMemory(device, mem, 0u, slab_sz, 0u, &p) != VK_SUCCESS || !p) {
+            vk.FreeMemory(device, mem, nullptr);
+            stat_alloc_fails.fetch_add(1u, std::memory_order_relaxed);
+            VK_LOGE("Slab MapMemory failed pool=%u slab_sz=%llu", pool_id, static_cast<unsigned long long>(slab_sz));
+            return false;
+        }
+        mapped = static_cast<uint8_t *>(p);
+    }
+    VkMemSlab ns{};
+    ns.memory   = mem;
+    ns.size     = slab_sz;
+    ns.mapped   = mapped;
+    ns.mem_type = eff_type;
+    ns.free_spans.push_back(VkFreeSpan{0u, slab_sz});
+    const uint32_t sidx = static_cast<uint32_t>(slabs.size());
+    slabs.push_back(std::move(ns));
+    return try_slab(sidx);
+}
+
+bool VkAdrenoContext::suballoc_buffer(uint32_t pool_id, VkDeviceSize byte_size,
+                                      VkMemoryPropertyFlags fallback_flags, VkSubAlloc *out) {
+    if (!out || !device || byte_size == 0u) return false;
+    *out = VkSubAlloc{};
+
+    constexpr VkDeviceSize kBufSlabSz = 32ull * 1024ull * 1024ull;
+    const VkBufferUsageFlags common_usage =
+        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    const uint32_t conc_qfs[2] = {caps.qf_graphics, caps.qf_async_dma};
+    const bool use_concurrent = dma_enabled();
+    const uint32_t preferred_type = (pool_id == kSlabPoolWcBuf)
+        ? caps.mem_type_wc_upload
+        : caps.mem_type_device_local;
+    const bool want_map = (pool_id == kSlabPoolWcBuf);
+
+    auto fill_bci = [&](VkDeviceSize sz) -> VkBufferCreateInfo {
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = sz;
+        bci.usage = common_usage;
+        if (use_concurrent) {
+            bci.sharingMode = VK_SHARING_MODE_CONCURRENT;
+            bci.queueFamilyIndexCount = 2u;
+            bci.pQueueFamilyIndices = conc_qfs;
+        }
+        return bci;
+    };
+
+    const bool use_dedicated =
+        (pool_id != kSlabPoolDlBuf && pool_id != kSlabPoolWcBuf) ||
+        (byte_size > kBufSlabSz / 2u);
+
+    if (use_dedicated) {
+        VkBufferCreateInfo bci = fill_bci(byte_size);
+        VkBuffer ded_buf = VK_NULL_HANDLE;
+        if (vk.CreateBuffer(device, &bci, nullptr, &ded_buf) != VK_SUCCESS) {
+            stat_alloc_fails.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        VkMemoryRequirements mr{};
+        vk.GetBufferMemoryRequirements(device, ded_buf, &mr);
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        if (!alloc_memory(mr, preferred_type, fallback_flags, &mem)) {
+            vk.DestroyBuffer(device, ded_buf, nullptr);
+            return false;
+        }
+        uint8_t *mp = nullptr;
+        if (want_map) {
+            void *p = nullptr;
+            if (vk.MapMemory(device, mem, 0u, mr.size, 0u, &p) == VK_SUCCESS && p) {
+                mp = static_cast<uint8_t *>(p);
+            }
+        }
+        if (vk.BindBufferMemory(device, ded_buf, mem, 0u) != VK_SUCCESS) {
+            if (mp) vk.UnmapMemory(device, mem);
+            vk.FreeMemory(device, mem, nullptr);
+            vk.DestroyBuffer(device, ded_buf, nullptr);
+            stat_alloc_fails.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        out->memory     = mem;
+        out->shared_buf = ded_buf;
+        out->offset     = 0u;
+        out->size       = mr.size;
+        out->mapped     = mp;
+        out->pool_id    = kSlabPoolDedicated;
+        out->slab_id    = UINT32_MAX;
+        out->owns_buf   = true;
+        stat_ded_allocs.fetch_add(1u, std::memory_order_relaxed);
+        return true;
+    }
+
+    const VkDeviceSize align = 256u;
+    const VkDeviceSize need  = (std::max<VkDeviceSize>(byte_size, 16u) + 255u) & ~VkDeviceSize(255u);
+    auto align_up = [](VkDeviceSize v, VkDeviceSize a) -> VkDeviceSize {
+        return (v + a - 1u) & ~(a - 1u);
+    };
+
+    std::lock_guard<std::mutex> lk(slab_mtx);
+    auto &slabs = slab_pools[pool_id];
+
+    auto try_slab = [&](uint32_t sidx) -> bool {
+        VkMemSlab &slab = slabs[sidx];
+        if (slab.shared_buf == VK_NULL_HANDLE) return false;
+        for (size_t i = 0; i < slab.free_spans.size(); ++i) {
+            const VkFreeSpan sp = slab.free_spans[i];
+            const VkDeviceSize aligned_off = align_up(sp.offset, align);
+            if (aligned_off < sp.offset || aligned_off + need > sp.offset + sp.size) continue;
+            const VkDeviceSize lead = aligned_off - sp.offset;
+            const VkDeviceSize trail = (sp.offset + sp.size) - (aligned_off + need);
+            if (lead == 0u && trail == 0u) {
+                slab.free_spans.erase(slab.free_spans.begin() + static_cast<ptrdiff_t>(i));
+            } else if (lead > 0u && trail == 0u) {
+                slab.free_spans[i].size = lead;
+            } else if (lead == 0u && trail > 0u) {
+                slab.free_spans[i].offset = aligned_off + need;
+                slab.free_spans[i].size = trail;
+            } else {
+                slab.free_spans[i].size = lead;
+                slab.free_spans.insert(slab.free_spans.begin() + static_cast<ptrdiff_t>(i + 1u),
+                                       VkFreeSpan{aligned_off + need, trail});
+            }
+            out->memory     = slab.memory;
+            out->shared_buf = slab.shared_buf;
+            out->offset     = aligned_off;
+            out->size       = need;
+            out->mapped     = slab.mapped ? (slab.mapped + aligned_off) : nullptr;
+            out->pool_id    = pool_id;
+            out->slab_id    = sidx;
+            out->owns_buf   = false;
+            return true;
+        }
+        return false;
+    };
+
+    for (uint32_t sidx = 0u; sidx < static_cast<uint32_t>(slabs.size()); ++sidx) {
+        if (try_slab(sidx)) return true;
+    }
+
+    VkBufferCreateInfo bci = fill_bci(kBufSlabSz);
+    VkBuffer slab_buf = VK_NULL_HANDLE;
+    VkResult bvr = vk.CreateBuffer(device, &bci, nullptr, &slab_buf);
+    if (bvr != VK_SUCCESS) {
+        stat_alloc_fails.fetch_add(1u, std::memory_order_relaxed);
+        VK_LOGE("BufSlab CreateBuffer failed pool=%u vr=%d slab_sz=%llu",
+                pool_id, static_cast<int>(bvr), static_cast<unsigned long long>(kBufSlabSz));
+        return false;
+    }
+    VkMemoryRequirements slab_mr{};
+    vk.GetBufferMemoryRequirements(device, slab_buf, &slab_mr);
+
+    uint32_t eff_type = preferred_type;
+    if (eff_type == UINT32_MAX || ((slab_mr.memoryTypeBits >> eff_type) & 1u) == 0u) {
+        eff_type = UINT32_MAX;
+        VkPhysicalDeviceMemoryProperties mp{};
+        vk.GetPhysicalDeviceMemoryProperties(phys_dev, &mp);
+        for (uint32_t i = 0u; i < mp.memoryTypeCount; ++i) {
+            if (((slab_mr.memoryTypeBits >> i) & 1u) &&
+                (mp.memoryTypes[i].propertyFlags & fallback_flags) == fallback_flags) {
+                eff_type = i;
+                break;
+            }
+        }
+    }
+    if (eff_type == UINT32_MAX) {
+        vk.DestroyBuffer(device, slab_buf, nullptr);
+        stat_alloc_fails.fetch_add(1u, std::memory_order_relaxed);
+        return false;
+    }
+
+    const VkDeviceSize alloc_sz = std::max<VkDeviceSize>(kBufSlabSz, slab_mr.size);
+    VkMemoryAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize = alloc_sz;
+    ai.memoryTypeIndex = eff_type;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkResult avr = vk.AllocateMemory(device, &ai, nullptr, &mem);
+    if (avr != VK_SUCCESS) {
+        vk.DestroyBuffer(device, slab_buf, nullptr);
+        stat_alloc_fails.fetch_add(1u, std::memory_order_relaxed);
+        VK_LOGE("BufSlab AllocateMemory failed pool=%u vr=%d alloc_sz=%llu type=%u slabs=%zu",
+                pool_id, static_cast<int>(avr), static_cast<unsigned long long>(alloc_sz),
+                eff_type, slabs.size());
+        return false;
+    }
+    uint8_t *mapped = nullptr;
+    if (want_map) {
+        void *p = nullptr;
+        if (vk.MapMemory(device, mem, 0u, kBufSlabSz, 0u, &p) != VK_SUCCESS || !p) {
+            vk.FreeMemory(device, mem, nullptr);
+            vk.DestroyBuffer(device, slab_buf, nullptr);
+            stat_alloc_fails.fetch_add(1u, std::memory_order_relaxed);
+            VK_LOGE("BufSlab MapMemory failed pool=%u slab_sz=%llu", pool_id, static_cast<unsigned long long>(kBufSlabSz));
+            return false;
+        }
+        mapped = static_cast<uint8_t *>(p);
+    }
+    VkResult bind_vr = vk.BindBufferMemory(device, slab_buf, mem, 0u);
+    if (bind_vr != VK_SUCCESS) {
+        if (mapped) vk.UnmapMemory(device, mem);
+        vk.FreeMemory(device, mem, nullptr);
+        vk.DestroyBuffer(device, slab_buf, nullptr);
+        stat_alloc_fails.fetch_add(1u, std::memory_order_relaxed);
+        VK_LOGE("BufSlab BindBufferMemory failed pool=%u vr=%d", pool_id, static_cast<int>(bind_vr));
+        return false;
+    }
+
+    VkMemSlab ns{};
+    ns.memory     = mem;
+    ns.shared_buf = slab_buf;
+    ns.size       = kBufSlabSz;
+    ns.mapped     = mapped;
+    ns.mem_type   = eff_type;
+    ns.free_spans.push_back(VkFreeSpan{0u, kBufSlabSz});
+    const uint32_t sidx = static_cast<uint32_t>(slabs.size());
+    slabs.push_back(std::move(ns));
+    return try_slab(sidx);
+}
+
+void VkAdrenoContext::free_suballoc(const VkSubAlloc &sa) {
+    if (!sa.memory) return;
+    if (sa.pool_id == kSlabPoolDedicated) {
+        if (device) {
+            if (sa.mapped) vk.UnmapMemory(device, sa.memory);
+            vk.FreeMemory(device, sa.memory, nullptr);
+        }
+        return;
+    }
+    if (sa.pool_id >= kSlabPoolCount) return;
+    std::lock_guard<std::mutex> lk(slab_mtx);
+    auto &slabs = slab_pools[sa.pool_id];
+    if (sa.slab_id >= slabs.size()) return;
+    auto &spans = slabs[sa.slab_id].free_spans;
+    size_t pos = 0u;
+    while (pos < spans.size() && spans[pos].offset < sa.offset) ++pos;
+    spans.insert(spans.begin() + static_cast<ptrdiff_t>(pos), VkFreeSpan{sa.offset, sa.size});
+    /* Coalesce with next */
+    if (pos + 1u < spans.size() && spans[pos].offset + spans[pos].size == spans[pos + 1u].offset) {
+        spans[pos].size += spans[pos + 1u].size;
+        spans.erase(spans.begin() + static_cast<ptrdiff_t>(pos + 1u));
+    }
+    /* Coalesce with prev */
+    if (pos > 0u && spans[pos - 1u].offset + spans[pos - 1u].size == spans[pos].offset) {
+        spans[pos - 1u].size += spans[pos].size;
+        spans.erase(spans.begin() + static_cast<ptrdiff_t>(pos));
+    }
+}
+
+bool VkAdrenoContext::create_linear_ring(VkDeviceSize bytes, VkBufferUsageFlags usage,
+                                         uint32_t mem_type, VkLinearRing *out_ring) {
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = bytes;
+    bci.usage = usage;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vk.CreateBuffer(device, &bci, nullptr, &out_ring->buffer) != VK_SUCCESS) return false;
+    VkMemoryRequirements req{};
+    vk.GetBufferMemoryRequirements(device, out_ring->buffer, &req);
+    if (!alloc_memory(req, mem_type,
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                      &out_ring->memory)) {
+        vk.DestroyBuffer(device, out_ring->buffer, nullptr);
+        out_ring->buffer = VK_NULL_HANDLE;
+        return false;
+    }
+    vk.BindBufferMemory(device, out_ring->buffer, out_ring->memory, 0);
+    void *ptr = nullptr;
+    if (vk.MapMemory(device, out_ring->memory, 0, bytes, 0, &ptr) != VK_SUCCESS) {
+        destroy_linear_ring(out_ring);
+        return false;
+    }
+    out_ring->mapped = static_cast<uint8_t *>(ptr);
+    out_ring->size = bytes;
+    out_ring->head = 0;
+    return true;
+}
+
+void VkAdrenoContext::destroy_linear_ring(VkLinearRing *ring) {
+    if (!ring) return;
+    if (ring->mapped && ring->memory) vk.UnmapMemory(device, ring->memory);
+    if (ring->buffer) vk.DestroyBuffer(device, ring->buffer, nullptr);
+    if (ring->memory) vk.FreeMemory(device, ring->memory, nullptr);
+    *ring = VkLinearRing{};
+}
+
+/* ============================================================================
+ * Dedicated QF[1] Async DMA Queue + Timeline Semaphore
+ * ============================================================================ */
+bool VkAdrenoContext::init_dma_queue() {
+    if (caps.qf_async_dma == UINT32_MAX || !dma_queue || !caps.has_timeline_sem) return true;
+    VkCommandPoolCreateInfo cpci{};
+    cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT | VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+    cpci.queueFamilyIndex = caps.qf_async_dma;
+    if (vk.CreateCommandPool(device, &cpci, nullptr, &dma_cmd_pool) != VK_SUCCESS) return false;
+    VkCommandBufferAllocateInfo cbai{};
+    cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cbai.commandPool = dma_cmd_pool;
+    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbai.commandBufferCount = kDmaCmdSlots;
+    if (vk.AllocateCommandBuffers(device, &cbai, dma_cmd_bufs) != VK_SUCCESS) return false;
+    for (uint32_t i = 0u; i < kDmaCmdSlots; ++i) dma_cmd_sig[i] = 0ull;
+    dma_cmd_cursor = 0u;
+    dma_last_submitted_val = 0ull;
+    dma_completed_val = 0ull;
+    dma_tail = 0ull;
+    dma_spans.clear();
+
+    VkSemaphoreTypeCreateInfo stci{};
+    stci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+    stci.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    stci.initialValue = 0ull;
+    VkSemaphoreCreateInfo sci{};
+    sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    sci.pNext = &stci;
+    if (vk.CreateSemaphore(device, &sci, nullptr, &dma_timeline) != VK_SUCCESS) return false;
+
+    return create_linear_ring(kDmaRingSz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                              caps.mem_type_wc_upload, &dma_ring);
+}
+
+void VkAdrenoContext::dma_poll_completed_locked(bool allow_reset_head) {
+    if (!dma_timeline || !vk.GetSemaphoreCounterValue) return;
+    uint64_t val = 0ull;
+    if (vk.GetSemaphoreCounterValue(device, dma_timeline, &val) == VK_SUCCESS) {
+        if (val > dma_completed_val) dma_completed_val = val;
+    }
+    while (!dma_spans.empty() && dma_spans.front().sig_val <= dma_completed_val) {
+        dma_tail = dma_spans.front().end_off;
+        dma_spans.pop_front();
+    }
+    if (dma_spans.empty()) {
+        dma_tail = 0ull;
+        if (allow_reset_head) {
+            dma_ring.head = 0ull;
+        }
+    }
+}
+
+uint64_t VkAdrenoContext::dma_get_completed() {
+    if (!dma_timeline || !vk.GetSemaphoreCounterValue) return 0ull;
+    uint64_t val = 0ull;
+    if (vk.GetSemaphoreCounterValue(device, dma_timeline, &val) == VK_SUCCESS) {
+        return val;
+    }
+    return 0ull;
+}
+
+bool VkAdrenoContext::dma_alloc_staging_locked(VkDeviceSize bytes, VkDeviceSize align,
+                                               VkDeviceSize *out_off, uint8_t **out_ptr,
+                                               bool has_pending_batch) {
+    if (!dma_ring.buffer || !dma_ring.mapped || bytes == 0u || bytes > dma_ring.size) return false;
+    const VkDeviceSize mask = (align > 1u) ? (align - 1u) : 0u;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        dma_poll_completed_locked(!has_pending_batch);
+        const VkDeviceSize aligned_head = (dma_ring.head + mask) & ~mask;
+        if (dma_spans.empty()) {
+            if (!has_pending_batch) {
+                dma_ring.head = bytes;
+                *out_off = 0ull;
+                *out_ptr = dma_ring.mapped;
+                return true;
+            }
+            if (aligned_head + bytes <= dma_ring.size) {
+                dma_ring.head = aligned_head + bytes;
+                *out_off = aligned_head;
+                *out_ptr = dma_ring.mapped + aligned_head;
+                return true;
+            }
+            return false;
+        } else if (dma_ring.head >= dma_tail) {
+            if (aligned_head + bytes <= dma_ring.size) {
+                dma_ring.head = aligned_head + bytes;
+                *out_off = aligned_head;
+                *out_ptr = dma_ring.mapped + aligned_head;
+                return true;
+            }
+            if (!has_pending_batch && bytes < dma_tail) {
+                dma_ring.head = bytes;
+                *out_off = 0ull;
+                *out_ptr = dma_ring.mapped;
+                return true;
+            }
+        } else {
+            if (aligned_head + bytes < dma_tail) {
+                dma_ring.head = aligned_head + bytes;
+                *out_off = aligned_head;
+                *out_ptr = dma_ring.mapped + aligned_head;
+                return true;
+            }
+        }
+        if (dma_spans.empty()) return false;
+        const uint64_t wait_val = dma_spans.front().sig_val;
+        dma_wait(wait_val);
+    }
+    return false;
+}
+
+VkCommandBuffer VkAdrenoContext::dma_begin_cmd_locked(uint32_t *out_slot) {
+    if (!dma_timeline) return VK_NULL_HANDLE;
+    const uint32_t slot = dma_cmd_cursor % kDmaCmdSlots;
+    dma_cmd_cursor = (slot + 1u) % kDmaCmdSlots;
+    if (dma_cmd_sig[slot] > dma_completed_val) {
+        dma_poll_completed_locked();
+        if (dma_cmd_sig[slot] > dma_completed_val) {
+            dma_wait(dma_cmd_sig[slot]);
+            dma_poll_completed_locked();
+        }
+    }
+    VkCommandBuffer cmd = dma_cmd_bufs[slot];
+    if (!cmd) return VK_NULL_HANDLE;
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vk.BeginCommandBuffer(cmd, &bi) != VK_SUCCESS) return VK_NULL_HANDLE;
+    if (out_slot) *out_slot = slot;
+    return cmd;
+}
+
+uint64_t VkAdrenoContext::dma_submit_cmd_locked(uint32_t slot, VkDeviceSize end_off) {
+    if (slot >= kDmaCmdSlots || !dma_cmd_bufs[slot] || !dma_queue || !dma_timeline) return 0ull;
+    VkCommandBuffer cmd = dma_cmd_bufs[slot];
+    if (vk.EndCommandBuffer(cmd) != VK_SUCCESS) return 0ull;
+    const uint64_t cand_sig = dma_last_submitted_val + 1ull;
+    VkTimelineSemaphoreSubmitInfo tsi{};
+    tsi.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+    tsi.signalSemaphoreValueCount = 1u;
+    tsi.pSignalSemaphoreValues = &cand_sig;
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.pNext = &tsi;
+    si.commandBufferCount = 1u;
+    si.pCommandBuffers = &cmd;
+    si.signalSemaphoreCount = 1u;
+    si.pSignalSemaphores = &dma_timeline;
+    const VkResult vr = vk.QueueSubmit(dma_queue, 1u, &si, VK_NULL_HANDLE);
+    if (vr != VK_SUCCESS) {
+        VK_LOGE("QF[1] DMA QueueSubmit failed vr=%d (not advancing timeline)", static_cast<int>(vr));
+        return 0ull;
+    }
+    dma_last_submitted_val = cand_sig;
+    dma_cmd_sig[slot] = cand_sig;
+    dma_spans.push_back(DmaInFlightSpan{end_off, cand_sig});
+    return cand_sig;
+}
+
+uint64_t VkAdrenoContext::dma_upload_buffer(VkBuffer dst, VkDeviceSize dst_off,
+                                            const void *src, VkDeviceSize bytes) {
+    if (!dma_enabled() || !src || bytes == 0u) return 0ull;
+    std::lock_guard<std::mutex> lk(dma_queue_mtx);
+    VkDeviceSize off = 0ull;
+    uint8_t *ptr = nullptr;
+    if (!dma_alloc_staging_locked(bytes, 16u, &off, &ptr)) return 0ull;
+    std::memcpy(ptr, src, static_cast<size_t>(bytes));
+    uint32_t slot = 0u;
+    VkCommandBuffer cmd = dma_begin_cmd_locked(&slot);
+    if (!cmd) return 0ull;
+    VkBufferCopy cpy{off, dst_off, bytes};
+    vk.CmdCopyBuffer(cmd, dma_ring.buffer, dst, 1u, &cpy);
+    return dma_submit_cmd_locked(slot, off + bytes);
+}
+
+void VkAdrenoContext::dma_wait(uint64_t value) {
+    if (!dma_timeline || value == 0ull) return;
+    if (vk.GetSemaphoreCounterValue) {
+        uint64_t cur = 0ull;
+        if (vk.GetSemaphoreCounterValue(device, dma_timeline, &cur) == VK_SUCCESS && cur >= value) {
+            return;
+        }
+    }
+    VkSemaphoreWaitInfo wi{};
+    wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+    wi.semaphoreCount = 1u;
+    wi.pSemaphores = &dma_timeline;
+    wi.pValues = &value;
+    vk.WaitSemaphores(device, &wi, UINT64_MAX);
+}
+
+/* ============================================================================
+ * Layouts, Pipeline Cache, Built-in Helper Shaders & 3-Frame Slices
+ * ============================================================================ */
+static VkShaderModule make_builtin_mod(VkAdrenoContext *ctx, gta4_vk_builtin_spv_kind_t k) {
+    uint32_t *w = nullptr; uint32_t wc = 0;
+    if (gta4_vk_build_builtin_spv(k, &w, &wc) != 0 || !w) return VK_NULL_HANDLE;
+    VkShaderModuleCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    ci.codeSize = static_cast<size_t>(wc) * sizeof(uint32_t);
+    ci.pCode = w;
+    VkShaderModule mod = VK_NULL_HANDLE;
+    ctx->vk.CreateShaderModule(ctx->device, &ci, nullptr, &mod);
+    gta4_vk_free_spv_words(w);
+    return mod;
+}
+
+bool VkAdrenoContext::init_layouts_and_helpers() {
+    /* Set 0: dynamic UBOs (binding 0 = VS c#, binding 1 = PS c#) */
+    VkDescriptorSetLayoutBinding ubos[2]{};
+    ubos[0] = {0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1u, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
+    ubos[1] = {1u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo dl0{};
+    dl0.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dl0.bindingCount = 2u; dl0.pBindings = ubos;
+    if (vk.CreateDescriptorSetLayout(device, &dl0, nullptr, &dsl_ubo_set0) != VK_SUCCESS) return false;
+
+    /* Set 1: combined image samplers (0..15 PS, 16..19 VS VTF) */
+    VkDescriptorSetLayoutBinding samps[20]{};
+    for (uint32_t i = 0; i < 16u; ++i) {
+        samps[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    }
+    for (uint32_t i = 0; i < 4u; ++i) {
+        samps[16u + i] = {16u + i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
+    }
+    VkDescriptorSetLayoutCreateInfo dl1{};
+    dl1.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dl1.bindingCount = 20u; dl1.pBindings = samps;
+    if (vk.CreateDescriptorSetLayout(device, &dl1, nullptr, &dsl_samp_set1) != VK_SUCCESS) return false;
+
+    /* Set 2: input attachments (0..3 GBR0..3, 4 INTZ, 5 GBR1_copy) for local_read fusion */
+    VkDescriptorSetLayoutBinding ias[6]{};
+    for (uint32_t i = 0; i < 6u; ++i) {
+        ias[i] = {i, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    }
+    VkDescriptorSetLayoutCreateInfo dl2{};
+    dl2.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dl2.bindingCount = 6u; dl2.pBindings = ias;
+    if (vk.CreateDescriptorSetLayout(device, &dl2, nullptr, &dsl_input_att_set2) != VK_SUCCESS) return false;
+
+    VkDescriptorSetLayout sets[3] = {dsl_ubo_set0, dsl_samp_set1, dsl_input_att_set2};
+    VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u,
+                            sizeof(gta4_vk_push_constants_t)};
+    VkPipelineLayoutCreateInfo plci{};
+    plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    plci.setLayoutCount = 3u; plci.pSetLayouts = sets;
+    plci.pushConstantRangeCount = 1u; plci.pPushConstantRanges = &pcr;
+    if (vk.CreatePipelineLayout(device, &plci, nullptr, &pipeline_layout) != VK_SUCCESS) return false;
+
+    /* Load & validate persistent VkPipelineCache (32-byte HeaderVersionOne UUID/vendor/device guard) */
+    std::vector<uint8_t> cache_bytes;
+    if (!pso_cache_path.empty()) {
+        if (FILE *fp = std::fopen(pso_cache_path.c_str(), "rb")) {
+            std::fseek(fp, 0, SEEK_END);
+            long sz = std::ftell(fp);
+            std::fseek(fp, 0, SEEK_SET);
+            if (sz >= 32L && sz < 128L * 1024L * 1024L) {
+                cache_bytes.resize(static_cast<size_t>(sz));
+                const size_t got = std::fread(cache_bytes.data(), 1u, cache_bytes.size(), fp);
+                if (got != cache_bytes.size()) {
+                    cache_bytes.clear();
+                } else {
+                    const uint32_t *hdr = reinterpret_cast<const uint32_t *>(cache_bytes.data());
+                    const bool hdr_ok = (hdr[0] >= 32u) &&
+                                        (hdr[1] == static_cast<uint32_t>(VK_PIPELINE_CACHE_HEADER_VERSION_ONE)) &&
+                                        (hdr[2] == caps.vendor_id) &&
+                                        (hdr[3] == caps.device_id) &&
+                                        (std::memcmp(cache_bytes.data() + 16u, caps.pipeline_cache_uuid, 16u) == 0);
+                    if (!hdr_ok) {
+                        VK_LOGW("Discarding mismatched VkPipelineCache header (vendor=0x%x dev=0x%x)",
+                                hdr[2], hdr[3]);
+                        cache_bytes.clear();
+                    }
+                }
+            }
+            std::fclose(fp);
+        }
+    }
+    loaded_pso_cache_bytes = cache_bytes.size();
+    VkPipelineCacheCreateInfo pcci{};
+    pcci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+    pcci.initialDataSize = cache_bytes.size();
+    pcci.pInitialData = cache_bytes.empty() ? nullptr : cache_bytes.data();
+    vk.CreatePipelineCache(device, &pcci, nullptr, &pipeline_cache);
+
+    mod_vs_rhw     = make_builtin_mod(this, GTA4_VK_BUILTIN_VS_PASSTHRU_RHW);
+    mod_vs_quad    = make_builtin_mod(this, GTA4_VK_BUILTIN_VS_FULLSCREEN_QUAD);
+    mod_vs_stretch = make_builtin_mod(this, GTA4_VK_BUILTIN_VS_STRETCH_RECT);
+    mod_fs_blit    = make_builtin_mod(this, GTA4_VK_BUILTIN_FS_BLIT_COPY);
+    mod_fs_sgsr1   = make_builtin_mod(this, GTA4_VK_BUILTIN_FS_SGSR_V1_5TAP);
+    mod_fs_null    = make_builtin_mod(this, GTA4_VK_BUILTIN_FS_NULL);
+    mod_fs_vcol    = make_builtin_mod(this, GTA4_VK_BUILTIN_FS_VCOL);
+    mod_fs_white   = make_builtin_mod(this, GTA4_VK_BUILTIN_FS_WHITE);
+    mod_fs_local_copy = make_builtin_mod(this, GTA4_VK_BUILTIN_FS_LOCAL_COPY);
+    mod_fs_fsr1_easu  = make_builtin_mod(this, GTA4_VK_BUILTIN_FS_FSR1_EASU);
+    mod_fs_fsr1_rcas  = make_builtin_mod(this, GTA4_VK_BUILTIN_FS_FSR1_RCAS);
+    mod_fs_sgsr2_conv = make_builtin_mod(this, GTA4_VK_BUILTIN_FS_SGSR2_CONVERT);
+    mod_fs_sgsr2_up   = make_builtin_mod(this, GTA4_VK_BUILTIN_FS_SGSR2_UPSCALE);
+    return mod_vs_rhw && mod_vs_quad && mod_vs_stretch && mod_fs_blit && mod_fs_sgsr1 &&
+           mod_fs_null && mod_fs_vcol && mod_fs_white && mod_fs_local_copy &&
+           mod_fs_fsr1_easu && mod_fs_fsr1_rcas && mod_fs_sgsr2_conv && mod_fs_sgsr2_up;
+}
+
+bool VkAdrenoContext::init_frame_slices() {
+    for (uint32_t i = 0; i < kFrameSlots; ++i) {
+        auto &f = frames[i];
+        VkCommandPoolCreateInfo cpci{};
+        cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT | VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+        cpci.queueFamilyIndex = caps.qf_graphics;
+        if (vk.CreateCommandPool(device, &cpci, nullptr, &f.cmd_pool) != VK_SUCCESS) return false;
+        VkCommandBufferAllocateInfo cbai{};
+        cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cbai.commandPool = f.cmd_pool;
+        cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cbai.commandBufferCount = 1u;
+        if (vk.AllocateCommandBuffers(device, &cbai, &f.cmd_buf) != VK_SUCCESS) return false;
+        if (vk.AllocateCommandBuffers(device, &cbai, &f.pre_cmd) != VK_SUCCESS) return false;
+        f.pre_cmd_active = false;
+        f.wait_dma_val = 0ull;
+
+        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, VK_FENCE_CREATE_SIGNALED_BIT};
+        VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, nullptr, 0};
+        if (vk.CreateFence(device, &fci, nullptr, &f.fence) != VK_SUCCESS ||
+            vk.CreateSemaphore(device, &sci, nullptr, &f.image_acq_sem) != VK_SUCCESS ||
+            vk.CreateSemaphore(device, &sci, nullptr, &f.render_done_sem) != VK_SUCCESS) return false;
+
+        VkDescriptorPoolSize pszs[3] = {
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 16384u},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 163840u},
+            {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 16384u},
+        };
+        VkDescriptorPoolCreateInfo dpci{};
+        dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        dpci.maxSets = 8192u;
+        dpci.poolSizeCount = 3u; dpci.pPoolSizes = pszs;
+        if (vk.CreateDescriptorPool(device, &dpci, nullptr, &f.desc_pool) != VK_SUCCESS) return false;
+
+        VkQueryPoolCreateInfo qpci{};
+        qpci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+        qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qpci.queryCount = 64u;
+        vk.CreateQueryPool(device, &qpci, nullptr, &f.ts_pool);
+
+        VkQueryPoolCreateInfo oqci{};
+        oqci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+        oqci.queryType = VK_QUERY_TYPE_OCCLUSION;
+        oqci.queryCount = kOccQueryPoolCap;
+        if (vk.CreateQueryPool(device, &oqci, nullptr, &f.occ_pool) == VK_SUCCESS && f.occ_pool) {
+            if (caps.has_host_query_reset && vk.ResetQueryPool) {
+                vk.ResetQueryPool(device, f.occ_pool, 0u, kOccQueryPoolCap);
+                f.occ_reset_cap = kOccQueryPoolCap;
+            } else {
+                f.occ_reset_cap = 0u;
+            }
+        }
+        f.occ_used = 0u;
+        f.occ_epoch = 0ull;
+
+        if (!create_linear_ring(kFrameRingSz,
+                                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                                VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                caps.mem_type_wc_upload, &f.frame_ring) ||
+            !create_linear_ring(kConstRingSz, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                                caps.mem_type_wc_upload, &f.const_ring)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* ============================================================================
+ * Shader Translation & Non-Blocking Async PSO Compilation
+ * ============================================================================ */
+/* ============================================================================
+ * Clean-Room Device-Local SPIR-V Cache (shaders_v1.g4spv) & G4VK PSO Recipes
+ *   - Strictly stored under app-private cache_dir (ZERO assets in repo/APK!)
+ *   - Atomic write (fflush + fsync + rename) + ABI/UUID/FNV-1a64 validation
+ * ============================================================================ */
+static constexpr uint32_t kG4SpvMagic = 0x56505334u; /* '4SPV' */
+static constexpr uint32_t kG4SpvVer   = 1u;
+static constexpr uint32_t kG4VkMagic  = 0x4B563447u; /* 'G4VK' */
+static constexpr uint32_t kG4VkVer    = 1u;
+static constexpr uint32_t kTranslatorAbi = 4u;
+
+struct G4SpvHeader {
+    uint32_t magic          = kG4SpvMagic;
+    uint32_t version        = kG4SpvVer;
+    uint32_t translator_abi = kTranslatorAbi;
+    uint32_t entry_count    = 0u;
+    uint32_t vendor_id      = 0u;
+    uint32_t device_id      = 0u;
+    uint32_t driver_version = 0u;
+    uint32_t flags          = 0u; /* bit0=disable_fp16, bit1=relaxed_fp16, bit2=keep_odepth, bit3=fxc_scan_done */
+    uint8_t  cache_uuid[16]{};
+    uint64_t payload_fnv1a64 = 0ull;
+};
+
+struct G4VkHeader {
+    uint32_t magic          = kG4VkMagic;
+    uint32_t version        = kG4VkVer;
+    uint32_t translator_abi = kTranslatorAbi;
+    uint32_t layout_abi     = 2u;
+    uint32_t vendor_id      = 0u;
+    uint32_t device_id      = 0u;
+    uint32_t driver_version = 0u;
+    uint32_t flags          = 0u; /* bit0=tile_fusion */
+    uint8_t  cache_uuid[16]{};
+    uint32_t num_recipes    = 0u;
+    uint32_t reserved       = 0u;
+    uint64_t payload_fnv1a64 = 0ull;
+};
+
+static uint64_t fnv1a64(const void *data, size_t n, uint64_t h = 0xcbf29ce484222325ULL) {
+    const uint8_t *p = static_cast<const uint8_t *>(data);
+    for (size_t i = 0; i < n; ++i) {
+        h ^= p[i];
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+static bool write_file_atomic(const std::string &path, const void *data, size_t sz) {
+    if (path.empty() || !data || sz == 0u) return false;
+    std::string tmp = path + ".tmp";
+    FILE *fp = std::fopen(tmp.c_str(), "wb");
+    if (!fp) return false;
+    const size_t wrote = std::fwrite(data, 1u, sz, fp);
+    const int ferr = std::fflush(fp);
+    const int fserr = ::fsync(fileno(fp));
+    const int cerr = std::fclose(fp);
+    if (wrote != sz || ferr != 0 || fserr != 0 || cerr != 0) {
+        std::remove(tmp.c_str());
+        return false;
+    }
+    return std::rename(tmp.c_str(), path.c_str()) == 0;
+}
+
+static uint64_t hash_sm3_bc(const uint32_t *dw, uint32_t cnt) {
+    uint64_t h = 0x9e3779b97f4a7c15ULL;
+    for (uint32_t i = 0; i < cnt; ++i) {
+        h ^= dw[i];
+        h *= 0xbf58476d1ce4e5b9ULL;
+        h ^= (h >> 31);
+        if (dw[i] == 0x0000FFFFu) break;
+    }
+    return h;
+}
+
+static void fill_meta_from_shader(const VkAdrenoShader &sh, G4SpvMeta *m) {
+    *m = G4SpvMeta{};
+    m->ubo_vec4_count = sh.ubo_vec4_count;
+    m->sampler_mask = sh.sampler_mask;
+    m->cube_sampler_mask = sh.cube_sampler_mask;
+    m->vol_sampler_mask = sh.vol_sampler_mask;
+    m->vs_out_loc = sh.vs_out_loc;
+    m->ps_in_loc = sh.ps_in_loc;
+    m->vs_in_mask = sh.vs_in_mask;
+    m->local_vpos_samp_mask = sh.local_vpos_samp_mask;
+    m->vs_screen_uv_loc_mask = sh.vs_screen_uv_loc_mask;
+    std::memcpy(m->vpos_uv_scale_reg, sh.vpos_uv_scale_reg, sizeof(m->vpos_uv_scale_reg));
+    std::memcpy(m->vpos_uv_scale_cx, sh.vpos_uv_scale_cx, sizeof(m->vpos_uv_scale_cx));
+    std::memcpy(m->vpos_uv_scale_cy, sh.vpos_uv_scale_cy, sizeof(m->vpos_uv_scale_cy));
+    std::memcpy(m->direct_uv_loc, sh.direct_uv_loc, sizeof(m->direct_uv_loc));
+    std::memcpy(m->vs_in_usage, sh.vs_in_usage, sizeof(m->vs_in_usage));
+    std::memcpy(m->vs_in_uindex, sh.vs_in_uindex, sizeof(m->vs_in_uindex));
+    m->flags = (sh.is_ps ? 1u : 0u) |
+               (sh.writes_depth ? 2u : 0u) |
+               (sh.stripped_depth ? 4u : 0u) |
+               (sh.uses_psize ? 8u : 0u);
+}
+
+static void fill_shader_from_meta(uint64_t hash64, const G4SpvMeta &m, VkShaderModule mod, VkAdrenoShader *sh) {
+    *sh = VkAdrenoShader{};
+    sh->hash64 = hash64;
+    sh->is_ps = (m.flags & 1u) != 0u;
+    sh->writes_depth = (m.flags & 2u) != 0u;
+    sh->stripped_depth = (m.flags & 4u) != 0u;
+    sh->uses_psize = (m.flags & 8u) != 0u;
+    sh->ubo_vec4_count = m.ubo_vec4_count;
+    sh->sampler_mask = m.sampler_mask;
+    sh->cube_sampler_mask = m.cube_sampler_mask;
+    sh->vol_sampler_mask = m.vol_sampler_mask;
+    sh->vs_out_loc = m.vs_out_loc;
+    sh->ps_in_loc = m.ps_in_loc;
+    sh->vs_in_mask = m.vs_in_mask;
+    sh->local_vpos_samp_mask = m.local_vpos_samp_mask;
+    sh->vs_screen_uv_loc_mask = m.vs_screen_uv_loc_mask;
+    std::memcpy(sh->vpos_uv_scale_reg, m.vpos_uv_scale_reg, sizeof(sh->vpos_uv_scale_reg));
+    std::memcpy(sh->vpos_uv_scale_cx, m.vpos_uv_scale_cx, sizeof(sh->vpos_uv_scale_cx));
+    std::memcpy(sh->vpos_uv_scale_cy, m.vpos_uv_scale_cy, sizeof(sh->vpos_uv_scale_cy));
+    std::memcpy(sh->direct_uv_loc, m.direct_uv_loc, sizeof(sh->direct_uv_loc));
+    std::memcpy(sh->vs_in_usage, m.vs_in_usage, sizeof(sh->vs_in_usage));
+    std::memcpy(sh->vs_in_uindex, m.vs_in_uindex, sizeof(sh->vs_in_uindex));
+    sh->module = mod;
+    sh->is_global_cached = true;
+}
+
+bool VkAdrenoContext::create_shader_from_sm3(const uint32_t *bytecode, uint32_t max_dwords, int is_ps,
+                                             uint32_t ps_allowed_loc_mask, uint32_t ps_fp32_rt_mask,
+                                             VkAdrenoShader *out_shader, char *err_buf, size_t err_cap,
+                                             const gta4_vk_spv_options_t *extra_opts,
+                                             uint64_t variant_vkey,
+                                             uint64_t expected_hash64) {
+    gta4_vk_spv_options_t opts{};
+    if (extra_opts) opts = *extra_opts;
+    opts.ps_allowed_loc_mask = ps_allowed_loc_mask;
+    opts.ps_fp32_rt_mask     = ps_fp32_rt_mask;
+    if (!(extra_opts && extra_opts->override_depth_out)) {
+        opts.disable_depth_out = caps.keep_odepth_env ? 0 : 1;
+    }
+    opts.disable_fp16        = caps.disable_fp16_env ? 1 : 0;
+    opts.strict_fp16_taint   = caps.relaxed_fp16_env ? 0 : 1;
+
+    gta4_vk_shader_info_t info{};
+    if (gta4_vk_translate_sm3_to_spv(bytecode, max_dwords, is_ps, &opts, &info, err_buf, err_cap) != 0) {
+        return false;
+    }
+    VkShaderModuleCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    ci.codeSize = static_cast<size_t>(info.spv_word_count) * sizeof(uint32_t);
+    ci.pCode = info.spv_words;
+    VkShaderModule mod = VK_NULL_HANDLE;
+    VkResult vr = vk.CreateShaderModule(device, &ci, nullptr, &mod);
+    out_shader->hash64         = expected_hash64 ? expected_hash64 : info.bytecode_hash64;
+    out_shader->is_ps          = is_ps != 0;
+    out_shader->ubo_vec4_count = info.ubo_vec4_count;
+    out_shader->sampler_mask   = info.sampler_mask;
+    out_shader->cube_sampler_mask = info.cube_sampler_mask;
+    out_shader->vol_sampler_mask  = info.vol_sampler_mask;
+    out_shader->vs_out_loc     = info.vs_out_loc_mask;
+    out_shader->ps_in_loc      = info.ps_in_loc_mask;
+    out_shader->writes_depth   = info.writes_depth != 0;
+    out_shader->stripped_depth = (info.writes_depth != 0 && info.emitted_depth_out == 0);
+    out_shader->uses_psize     = info.uses_psize != 0;
+    out_shader->local_vpos_samp_mask = info.local_vpos_samp_mask;
+    std::memcpy(out_shader->vpos_uv_scale_reg, info.vpos_uv_scale_reg, sizeof(info.vpos_uv_scale_reg));
+    std::memcpy(out_shader->vpos_uv_scale_cx, info.vpos_uv_scale_cx, sizeof(info.vpos_uv_scale_cx));
+    std::memcpy(out_shader->vpos_uv_scale_cy, info.vpos_uv_scale_cy, sizeof(info.vpos_uv_scale_cy));
+    std::memcpy(out_shader->direct_uv_loc, info.direct_uv_loc, sizeof(info.direct_uv_loc));
+    out_shader->vs_screen_uv_loc_mask = info.vs_screen_uv_loc_mask;
+    out_shader->vs_in_mask     = 0u;
+    std::memset(out_shader->vs_in_usage, 0, sizeof(out_shader->vs_in_usage));
+    std::memset(out_shader->vs_in_uindex, 0, sizeof(out_shader->vs_in_uindex));
+    if (!is_ps) {
+        gta4::sm3::ParsedShader ps_ir;
+        std::string perr;
+        if (gta4::sm3::parse_bytecode(bytecode, max_dwords, 0, ps_ir, perr)) {
+            out_shader->vs_in_mask = ps_ir.input_mask;
+            for (uint32_t i = 0; i < 16u; ++i) {
+                if (ps_ir.in_decls[i].declared) {
+                    out_shader->vs_in_usage[i]  = static_cast<uint8_t>(ps_ir.in_decls[i].usage);
+                    out_shader->vs_in_uindex[i] = static_cast<uint8_t>(ps_ir.in_decls[i].uindex);
+                }
+            }
+        }
+    }
+    if (vr == VK_SUCCESS && info.spv_words && info.spv_word_count > 0u) {
+        G4SpvKey gk{out_shader->hash64, variant_vkey, is_ps ? 1u : 0u, 0u};
+        G4SpvDiskEntry de{};
+        fill_meta_from_shader(*out_shader, &de.meta);
+        de.spv_words.assign(info.spv_words, info.spv_words + info.spv_word_count);
+        std::lock_guard<std::mutex> lk(spv_cache_mtx);
+        if (spv_disk_map.find(gk) == spv_disk_map.end()) {
+            spv_disk_map.emplace(gk, std::move(de));
+            spv_dirty.store(true, std::memory_order_release);
+        }
+    }
+    gta4_vk_free_shader_info(&info);
+    if (vr != VK_SUCCESS) return false;
+    out_shader->module = mod;
+    out_shader->is_global_cached = false;
+    return true;
+}
+
+bool VkAdrenoContext::get_or_create_global_shader(const uint32_t *bytecode, uint32_t max_dwords,
+                                                  uint64_t bytecode_hash64, uint64_t variant_vkey,
+                                                  int is_ps, uint32_t ps_allowed_loc_mask, uint32_t ps_fp32_rt_mask,
+                                                  VkAdrenoShader *out_shader, char *err_buf, size_t err_cap,
+                                                  const gta4_vk_spv_options_t *extra_opts) {
+    G4SpvKey gk{bytecode_hash64, variant_vkey, is_ps ? 1u : 0u, 0u};
+    {
+        std::lock_guard<std::mutex> lk(spv_cache_mtx);
+        auto it = global_spv_cache.find(gk);
+        if (it != global_spv_cache.end()) {
+            *out_shader = it->second;
+            stat_spv_cache_hits.fetch_add(1u, std::memory_order_relaxed);
+            return true;
+        }
+        auto dit = spv_disk_map.find(gk);
+        if (dit != spv_disk_map.end() && !dit->second.spv_words.empty()) {
+            VkShaderModuleCreateInfo ci{};
+            ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+            ci.codeSize = dit->second.spv_words.size() * sizeof(uint32_t);
+            ci.pCode = dit->second.spv_words.data();
+            VkShaderModule mod = VK_NULL_HANDLE;
+            if (vk.CreateShaderModule(device, &ci, nullptr, &mod) == VK_SUCCESS && mod) {
+                VkAdrenoShader sh{};
+                fill_shader_from_meta(bytecode_hash64, dit->second.meta, mod, &sh);
+                global_spv_cache.emplace(gk, sh);
+                *out_shader = sh;
+                stat_spv_cache_hits.fetch_add(1u, std::memory_order_relaxed);
+                return true;
+            }
+        }
+    }
+    VkAdrenoShader compiled{};
+    if (!create_shader_from_sm3(bytecode, max_dwords, is_ps, ps_allowed_loc_mask, ps_fp32_rt_mask,
+                                &compiled, err_buf, err_cap, extra_opts, variant_vkey, bytecode_hash64)) {
+        return false;
+    }
+    compiled.is_global_cached = true;
+    {
+        std::lock_guard<std::mutex> lk(spv_cache_mtx);
+        auto [it, ins] = global_spv_cache.emplace(gk, compiled);
+        if (!ins) {
+            vk.DestroyShaderModule(device, compiled.module, nullptr);
+            *out_shader = it->second;
+            return true;
+        }
+    }
+    *out_shader = compiled;
+    return true;
+}
+
+VkShaderModule VkAdrenoContext::resolve_builtin_mod(uint64_t hash, bool is_ps) const {
+    if (!is_ps) {
+        switch (hash) {
+            case 0xB1000000u: return mod_vs_rhw;
+            case 0xB1000001u: return mod_vs_quad;
+            case 0xB1000002u: return mod_vs_stretch;
+            default: return VK_NULL_HANDLE;
+        }
+    }
+    switch (hash) {
+        case 0xB2000001u: return mod_fs_blit;
+        case 0xB2000002u: return mod_fs_sgsr1;
+        case 0xB2000003u: return mod_fs_null;
+        case 0xB2000004u: return mod_fs_vcol;
+        case 0xB2000005u: return mod_fs_white;
+        case 0xB2000006u: return mod_fs_local_copy;
+        case 0xB2000009u: return mod_fs_fsr1_easu;
+        case 0xB200000Au: return mod_fs_fsr1_rcas;
+        case 0xB2000011u: return mod_fs_sgsr2_conv;
+        case 0xB2000012u: return mod_fs_sgsr2_up;
+        default: return VK_NULL_HANDLE;
+    }
+}
+
+VkShaderModule VkAdrenoContext::get_or_materialize_spv_mod(uint64_t hash64, uint64_t vkey, bool is_ps) {
+    if (VkShaderModule bm = resolve_builtin_mod(hash64, is_ps)) return bm;
+    G4SpvKey gk{hash64, vkey, is_ps ? 1u : 0u, 0u};
+    std::lock_guard<std::mutex> lk(spv_cache_mtx);
+    auto it = global_spv_cache.find(gk);
+    if (it != global_spv_cache.end()) return it->second.module;
+    auto dit = spv_disk_map.find(gk);
+    if (dit == spv_disk_map.end() || dit->second.spv_words.empty()) return VK_NULL_HANDLE;
+    VkShaderModuleCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    ci.codeSize = dit->second.spv_words.size() * sizeof(uint32_t);
+    ci.pCode = dit->second.spv_words.data();
+    VkShaderModule mod = VK_NULL_HANDLE;
+    if (vk.CreateShaderModule(device, &ci, nullptr, &mod) != VK_SUCCESS || !mod) return VK_NULL_HANDLE;
+    VkAdrenoShader sh{};
+    fill_shader_from_meta(hash64, dit->second.meta, mod, &sh);
+    global_spv_cache.emplace(gk, sh);
+    return mod;
+}
+
+void VkAdrenoContext::load_spv_cache() {
+    if (spv_cache_path.empty()) return;
+    FILE *fp = std::fopen(spv_cache_path.c_str(), "rb");
+    if (!fp) return;
+    std::fseek(fp, 0, SEEK_END);
+    long sz = std::ftell(fp);
+    std::fseek(fp, 0, SEEK_SET);
+    if (sz < static_cast<long>(sizeof(G4SpvHeader)) || sz > 256L * 1024L * 1024L) {
+        std::fclose(fp);
+        return;
+    }
+    std::vector<uint8_t> raw(static_cast<size_t>(sz));
+    const size_t got = std::fread(raw.data(), 1u, raw.size(), fp);
+    std::fclose(fp);
+    if (got != raw.size()) return;
+    G4SpvHeader hdr{};
+    std::memcpy(&hdr, raw.data(), sizeof(hdr));
+    const uint32_t want_flags = (caps.disable_fp16_env ? 1u : 0u) |
+                                (caps.relaxed_fp16_env ? 2u : 0u) |
+                                (caps.keep_odepth_env ? 4u : 0u);
+    if (hdr.magic != kG4SpvMagic || hdr.version != kG4SpvVer ||
+        hdr.translator_abi != kTranslatorAbi ||
+        hdr.vendor_id != caps.vendor_id || hdr.device_id != caps.device_id ||
+        hdr.driver_version != caps.driver_version ||
+        (hdr.flags & 7u) != want_flags ||
+        std::memcmp(hdr.cache_uuid, caps.pipeline_cache_uuid, 16u) != 0) {
+        VK_LOGW("Discarding stale shaders_v1.g4spv header");
+        return;
+    }
+    const size_t pay_off = sizeof(hdr);
+    const size_t pay_sz = raw.size() - pay_off;
+    if (fnv1a64(raw.data() + pay_off, pay_sz) != hdr.payload_fnv1a64) {
+        VK_LOGW("Discarding corrupt shaders_v1.g4spv checksum mismatch");
+        return;
+    }
+    size_t pos = pay_off;
+    uint32_t loaded = 0u;
+    std::lock_guard<std::mutex> lk(spv_cache_mtx);
+    for (uint32_t i = 0u; i < hdr.entry_count; ++i) {
+        if (pos + sizeof(G4SpvKey) + sizeof(G4SpvMeta) + 4u > raw.size()) break;
+        G4SpvKey gk{};
+        G4SpvMeta meta{};
+        uint32_t wc = 0u;
+        std::memcpy(&gk, raw.data() + pos, sizeof(gk)); pos += sizeof(gk);
+        std::memcpy(&meta, raw.data() + pos, sizeof(meta)); pos += sizeof(meta);
+        std::memcpy(&wc, raw.data() + pos, 4u); pos += 4u;
+        const size_t wb = static_cast<size_t>(wc) * 4u;
+        if (wc == 0u || pos + wb > raw.size()) break;
+        G4SpvDiskEntry de{};
+        de.meta = meta;
+        de.spv_words.resize(wc);
+        std::memcpy(de.spv_words.data(), raw.data() + pos, wb);
+        pos += wb;
+        spv_disk_map.emplace(gk, std::move(de));
+        ++loaded;
+    }
+    if (hdr.flags & 8u) spv_scan_done.store(true, std::memory_order_release);
+    VK_LOGI("[VK_SPV_CACHE] Loaded %u SPIR-V variants from %s (scan_done=%d)",
+            loaded, spv_cache_path.c_str(), (hdr.flags & 8u) ? 1 : 0);
+}
+
+void VkAdrenoContext::save_spv_cache() {
+    if (spv_cache_path.empty() || !spv_dirty.load(std::memory_order_acquire)) return;
+    std::vector<uint8_t> raw;
+    uint32_t count = 0u;
+    {
+        std::lock_guard<std::mutex> lk(spv_cache_mtx);
+        raw.resize(sizeof(G4SpvHeader));
+        for (const auto &kv : spv_disk_map) {
+            const uint32_t wc = static_cast<uint32_t>(kv.second.spv_words.size());
+            if (wc == 0u) continue;
+            const size_t need = sizeof(G4SpvKey) + sizeof(G4SpvMeta) + 4u + static_cast<size_t>(wc) * 4u;
+            const size_t off = raw.size();
+            raw.resize(off + need);
+            std::memcpy(raw.data() + off, &kv.first, sizeof(G4SpvKey));
+            std::memcpy(raw.data() + off + sizeof(G4SpvKey), &kv.second.meta, sizeof(G4SpvMeta));
+            std::memcpy(raw.data() + off + sizeof(G4SpvKey) + sizeof(G4SpvMeta), &wc, 4u);
+            std::memcpy(raw.data() + off + sizeof(G4SpvKey) + sizeof(G4SpvMeta) + 4u,
+                        kv.second.spv_words.data(), static_cast<size_t>(wc) * 4u);
+            ++count;
+        }
+        spv_dirty.store(false, std::memory_order_release);
+    }
+    if (count == 0u) return;
+    G4SpvHeader hdr{};
+    hdr.entry_count = count;
+    hdr.vendor_id = caps.vendor_id;
+    hdr.device_id = caps.device_id;
+    hdr.driver_version = caps.driver_version;
+    hdr.flags = (caps.disable_fp16_env ? 1u : 0u) |
+                (caps.relaxed_fp16_env ? 2u : 0u) |
+                (caps.keep_odepth_env ? 4u : 0u) |
+                (spv_scan_done.load(std::memory_order_acquire) ? 8u : 0u);
+    std::memcpy(hdr.cache_uuid, caps.pipeline_cache_uuid, 16u);
+    hdr.payload_fnv1a64 = fnv1a64(raw.data() + sizeof(hdr), raw.size() - sizeof(hdr));
+    std::memcpy(raw.data(), &hdr, sizeof(hdr));
+    if (write_file_atomic(spv_cache_path, raw.data(), raw.size())) {
+        VK_LOGI("[VK_SPV_CACHE] Saved %u SPIR-V variants (%.2f MB) to %s",
+                count, static_cast<double>(raw.size()) / (1024.0 * 1024.0), spv_cache_path.c_str());
+    }
+}
+
+void VkAdrenoContext::load_pso_recipes() {
+    if (pso_recipes_path.empty()) return;
+    FILE *fp = std::fopen(pso_recipes_path.c_str(), "rb");
+    if (!fp) return;
+    std::fseek(fp, 0, SEEK_END);
+    long sz = std::ftell(fp);
+    std::fseek(fp, 0, SEEK_SET);
+    if (sz < static_cast<long>(sizeof(G4VkHeader)) || sz > 64L * 1024L * 1024L) {
+        std::fclose(fp);
+        return;
+    }
+    std::vector<uint8_t> raw(static_cast<size_t>(sz));
+    const size_t got = std::fread(raw.data(), 1u, raw.size(), fp);
+    std::fclose(fp);
+    if (got != raw.size()) return;
+    G4VkHeader hdr{};
+    std::memcpy(&hdr, raw.data(), sizeof(hdr));
+    const uint32_t want_flags = (caps.enable_tile_fusion_env ? 1u : 0u) |
+                                ((caps.has_fdm && caps.enable_fdm_env) ? 2u : 0u);
+    if (hdr.magic != kG4VkMagic || hdr.version != kG4VkVer ||
+        hdr.translator_abi != kTranslatorAbi || hdr.layout_abi != 2u ||
+        hdr.vendor_id != caps.vendor_id || hdr.device_id != caps.device_id ||
+        hdr.driver_version != caps.driver_version ||
+        hdr.flags != want_flags ||
+        std::memcmp(hdr.cache_uuid, caps.pipeline_cache_uuid, 16u) != 0) {
+        VK_LOGW("Discarding stale gta4_vk_recipes_v1.g4vk header");
+        return;
+    }
+    const size_t expect_sz = sizeof(hdr) + static_cast<size_t>(hdr.num_recipes) * sizeof(G4VkRecipeEntry);
+    if (expect_sz != raw.size()) return;
+    if (fnv1a64(raw.data() + sizeof(hdr), raw.size() - sizeof(hdr)) != hdr.payload_fnv1a64) return;
+    std::lock_guard<std::mutex> lk(recipes_mtx);
+    for (uint32_t i = 0u; i < hdr.num_recipes; ++i) {
+        G4VkRecipeEntry rec{};
+        std::memcpy(&rec, raw.data() + sizeof(hdr) + i * sizeof(rec), sizeof(rec));
+        pso_recipes.emplace(rec.key, rec);
+    }
+    VK_LOGI("[VK_G4VK] Loaded %zu PSO recipes from %s", pso_recipes.size(), pso_recipes_path.c_str());
+}
+
+void VkAdrenoContext::save_pso_recipes() {
+    if (pso_recipes_path.empty() || !recipes_dirty.load(std::memory_order_acquire)) return;
+    std::vector<uint8_t> raw;
+    uint32_t count = 0u;
+    {
+        std::lock_guard<std::mutex> lk(recipes_mtx);
+        count = static_cast<uint32_t>(pso_recipes.size());
+        if (count == 0u) return;
+        raw.resize(sizeof(G4VkHeader) + static_cast<size_t>(count) * sizeof(G4VkRecipeEntry));
+        uint32_t idx = 0u;
+        for (const auto &kv : pso_recipes) {
+            std::memcpy(raw.data() + sizeof(G4VkHeader) + static_cast<size_t>(idx) * sizeof(G4VkRecipeEntry),
+                        &kv.second, sizeof(G4VkRecipeEntry));
+            ++idx;
+        }
+        recipes_dirty.store(false, std::memory_order_release);
+    }
+    G4VkHeader hdr{};
+    hdr.vendor_id = caps.vendor_id;
+    hdr.device_id = caps.device_id;
+    hdr.driver_version = caps.driver_version;
+    hdr.flags = (caps.enable_tile_fusion_env ? 1u : 0u) |
+                ((caps.has_fdm && caps.enable_fdm_env) ? 2u : 0u);
+    std::memcpy(hdr.cache_uuid, caps.pipeline_cache_uuid, 16u);
+    hdr.num_recipes = count;
+    hdr.payload_fnv1a64 = fnv1a64(raw.data() + sizeof(hdr), raw.size() - sizeof(hdr));
+    std::memcpy(raw.data(), &hdr, sizeof(hdr));
+    if (write_file_atomic(pso_recipes_path, raw.data(), raw.size())) {
+        VK_LOGI("[VK_G4VK] Saved %u PSO recipes (%.1f KB) to %s",
+                count, static_cast<double>(raw.size()) / 1024.0, pso_recipes_path.c_str());
+    }
+}
+
+void VkAdrenoContext::prewarm_saved_recipes() {
+    std::vector<G4VkRecipeEntry> snapshot;
+    {
+        std::lock_guard<std::mutex> lk(recipes_mtx);
+        snapshot.reserve(pso_recipes.size());
+        for (const auto &kv : pso_recipes) snapshot.push_back(kv.second);
+    }
+    if (snapshot.empty()) return;
+    uint32_t queued = 0u;
+    for (const auto &rec : snapshot) {
+        const uint64_t vs_h = rec.raw_vs_hash ? rec.raw_vs_hash : rec.key.vs_hash;
+        const uint64_t ps_h = rec.raw_ps_hash ? rec.raw_ps_hash : rec.key.ps_hash;
+        VkShaderModule vs = get_or_materialize_spv_mod(vs_h, rec.vs_vkey, false);
+        VkShaderModule ps = get_or_materialize_spv_mod(ps_h, rec.ps_vkey, true);
+        if (!vs || !ps) continue;
+        VkAdrenoPsoJob job{};
+        job.key = rec.key;
+        job.vs_mod = vs;
+        job.ps_mod = ps;
+        job.vtx_binding_count = rec.vtx_binding_count;
+        job.vtx_attr_count = rec.vtx_attr_count;
+        std::memcpy(job.vtx_bindings, rec.vtx_bindings, sizeof(job.vtx_bindings));
+        std::memcpy(job.vtx_attrs, rec.vtx_attrs, sizeof(job.vtx_attrs));
+        std::memcpy(job.blend_atts, rec.blend_atts, sizeof(job.blend_atts));
+        std::lock_guard<std::mutex> lk(pso_mtx);
+        if (pso_map.find(job.key) == pso_map.end() && pso_pending.find(job.key) == pso_pending.end()) {
+            pso_pending[job.key] = 1u;
+            pso_queue.push_back(job); /* Low priority behind live draw misses */
+            ++queued;
+        }
+    }
+    if (queued > 0u) {
+        stat_pso_prewarmed.fetch_add(queued, std::memory_order_relaxed);
+        pso_cv.notify_all();
+        VK_LOGI("[VK_G4VK] Queued %u PSO recipes for background Perf-core prewarm", queued);
+    }
+}
+
+void VkAdrenoContext::start_byog_fxc_scan_if_needed() {
+    if (spv_scan_done.load(std::memory_order_acquire) || spv_cache_path.empty()) return;
+    const char *gd = std::getenv("GTA4_GAME_DIR");
+    if (!gd || !gd[0]) return;
+    std::string game_dir(gd);
+    spv_scan_thread = std::thread([this, game_dir]() {
+        (void)pthread_setname_np(pthread_self(), "GTA4_VkSpvScan");
+        gta4_sched_pin_role(GTA4_THREAD_DXVK_SHADER);
+        static const char *kSubDirs[] = {
+            "common/shaders/win32_30_atidx10",
+            "update/common/shaders/win32_30",
+            "TLAD/common/shaders/win32_30_atidx10",
+            "TBoGT/common/shaders/win32_30_atidx10",
+        };
+        uint32_t files_scanned = 0u, unique_added = 0u, skipped_dup = 0u;
+        for (const char *sub : kSubDirs) {
+            if (pso_stop.load(std::memory_order_acquire)) return;
+            std::string dir = game_dir + "/" + sub;
+            DIR *d = ::opendir(dir.c_str());
+            if (!d) continue;
+            std::vector<std::string> names;
+            while (struct dirent *ent = ::readdir(d)) {
+                std::string n = ent->d_name;
+                if (n.size() > 4u && n.compare(n.size() - 4u, 4u, ".fxc") == 0) names.push_back(std::move(n));
+            }
+            ::closedir(d);
+            std::sort(names.begin(), names.end());
+            for (const auto &fname : names) {
+                if (pso_stop.load(std::memory_order_acquire)) return;
+                std::string path = dir + "/" + fname;
+                FILE *fp = std::fopen(path.c_str(), "rb");
+                if (!fp) continue;
+                std::fseek(fp, 0, SEEK_END);
+                long sz = std::ftell(fp);
+                std::fseek(fp, 0, SEEK_SET);
+                if (sz < 6 || sz > 16L * 1024L * 1024L) { std::fclose(fp); continue; }
+                std::vector<uint8_t> data(static_cast<size_t>(sz));
+                const size_t got = std::fread(data.data(), 1u, data.size(), fp);
+                std::fclose(fp);
+                if (got != data.size() || std::memcmp(data.data(), "rgxa", 4u) != 0) continue;
+                ++files_scanned;
+                size_t p = 4u;
+                for (int stage = 0; stage < 2 && p < data.size(); ++stage) {
+                    const uint8_t cnt = data[p++];
+                    for (uint8_t k = 0; k < cnt && p < data.size(); ++k) {
+                        const uint8_t nvars = data[p++];
+                        for (uint8_t v = 0; v < nvars && p + 5u <= data.size(); ++v) {
+                            p += 4u;
+                            const uint8_t slen = data[p++];
+                            p += slen;
+                        }
+                        if (p + 4u > data.size()) { p = data.size(); break; }
+                        const uint16_t bc_len = static_cast<uint16_t>(data[p]) |
+                                                (static_cast<uint16_t>(data[p + 1u]) << 8u);
+                        p += 4u;
+                        if (p + bc_len > data.size()) { p = data.size(); break; }
+                        if (bc_len >= 8u && (bc_len % 4u) == 0u) {
+                            const uint32_t dwc = bc_len / 4u;
+                            std::vector<uint32_t> dws(dwc);
+                            std::memcpy(dws.data(), data.data() + p, bc_len);
+                            const uint64_t h = hash_sm3_bc(dws.data(), dwc);
+                            G4SpvKey gk{h, 0ull, static_cast<uint32_t>(stage), 0u};
+                            bool exists = false;
+                            {
+                                std::lock_guard<std::mutex> lk(spv_cache_mtx);
+                                exists = (spv_disk_map.find(gk) != spv_disk_map.end());
+                            }
+                            if (exists) {
+                                ++skipped_dup;
+                            } else {
+                                gta4_vk_spv_options_t opts{};
+                                opts.ps_allowed_loc_mask = 0xFFFFFFFFu;
+                                opts.disable_depth_out = caps.keep_odepth_env ? 0 : 1;
+                                opts.disable_fp16 = caps.disable_fp16_env ? 1 : 0;
+                                opts.strict_fp16_taint = caps.relaxed_fp16_env ? 0 : 1;
+                                gta4_vk_shader_info_t info{};
+                                if (gta4_vk_translate_sm3_to_spv(dws.data(), dwc, stage, &opts, &info, nullptr, 0u) == 0 &&
+                                    info.spv_words && info.spv_word_count > 0u) {
+                                    VkAdrenoShader tmp_sh{};
+                                    tmp_sh.hash64 = h;
+                                    tmp_sh.is_ps = (stage == 1);
+                                    tmp_sh.ubo_vec4_count = info.ubo_vec4_count;
+                                    tmp_sh.sampler_mask = info.sampler_mask;
+                                    tmp_sh.cube_sampler_mask = info.cube_sampler_mask;
+                                    tmp_sh.vol_sampler_mask = info.vol_sampler_mask;
+                                    tmp_sh.vs_out_loc = info.vs_out_loc_mask;
+                                    tmp_sh.ps_in_loc = info.ps_in_loc_mask;
+                                    tmp_sh.writes_depth = info.writes_depth != 0;
+                                    tmp_sh.stripped_depth = (info.writes_depth != 0 && info.emitted_depth_out == 0);
+                                    tmp_sh.uses_psize = info.uses_psize != 0;
+                                    tmp_sh.local_vpos_samp_mask = info.local_vpos_samp_mask;
+                                    std::memcpy(tmp_sh.vpos_uv_scale_reg, info.vpos_uv_scale_reg, sizeof(info.vpos_uv_scale_reg));
+                                    std::memcpy(tmp_sh.vpos_uv_scale_cx, info.vpos_uv_scale_cx, sizeof(info.vpos_uv_scale_cx));
+                                    std::memcpy(tmp_sh.vpos_uv_scale_cy, info.vpos_uv_scale_cy, sizeof(info.vpos_uv_scale_cy));
+                                    std::memcpy(tmp_sh.direct_uv_loc, info.direct_uv_loc, sizeof(info.direct_uv_loc));
+                                    tmp_sh.vs_screen_uv_loc_mask = info.vs_screen_uv_loc_mask;
+                                    if (stage == 0) {
+                                        gta4::sm3::ParsedShader ps_ir;
+                                        std::string perr;
+                                        if (gta4::sm3::parse_bytecode(dws.data(), dwc, 0, ps_ir, perr)) {
+                                            tmp_sh.vs_in_mask = ps_ir.input_mask;
+                                            for (uint32_t ii = 0; ii < 16u; ++ii) {
+                                                if (ps_ir.in_decls[ii].declared) {
+                                                    tmp_sh.vs_in_usage[ii] = static_cast<uint8_t>(ps_ir.in_decls[ii].usage);
+                                                    tmp_sh.vs_in_uindex[ii] = static_cast<uint8_t>(ps_ir.in_decls[ii].uindex);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    G4SpvDiskEntry de{};
+                                    fill_meta_from_shader(tmp_sh, &de.meta);
+                                    de.spv_words.assign(info.spv_words, info.spv_words + info.spv_word_count);
+                                    std::lock_guard<std::mutex> lk(spv_cache_mtx);
+                                    spv_disk_map.emplace(gk, std::move(de));
+                                    spv_dirty.store(true, std::memory_order_release);
+                                    ++unique_added;
+                                }
+                                gta4_vk_free_shader_info(&info);
+                            }
+                        }
+                        p += bc_len;
+                    }
+                }
+            }
+        }
+        spv_scan_done.store(true, std::memory_order_release);
+        spv_dirty.store(true, std::memory_order_release);
+        save_spv_cache();
+        VK_LOGI("[VK_SPV_SCAN] Complete: files=%u added=%u dup=%u", files_scanned, unique_added, skipped_dup);
+    });
+}
+
+VkPipeline VkAdrenoContext::build_pipeline_internal(const VkAdrenoPsoJob &job, bool fail_on_compile_req) {
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = job.vs_mod;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = job.ps_mod;
+    stages[1].pName = "main";
+
+    VkPipelineVertexInputStateCreateInfo vi{};
+    vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    vi.vertexBindingDescriptionCount = job.vtx_binding_count;
+    vi.pVertexBindingDescriptions = job.vtx_bindings;
+    vi.vertexAttributeDescriptionCount = job.vtx_attr_count;
+    vi.pVertexAttributeDescriptions = job.vtx_attrs;
+
+    VkPipelineInputAssemblyStateCreateInfo ia{};
+    ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ia.topology = static_cast<VkPrimitiveTopology>(job.key.topology);
+
+    VkPipelineViewportStateCreateInfo vp{};
+    vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vp.viewportCount = 1u; vp.scissorCount = 1u;
+
+    VkPipelineRasterizationStateCreateInfo rs{};
+    rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs.polygonMode = (job.key.flags & 4u) ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
+    rs.frontFace = VK_FRONT_FACE_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+
+    VkPipelineMultisampleStateCreateInfo ms{};
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+    VkPipelineDepthStencilStateCreateInfo ds{};
+    ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+
+    VkPipelineColorBlendStateCreateInfo cb{};
+    cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cb.attachmentCount = job.key.rt_count;
+    cb.pAttachments = job.blend_atts;
+
+    const VkDynamicState dyn_states[] = {
+        VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+        VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE,
+        VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE,
+        VK_DYNAMIC_STATE_DEPTH_COMPARE_OP, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE,
+        VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
+        VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_STENCIL_OP,
+        VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_BLEND_CONSTANTS
+    };
+    VkPipelineDynamicStateCreateInfo dyn{};
+    dyn.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dyn.dynamicStateCount = static_cast<uint32_t>(sizeof(dyn_states) / sizeof(dyn_states[0]));
+    dyn.pDynamicStates = dyn_states;
+
+    VkFormat color_fmts[6]{};
+    for (uint32_t i = 0; i < job.key.rt_count && i < 6u; ++i) {
+        color_fmts[i] = static_cast<VkFormat>(job.key.rt_fmts[i]);
+    }
+    const uint32_t fused_phase = (job.key.flags >> 4u) & 0xFu;
+    const bool fused_depth_in = (job.key.flags & (1u << 8u)) != 0u;
+    static constexpr uint32_t kU = VK_ATTACHMENT_UNUSED;
+    static constexpr uint32_t kIdx4 = 4u;
+    static constexpr uint32_t kLocLut[10][6] = {
+        {kU, kU, kU, kU, kU, kU},
+        {0u, 1u, 2u, 3u, kU, kU}, /* 1: A gbuf (GBR0..3) */
+        {kU, kU, kU, kU, 0u, kU}, /* 2: B stencil (HDR CWE=0) */
+        {kU, kU, kU, kU, kU, 0u}, /* 3: Copy gbr1->gbr1_copy */
+        {kU, 0u, kU, kU, kU, kU}, /* 4: C_gbr1 decal */
+        {kU, kU, kU, kU, 0u, kU}, /* 5: D light (HDR) */
+        {kU, kU, kU, kU, 0u, kU}, /* 6: E fwd (HDR) */
+        {0u, kU, kU, kU, kU, kU}, /* 7: C_gbr0 decal */
+        {kU, kU, 0u, kU, kU, kU}, /* 8: C_gbr2 decal */
+        {0u, 1u, 2u, kU, kU, kU}, /* 9: C_gbr012 3-MRT decal */
+    };
+    static constexpr uint32_t kInLut[10][6] = {
+        {kU, kU, kU, kU, kU, kU},
+        {kU, kU, kU, kU, kU, kU}, /* 1: A */
+        {kU, kU, kU, kU, kU, kU}, /* 2: B */
+        {kU, 0u, kU, kU, kU, kU}, /* 3: Copy (reads GBR1 at ia 0) */
+        {kU, kU, kU, kU, kU, 1u}, /* 4: C_gbr1 (reads GBR1_copy at ia 1) */
+        {0u, 1u, 2u, 3u, kU, kU}, /* 5: D (reads GBR0..3 at ia 0..3) */
+        {kU, kU, kU, kU, kU, kU}, /* 6: E */
+        {kU, 1u, kU, kU, kU, kU}, /* 7: C_gbr0 (optional GBR1 at ia 1) */
+        {kU, 1u, kU, kU, kU, kU}, /* 8: C_gbr2 (optional GBR1 at ia 1) */
+        {kU, kU, kU, kU, kU, kU}, /* 9: C_gbr012 */
+    };
+    VkRenderingInputAttachmentIndexInfo in_info{};
+    VkRenderingAttachmentLocationInfo loc_info{};
+    VkPipelineRenderingCreateInfo rci{};
+    rci.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+    rci.colorAttachmentCount = job.key.rt_count;
+    rci.pColorAttachmentFormats = color_fmts;
+    rci.depthAttachmentFormat = static_cast<VkFormat>(job.key.ds_fmt);
+    if (rci.depthAttachmentFormat == VK_FORMAT_D24_UNORM_S8_UINT) {
+        rci.stencilAttachmentFormat = VK_FORMAT_D24_UNORM_S8_UINT;
+    }
+    if (fused_phase >= 1u && fused_phase <= 9u) {
+        in_info.sType = VK_STRUCTURE_TYPE_RENDERING_INPUT_ATTACHMENT_INDEX_INFO;
+        in_info.colorAttachmentCount = 6u;
+        in_info.pColorInputAttachmentIndices = kInLut[fused_phase];
+        in_info.pDepthInputAttachmentIndex = fused_depth_in ? &kIdx4 : &kU;
+        in_info.pStencilInputAttachmentIndex = &kU;
+        loc_info.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO;
+        loc_info.pNext = &in_info;
+        loc_info.colorAttachmentCount = 6u;
+        loc_info.pColorAttachmentLocations = kLocLut[fused_phase];
+        rci.pNext = &loc_info;
+    }
+
+    VkGraphicsPipelineCreateInfo gpci{};
+    gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gpci.pNext = &rci;
+    if (fail_on_compile_req && caps.has_cache_control) {
+        gpci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+    }
+    if ((job.key.flags & 8u) != 0u) {
+        gpci.flags |= VK_PIPELINE_CREATE_RENDERING_FRAGMENT_DENSITY_MAP_ATTACHMENT_BIT_EXT;
+    }
+    gpci.stageCount = 2u; gpci.pStages = stages;
+    gpci.pVertexInputState = &vi;
+    gpci.pInputAssemblyState = &ia;
+    gpci.pViewportState = &vp;
+    gpci.pRasterizationState = &rs;
+    gpci.pMultisampleState = &ms;
+    gpci.pDepthStencilState = &ds;
+    gpci.pColorBlendState = &cb;
+    gpci.pDynamicState = &dyn;
+    gpci.layout = pipeline_layout;
+
+    VkPipeline pipe = VK_NULL_HANDLE;
+    VkResult vr = vk.CreateGraphicsPipelines(device, pipeline_cache, 1u, &gpci, nullptr, &pipe);
+    static std::atomic<uint32_t> s_pso_err_logs{0u};
+    const bool benign_cache_miss = (fail_on_compile_req && vr == VK_PIPELINE_COMPILE_REQUIRED);
+    if ((vr != VK_SUCCESS || !pipe) && !benign_cache_miss &&
+        s_pso_err_logs.fetch_add(1u, std::memory_order_relaxed) < 24u) {
+        VK_LOGW("[VK_PSO_CREATE] vr=%d pipe=%p fail_req=%d vs=%016llx ps=%016llx rts=%u fmt0=%d ds=%d vb=%u va=%u flags=0x%x",
+                static_cast<int>(vr), static_cast<void *>(pipe), fail_on_compile_req ? 1 : 0,
+                static_cast<unsigned long long>(job.key.vs_hash),
+                static_cast<unsigned long long>(job.key.ps_hash),
+                job.key.rt_count, static_cast<int>(color_fmts[0]), static_cast<int>(rci.depthAttachmentFormat),
+                job.vtx_binding_count, job.vtx_attr_count, job.key.flags);
+    }
+    return (vr == VK_SUCCESS) ? pipe : VK_NULL_HANDLE;
+}
+
+VkPipeline VkAdrenoContext::get_or_queue_pso(const VkAdrenoPsoJob &job, bool allow_sync_fallback,
+                                            uint64_t raw_vs_hash, uint64_t vs_vkey,
+                                            uint64_t raw_ps_hash, uint64_t ps_vkey) {
+    {
+        std::lock_guard<std::mutex> lk(pso_mtx);
+        auto it = pso_map.find(job.key);
+        if (it != pso_map.end()) {
+            stat_pso_hits.fetch_add(1u, std::memory_order_relaxed);
+            return it->second;
+        }
+        if (pso_failed.find(job.key) != pso_failed.end()) {
+            return VK_NULL_HANDLE;
+        }
+        if (!allow_sync_fallback && pso_pending.find(job.key) != pso_pending.end()) {
+            return VK_NULL_HANDLE;
+        }
+    }
+    auto record_recipe = [&]() {
+        if (job.key.vs_hash == 0u || job.key.ps_hash == 0u) return;
+        std::lock_guard<std::mutex> rlk(recipes_mtx);
+        if (pso_recipes.find(job.key) == pso_recipes.end()) {
+            G4VkRecipeEntry rec{};
+            rec.key = job.key;
+            rec.raw_vs_hash = raw_vs_hash ? raw_vs_hash : job.key.vs_hash;
+            rec.raw_ps_hash = raw_ps_hash ? raw_ps_hash : job.key.ps_hash;
+            rec.vs_vkey = vs_vkey;
+            rec.ps_vkey = ps_vkey;
+            rec.vtx_binding_count = static_cast<uint8_t>(std::min<uint32_t>(job.vtx_binding_count, 16u));
+            rec.vtx_attr_count = static_cast<uint8_t>(std::min<uint32_t>(job.vtx_attr_count, 16u));
+            std::memcpy(rec.vtx_bindings, job.vtx_bindings, sizeof(rec.vtx_bindings));
+            std::memcpy(rec.vtx_attrs, job.vtx_attrs, sizeof(rec.vtx_attrs));
+            std::memcpy(rec.blend_atts, job.blend_atts, sizeof(rec.blend_atts));
+            pso_recipes.emplace(rec.key, rec);
+            recipes_dirty.store(true, std::memory_order_release);
+        }
+    };
+
+    /* Fast non-blocking cache probe first (do NOT count as miss if VkPipelineCache hit!) */
+    if (caps.has_cache_control && loaded_pso_cache_bytes > 0u) {
+        VkPipeline fast = build_pipeline_internal(job, true);
+        if (fast) {
+            record_recipe();
+            std::lock_guard<std::mutex> lk(pso_mtx);
+            pso_map[job.key] = fast;
+            stat_pso_hits.fetch_add(1u, std::memory_order_relaxed);
+            return fast;
+        }
+    }
+    stat_pso_misses.fetch_add(1u, std::memory_order_relaxed);
+    record_recipe();
+    if (allow_sync_fallback) {
+        VkPipeline sync_p = build_pipeline_internal(job, false);
+        std::lock_guard<std::mutex> lk(pso_mtx);
+        pso_pending.erase(job.key);
+        if (sync_p) {
+            pso_map[job.key] = sync_p;
+        } else {
+            pso_failed[job.key] = 1u;
+        }
+        return sync_p;
+    }
+    /* High-priority push_front ahead of background prewarm recipes! */
+    std::lock_guard<std::mutex> lk(pso_mtx);
+    if (pso_pending.find(job.key) == pso_pending.end()) {
+        pso_pending[job.key] = 1u;
+        pso_queue.push_front(job);
+        pso_cv.notify_one();
+    }
+    return VK_NULL_HANDLE;
+}
+
+void VkAdrenoContext::prewarm_builtin_helper_psos(VkFormat hist_fmt) {
+    if (!device || !mod_vs_quad || sc.format == VK_FORMAT_UNDEFINED) return;
+    auto prewarm_one = [&](const VkAdrenoPsoJob &job) {
+        {
+            std::lock_guard<std::mutex> lk(pso_mtx);
+            if (pso_map.find(job.key) != pso_map.end()) return;
+        }
+        VkPipeline p = build_pipeline_internal(job, false);
+        if (p) {
+            std::lock_guard<std::mutex> lk(pso_mtx);
+            pso_map[job.key] = p;
+        }
+    };
+    auto make_fs_job = [&](uint64_t ps_hash, VkShaderModule ps_mod, uint32_t rt_cnt, const VkFormat *fmts) {
+        VkAdrenoPsoJob job{};
+        job.key.vs_hash = 0xB1000001u;
+        job.key.ps_hash = ps_hash;
+        job.key.rt_count = rt_cnt;
+        for (uint32_t i = 0u; i < rt_cnt; ++i) {
+            job.key.rt_fmts[i] = static_cast<uint32_t>(fmts[i]);
+            job.blend_atts[i].colorWriteMask = 0xFu;
+        }
+        job.key.topology = static_cast<uint32_t>(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+        job.vs_mod = mod_vs_quad;
+        job.ps_mod = ps_mod;
+        return job;
+    };
+    const VkFormat scf = sc.format;
+    const VkFormat mvf = VK_FORMAT_R16G16B16A16_SFLOAT;
+    const VkFormat up2[2] = {scf, hist_fmt};
+    if (mod_fs_blit)       prewarm_one(make_fs_job(0xB2000001u, mod_fs_blit, 1u, &scf));
+    if (mod_fs_sgsr1)      prewarm_one(make_fs_job(0xB2000002u, mod_fs_sgsr1, 1u, &scf));
+    if (mod_fs_fsr1_easu)  prewarm_one(make_fs_job(0xB2000009u, mod_fs_fsr1_easu, 1u, &scf));
+    if (mod_fs_fsr1_rcas)  prewarm_one(make_fs_job(0xB200000Au, mod_fs_fsr1_rcas, 1u, &scf));
+    if (mod_fs_sgsr2_conv) prewarm_one(make_fs_job(0xB2000011u, mod_fs_sgsr2_conv, 1u, &mvf));
+    if (mod_fs_sgsr2_up)   prewarm_one(make_fs_job(0xB2000012u, mod_fs_sgsr2_up, 2u, up2));
+    if (mod_fs_local_copy) {
+        VkAdrenoPsoJob cj{};
+        cj.key.vs_hash = 0xB1000001u;
+        cj.key.ps_hash = 0xB2000006u;
+        cj.key.rt_count = 6u;
+        cj.key.rt_fmts[0] = static_cast<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM);
+        cj.key.rt_fmts[1] = static_cast<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM);
+        cj.key.rt_fmts[2] = static_cast<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM);
+        cj.key.rt_fmts[3] = static_cast<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM);
+        cj.key.rt_fmts[4] = static_cast<uint32_t>(VK_FORMAT_R16G16B16A16_SFLOAT);
+        cj.key.rt_fmts[5] = static_cast<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM);
+        cj.key.ds_fmt = static_cast<uint32_t>(VK_FORMAT_D24_UNORM_S8_UINT);
+        cj.key.topology = static_cast<uint32_t>(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+        cj.key.write_mask_key = (0xFu << (5u * 4u));
+        cj.key.flags = (3u << 4u);
+        cj.vs_mod = mod_vs_quad;
+        cj.ps_mod = mod_fs_local_copy;
+        cj.blend_atts[5].colorWriteMask = 0xFu;
+        prewarm_one(cj);
+        if (caps.has_fdm && caps.enable_fdm_env) {
+            cj.key.flags = (3u << 4u) | 8u;
+            prewarm_one(cj);
+        }
+    }
+    VK_LOGI("[VK_PSO] Prewarmed 7 builtin fullscreen/helper PSOs (sc_fmt=%d hist_fmt=%d)",
+            static_cast<int>(scf), static_cast<int>(hist_fmt));
+}
+
+void VkAdrenoContext::start_pso_workers() {
+    pso_stop.store(false, std::memory_order_release);
+    for (uint32_t w = 0; w < kPsoWorkerThreads; ++w) {
+        pso_workers[w] = std::thread([this, w]() {
+            char name[32];
+            std::snprintf(name, sizeof(name), "GTA4_VkPso%u", w);
+            (void)pthread_setname_np(pthread_self(), name);
+            gta4_sched_pin_role(GTA4_THREAD_DXVK_SHADER);
+            for (;;) {
+                VkAdrenoPsoJob job;
+                bool has_job = false;
+                bool do_save = false;
+                {
+                    std::unique_lock<std::mutex> lk(pso_mtx);
+                    pso_cv.wait(lk, [this]() {
+                        return pso_stop.load(std::memory_order_acquire) ||
+                               !pso_queue.empty() ||
+                               pso_save_req.load(std::memory_order_acquire);
+                    });
+                    if (!pso_queue.empty()) {
+                        job = std::move(pso_queue.front());
+                        pso_queue.pop_front();
+                        has_job = true;
+                    } else if (pso_save_req.exchange(false, std::memory_order_acq_rel)) {
+                        do_save = true;
+                    } else if (pso_stop.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                }
+                if (do_save) {
+                    save_pipeline_cache(true);
+                    continue;
+                }
+                if (!has_job) continue;
+                VkPipeline pipe = build_pipeline_internal(job, false);
+                {
+                    std::lock_guard<std::mutex> lk(pso_mtx);
+                    pso_pending.erase(job.key);
+                    if (pipe) {
+                        pso_map[job.key] = pipe;
+                    } else {
+                        pso_failed[job.key] = 1u;
+                    }
+                }
+                if (pipe) stat_pso_async_done.fetch_add(1u, std::memory_order_relaxed);
+            }
+        });
+    }
+}
+
+void VkAdrenoContext::stop_pso_workers() {
+    pso_stop.store(true, std::memory_order_release);
+    pso_cv.notify_all();
+    for (auto &t : pso_workers) {
+        if (t.joinable()) t.join();
+    }
+    if (spv_scan_thread.joinable()) spv_scan_thread.join();
+}
+
+void VkAdrenoContext::request_save_pipeline_cache() {
+    pso_save_req.store(true, std::memory_order_release);
+    pso_cv.notify_one();
+}
+
+void VkAdrenoContext::save_pipeline_cache(bool flush_spv_disk) {
+    std::lock_guard<std::mutex> slk(pso_save_mtx);
+    if (!pipeline_cache || pso_cache_path.empty()) return;
+    size_t sz = 0;
+    if (vk.GetPipelineCacheData(device, pipeline_cache, &sz, nullptr) != VK_SUCCESS || sz == 0) return;
+    std::vector<uint8_t> buf(sz);
+    if (vk.GetPipelineCacheData(device, pipeline_cache, &sz, buf.data()) != VK_SUCCESS) return;
+    (void)write_file_atomic(pso_cache_path, buf.data(), sz);
+    if (flush_spv_disk) {
+        save_spv_cache();
+    }
+    save_pso_recipes();
+}
+
+/* ============================================================================
+ * Swapchain Lifecycle (capped to max(minImageCount, 3))
+ * ============================================================================ */
+void VkAdrenoContext::recreate_frame_acquire_semaphores() {
+    if (!device) return;
+    VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, nullptr, 0};
+    for (uint32_t i = 0; i < kFrameSlots; ++i) {
+        auto &f = frames[i];
+        if (f.image_acq_sem) {
+            vk.DestroySemaphore(device, f.image_acq_sem, nullptr);
+            f.image_acq_sem = VK_NULL_HANDLE;
+        }
+        vk.CreateSemaphore(device, &sci, nullptr, &f.image_acq_sem);
+        if (f.render_done_sem) {
+            vk.DestroySemaphore(device, f.render_done_sem, nullptr);
+            f.render_done_sem = VK_NULL_HANDLE;
+        }
+        vk.CreateSemaphore(device, &sci, nullptr, &f.render_done_sem);
+    }
+}
+
+bool VkAdrenoContext::create_or_recreate_swapchain(void *native_win, uint32_t req_w, uint32_t req_h) {
+#ifdef __ANDROID__
+    if (!native_win || !vk.CreateAndroidSurfaceKHR) return false;
+    /* Never pass oldSwapchain across different VkSurfaceKHR (VUID-VkSwapchainCreateInfoKHR-oldSwapchain-01933)
+     * and never reuse a VkSurfaceKHR bound to a destroyed ANativeWindow*. */
+    if (sc.surface && sc.bound_window != native_win) {
+        for (VkSemaphore sem : sc.render_done_sems) vk.DestroySemaphore(device, sem, nullptr);
+        sc.render_done_sems.clear();
+        for (VkImageView iv : sc.views) vk.DestroyImageView(device, iv, nullptr);
+        sc.views.clear(); sc.images.clear();
+        if (sc.swapchain) { vk.DestroySwapchainKHR(device, sc.swapchain, nullptr); sc.swapchain = VK_NULL_HANDLE; }
+        vk.DestroySurfaceKHR(instance, sc.surface, nullptr);
+        sc.surface = VK_NULL_HANDLE;
+        sc.bound_window = nullptr;
+    }
+    if (!sc.surface) {
+        VkAndroidSurfaceCreateInfoKHR sci{};
+        sci.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
+        sci.window = static_cast<ANativeWindow *>(native_win);
+        if (vk.CreateAndroidSurfaceKHR(instance, &sci, nullptr, &sc.surface) != VK_SUCCESS) {
+            return false;
+        }
+        sc.bound_window = native_win;
+    }
+    VkSurfaceCapabilitiesKHR scaps{};
+    VkResult cap_r = vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(phys_dev, sc.surface, &scaps);
+    if (cap_r == VK_ERROR_SURFACE_LOST_KHR) {
+        destroy_swapchain();
+        VkAndroidSurfaceCreateInfoKHR sci{};
+        sci.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
+        sci.window = static_cast<ANativeWindow *>(native_win);
+        if (vk.CreateAndroidSurfaceKHR(instance, &sci, nullptr, &sc.surface) != VK_SUCCESS) {
+            return false;
+        }
+        sc.bound_window = native_win;
+        cap_r = vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(phys_dev, sc.surface, &scaps);
+    }
+    if (cap_r != VK_SUCCESS) {
+        return false;
+    }
+    uint32_t img_cnt = std::max(scaps.minImageCount, 4u);
+    if (scaps.maxImageCount > 0u) img_cnt = std::min(img_cnt, scaps.maxImageCount);
+    VkExtent2D ext = scaps.currentExtent;
+    if (ext.width == UINT32_MAX || ext.height == UINT32_MAX) {
+        ext.width = req_w; ext.height = req_h;
+    }
+
+    VkSwapchainKHR old_sc = sc.swapchain;
+    VkSwapchainCreateInfoKHR swci{};
+    swci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+    swci.surface = sc.surface;
+    swci.minImageCount = img_cnt;
+    swci.imageFormat = VK_FORMAT_R8G8B8A8_UNORM;
+    swci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    swci.imageExtent = ext;
+    swci.imageArrayLayers = 1u;
+    swci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (scaps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) {
+        swci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    }
+    swci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    swci.preTransform = (scaps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
+        ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+        : scaps.currentTransform;
+    swci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    swci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    swci.clipped = VK_TRUE;
+    swci.oldSwapchain = old_sc;
+
+    VkSwapchainKHR new_sc = VK_NULL_HANDLE;
+    if (vk.CreateSwapchainKHR(device, &swci, nullptr, &new_sc) != VK_SUCCESS) return false;
+    for (VkSemaphore sem : sc.render_done_sems) vk.DestroySemaphore(device, sem, nullptr);
+    sc.render_done_sems.clear();
+    for (VkImageView iv : sc.views) vk.DestroyImageView(device, iv, nullptr);
+    sc.views.clear(); sc.images.clear();
+    if (old_sc) vk.DestroySwapchainKHR(device, old_sc, nullptr);
+    sc.swapchain = new_sc;
+    sc.format = swci.imageFormat;
+    sc.extent = ext;
+
+    uint32_t actual = 0;
+    vk.GetSwapchainImagesKHR(device, new_sc, &actual, nullptr);
+    sc.images.resize(actual);
+    vk.GetSwapchainImagesKHR(device, new_sc, &actual, sc.images.data());
+    sc.views.resize(actual, VK_NULL_HANDLE);
+    sc.render_done_sems.resize(actual, VK_NULL_HANDLE);
+    VkSemaphoreCreateInfo semci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, nullptr, 0};
+    for (uint32_t i = 0; i < actual; ++i) {
+        VkImageViewCreateInfo ivci{};
+        ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        ivci.image = sc.images[i];
+        ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        ivci.format = sc.format;
+        ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+        vk.CreateImageView(device, &ivci, nullptr, &sc.views[i]);
+        vk.CreateSemaphore(device, &semci, nullptr, &sc.render_done_sems[i]);
+    }
+    recreate_frame_acquire_semaphores();
+    sc.recreate_pending.store(false, std::memory_order_release);
+    VK_LOGI("Swapchain ready: %ux%u images=%u (baseMin=%u)", ext.width, ext.height, actual, scaps.minImageCount);
+    return true;
+#else
+    (void)native_win; (void)req_w; (void)req_h;
+    return false;
+#endif
+}
+
+void VkAdrenoContext::destroy_swapchain() {
+    for (VkSemaphore sem : sc.render_done_sems) vk.DestroySemaphore(device, sem, nullptr);
+    sc.render_done_sems.clear();
+    for (VkImageView iv : sc.views) vk.DestroyImageView(device, iv, nullptr);
+    sc.views.clear(); sc.images.clear();
+    if (sc.swapchain) { vk.DestroySwapchainKHR(device, sc.swapchain, nullptr); sc.swapchain = VK_NULL_HANDLE; }
+    if (sc.surface)   { vk.DestroySurfaceKHR(instance, sc.surface, nullptr); sc.surface = VK_NULL_HANDLE; }
+    sc.bound_window = nullptr;
+    recreate_frame_acquire_semaphores();
+}
+
+bool VkAdrenoContext::init(const char *cache_dir) {
+    if (cache_dir && cache_dir[0]) {
+        pso_cache_path   = std::string(cache_dir) + "/gta4_vk_pso_v7.cache";
+        spv_cache_path   = std::string(cache_dir) + "/shaders_v1.g4spv";
+        pso_recipes_path = std::string(cache_dir) + "/gta4_vk_recipes_v1.g4vk";
+    }
+    if (!load_vulkan_symbols() || !create_instance() ||
+        !pick_physical_device_and_create_device() || !init_layouts_and_helpers() ||
+        !init_frame_slices() || !init_dma_queue()) {
+        shutdown();
+        return false;
+    }
+    load_spv_cache();
+    load_pso_recipes();
+    start_pso_workers();
+    prewarm_saved_recipes();
+    start_byog_fxc_scan_if_needed();
+    return true;
+}
+
+void VkAdrenoContext::shutdown() {
+    stop_pso_workers();
+    if (device) {
+        vk.DeviceWaitIdle(device);
+        save_pipeline_cache(true);
+        destroy_swapchain();
+        for (auto &kv : pso_map) vk.DestroyPipeline(device, kv.second, nullptr);
+        pso_map.clear();
+        {
+            std::lock_guard<std::mutex> lk(spv_cache_mtx);
+            for (auto &kv : global_spv_cache) {
+                if (kv.second.module) vk.DestroyShaderModule(device, kv.second.module, nullptr);
+            }
+            global_spv_cache.clear();
+            spv_disk_map.clear();
+        }
+        for (auto &f : frames) {
+            destroy_linear_ring(&f.frame_ring);
+            destroy_linear_ring(&f.const_ring);
+            if (f.occ_pool) vk.DestroyQueryPool(device, f.occ_pool, nullptr);
+            if (f.ts_pool) vk.DestroyQueryPool(device, f.ts_pool, nullptr);
+            if (f.desc_pool) vk.DestroyDescriptorPool(device, f.desc_pool, nullptr);
+            if (f.image_acq_sem) vk.DestroySemaphore(device, f.image_acq_sem, nullptr);
+            if (f.render_done_sem) vk.DestroySemaphore(device, f.render_done_sem, nullptr);
+            if (f.fence) vk.DestroyFence(device, f.fence, nullptr);
+            if (f.cmd_pool) vk.DestroyCommandPool(device, f.cmd_pool, nullptr);
+            f = VkAdrenoFrameSlice{};
+        }
+        destroy_linear_ring(&dma_ring);
+        if (dma_timeline) vk.DestroySemaphore(device, dma_timeline, nullptr);
+        if (dma_cmd_pool) vk.DestroyCommandPool(device, dma_cmd_pool, nullptr);
+        auto drop_mod = [&](VkShaderModule &m) { if (m) { vk.DestroyShaderModule(device, m, nullptr); m = VK_NULL_HANDLE; } };
+        drop_mod(mod_vs_rhw); drop_mod(mod_vs_quad); drop_mod(mod_vs_stretch);
+        drop_mod(mod_fs_blit); drop_mod(mod_fs_sgsr1);
+        drop_mod(mod_fs_null); drop_mod(mod_fs_vcol); drop_mod(mod_fs_white); drop_mod(mod_fs_local_copy);
+        drop_mod(mod_fs_fsr1_easu); drop_mod(mod_fs_fsr1_rcas); drop_mod(mod_fs_sgsr2_conv); drop_mod(mod_fs_sgsr2_up);
+        {
+            std::lock_guard<std::mutex> lk(slab_mtx);
+            for (uint32_t p = 0u; p < kSlabPoolCount; ++p) {
+                for (auto &slab : slab_pools[p]) {
+                    if (slab.shared_buf) {
+                        vk.DestroyBuffer(device, slab.shared_buf, nullptr);
+                        slab.shared_buf = VK_NULL_HANDLE;
+                    }
+                    if (slab.mapped && slab.memory) vk.UnmapMemory(device, slab.memory);
+                    if (slab.memory) vk.FreeMemory(device, slab.memory, nullptr);
+                }
+                slab_pools[p].clear();
+            }
+        }
+        if (pipeline_cache) vk.DestroyPipelineCache(device, pipeline_cache, nullptr);
+        if (pipeline_layout) vk.DestroyPipelineLayout(device, pipeline_layout, nullptr);
+        if (dsl_input_att_set2) vk.DestroyDescriptorSetLayout(device, dsl_input_att_set2, nullptr);
+        if (dsl_samp_set1) vk.DestroyDescriptorSetLayout(device, dsl_samp_set1, nullptr);
+        if (dsl_ubo_set0) vk.DestroyDescriptorSetLayout(device, dsl_ubo_set0, nullptr);
+        vk.DestroyDevice(device, nullptr);
+        device = VK_NULL_HANDLE;
+    }
+    if (instance) { vk.DestroyInstance(instance, nullptr); instance = VK_NULL_HANDLE; }
+    if (vk.vulkan_so) { dlclose(vk.vulkan_so); vk.vulkan_so = nullptr; }
+}
+
+} /* namespace gta4::vk */
+
+#endif /* GTA4_ENABLE_VULKAN_BACKEND */

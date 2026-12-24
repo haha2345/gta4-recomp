@@ -56,6 +56,8 @@
 *.zip
 *.ZIP
 *.dxvk-cache
+*.g4spv
+*.g4vk
 *.sav
 SGTA*
 
@@ -85,6 +87,7 @@ build/pgo/
 build-*/
 *.profraw
 *.profdata
+*.fdata
 out/
 cmake-build-*/
 .cxx/

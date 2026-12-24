@@ -23,6 +23,7 @@ extern "C" {
 
 /* ---- Master dispatcher override registration (declared in dispatch.h) ---- */
 void gta4_register_native_overrides(void);
+void gta4_native_overrides_refresh_env(void);
 
 /* ---- Direct-callable lifted function overrides ---- */
 void gta4_crt_strlen_override(CPU *c);
@@ -87,6 +88,13 @@ void gta4_native_CFont_GetCharSizeNormal(CPU *c);
 void gta4_native_CFont_GetStringWidth(CPU *c);
 void gta4_native_CFont_GetNextWord(CPU *c);
 void gta4_native_CFont_RenderChar(CPU *c);
+void gta4_native_dequant_s16x3_vertex(CPU *c);
+void gta4_native_ring_slot_advance_or10(CPU *c);
+void gta4_native_timecycle_calc_alpha(CPU *c);
+void gta4_native_bitpack_read_field(CPU *c);
+void gta4_native_slot_table64_lookup_or_insert(CPU *c);
+void gta4_native_aud_ima_adpcm_decode(CPU *c);
+void gta4_native_pool_find_by_key8(CPU *c);
 
 /* ---- 1. Direct zlib-ng C helpers ---- */
 int gta4_zlib_inflate_mem(const void *src, size_t src_len,

@@ -127,6 +127,12 @@ set(GTA4_RUNTIME_CXX_SOURCES
     runtime/rage_fixes/rage_fixes.cpp
     runtime/rage_fixes/vfs_hud_scaler.cpp
 )
+set_source_files_properties(
+    runtime/native_overrides/rage_hash_math.cpp
+    runtime/native_overrides/rage_font.cpp
+    runtime/native_overrides/rage_hotspots_neon.cpp
+    PROPERTIES COMPILE_OPTIONS "-fno-strict-aliasing"
+)
 
 if(GTA4_ENABLE_DXVK AND EXISTS "${GTA4_DXVK_LIB}")
     list(APPEND GTA4_RUNTIME_CXX_SOURCES runtime/d3d9_bridge/dxvk_backend.cpp)
@@ -175,6 +181,7 @@ endif()
 if(APPLE)
     target_compile_definitions(gta4_runtime PUBLIC GTA4_ENABLE_METAL_BACKEND=1)
 endif()
+target_compile_definitions(gta4_runtime PRIVATE GTA4_D3D9_CONST_STATS=1)
 
 if(APPLE)
     set(_GTA4_HOST_LTO_FLAG -flto=thin)
@@ -332,8 +339,27 @@ if(GTA4_BUILD_HOST_PC)
             "-Wl,-U,_L_00FCB8B0_orig"
             "-Wl,-U,_L_01228280_orig"
             "-Wl,-U,_L_00FD6E50_orig"
+            "-Wl,-U,___real_L_00FCAA40"
+            "-Wl,-U,___real_L_01213BD0"
+            "-Wl,-U,___real_L_010BFF30"
+            "-Wl,-U,___real_L_012096C0"
+            "-Wl,-U,___real_L_0147E600"
+            "-Wl,-U,___real_L_012E3A90"
+            "-Wl,-U,___real_L_012E2080"
+            "-Wl,-U,___real_L_01028950"
+            "-Wl,-U,___real_L_010C2B60"
+            "-Wl,-U,___real_L_01227440"
+            "-Wl,-U,___real_L_01352710"
+            "-Wl,-U,_L_0139D720"
+            "-Wl,-U,_L_010BFF30_orig"
+            "-Wl,-U,_L_012096C0_orig"
+            "-Wl,-U,_L_0147E600_orig"
             "-Wl,-U,_L_00DBEBE0"
             "-Wl,-U,_L_00DEDF60"
+            "-Wl,-U,_L_0126DE00"
+            "-Wl,-U,_L_01268F70"
+            "-Wl,-U,_L_01491AB0"
+            "-Wl,-U,_gta4_d3d9_begin_ui_phase"
         )
         set(_GTA4_MAC_STRONG_LIFTED_SYMS
             "-Wl,-u,_L_012AF0F0_orig"
@@ -426,6 +452,19 @@ if(GTA4_BUILD_HOST_PC)
                 "-Wl,-force_load,$<TARGET_FILE:gta4_runtime>"
                 ${_GTA4_MAC_RPATHS}
                 ${_GTA4_MAC_STRONG_LIFTED_SYMS}
+                "-Wl,-U,___real_L_00FCAA40"
+                "-Wl,-U,___real_L_01213BD0"
+                "-Wl,-U,___real_L_010BFF30"
+                "-Wl,-U,___real_L_012096C0"
+                "-Wl,-U,___real_L_0147E600"
+                "-Wl,-U,___real_L_012E3A90"
+                "-Wl,-U,___real_L_012E2080"
+                "-Wl,-U,___real_L_01028950"
+                "-Wl,-U,___real_L_010C2B60"
+                "-Wl,-U,___real_L_01227440"
+                "-Wl,-U,___real_L_01352710"
+                "-Wl,-U,_L_0139D720"
+                "-Wl,-U,_gta4_d3d9_begin_ui_phase"
             )
             target_link_libraries(gta4_host PRIVATE
                 "${GTA4_LIFTED_ARCHIVE}"
@@ -444,9 +483,22 @@ if(GTA4_BUILD_HOST_PC)
                 "-Wl,-force_load,$<TARGET_FILE:gta4_runtime>"
                 ${_GTA4_MAC_RPATHS}
                 ${_GTA4_MAC_STRONG_LIFTED_SYMS}
+                "-Wl,-U,___real_L_00FCAA40"
+                "-Wl,-U,___real_L_01213BD0"
+                "-Wl,-U,___real_L_010BFF30"
+                "-Wl,-U,___real_L_012096C0"
+                "-Wl,-U,___real_L_0147E600"
+                "-Wl,-U,___real_L_012E3A90"
+                "-Wl,-U,___real_L_012E2080"
+                "-Wl,-U,___real_L_01028950"
+                "-Wl,-U,___real_L_010C2B60"
+                "-Wl,-U,___real_L_01227440"
+                "-Wl,-U,___real_L_01352710"
+                "-Wl,-U,_L_0139D720"
                 "-Wl,-U,_L_00DB55C0_orig"
                 "-Wl,-U,_L_010334F0_orig"
                 "-Wl,-U,_gta4_font_set_hud_draw_cb"
+                "-Wl,-U,_gta4_d3d9_begin_ui_phase"
             )
             target_link_libraries(gta4_neon_override_test PRIVATE
                 "${GTA4_LIFTED_ARCHIVE}"

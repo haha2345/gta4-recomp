@@ -25,10 +25,14 @@
  */
 #include "native_overrides.h"
 #include "../core/mem.h"
+#include "../win32/win32_common.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #if defined(__aarch64__)
@@ -43,7 +47,135 @@ extern "C" void L_00DBEBE0(CPU *c);
 #pragma weak L_00DEDF60
 extern "C" void L_00DEDF60(CPU *c);
 
+/* Original lifted fallbacks for runtime bisection kill-switches */
+#pragma weak L_01241F50_orig
+extern "C" void L_01241F50_orig(CPU *c);
+#pragma weak L_00FC7870_orig
+extern "C" void L_00FC7870_orig(CPU *c);
+#pragma weak L_01212AC0_orig
+extern "C" void L_01212AC0_orig(CPU *c);
+#pragma weak L_00FCAFD0_orig
+extern "C" void L_00FCAFD0_orig(CPU *c);
+#pragma weak L_01184450_orig
+extern "C" void L_01184450_orig(CPU *c);
+#pragma weak L_014E58E0_orig
+extern "C" void L_014E58E0_orig(CPU *c);
+#pragma weak L_01236EB0_orig
+extern "C" void L_01236EB0_orig(CPU *c);
+#pragma weak L_00DD4C50_orig
+extern "C" void L_00DD4C50_orig(CPU *c);
+#pragma weak L_01483640_orig
+extern "C" void L_01483640_orig(CPU *c);
+#pragma weak L_00FD5180_orig
+extern "C" void L_00FD5180_orig(CPU *c);
+#pragma weak L_01583280_orig
+extern "C" void L_01583280_orig(CPU *c);
+#pragma weak L_012402B0_orig
+extern "C" void L_012402B0_orig(CPU *c);
+#pragma weak L_01492D30_orig
+extern "C" void L_01492D30_orig(CPU *c);
+#pragma weak L_00F95C10_orig
+extern "C" void L_00F95C10_orig(CPU *c);
+#pragma weak L_01241830_orig
+extern "C" void L_01241830_orig(CPU *c);
+#pragma weak L_0121FC40_orig
+extern "C" void L_0121FC40_orig(CPU *c);
+#pragma weak L_00DF6BE0_orig
+extern "C" void L_00DF6BE0_orig(CPU *c);
+#pragma weak L_00FCB8B0_orig
+extern "C" void L_00FCB8B0_orig(CPU *c);
+#pragma weak L_01228280_orig
+extern "C" void L_01228280_orig(CPU *c);
+#pragma weak L_00FD6E50_orig
+extern "C" void L_00FD6E50_orig(CPU *c);
+#pragma weak __real_L_00FCAA40
+extern "C" void __real_L_00FCAA40(CPU *c);
+#pragma weak __real_L_01213BD0
+extern "C" void __real_L_01213BD0(CPU *c);
+#pragma weak __real_L_010BFF30
+extern "C" void __real_L_010BFF30(CPU *c);
+#pragma weak __real_L_012096C0
+extern "C" void __real_L_012096C0(CPU *c);
+#pragma weak __real_L_0147E600
+extern "C" void __real_L_0147E600(CPU *c);
+#pragma weak __real_L_012E3A90
+extern "C" void __real_L_012E3A90(CPU *c);
+#pragma weak __real_L_012E2080
+extern "C" void __real_L_012E2080(CPU *c);
+#pragma weak __real_L_01028950
+extern "C" void __real_L_01028950(CPU *c);
+#pragma weak __real_L_010C2B60
+extern "C" void __real_L_010C2B60(CPU *c);
+#pragma weak __real_L_01227440
+extern "C" void __real_L_01227440(CPU *c);
+#pragma weak __real_L_01352710
+extern "C" void __real_L_01352710(CPU *c);
+#pragma weak L_0139D720
+extern "C" void L_0139D720(CPU *c);
+
+static inline void call_real_lifted(void (*fn)(CPU *), CPU *c) {
+    if (!fn) return;
+#if defined(__aarch64__)
+    register uint64_t _r_fn __asm__("x16") = (uint64_t)(uintptr_t)fn;
+    register uint64_t _r_c  __asm__("x0")  = (uint64_t)(uintptr_t)c;
+    register uint64_t _r_b  __asm__("x17") = (uint64_t)(uintptr_t)g_gta4_mem_base;
+    __asm__ volatile(
+        "str x28, [sp, #-16]!\n\t"
+        "mov x28, %2\n\t"
+        "blr %0\n\t"
+        "ldr x28, [sp], #16\n\t"
+        : "+r"(_r_fn), "+r"(_r_c), "+r"(_r_b)
+        :
+        : "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9",
+          "x10", "x11", "x12", "x13", "x14", "x15", "x30",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+          "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31",
+          "cc", "memory"
+    );
+#else
+    fn(c);
+#endif
+}
+
 namespace {
+
+/* Bit 0: GTA4_NO_NEON_CULL, Bit 1: GTA4_NO_NEON_ALL */
+static std::atomic<int> g_neon_env_state{-1};
+
+static int neon_env_truthy(const char *name) {
+    const char *v = std::getenv(name);
+    return (v && v[0] && std::strcmp(v, "0") != 0 &&
+            std::strcmp(v, "false") != 0 && std::strcmp(v, "FALSE") != 0) ? 1 : 0;
+}
+
+} /* namespace */
+
+extern "C" void gta4_rage_hotspots_neon_refresh_env(void) {
+    int state = 0;
+    if (neon_env_truthy("GTA4_NO_NEON_CULL")) state |= 1;
+    if (neon_env_truthy("GTA4_NO_NEON_ALL"))  state |= 2;
+    g_neon_env_state.store(state, std::memory_order_relaxed);
+}
+
+namespace {
+
+static inline int get_neon_env_state(void) {
+    int s = g_neon_env_state.load(std::memory_order_relaxed);
+    if (__builtin_expect(s < 0, 0)) {
+        gta4_rage_hotspots_neon_refresh_env();
+        s = g_neon_env_state.load(std::memory_order_relaxed);
+    }
+    return s;
+}
+
+static inline int neon_cull_disabled(void) {
+    return (get_neon_env_state() & 3) != 0;
+}
+
+static inline int neon_all_disabled(void) {
+    return (get_neon_env_state() & 2) != 0;
+}
 
 static inline float rd_f32(uint32_t va) {
     float v;
@@ -202,9 +334,9 @@ static void cr_anim_blend_dispatch_impl(CPU *c, uint32_t blend_obj_va, uint32_t 
 }
 
 /* ---- Shared helper: 3x4 affine Matrix34 multiplication (L_00DF5600 / L_00DF6BE0) ---- */
-static inline void mat34_mul_3x4(float * __restrict dst,
-                                 const float * __restrict lhs,
-                                 const float * __restrict rhs) {
+static inline void mat34_mul_3x4(float *dst,
+                                 const float *lhs,
+                                 const float *rhs) {
 #if defined(__aarch64__)
     float32x4_t ra = vld1q_f32(rhs + 0);
     float32x4_t rb = vld1q_f32(rhs + 4);
@@ -452,6 +584,10 @@ static inline int32_t aud_combine_opt_s16(int32_t cur, int32_t add) {
  * 1. 0x01241F50: RAGE Audio 8-tap FIR / comb-allpass delay-line mixer (ret 8)
  * ============================================================================ */
 extern "C" void gta4_native_aud_fir8_delay_mix(CPU *c) {
+    if (__builtin_expect(neon_all_disabled(), 0) && L_01241F50_orig) {
+        L_01241F50_orig(c);
+        return;
+    }
     const uint32_t this_va     = c->ecx;
     const uint32_t out_base_va = rd32(c->esp + 4u);
     const uint32_t num_samples = rd32(c->esp + 8u);
@@ -559,25 +695,20 @@ extern "C" void gta4_native_aud_fir8_delay_mix(CPU *c) {
                     const float32x4_t y4 = vld1q_f32(cb_p);
                     comb_acc = vaddq_f32(comb_acc, y4);
 
-                    float p_cb[4], p_ap[4], p_cbb[4], p_apb[4];
-                    vst1q_f32(p_cb,  vmulq_f32(y4, q_cb_w));
-                    vst1q_f32(p_ap,  vmulq_f32(y4, q_ap_w));
-                    vst1q_f32(p_cbb, vmulq_f32(y4, q_cb_wb));
-                    vst1q_f32(p_apb, vmulq_f32(y4, q_ap_wb));
-
-                    const float d0 = (p_cb[0]  + p_cb[1])  + (p_cb[2]  + p_cb[3]);
-                    const float d1 = (p_ap[0]  + p_ap[1])  + (p_ap[2]  + p_ap[3]);
-                    const float d2 = (p_cbb[0] + p_cbb[1]) + (p_cbb[2] + p_cbb[3]);
-                    const float d3 = (p_apb[0] + p_apb[1]) + (p_apb[2] + p_apb[3]);
-
-                    const float32x4_t dperm = { d1, d0, d3, d2 };
+                    const float32x4_t p01 = vpaddq_f32(vmulq_f32(y4, q_ap_w),  vmulq_f32(y4, q_cb_w));
+                    const float32x4_t p23 = vpaddq_f32(vmulq_f32(y4, q_ap_wb), vmulq_f32(y4, q_cb_wb));
+                    const float32x4_t dperm = vpaddq_f32(p01, p23); /* { d1, d0, d3, d2 } */
                     float32x4_t new_y = vfmaq_f32(vmulq_f32(vdupq_n_f32(lp_state[k]), q_dry_g), dperm, q_wet);
                     new_y = vaddq_f32(new_y, scaled_in);
                     new_y = vaddq_f32(new_y, q_dc);
                     vst1q_f32(cb_p, new_y);
 
-                    lp_state[k] = d2;
-                    cb_pos[k] = (cb_pos[k] + 4u) % cb_lens[k];
+                    lp_state[k] = vgetq_lane_f32(dperm, 3);
+                    {
+                        uint32_t np = cb_pos[k] + 4u;
+                        if (__builtin_expect(np >= cb_lens[k], 0)) np %= cb_lens[k];
+                        cb_pos[k] = np;
+                    }
                 }
                 comb_acc = vaddq_f32(comb_acc, q_dc);
                 vst1q_f32(comb_buf + b * 4u, comb_acc);
@@ -682,6 +813,10 @@ extern "C" void gta4_native_aud_fir8_delay_mix(CPU *c) {
  * 2. 0x00FC7870: crAnim blend mode dispatcher (ret 0x14)
  * ============================================================================ */
 extern "C" void gta4_native_cr_anim_blend_dispatch(CPU *c) {
+    if (__builtin_expect(neon_all_disabled(), 0) && L_00FC7870_orig) {
+        L_00FC7870_orig(c);
+        return;
+    }
     cr_anim_blend_dispatch_impl(
         c,
         c->ecx,
@@ -697,6 +832,10 @@ extern "C" void gta4_native_cr_anim_blend_dispatch(CPU *c) {
  * 3. 0x01212AC0: 4-channel cascaded SIMD biquad / SVF IIR filter bank (cdecl)
  * ============================================================================ */
 extern "C" void gta4_native_aud_biquad4_svf(CPU *c) {
+    if (__builtin_expect(neon_all_disabled(), 0) && L_01212AC0_orig) {
+        L_01212AC0_orig(c);
+        return;
+    }
     const uint32_t sample_count = rd32(c->esp + 4u);
     const uint32_t ch_ptrs_va   = rd32(c->esp + 8u);
     const uint32_t state_va     = rd32(c->esp + 12u);
@@ -814,6 +953,10 @@ extern "C" void gta4_native_aud_biquad4_svf(CPU *c) {
  * 4. 0x00FCAFD0: crAnim keyframe vec4 eval + blend (custom LTCG xmm[3].f32[0]=t)
  * ============================================================================ */
 extern "C" void gta4_native_cr_anim_eval_vec4(CPU *c) {
+    if (__builtin_expect(neon_all_disabled(), 0) && L_00FCAFD0_orig) {
+        L_00FCAFD0_orig(c);
+        return;
+    }
     const float    t           = c->xmm[3].f32[0];
     const uint32_t out_va      = rd32(c->esp + 4u);
     const uint32_t track_va    = rd32(c->esp + 8u);
@@ -835,6 +978,10 @@ extern "C" void gta4_native_cr_anim_eval_vec4(CPU *c) {
  * 5. 0x01184450: Bullet 16-bit SAP broadphase sweep/overlap insert (ret 0x14)
  * ============================================================================ */
 extern "C" void gta4_native_bt_sap_sweep_insert(CPU *c) {
+    if (__builtin_expect(neon_all_disabled(), 0) && L_01184450_orig) {
+        L_01184450_orig(c);
+        return;
+    }
     const uint32_t this_va      = c->ecx;
     const uint32_t axis         = rd32(c->esp + 4u);
     uint32_t       new_ptr_va   = rd32(c->esp + 8u);
@@ -970,6 +1117,10 @@ extern "C" void gta4_native_bt_sap_sweep_insert(CPU *c) {
  * 6. 0x014E58E0: Physics/cloth solver bucket weight normalizer (ret 0x10)
  * ============================================================================ */
 extern "C" void gta4_native_ph_bucket_weight_norm(CPU *c) {
+    if (__builtin_expect(neon_all_disabled(), 0) && L_014E58E0_orig) {
+        L_014E58E0_orig(c);
+        return;
+    }
     const uint32_t this_va    = c->ecx;
     const uint8_t  mode       = rd8(c->esp + 4u);
     const int32_t  count      = static_cast<int32_t>(rd32(c->esp + 12u));
@@ -1035,6 +1186,10 @@ extern "C" void gta4_native_ph_bucket_weight_norm(CPU *c) {
  * 7. 0x01236EB0: 5-ch audio directional attenuation/occlusion solver (ret 0x10)
  * ============================================================================ */
 extern "C" void gta4_native_aud_dir_atten_5ch(CPU *c) {
+    if (__builtin_expect(neon_all_disabled(), 0) && L_01236EB0_orig) {
+        L_01236EB0_orig(c);
+        return;
+    }
     const uint32_t this_va     = c->ecx;
     const uint32_t out_res_va  = rd32(c->esp + 4u);
     const uint32_t in5_va      = rd32(c->esp + 8u);
@@ -1175,6 +1330,10 @@ extern "C" void gta4_native_aud_dir_atten_5ch(CPU *c) {
  * 8. 0x00DD4C50: Frustum/portal visibility culling & draw-bucket emitter (ret 0xc)
  * ============================================================================ */
 extern "C" void gta4_native_grc_portal_frustum_cull(CPU *c) {
+    if (__builtin_expect(neon_cull_disabled(), 0) && L_00DD4C50_orig) {
+        L_00DD4C50_orig(c);
+        return;
+    }
     const uint32_t this_va = c->ecx;
     const uint32_t arg0    = rd32(c->esp + 4u);
     const uint32_t arg1    = rd32(c->esp + 8u);
@@ -1256,7 +1415,7 @@ extern "C" void gta4_native_grc_portal_frustum_cull(CPU *c) {
                             b_flag = 0u;
                         }
                     }
-                    const uint32_t last_arg = ((i + 1) == count || b_flag != 0u) ? 1u : 0u;
+                    const uint32_t last_arg = ((i + 1) == count || b_flag == 0u) ? 1u : 0u;
                     if (L_00DBEBE0) {
                         const uint32_t saved_ecx = c->ecx;
                         const uint32_t saved_esp = c->esp;
@@ -1284,6 +1443,10 @@ extern "C" void gta4_native_grc_portal_frustum_cull(CPU *c) {
  * 9. 0x01483640: BVH/sector AABB leaf collector (cdecl, ret)
  * ============================================================================ */
 extern "C" void gta4_native_bvh_collect_aabb_leaves(CPU *c) {
+    if (__builtin_expect(neon_cull_disabled(), 0) && L_01483640_orig) {
+        L_01483640_orig(c);
+        return;
+    }
     const uint32_t query_pos_va = rd32(c->esp + 4u);
     const uint32_t out_leaves   = rd32(c->esp + 8u);
     const uint32_t out_count_va = rd32(c->esp + 12u);
@@ -1360,6 +1523,10 @@ extern "C" void gta4_native_bvh_collect_aabb_leaves(CPU *c) {
  * 10. 0x00FD5180: crAnim skeletal bone pose eval (ret 8)
  * ============================================================================ */
 extern "C" void gta4_native_cr_anim_eval_bone_pose(CPU *c) {
+    if (__builtin_expect(neon_all_disabled(), 0) && L_00FD5180_orig) {
+        L_00FD5180_orig(c);
+        return;
+    }
     const uint32_t this_va       = c->ecx;
     const float    t             = rd_f32(c->esp + 4u);
     const uint32_t parent_mat_va = rd32(c->esp + 8u);
@@ -1455,6 +1622,10 @@ extern "C" void gta4_native_cr_anim_eval_bone_pose(CPU *c) {
  * 12. 0x012402B0: Audio 5.1/4ch spatial speaker panning & attenuation (ret 8)
  * ============================================================================ */
 extern "C" void gta4_native_aud_spatial_doppler_gain(CPU *c) {
+    if (__builtin_expect(neon_all_disabled(), 0) && L_012402B0_orig) {
+        L_012402B0_orig(c);
+        return;
+    }
     const uint32_t this_va  = c->ecx;
     const uint32_t pos_va   = rd32(c->esp + 4u);
     const uint32_t voice_va = rd32(c->esp + 8u);
@@ -1617,6 +1788,10 @@ extern "C" void gta4_native_aud_spatial_doppler_gain(CPU *c) {
  * 13. 0x01492D30: Visibility OBB vs convex hull culler (ret 0x18, al=bool)
  * ============================================================================ */
 extern "C" void gta4_native_vis_obb_hull_cull(CPU *c) {
+    if (__builtin_expect(neon_cull_disabled(), 0) && L_01492D30_orig) {
+        L_01492D30_orig(c);
+        return;
+    }
     const uint32_t this_va = c->ecx;
     const int32_t  idx     = static_cast<int32_t>(rd32(c->esp + 4u));
     const uint32_t min_va  = rd32(c->esp + 8u);
@@ -1710,6 +1885,10 @@ extern "C" void gta4_native_vis_obb_hull_cull(CPU *c) {
  * 14. 0x00F95C10: Matrix34::Rotate(axis, angle) (ret 8)
  * ============================================================================ */
 extern "C" void gta4_native_Matrix34_RotateAxis(CPU *c) {
+    if (__builtin_expect(neon_all_disabled(), 0) && L_00F95C10_orig) {
+        L_00F95C10_orig(c);
+        return;
+    }
     const uint32_t mat_va  = c->ecx;
     const uint32_t axis_va = rd32(c->esp + 4u);
     const float    angle   = rd_f32(c->esp + 8u);
@@ -1726,6 +1905,10 @@ extern "C" void gta4_native_Matrix34_RotateAxis(CPU *c) {
  * 15. 0x01241830: Audio biquad bank with denormal/subnormal FTZ flush (ret 8)
  * ============================================================================ */
 extern "C" void gta4_native_aud_biquad_bank_ftz(CPU *c) {
+    if (__builtin_expect(neon_all_disabled(), 0) && L_01241830_orig) {
+        L_01241830_orig(c);
+        return;
+    }
     const uint32_t this_va     = c->ecx;
     uint32_t       buf_va      = rd32(c->esp + 4u);
     const uint32_t num_samples = rd32(c->esp + 8u);
@@ -1817,6 +2000,10 @@ extern "C" void gta4_native_aud_biquad_bank_ftz(CPU *c) {
  * 16. 0x0121FC40: Audio voice parameter combiner (ret)
  * ============================================================================ */
 extern "C" void gta4_native_aud_voice_combine_params(CPU *c) {
+    if (__builtin_expect(neon_all_disabled(), 0) && L_0121FC40_orig) {
+        L_0121FC40_orig(c);
+        return;
+    }
     const uint32_t this_va = c->ecx;
     const uint32_t g_base  = rd32(0x01AED988u);
     const uint8_t  idx5    = rd8(this_va + 5u);
@@ -1925,6 +2112,10 @@ extern "C" void gta4_native_aud_voice_combine_params(CPU *c) {
  * 17. 0x00DF6BE0: crSkeleton hierarchical local-to-world Matrix34 chain (ret 8)
  * ============================================================================ */
 extern "C" void gta4_native_cr_skel_update_world_mats(CPU *c) {
+    if (__builtin_expect(neon_cull_disabled(), 0) && L_00DF6BE0_orig) {
+        L_00DF6BE0_orig(c);
+        return;
+    }
     const uint32_t this_va        = c->ecx;
     const uint32_t root_parent_va = rd32(c->esp + 4u);
     const uint32_t out_world_va   = rd32(c->esp + 8u);
@@ -1966,6 +2157,10 @@ extern "C" void gta4_native_cr_skel_update_world_mats(CPU *c) {
  * 18. 0x00FCB8B0: crAnim sibling track eval (count=[ecx+0x108], ret 0x10)
  * ============================================================================ */
 extern "C" void gta4_native_cr_anim_sibling_eval_a(CPU *c) {
+    if (__builtin_expect(neon_all_disabled(), 0) && L_00FCB8B0_orig) {
+        L_00FCB8B0_orig(c);
+        return;
+    }
     cr_anim_sibling_eval_common(c, 0x104u, 0x108u, 4u);
 }
 
@@ -2075,6 +2270,10 @@ static void aud_category_tree_walk_node(uint32_t node_va, uint8_t *G, const uint
 }
 
 extern "C" void gta4_native_aud_category_tree_walk(CPU *c) {
+    if (__builtin_expect(neon_all_disabled(), 0) && L_01228280_orig) {
+        L_01228280_orig(c);
+        return;
+    }
     uint8_t *G = static_cast<uint8_t *>(GTA4_PTR(rd32(0x01AEF814u)));
     const uint8_t *T = static_cast<const uint8_t *>(GTA4_PTR(rd32(0x01AEF810u)));
     aud_category_tree_walk_node(c->ecx, G, T);
@@ -2085,6 +2284,10 @@ extern "C" void gta4_native_aud_category_tree_walk(CPU *c) {
  * 20. 0x00FD6E50: crAnim sibling track eval (count=[ecx+0x130], ret 0x10)
  * ============================================================================ */
 extern "C" void gta4_native_cr_anim_sibling_eval_b(CPU *c) {
+    if (__builtin_expect(neon_all_disabled(), 0) && L_00FD6E50_orig) {
+        L_00FD6E50_orig(c);
+        return;
+    }
     cr_anim_sibling_eval_common(c, 0x12Cu, 0x130u, 5u);
 }
 
@@ -2162,6 +2365,10 @@ static void skel_slerp_from_quat_fma(uint32_t packed, const float *in_q, float u
 
 #pragma STDC FP_CONTRACT OFF
 extern "C" void gta4_native_skel_bone_slerp_xform(CPU *c) {
+    if (__builtin_expect(neon_all_disabled(), 0) && L_01583280_orig) {
+        L_01583280_orig(c);
+        return;
+    }
     const uint32_t this_va    = c->ecx;
     const uint32_t out_mat_va = rd32(c->esp + 4u);
     const uint32_t in_quat_va = rd32(c->esp + 8u);
@@ -2198,6 +2405,551 @@ extern "C" void gta4_native_skel_bone_slerp_xform(CPU *c) {
     out_m[14] = rd_f32(this_va + 0x10u) * inv_t + in_p[2] * use_t;
 
     c->esp += 20u;
+}
+
+/* 21. 0x00FCAA40: vec4 bitwise select (ECX=mask_va, [esp+4]=dst, [esp+8]=a, [esp+12]=b) ret 0xc */
+extern "C" void gta4_native_vec4_bitwise_select(CPU *c) {
+    if (__builtin_expect(neon_all_disabled(), 0) && __real_L_00FCAA40) {
+        call_real_lifted(__real_L_00FCAA40, c);
+        return;
+    }
+    const uint32_t mask_va = c->ecx;
+    const uint32_t dst_va  = rd32(c->esp + 4u);
+    const uint32_t a_va    = rd32(c->esp + 8u);
+    const uint32_t b_va    = rd32(c->esp + 12u);
+#if defined(__aarch64__)
+    const uint8x16_t vm = vld1q_u8(static_cast<const uint8_t *>(GTA4_PTR(mask_va)));
+    const uint8x16_t va = vld1q_u8(static_cast<const uint8_t *>(GTA4_PTR(a_va)));
+    const uint8x16_t vb = vld1q_u8(static_cast<const uint8_t *>(GTA4_PTR(b_va)));
+    const uint8x16_t vr = vbslq_u8(vm, vb, va);
+    vst1q_u8(static_cast<uint8_t *>(GTA4_PTR(dst_va)), vr);
+#else
+    for (uint32_t k = 0; k < 4u; ++k) {
+        const uint32_t m = rd32(mask_va + k * 4u);
+        const uint32_t a = rd32(a_va + k * 4u);
+        const uint32_t b = rd32(b_va + k * 4u);
+        wr32(dst_va + k * 4u, (b & m) | (a & ~m));
+    }
+#endif
+    c->eax = dst_va;
+    c->ecx = mask_va - a_va;
+    c->edx = rd32(dst_va + 12u);
+    c->zf  = 1;
+    c->esp += 16u; /* ret 0xc */
+}
+
+extern "C" void __wrap_L_00FCAA40(CPU *c) {
+    gta4_native_vec4_bitwise_select(c);
+}
+
+/* 22. 0x01213BD0: Audio PCM int16 -> float32 ([esp+4]=dst, [esp+8]=src, [esp+12]=count) ret 0xc */
+extern "C" void gta4_native_aud_pcm16_to_f32(CPU *c) {
+    if (__builtin_expect(neon_all_disabled(), 0) && __real_L_01213BD0) {
+        call_real_lifted(__real_L_01213BD0, c);
+        return;
+    }
+    const uint32_t dst_va = rd32(c->esp + 4u);
+    const uint32_t src_va = rd32(c->esp + 8u);
+    const uint32_t count  = rd32(c->esp + 12u);
+    const uint32_t n8     = count & ~7u;
+    c->xmm[2] = rdxm(GVA(0x018064C0u));
+#if defined(__aarch64__)
+    const float32x4_t vscale = vld1q_f32(static_cast<const float *>(GTA4_PTR(GVA(0x018064C0u))));
+    const int16_t *src = static_cast<const int16_t *>(GTA4_PTR(src_va));
+    float *dst = static_cast<float *>(GTA4_PTR(dst_va));
+    for (uint32_t i = 0; i < n8; i += 8u) {
+        const int16x8_t s16 = vld1q_s16(src + i);
+        const float32x4_t lo = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s16))), vscale);
+        const float32x4_t hi = vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(s16)), vscale);
+        vst1q_f32(dst + i, lo);
+        vst1q_f32(dst + i + 4u, hi);
+    }
+#else
+    const float *vsc = static_cast<const float *>(GTA4_PTR(GVA(0x018064C0u)));
+    for (uint32_t i = 0; i < n8; i += 8u) {
+        for (uint32_t k = 0; k < 8u; ++k) {
+            int16_t s;
+            std::memcpy(&s, GTA4_PTR(src_va + (i + k) * 2u), 2u);
+            wr_f32(dst_va + (i + k) * 4u, static_cast<float>(static_cast<int32_t>(s)) * vsc[k & 3u]);
+        }
+    }
+#endif
+    const float tail_scale = rd_f32(GVA(0x01978684u));
+    c->xmm[1].u64[0] = 0u;
+    c->xmm[1].u64[1] = 0u;
+    c->xmm[1].f32[0] = tail_scale;
+    for (uint32_t i = n8; i < count; ++i) {
+        int16_t s;
+        std::memcpy(&s, GTA4_PTR(src_va + i * 2u), 2u);
+        wr_f32(dst_va + i * 4u, static_cast<float>(static_cast<int32_t>(s)) * tail_scale);
+    }
+    c->esp += 16u; /* ret 0xc */
+}
+
+extern "C" void __wrap_L_01213BD0(CPU *c) {
+    gta4_native_aud_pcm16_to_f32(c);
+}
+
+/* 23. 0x010BFF30: Quantized int16x3 vertex position dequantizer (thiscall, ret 8) */
+extern "C" void gta4_native_dequant_s16x3_vertex(CPU *c) {
+    if (__builtin_expect(neon_all_disabled(), 0) && __real_L_010BFF30) {
+        call_real_lifted(__real_L_010BFF30, c);
+        return;
+    }
+    const uint32_t this_va = c->ecx;
+    const uint32_t out_va  = rd32(c->esp + 4u);
+    const uint32_t in_va   = rd32(c->esp + 8u);
+    int16_t s0 = 0, s1 = 0, s2 = 0;
+    std::memcpy(&s0, GTA4_PTR(in_va + 0u), 2u);
+    std::memcpy(&s1, GTA4_PTR(in_va + 2u), 2u);
+    std::memcpy(&s2, GTA4_PTR(in_va + 4u), 2u);
+    const float r0 = static_cast<float>(static_cast<int32_t>(s0)) * rd_f32(this_va + 0x90u) + rd_f32(this_va + 0xA0u);
+    const float r1 = static_cast<float>(static_cast<int32_t>(s1)) * rd_f32(this_va + 0x94u) + rd_f32(this_va + 0xA4u);
+    const float r2 = static_cast<float>(static_cast<int32_t>(s2)) * rd_f32(this_va + 0x98u) + rd_f32(this_va + 0xA8u);
+    wr_f32(out_va + 0u, r0);
+    wr_f32(out_va + 4u, r1);
+    wr_f32(out_va + 8u, r2);
+    c->eax = out_va;
+    c->edx = in_va;
+    c->ecx = static_cast<uint32_t>(static_cast<int32_t>(s2));
+    c->xmm[0].u64[0] = 0u;
+    c->xmm[0].u64[1] = 0u;
+    c->xmm[0].f32[0] = r2;
+    c->esp += 12u; /* ret 8 */
+}
+
+extern "C" void __wrap_L_010BFF30(CPU *c) {
+    gta4_native_dequant_s16x3_vertex(c);
+}
+
+/* 24. 0x012096C0: Ring-slot advance & mark item flags |= 0x10 (skips dead x86 prefetcht0 loops, ret 4) */
+extern "C" void gta4_native_ring_slot_advance_or10(CPU *c) {
+    if (__builtin_expect(neon_all_disabled(), 0) && __real_L_012096C0) {
+        call_real_lifted(__real_L_012096C0, c);
+        return;
+    }
+    const uint32_t esi = c->ecx;
+    const int32_t cap  = static_cast<int32_t>(static_cast<uint32_t>(rd16(esi + 4u)));
+    const uint32_t next = rd32(esi + 0x10u) + 1u;
+    if (static_cast<int32_t>(next) < cap) {
+        const uint32_t table_va = rd32(esi);
+        const uint32_t entry_va = rd32(table_va + next * 4u);
+        if (entry_va != 0u) {
+            wr32(esi + 0x10u, next);
+            const int32_t cnt = static_cast<int32_t>(static_cast<uint32_t>(rd16(entry_va + 0x10u)));
+            if (cnt > 0) {
+                const uint32_t arr_va = rd32(entry_va + 0x0Cu);
+                for (int32_t i = 0; i < cnt; ++i) {
+                    const uint32_t item = rd32(arr_va + static_cast<uint32_t>(i) * 4u);
+                    wr8(item + 4u, static_cast<uint8_t>(rd8(item + 4u) | 0x10u));
+                }
+            }
+            c->eax = entry_va;
+            c->esp += 8u; /* ret 4 */
+            return;
+        }
+    }
+    if (__real_L_012096C0) {
+        call_real_lifted(__real_L_012096C0, c);
+        return;
+    }
+    c->eax = 0u;
+    c->esp += 8u;
+}
+
+extern "C" void __wrap_L_012096C0(CPU *c) {
+    gta4_native_ring_slot_advance_or10(c);
+}
+
+/* 25. 0x0147E600: CTimeCycle::CalcModifierAlphaAtPoint (eliminates 225-dword rep_stos & scan, cdecl ret) */
+static inline float tc_leaf_spatial_weight(uint32_t leaf_va, uint32_t pos_va) {
+    const float minx  = rd_f32(leaf_va + 0x00u);
+    const float miny  = rd_f32(leaf_va + 0x04u);
+    const float minz  = rd_f32(leaf_va + 0x08u);
+    const float maxx  = rd_f32(leaf_va + 0x10u);
+    const float maxy  = rd_f32(leaf_va + 0x14u);
+    const float maxz  = rd_f32(leaf_va + 0x18u);
+    const float range = rd_f32(leaf_va + 0x28u);
+    const float px    = rd_f32(pos_va + 0x00u);
+    const float py    = rd_f32(pos_va + 0x04u);
+    const float pz    = rd_f32(pos_va + 0x08u);
+    const float zr    = range * rd_f32(GVA(0x01978808u));
+    if (px < minx - range || py < miny - range || pz < minz - zr ||
+        px > maxx + range || py > maxy + range || pz > maxz + zr) {
+        return 0.0f;
+    }
+    float dx = 0.0f, dy = 0.0f, dz = 0.0f;
+    if (px > maxx)      dx = px - maxx;
+    else if (minx > px) dx = minx - px;
+    if (py > maxy)      dy = py - maxy;
+    else if (miny > py) dy = miny - py;
+    if (pz > maxz)      dz = pz - maxz;
+    else if (minz > pz) dz = minz - pz;
+    dz = dz * rd_f32(GVA(0x01978A94u));
+    const float dist = std::sqrt(dy * dy + dx * dx + dz * dz);
+    if (dist <= 0.0f) return 1.0f;
+    return rd_f32(GVA(0x019788E8u)) - (dist / range);
+}
+
+static inline float tc_leaf_time_weight(uint32_t leaf_va) {
+    const int32_t start_hr = static_cast<int32_t>(rd32(leaf_va + 0x2Cu));
+    const int32_t end_hr   = static_cast<int32_t>(rd32(leaf_va + 0x30u));
+    if (start_hr == end_hr) return 1.0f;
+    const int32_t ovr_hr = static_cast<int32_t>(rd32(GVA(0x01C25854u)));
+    const int32_t cur_hr = (ovr_hr != -1) ? ovr_hr : static_cast<int32_t>(rd32(GVA(0x01C25848u)));
+    const int32_t next_hr = (cur_hr + 1) % 24;
+    if (next_hr == start_hr) {
+        const int32_t ovr_m = static_cast<int32_t>(rd32(GVA(0x01C25858u)));
+        const int32_t cur_m = (ovr_m != -1) ? ovr_m : static_cast<int32_t>(rd32(GVA(0x01C2584Cu)));
+        const int32_t cur_s = static_cast<int32_t>(rd32(GVA(0x01C25850u)));
+        return static_cast<float>(cur_s + cur_m * 60) * rd_f32(GVA(0x01838220u));
+    }
+    if (cur_hr == end_hr) {
+        const int32_t ovr_m = static_cast<int32_t>(rd32(GVA(0x01C25858u)));
+        const int32_t cur_m = (ovr_m != -1) ? ovr_m : static_cast<int32_t>(rd32(GVA(0x01C2584Cu)));
+        const int32_t cur_s = static_cast<int32_t>(rd32(GVA(0x01C25850u)));
+        const float t = static_cast<float>(cur_s + cur_m * 60) * rd_f32(GVA(0x01838220u));
+        return rd_f32(GVA(0x019788E8u)) - t;
+    }
+    if (start_hr < end_hr) {
+        return (cur_hr >= start_hr && cur_hr <= end_hr) ? 1.0f : 0.0f;
+    }
+    return (cur_hr < end_hr || cur_hr >= start_hr) ? 1.0f : 0.0f;
+}
+
+extern "C" void gta4_native_timecycle_calc_alpha(CPU *c) {
+    if (__builtin_expect(neon_all_disabled(), 0) && __real_L_0147E600) {
+        call_real_lifted(__real_L_0147E600, c);
+        return;
+    }
+    const uint32_t pos_va    = rd32(c->esp + 4u);
+    const int32_t  portal_id = static_cast<int32_t>(rd32(c->esp + 8u));
+    const uint32_t room_idx  = rd32(c->esp + 12u);
+    const int32_t  ovr       = static_cast<int32_t>(rd32(GVA(0x019CF9BCu)));
+    if (ovr != -1) {
+        fpush(c, static_cast<double>(rd_f32(GVA(0x01F6E3F0u) + static_cast<uint32_t>(ovr * 0xBC))));
+        c->esp += 4u;
+        return;
+    }
+
+    const uint32_t saved_esp = c->esp;
+    const uint32_t work_va   = (saved_esp - 0x80u) & ~0xFu;
+    const uint32_t leaves_va = work_va;
+    const uint32_t count_va  = work_va + 0x40u;
+    wr32(count_va, 0u);
+    c->esp = work_va - 0x18u;
+    wr32(c->esp + 0u,  0x0147E67Fu);
+    wr32(c->esp + 4u,  pos_va);
+    wr32(c->esp + 8u,  leaves_va);
+    wr32(c->esp + 12u, count_va);
+    wr32(c->esp + 16u, 0u);
+    gta4_native_bvh_collect_aabb_leaves(c);
+    c->esp = saved_esp;
+
+    const int32_t nleaves = static_cast<int32_t>(rd32(count_va));
+    const float one = rd_f32(GVA(0x019788E8u));
+    float result = one;
+    if (nleaves > 0) {
+        const int32_t lim = (nleaves > 15) ? 15 : nleaves;
+        struct ModSlot { uint32_t idx; float w; float b; };
+        ModSlot slots[15];
+        int32_t nslots = 0;
+        for (int32_t i = 0; i < lim; ++i) {
+            const uint32_t leaf_va = rd32(leaves_va + static_cast<uint32_t>(i) * 4u);
+            const float sw = tc_leaf_spatial_weight(leaf_va, pos_va);
+            if (!(sw > 0.0f)) continue;
+            const float w = tc_leaf_time_weight(leaf_va) * sw;
+            const uint32_t idx = rd32(leaf_va + 0x20u);
+            if (idx >= 225u) continue;
+            const float b = rd_f32(leaf_va + 0x24u);
+            int32_t found = -1;
+            for (int32_t j = 0; j < nslots; ++j) {
+                if (slots[j].idx == idx) { found = j; break; }
+            }
+            if (found >= 0) {
+                slots[found].w = (w > slots[found].w) ? w : slots[found].w;
+                slots[found].b = b;
+            } else if (nslots < 15) {
+                int32_t k = nslots++;
+                while (k > 0 && slots[k - 1].idx > idx) {
+                    slots[k] = slots[k - 1];
+                    --k;
+                }
+                slots[k] = ModSlot{ idx, w, b };
+            }
+        }
+        for (int32_t j = 0; j < nslots; ++j) {
+            const float w = slots[j].w;
+            if (!(w > 0.0f)) continue;
+            float mod_alpha = rd_f32(GVA(0x01F6E3F0u) + slots[j].idx * 0xBCu);
+            const float b = slots[j].b;
+            if (b > 0.0f) {
+                mod_alpha = (one - b) + b * mod_alpha;
+            }
+            result = (one - w) * result + w * mod_alpha;
+        }
+    }
+
+    if (portal_id > 0 && room_idx != 0x3Fu && L_0139D720) {
+        c->esp = saved_esp - 0x10u;
+        wr32(c->esp + 0u,  0x0147E78Bu);
+        wr32(c->esp + 4u,  pos_va);
+        wr32(c->esp + 8u,  static_cast<uint32_t>(portal_id));
+        wr32(c->esp + 12u, room_idx);
+        call_real_lifted(L_0139D720, c);
+        const float p_alpha = static_cast<float>(*fst(c, 0));
+        fpop(c);
+        c->esp = saved_esp;
+        result = p_alpha * result;
+    }
+
+    fpush(c, static_cast<double>(result));
+    c->esp += 4u;
+}
+
+extern "C" void __wrap_L_0147E600(CPU *c) {
+    gta4_native_timecycle_calc_alpha(c);
+}
+
+/* CReplay chokepoint wrappers (--wrap only on Android ld.lld; never registered on macOS) */
+static std::atomic<int> g_clip_capture_env{-1};
+static std::atomic<int> g_creplay_disabled_logged{0};
+
+static inline bool clip_capture_enabled() {
+    const char *cmd = gta4_win32_get_command_line();
+    if (cmd && std::strstr(cmd, "-benchmark") != nullptr) {
+        return true;
+    }
+    int v = g_clip_capture_env.load(std::memory_order_acquire);
+    if (__builtin_expect(v < 0, 0)) {
+        const char *e = std::getenv("GTA4_ENABLE_CLIP_CAPTURE");
+        v = (e && e[0] == '1') ? 1 : 0;
+        g_clip_capture_env.store(v, std::memory_order_release);
+    }
+    return v != 0;
+}
+
+extern "C" void __wrap_L_012E3A90(CPU *c) {
+    if (!clip_capture_enabled() && g_gta4_mem_base) {
+        wr32(GVA(0x01AF0EB8u), 0u);
+        wr8(GVA(0x01B86953u), 0u);
+    }
+    if (__real_L_012E3A90) {
+        call_real_lifted(__real_L_012E3A90, c);
+    } else {
+        c->esp += 4u;
+    }
+}
+
+extern "C" void __wrap_L_012E2080(CPU *c) {
+    if (!clip_capture_enabled() && g_gta4_mem_base) {
+        wr32(GVA(0x01AF0EB8u), 0u);
+        wr8(c->esp + 4u, 0u); /* bEnable = 0 */
+        if (g_creplay_disabled_logged.exchange(1, std::memory_order_relaxed) == 0) {
+            std::fprintf(stderr,
+                         "[native_overrides] CReplay background recording disabled (0x01AF0EB8=0, 0x01B86FA8=0)\n");
+            std::fflush(stderr);
+        }
+    }
+    if (__real_L_012E2080) {
+        call_real_lifted(__real_L_012E2080, c);
+    } else {
+        SET8L(c->eax, 0u);
+        c->esp += 4u;
+    }
+}
+
+/* 26. 0x01028950: Packed bitfield reader (thiscall, ret 4) */
+extern "C" void gta4_native_bitpack_read_field(CPU *c) {
+    if (__builtin_expect(neon_all_disabled(), 0) && __real_L_01028950) {
+        call_real_lifted(__real_L_01028950, c);
+        return;
+    }
+    const uint32_t this_va = c->ecx;
+    const uint32_t idx     = rd32(c->esp + 4u);
+    const uint32_t data_va = rd32(this_va);
+    const uint32_t width   = rd32(this_va + 4u);
+    const int64_t  prod    = static_cast<int64_t>(static_cast<int32_t>(width)) *
+                             static_cast<int64_t>(static_cast<int32_t>(idx));
+    const uint32_t edi_raw = static_cast<uint32_t>(prod);
+    const uint32_t ebx_val = 0x20u - width;
+    const uint32_t bit_off = edi_raw & 0x1Fu;
+    const uint32_t word_i  = edi_raw >> 5u;
+    const uint32_t mask    = 0xFFFFFFFFu >> (ebx_val & 31u);
+    uint32_t val = 0u;
+    if (bit_off <= ebx_val) {
+        const uint32_t lo = rd32(data_va + word_i * 4u);
+        val = (lo >> bit_off) & mask;
+    } else {
+        const uint32_t hi = rd32(data_va + word_i * 4u + 4u);
+        const uint32_t lo = rd32(data_va + word_i * 4u);
+        const uint32_t sh = (0x20u - bit_off) & 31u;
+        val = ((lo >> bit_off) | (hi << sh)) & mask;
+    }
+    c->ecx = ebx_val;
+    c->edx = mask;
+    c->eax = flags_logicz(c, val, 4);
+    c->esp += 8u; /* ret 4 */
+}
+
+extern "C" void __wrap_L_01028950(CPU *c) {
+    gta4_native_bitpack_read_field(c);
+}
+
+/* 27. 0x010C2B60: 64-slot lookup/insert table (thiscall, ret 8) */
+extern "C" void gta4_native_slot_table64_lookup_or_insert(CPU *c) {
+    if (__builtin_expect(neon_all_disabled(), 0) && __real_L_010C2B60) {
+        call_real_lifted(__real_L_010C2B60, c);
+        return;
+    }
+    const uint32_t this_va = c->ecx;
+    const uint32_t arg0    = rd32(c->esp + 4u);
+    const uint16_t bx      = static_cast<uint16_t>(arg0);
+    const uint32_t arg1    = rd32(c->esp + 8u);
+    wr32(this_va + 0x2F4u, 0u);
+    if (bx == 0xFFFFu) {
+        for (uint32_t k = 0u; k < 64u; ++k) {
+            wr16(this_va + 0xF4u + k * 2u, 0xFFFFu);
+            wr32(this_va + 0x174u + k * 4u, 0u);
+            wr16(this_va + 0x274u + k * 2u, 0u);
+            wr16(this_va + 0x6Au + k * 2u, 0u);
+        }
+        c->edx = flags_decs(c, 1u, 4);
+        c->cf = 0u;
+        SET8L(c->eax, 1u);
+        c->esp += 12u; /* ret 8 */
+        return;
+    }
+    for (uint32_t idx = 0u; idx < 64u; ++idx) {
+        const uint16_t di = rd16(this_va + 0xF4u + idx * 2u);
+        if (di == bx && rd32(this_va + 0x174u + idx * 4u) == arg1) {
+            wr32(this_va + 0x2F4u, idx);
+            c->edx = this_va;
+            SET8L(c->eax, flags_logicz(c, 0u, 1));
+            c->esp += 12u; /* ret 8 */
+            return;
+        }
+        if (di == 0xFFFFu || rd16(this_va + 0x6Au + idx * 2u) == 0u) {
+            wr32(this_va + 0x2F4u, idx);
+            wr16(this_va + 0xF4u + idx * 2u, bx);
+            wr32(this_va + 0x174u + idx * 4u, arg1);
+            if (idx > 0u) {
+                const uint16_t sum = static_cast<uint16_t>(
+                    flags_add(c, rd16(this_va + 0x272u + idx * 2u), rd16(this_va + 0x68u + idx * 2u), 2));
+                wr16(this_va + 0x274u + idx * 2u, sum);
+            } else {
+                flags_logicz(c, 0u, 4);
+            }
+            c->edx = this_va;
+            SET8L(c->eax, 1u);
+            c->esp += 12u; /* ret 8 */
+            return;
+        }
+    }
+    flags_sub(c, 64u, 64u, 4);
+    wr32(this_va + 0x2F4u, 0xFFFFFFFFu);
+    c->edx = this_va;
+    SET8L(c->eax, flags_logicz(c, 0u, 1));
+    c->esp += 12u; /* ret 8 */
+}
+
+extern "C" void __wrap_L_010C2B60(CPU *c) {
+    gta4_native_slot_table64_lookup_or_insert(c);
+}
+
+/* 28. 0x01227440: IMA ADPCM 4-bit audio block decoder (thiscall, ret 0x10) */
+extern "C" void gta4_native_aud_ima_adpcm_decode(CPU *c) {
+    if (__builtin_expect(neon_all_disabled(), 0) && __real_L_01227440) {
+        call_real_lifted(__real_L_01227440, c);
+        return;
+    }
+    const uint32_t state_va = c->ecx;
+    const uint32_t dst_va   = rd32(c->esp + 4u);
+    uint32_t       src_va   = rd32(c->esp + 8u);
+    uint32_t       bit_off  = rd32(c->esp + 12u);
+    const uint32_t count_dw = rd32(c->esp + 16u);
+    src_va += static_cast<uint32_t>(static_cast<int32_t>(bit_off) >> 3);
+    const uint32_t end_va = dst_va + count_dw * 4u;
+    uint32_t cur_dst = dst_va;
+    if (cur_dst < end_va) {
+        if (__builtin_expect(state_va + 3u > dst_va && state_va < end_va, 0) && __real_L_01227440) {
+            call_real_lifted(__real_L_01227440, c);
+            return;
+        }
+        int32_t pred = static_cast<int32_t>(static_cast<int16_t>(rd16(state_va)));
+        int32_t idx  = static_cast<int32_t>(rd8(state_va + 2u));
+        const uint16_t *step_tbl = reinterpret_cast<const uint16_t *>(GTA4_PTR(GVA(0x01808EB0u)));
+        const int32_t  *idx_tbl  = reinterpret_cast<const int32_t  *>(GTA4_PTR(GVA(0x01808F64u)));
+        while (cur_dst < end_va) {
+            uint32_t nib = rd8(src_va);
+            if ((bit_off & 4u) != 0u) {
+                nib >>= 4u;
+                ++src_va;
+            }
+            const int32_t step = static_cast<int32_t>(step_tbl[idx]);
+            idx += idx_tbl[nib & 7u];
+            if (idx < 0) idx = 0;
+            else if (idx > 0x58) idx = 0x58;
+            int32_t diff = step >> 3;
+            if (nib & 4u) diff += step;
+            if (nib & 2u) diff += (step >> 1);
+            if (nib & 1u) diff += (step >> 2);
+            if (nib & 8u) pred -= diff;
+            else          pred += diff;
+            if (pred < -32768) pred = -32768;
+            else if (pred > 32767) pred = 32767;
+            wr16(cur_dst, static_cast<uint16_t>(static_cast<int16_t>(pred)));
+            cur_dst += 2u;
+            bit_off ^= 4u;
+        }
+        wr8(state_va + 2u, static_cast<uint8_t>(idx));
+        wr16(state_va, static_cast<uint16_t>(static_cast<int16_t>(pred)));
+    }
+    c->eax = cur_dst - dst_va;
+    c->esp += 20u; /* ret 0x10 */
+}
+
+extern "C" void __wrap_L_01227440(CPU *c) {
+    gta4_native_aud_ima_adpcm_decode(c);
+}
+
+/* 29. 0x01352710: RAGE CPool linear lookup by [elem + 8] == key (cdecl, ret) */
+extern "C" void gta4_native_pool_find_by_key8(CPU *c) {
+    if (__builtin_expect(neon_all_disabled(), 0) && __real_L_01352710) {
+        call_real_lifted(__real_L_01352710, c);
+        return;
+    }
+    const uint32_t pool_va = rd32(GVA(0x0206D5D0u));
+    const int32_t  cap     = static_cast<int32_t>(rd32(pool_va + 8u));
+    const uint32_t key     = rd32(c->esp + 4u);
+    uint32_t found = 0xFFFFFFFFu;
+    uint32_t elem_va = 0u;
+    if (cap > 0) {
+        const uint32_t storage_va = rd32(pool_va + 0u);
+        const uint32_t flags_va   = rd32(pool_va + 4u);
+        const uint32_t stride     = rd32(pool_va + 12u);
+        const uint8_t *flags_p    = static_cast<const uint8_t *>(GTA4_PTR(flags_va));
+        elem_va = storage_va;
+        for (int32_t i = 0; i < cap; ++i, elem_va += stride) {
+            if ((flags_p[i] & 0x80u) == 0u && elem_va != 0u && rd32(elem_va + 8u) == key) {
+                found = static_cast<uint32_t>(i);
+                break;
+            }
+        }
+        c->ecx = elem_va;
+    }
+    c->edx = pool_va;
+    if (found != 0xFFFFFFFFu) {
+        flags_sub_zf(c, key, key, 4);
+        c->eax = found;
+    } else {
+        c->eax = flags_logicz(c, 0xFFFFFFFFu, 4);
+    }
+    c->esp += 4u; /* ret */
+}
+
+extern "C" void __wrap_L_01352710(CPU *c) {
+    gta4_native_pool_find_by_key8(c);
 }
 
 /* Strong link anchor for crt_overrides.c */

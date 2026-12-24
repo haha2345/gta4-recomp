@@ -19,10 +19,19 @@
 #endif
 
 #include "rage_fixes.h"
+#include "../core/cpu.h"
+#include "../core/dispatch.h"
 #include "../core/mem.h"
+#include "../win32/win32_common.h"
+#include "../d3d9_bridge/d3d9_backend.h"
 
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <strings.h>
+#endif
 #include <time.h>
 
 #if defined(_WIN32)
@@ -39,7 +48,9 @@
 
 #if defined(__cplusplus)
 #include <atomic>
+#include <mutex>
 using std::atomic_int;
+using std::atomic_uint64_t;
 #else
 #include <stdatomic.h>
 #endif
@@ -47,8 +58,24 @@ using std::atomic_int;
 static gta4_rage_fixes_config_t g_cfg;
 static atomic_int g_initialized(0);
 static atomic_int g_loading_active(0);
+static atomic_int g_guest_loading_active(0);
+static atomic_int g_guest_cutscene_active(0);
+static atomic_int g_autoload_transition_loading(0);
 static atomic_int g_paused(0);
+static atomic_int g_live_target_fps(60);
 static atomic_int g_last_dt_bits(0); /* IEEE-754 float bits */
+
+#if !defined(_WIN32)
+extern "C" int gta4_d3d9_get_frame_pacer(void) __attribute__((weak));
+extern "C" void gta4_input_push_mouse_delta(float dx, float dy, uint8_t buttons_mask, float wheel_delta) __attribute__((weak));
+extern "C" void gta4_user32_get_display_size(uint32_t *out_w, uint32_t *out_h) __attribute__((weak));
+#endif
+static atomic_uint64_t g_touch_context_word(0x0000000000F00000ULL | (uint64_t)GTA4_CTX_FRONTEND_MENU); /* frontend + slot=0xF unknown until guest mapped */
+static atomic_uint64_t g_last_snapshot_ns(0);
+static atomic_int g_last_logged_touch_state(-1);
+#if defined(__cplusplus)
+static std::mutex g_snapshot_mutex;
+#endif
 static atomic_int g_rp6_preset_mode(-1); /* -1=unmanaged, 0=1080p60 RP6 Console+, 1=1080p60 Endurance <5W, 2=macOS Ultra, 3=M4 Retina Ultra */
 #if defined(__APPLE__)
 static atomic_int g_upscaler_mode(1); /* 0=off, 1=metalfx, 2=rcas */
@@ -86,6 +113,29 @@ static int float_to_bits(float f)
     return (int)u;
 }
 
+static uint64_t monotonic_now_ns(void)
+{
+#if defined(_WIN32)
+    if (g_qpc_freq.QuadPart == 0) {
+        QueryPerformanceFrequency(&g_qpc_freq);
+    }
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    if (g_qpc_freq.QuadPart <= 0) return 0ull;
+    return (uint64_t)((now.QuadPart * 1000000000LL) / g_qpc_freq.QuadPart);
+#elif defined(__APPLE__)
+    if (g_mach_tb.denom == 0u) {
+        mach_timebase_info(&g_mach_tb);
+    }
+    uint64_t now = mach_absolute_time();
+    return (uint64_t)(((__uint128_t)now * (uint64_t)g_mach_tb.numer) / (uint64_t)g_mach_tb.denom);
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#endif
+}
+
 static void init_defaults_unlocked(gta4_rage_fixes_config_t *cfg)
 {
     memset(cfg, 0, sizeof(*cfg));
@@ -98,6 +148,7 @@ static void init_defaults_unlocked(gta4_rage_fixes_config_t *cfg)
 #endif
     cfg->pill_backdrop              = 1;
     cfg->phone_enlarged             = 1;
+    cfg->skip_intro                 = 1;
 
     /* 60 FPS CTimer decoupling & CLoadingScreens 30 FPS guard */
     cfg->target_fps                 = 60;
@@ -109,6 +160,8 @@ static void init_defaults_unlocked(gta4_rage_fixes_config_t *cfg)
     cfg->recoil_fix                 = 1;
     cfg->aiming_zoom_fix            = 1;
     cfg->ped_death_anim_fix_tbogt   = 1;
+    cfg->door_physics_fix           = 1;
+    cfg->cursor_speed_fix           = 1;
 
     /* Console+ visual restoration & Adreno 740 @ 1080p60 budget */
     cfg->fix_auto_exposure          = 1;
@@ -142,6 +195,7 @@ static void ensure_initialized(void)
     int expected = 0;
     if (g_initialized.compare_exchange_strong(expected, 1)) {
         init_defaults_unlocked(&g_cfg);
+        g_live_target_fps.store(g_cfg.target_fps, std::memory_order_release);
         g_last_dt_bits.store(float_to_bits(1.0f / 60.0f));
     }
 }
@@ -180,14 +234,33 @@ static void sanitize_config(gta4_rage_fixes_config_t *cfg)
 
 static void write_guest_settings_table(uint32_t base_va, int mode)
 {
-    const uint32_t render_quality = (mode == 2 || mode == 3) ? 4u  : ((mode == 0) ? 1u : 0u);
-    const uint32_t view_dist      = (mode == 3) ? 40u : ((mode == 2) ? 25u : ((mode == 0) ? 15u : 11u));
-    const uint32_t detail_dist    = (mode == 3) ? 50u : ((mode == 2) ? 35u : ((mode == 0) ? 10u : 8u));
-    const uint32_t car_density    = (mode == 3) ? 45u : ((mode == 2) ? 35u : ((mode == 0) ? 12u : 10u));
-    const uint32_t night_shadows  = 0u;
-    const uint32_t shadow_quality = (mode == 2 || mode == 3) ? 3u  : ((mode == 0) ? 1u : 0u);
-    const uint32_t refl_res       = (mode == 3) ? 4u  : ((mode == 2) ? 3u  : 0u);
-    const uint32_t water_quality  = (mode == 2 || mode == 3) ? 3u  : 0u;
+    /* Y700 Gen5 (SM8850P / Adreno 840) flagship guest quality table (locked 60.0 FPS):
+     *   mode 0 = Flagship Balanced Default (8x AF, 256 refl, med water, 256 4-tap PCF, 12 car)
+     *   mode 1 = Cool Endurance (<4.5W, 4x AF, 256 refl, med water, 256 4-tap PCF, 10 car)
+     *   mode 2/3 = Bypass High-Quality 60FPS (8x AF default / 16x opt-in, 256 refl, high water, 256 4-tap PCF, 13 car)
+     * Verified in lifted .text:
+     *   - L_014E9718: reflection RT size = 128 << max(1, refl_res) -> 1=256x256 (4x console), 2=512x512 (16x console)
+     *   - L_012B5290: shadow_quality >= 2 enables extra heavy daytime shadow pass; 1 keeps 4-tap PCF soft shadows fast
+     * NOTE: NEVER write base_va + 0x38 (0x01AF0EB8 CReplay toggle, 0x01AF12C4 menu field, 0x02246DF4 float)
+     *       or integer values into 0x019CFFB0 (parked car multiplier float). */
+    const uint32_t render_quality = (mode >= 2) ? 2u  : ((mode == 0) ? 2u : 1u);
+    const uint32_t view_dist      = (mode >= 2) ? 12u : ((mode == 0) ? 12u : 10u);
+    const uint32_t detail_dist    = (mode >= 2) ? 10u : ((mode == 0) ? 10u : 8u);
+    uint32_t car_density          = (mode >= 2) ? 13u : ((mode == 0) ? 12u : 10u);
+    const char *qa_car_dens = getenv("GTA4_QA_CAR_DENSITY");
+    if (qa_car_dens && qa_car_dens[0]) {
+        unsigned long v = strtoul(qa_car_dens, NULL, 10);
+        if (v >= 1ul && v <= 100ul) {
+            car_density = (uint32_t)v;
+        }
+    }
+    const char *ns_env = getenv("GTA4_NIGHT_SHADOWS");
+    const uint32_t night_shadows  = (ns_env && atoi(ns_env) > 0) ? 1u : 0u;
+    const char *hrs_env = getenv("GTA4_HIGH_RES_SHADOWS");
+    const uint32_t shadow_quality = (mode >= 2 && hrs_env && hrs_env[0] == '1') ? 2u : 1u;
+    const char *hrr_env = getenv("GTA4_HIGH_RES_REFL");
+    const uint32_t refl_res       = (mode >= 2 && hrr_env && hrr_env[0] == '1') ? 2u : 1u;
+    const uint32_t water_quality  = (mode >= 2) ? 2u : 1u;
 
     /* Preserve +0x00 (VideoModeIdx), +0x04 (Windowed), +0x08 (AspectRatio) */
     wr32(GVA(base_va + 0x0Cu), 2u);             /* TextureQuality = High */
@@ -199,8 +272,644 @@ static void write_guest_settings_table(uint32_t base_va, int mode)
     wr32(GVA(base_va + 0x24u), 0u);             /* VSync = Off (host frame pacer owns pacing) */
     wr32(GVA(base_va + 0x28u), night_shadows);  /* NightShadows (0=Off..3=Very High) */
     wr32(GVA(base_va + 0x2Cu), shadow_quality); /* ShadowQuality (0=Off..4=Very High) */
-    wr32(GVA(base_va + 0x30u), refl_res);       /* ReflectionRes (0=Off..4=Very High) */
+    wr32(GVA(base_va + 0x30u), refl_res);       /* ReflectionRes (0=Off..4=Very High: 128<<(v-1)) */
     wr32(GVA(base_va + 0x34u), water_quality);  /* WaterQuality (0=Low..3=Very High) */
+}
+
+/* ============================================================================
+ * Task 1.6: Verified 60+ FPS Engine Overrides (RVA < 0x00A72EFA, direct_calls == 0)
+ *   - All originals captured via gta4_dispatch_lookup() BEFORE override registration
+ *   - ARM64 -ffixed-x28 register contract preserved via gta4_call_lifted_orig()
+ *   - Zero sentinel pushes; C local snapshots for full re-entrancy safety
+ * ============================================================================ */
+static inline void gta4_call_lifted_orig(gta4_lifted_fn fn, CPU *c)
+{
+    if (!fn) return;
+#if defined(__aarch64__)
+    register uint64_t _r_fn __asm__("x16") = (uint64_t)(uintptr_t)fn;
+    register uint64_t _r_c  __asm__("x0")  = (uint64_t)(uintptr_t)c;
+    register uint64_t _r_b  __asm__("x17") = (uint64_t)(uintptr_t)g_gta4_mem_base;
+    __asm__ volatile(
+        "str x28, [sp, #-16]!\n\t"
+        "mov x28, %2\n\t"
+        "blr %0\n\t"
+        "ldr x28, [sp], #16\n\t"
+        : "+r"(_r_fn), "+r"(_r_c), "+r"(_r_b)
+        :
+        : "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9",
+          "x10", "x11", "x12", "x13", "x14", "x15", "x30",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+          "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31",
+          "cc", "memory"
+    );
+#else
+    fn(c);
+#endif
+}
+
+static inline int rf_range_ok(uint32_t va, uint32_t len, int need_write)
+{
+    if (!g_gta4_mem_base || va < 0x00400000u || len == 0u || va > (0xFFFFFFFFu - len + 1u)) {
+        return 0;
+    }
+    const int req = GTA4_PROT_READ | (need_write ? GTA4_PROT_WRITE : 0);
+    const uint32_t p0 = va & ~0xFFFu;
+    const uint32_t p1 = (va + len - 1u) & ~0xFFFu;
+    int prot = 0;
+    if (gta4_mem_query(p0, NULL, NULL, &prot) != 1 || (prot & req) != req) return 0;
+    if (p1 != p0) {
+        if (gta4_mem_query(p1, NULL, NULL, &prot) != 1 || (prot & req) != req) return 0;
+    }
+    return 1;
+}
+
+static inline float rf_rd_f32(uint32_t va)
+{
+    float f = 0.0f;
+    uint32_t u = rd32(va);
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static inline void rf_wr_f32(uint32_t va, float f)
+{
+    uint32_t u = 0u;
+    memcpy(&u, &f, sizeof(u));
+    wr32(va, u);
+}
+
+static inline float rf_read_guest_dt(uint32_t dt_va)
+{
+    if (!rf_range_ok(dt_va, 4u, 0)) return 0.0f;
+    float dt = rf_rd_f32(dt_va);
+    if (!isfinite(dt) || dt <= 0.0f) return 0.0f;
+    if (dt < 0.0005f) return 0.0005f;
+    if (dt > 0.1f) return 0.1f;
+    return dt;
+}
+
+static inline uint32_t rf_read_frame_counter(void)
+{
+    if (!rf_range_ok(0x01B03604u, 4u, 0)) return 0u;
+    return rd32(0x01B03604u);
+}
+
+static inline int rf_cur_script_name(char out[25])
+{
+    out[0] = '\0';
+    if (!rf_range_ok(0x025454DCu, 4u, 0)) return 0;
+    const uint32_t thr = rd32(0x025454DCu);
+    if (thr < 0x00400000u || !rf_range_ok(thr + 0x70u, 24u, 0)) return 0;
+    memcpy(out, GTA4_PTR(thr + 0x70u), 24u);
+    out[24] = '\0';
+    return out[0] != '\0';
+}
+
+static inline int rf_is_finale_qte_script(void)
+{
+    char name[25];
+    if (!rf_cur_script_name(name)) return 0;
+    return (strcasecmp(name, "finalea") == 0 || strcasecmp(name, "finaleb") == 0);
+}
+
+static inline int rf_is_cursor_scale_script(void)
+{
+    if (rf_range_ok(0x024DBBE2u, 1u, 0) && rd8(0x024DBBE2u) != 0u) return 1;
+    char name[25];
+    if (!rf_cur_script_name(name)) return 0;
+    return (strncasecmp(name, "webbrowser", 10) == 0 ||
+            strncasecmp(name, "computer", 8) == 0 ||
+            strcasecmp(name, "darts") == 0 ||
+            strcasecmp(name, "bowling") == 0 ||
+            strcasecmp(name, "qub3d") == 0);
+}
+
+static gta4_lifted_fn s_orig_is_btn_just_pressed = NULL;
+static gta4_lifted_fn s_orig_is_ctrl_just_pressed = NULL;
+static gta4_lifted_fn s_orig_bike_process_physics = NULL;
+static gta4_lifted_fn s_orig_cam_scripted_process = NULL;
+static gta4_lifted_fn s_orig_cam_final_process = NULL;
+static gta4_lifted_fn s_orig_cam_fps_weapon_process = NULL;
+static gta4_lifted_fn s_orig_cam_aim_weapon_process = NULL;
+static gta4_lifted_fn s_orig_obj_process_control = NULL;
+static gta4_lifted_fn s_orig_obj_process_physics = NULL;
+static gta4_lifted_fn s_orig_get_mouse_input = NULL;
+static gta4_lifted_fn s_orig_get_analogue_sticks = NULL;
+static gta4_lifted_fn s_orig_draw_sprite = NULL;
+static gta4_lifted_fn s_orig_draw_sprite_uv = NULL;
+static gta4_lifted_fn s_orig_phone_reset_window = NULL;
+
+static atomic_int g_whm_prev_flag(0);
+static atomic_int g_whm_home_pending(0);
+static atomic_int g_whm_move_pending(0);
+static atomic_int g_whm_pending_dx(0);
+static atomic_int g_whm_pending_dy(0);
+static atomic_int g_whm_cur_x(0);
+static atomic_int g_whm_cur_y(0);
+static atomic_int g_whm_click_phase(0); /* 0=idle, 1=frame N move(btn=0), 2..3=LMB hold(0,0), 4=release */
+static atomic_int g_pause_rmb_hold_frames(0);
+static atomic_int g_pause_prev_valid(0);
+static atomic_int g_pause_prev_gx(0);
+static atomic_int g_pause_prev_gy(0);
+
+static inline void rf_push32(CPU *c, uint32_t v)
+{
+    c->esp -= 4u;
+    wr32(c->esp, v);
+}
+
+static inline float rf_get_display_aspect_comp(void)
+{
+    float aspect = 16.0f / 9.0f;
+    const char *aenv = getenv("GTA4_DISPLAY_ASPECT");
+    if (aenv && aenv[0]) {
+        if (strcmp(aenv, "16:10") == 0) {
+            aspect = 1.6f;
+        } else {
+            float parsed = strtof(aenv, NULL);
+            if (parsed >= 1.2f && parsed <= 3.6f) aspect = parsed;
+        }
+    } else {
+        const char *uw = getenv("GTA4_NATIVE_UI_W");
+        const char *uh = getenv("GTA4_NATIVE_UI_H");
+        uint32_t dw = (uw && uw[0]) ? (uint32_t)strtoul(uw, NULL, 10) : 0u;
+        uint32_t dh = (uh && uh[0]) ? (uint32_t)strtoul(uh, NULL, 10) : 0u;
+#if !defined(_WIN32)
+        if ((dw < 320u || dh < 200u) && gta4_user32_get_display_size) {
+            gta4_user32_get_display_size(&dw, &dh);
+        }
+#endif
+        if (dw >= 320u && dh >= 200u) {
+            aspect = (float)dw / (float)dh;
+        }
+    }
+    return (aspect < 1.72f) ? ((16.0f / 9.0f) / aspect) : 1.0f;
+}
+
+static float    s_qte_debt[2][4][32];
+static uint32_t s_qte_last_frame[2][4][32];
+static float    s_stick_rem[4];
+
+struct ScriptCamFovHist {
+    uint32_t cam_va;
+    uint32_t frame;
+    float    fov;
+};
+static ScriptCamFovHist s_script_cam_hist[8];
+
+static uint32_t s_door_last_frame = 0xFFFFFFFFu;
+static float    s_door_accum_30hz = 0.0f;
+static int      s_door_tick_now = 1;
+
+static void qte_apply_pulse_stretcher(int kind, uint32_t ctx_va)
+{
+    if (!g_cfg.helicopter_qte_fix || ctx_va < 0x00400000u || !rf_is_finale_qte_script()) return;
+    const float dt = rf_read_guest_dt(0x01B035CCu);
+    if (dt <= 0.0f || dt >= (1.0f / 30.5f)) return;
+    if (!rf_range_ok(ctx_va, 12u, 0)) return;
+    const uint32_t ret_va  = rd32(ctx_va + 0x00u);
+    const uint32_t arg_cnt = rd32(ctx_va + 0x04u);
+    const uint32_t args_va = rd32(ctx_va + 0x08u);
+    if (arg_cnt < 2u || !rf_range_ok(ret_va, 4u, 1) || !rf_range_ok(args_va, 8u, 0)) return;
+    const uint32_t pad_idx = rd32(args_va + 0x00u) & 3u;
+    const uint32_t btn_id  = rd32(args_va + 0x04u) & 31u;
+    const uint32_t frame   = rf_read_frame_counter();
+    const uint32_t val     = rd32(ret_va);
+    float *debt = &s_qte_debt[kind & 1][pad_idx][btn_id];
+    uint32_t *lf = &s_qte_last_frame[kind & 1][pad_idx][btn_id];
+    if (val != 0u) {
+        const float s = fmaxf(0.1f, 30.0f * dt);
+        float add = (1.0f / s) - 1.0f;
+        if (add < 0.0f) add = 0.0f;
+        *debt = fminf(8.0f, *debt + add);
+        *lf = frame;
+    } else if (*debt >= 0.999f) {
+        if (*lf != frame) {
+            *debt -= 1.0f;
+            *lf = frame;
+            wr32(ret_va, 1u);
+        }
+    }
+}
+
+static void override_IS_BUTTON_JUST_PRESSED(CPU *c)
+{
+    const uint32_t ctx_va = rf_range_ok(c->esp + 4u, 4u, 0) ? rd32(c->esp + 4u) : 0u;
+    gta4_call_lifted_orig(s_orig_is_btn_just_pressed, c);
+    qte_apply_pulse_stretcher(0, ctx_va);
+}
+
+static void override_IS_CONTROL_JUST_PRESSED(CPU *c)
+{
+    const uint32_t ctx_va = rf_range_ok(c->esp + 4u, 4u, 0) ? rd32(c->esp + 4u) : 0u;
+    gta4_call_lifted_orig(s_orig_is_ctrl_just_pressed, c);
+    qte_apply_pulse_stretcher(1, ctx_va);
+}
+
+static void override_CBike_ProcessPhysics(CPU *c)
+{
+    const uint32_t bike_va = c->ecx;
+    const float step_dt = rf_range_ok(c->esp + 4u, 4u, 0) ? rf_rd_f32(c->esp + 4u) : 0.0f;
+    uint32_t num_slices = rf_range_ok(0x019CB694u, 4u, 0) ? rd32(0x019CB694u) : 2u;
+    if (num_slices < 1u || num_slices > 8u) num_slices = 2u;
+    const float eff_frame_dt = step_dt * (float)num_slices;
+    if (g_cfg.motorcycle_grip_fix && bike_va >= 0x00400000u &&
+        isfinite(step_dt) && step_dt > 1e-4f &&
+        isfinite(eff_frame_dt) && eff_frame_dt < (1.0f / 30.5f) &&
+        rf_range_ok(bike_va + 0xDC8u, 4u, 0)) {
+        const uint32_t handling_va = rd32(bike_va + 0xDC8u);
+        if (handling_va >= 0x00400000u && rf_range_ok(handling_va + 0x9Cu, 8u, 1)) {
+            const float orig_9c = rf_rd_f32(handling_va + 0x9Cu);
+            const float orig_a0 = rf_rd_f32(handling_va + 0xA0u);
+            const float scale = sqrtf(30.0f * eff_frame_dt);
+            if (isfinite(scale) && scale > 0.05f && scale < 1.0f &&
+                isfinite(orig_9c) && isfinite(orig_a0)) {
+                rf_wr_f32(handling_va + 0x9Cu, orig_9c * scale);
+                rf_wr_f32(handling_va + 0xA0u, orig_a0 / scale);
+                gta4_call_lifted_orig(s_orig_bike_process_physics, c);
+                rf_wr_f32(handling_va + 0x9Cu, orig_9c);
+                rf_wr_f32(handling_va + 0xA0u, orig_a0);
+                return;
+            }
+        }
+    }
+    gta4_call_lifted_orig(s_orig_bike_process_physics, c);
+}
+
+static void override_CCamScripted_Process(CPU *c)
+{
+    const uint32_t cam_va = c->ecx;
+    const float dt = rf_read_guest_dt(0x01B035CCu);
+    const uint32_t frame = rf_read_frame_counter();
+    if (cam_va >= 0x00400000u && rf_range_ok(cam_va + 0x60u, 4u, 1)) {
+        float cur_fov = rf_rd_f32(cam_va + 0x60u);
+        ScriptCamFovHist *slot = &s_script_cam_hist[(cam_va >> 4) & 7u];
+        if (dt > 0.0f && dt < (1.0f / 30.5f) && isfinite(cur_fov) &&
+            slot->cam_va == cam_va && frame == slot->frame + 1u) {
+            const float df = cur_fov - slot->fov;
+            if (fabsf(df) > 1e-4f && fabsf(df) < 5.0f) {
+                cur_fov = slot->fov + df * (30.0f * dt);
+            }
+        }
+        const float clamped = gta4_fixes_clamp_cutscene_fov(cur_fov);
+        if (clamped != rf_rd_f32(cam_va + 0x60u)) {
+            rf_wr_f32(cam_va + 0x60u, clamped);
+        }
+        slot->cam_va = cam_va;
+        slot->frame = frame;
+        slot->fov = clamped;
+    }
+    gta4_call_lifted_orig(s_orig_cam_scripted_process, c);
+    if (cam_va >= 0x00400000u && rf_range_ok(cam_va + 0x60u, 4u, 1)) {
+        const float post_fov = rf_rd_f32(cam_va + 0x60u);
+        const float clamped = gta4_fixes_clamp_cutscene_fov(post_fov);
+        if (clamped != post_fov) {
+            rf_wr_f32(cam_va + 0x60u, clamped);
+        }
+        ScriptCamFovHist *slot = &s_script_cam_hist[(cam_va >> 4) & 7u];
+        slot->cam_va = cam_va;
+        slot->frame = frame;
+        slot->fov = clamped;
+    }
+}
+
+static void override_CCamFinal_ProcessVirtual(CPU *c)
+{
+    const uint32_t cam_va = c->ecx;
+    gta4_call_lifted_orig(s_orig_cam_final_process, c);
+    /* Clamp final m_fFOV at +0x60 ONLY; never touch +0x70 (m_fFarDOF). */
+    if (cam_va >= 0x00400000u && rf_range_ok(cam_va + 0x60u, 4u, 1)) {
+        const float post_fov = rf_rd_f32(cam_va + 0x60u);
+        const float clamped = gta4_fixes_clamp_cutscene_fov(post_fov);
+        if (clamped != post_fov) {
+            rf_wr_f32(cam_va + 0x60u, clamped);
+        }
+    }
+}
+
+static void override_CCamFpsWeapon_Process(CPU *c)
+{
+    const uint32_t cam_va = c->ecx;
+    const int valid_fov = (cam_va >= 0x00400000u && rf_range_ok(cam_va + 0x60u, 4u, 1));
+    const int valid_rec = (cam_va >= 0x00400000u && rf_range_ok(cam_va + 0x158u, 8u, 1) &&
+                           rf_range_ok(cam_va + 0x16Du, 1u, 0));
+    const float pre_60   = valid_fov ? rf_rd_f32(cam_va + 0x60u) : 0.0f;
+    const float pre_158  = valid_rec ? rf_rd_f32(cam_va + 0x158u) : 0.0f;
+    const float pre_15c  = valid_rec ? rf_rd_f32(cam_va + 0x15Cu) : 0.0f;
+    const uint8_t pre_16d = valid_rec ? rd8(cam_va + 0x16Du) : 0u;
+
+    gta4_call_lifted_orig(s_orig_cam_fps_weapon_process, c);
+
+    const float dt = rf_read_guest_dt(0x01B035BCu);
+    if (dt <= 0.0f || dt >= (1.0f / 30.5f)) return;
+    const float s = 30.0f * dt;
+
+    if (g_cfg.aiming_zoom_fix && valid_fov) {
+        const float after_60 = rf_rd_f32(cam_va + 0x60u);
+        const float df = fabsf(after_60 - pre_60);
+        if (isfinite(pre_60) && isfinite(after_60) && df > 1e-6f && df < 25.0f) {
+            const float r = 0.300000012f;
+            const float target = (after_60 - r * pre_60) / (1.0f - r);
+            const float fixed = target + (pre_60 - target) * powf(r, s);
+            if (isfinite(fixed)) {
+                rf_wr_f32(cam_va + 0x60u, gta4_fixes_clamp_cutscene_fov(fixed));
+            }
+        }
+    }
+
+    if (g_cfg.recoil_fix && valid_rec &&
+        (pre_16d != 0u || fabsf(pre_158) > 1e-7f || fabsf(pre_15c) > 1e-7f)) {
+        const float base_158 = pre_158 + (pre_16d != 0u ? 0.02f : 0.0f);
+        const float fixed_158 = base_158 * powf(0.330000013f, s);
+        const float fixed_15c = pre_15c * powf(0.75f, s) + fixed_158 * s;
+        if (isfinite(fixed_158) && isfinite(fixed_15c)) {
+            rf_wr_f32(cam_va + 0x158u, fixed_158);
+            rf_wr_f32(cam_va + 0x15Cu, fixed_15c);
+        }
+    }
+}
+
+static void override_CCamAimWeapon_Process(CPU *c)
+{
+    /* NOTE: NEVER touch +0x150..+0x15C or +0x16D on CCamAimWeapon (Vector4 aim world target)! */
+    const uint32_t cam_va = c->ecx;
+    const int valid_60  = (cam_va >= 0x00400000u && rf_range_ok(cam_va + 0x60u, 4u, 1));
+    const int valid_180 = (cam_va >= 0x00400000u && rf_range_ok(cam_va + 0x180u, 4u, 1));
+    const int valid_2cc = (cam_va >= 0x00400000u && rf_range_ok(cam_va + 0x2CCu, 4u, 1));
+    const float pre_60  = valid_60  ? rf_rd_f32(cam_va + 0x60u)  : 0.0f;
+    const float pre_180 = valid_180 ? rf_rd_f32(cam_va + 0x180u) : 0.0f;
+    const float pre_2cc = valid_2cc ? rf_rd_f32(cam_va + 0x2CCu) : 0.0f;
+
+    gta4_call_lifted_orig(s_orig_cam_aim_weapon_process, c);
+
+    if (!g_cfg.aiming_zoom_fix) return;
+    const float dt = rf_read_guest_dt(0x01B035BCu);
+    if (dt <= 0.0f || dt >= (1.0f / 30.5f)) return;
+    const float s = 30.0f * dt;
+
+    float after_2cc = 0.0f, fixed_2cc = 0.0f;
+    if (valid_2cc) {
+        after_2cc = rf_rd_f32(cam_va + 0x2CCu);
+        fixed_2cc = after_2cc;
+        if (isfinite(pre_2cc) && isfinite(after_2cc) && fabsf(after_2cc - pre_2cc) > 1e-6f) {
+            const float target = 2.0f * after_2cc - pre_2cc;
+            fixed_2cc = target + (pre_2cc - target) * powf(0.5f, s);
+            if (isfinite(fixed_2cc)) {
+                rf_wr_f32(cam_va + 0x2CCu, fixed_2cc);
+            } else {
+                fixed_2cc = after_2cc;
+            }
+        }
+    }
+
+    float after_180 = 0.0f, fixed_180 = 0.0f;
+    if (valid_180) {
+        after_180 = rf_rd_f32(cam_va + 0x180u);
+        fixed_180 = after_180;
+        if (isfinite(pre_180) && isfinite(after_180) &&
+            fabsf((after_180 - pre_180) - (45.0f - pre_180) * 0.1f) < 1e-4f) {
+            fixed_180 = 45.0f + (pre_180 - 45.0f) * powf(0.9f, s);
+            if (isfinite(fixed_180)) {
+                rf_wr_f32(cam_va + 0x180u, fixed_180);
+            } else {
+                fixed_180 = after_180;
+            }
+        }
+    }
+
+    if (valid_60) {
+        const float after_60 = rf_rd_f32(cam_va + 0x60u);
+        if (isfinite(pre_60) && isfinite(after_60)) {
+            if (valid_180 && valid_2cc && fabsf(after_60 - (after_180 - after_2cc)) < 1e-4f) {
+                rf_wr_f32(cam_va + 0x60u, gta4_fixes_clamp_cutscene_fov(fixed_180 - fixed_2cc));
+            } else {
+                const float df = fabsf(after_60 - pre_60);
+                if (df > 1e-6f && df < 25.0f) {
+                    const float target = 2.0f * after_60 - pre_60;
+                    const float fixed_60 = target + (pre_60 - target) * powf(0.5f, s);
+                    if (isfinite(fixed_60)) {
+                        rf_wr_f32(cam_va + 0x60u, gta4_fixes_clamp_cutscene_fov(fixed_60));
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void override_CObject_ProcessControl(CPU *c)
+{
+    const uint32_t obj_va = c->ecx;
+    int is_door = 0;
+    int8_t pre_249 = 0;
+    if (g_cfg.door_physics_fix && obj_va >= 0x00400000u && rf_range_ok(obj_va + 0x22Bu, 1u, 0)) {
+        const uint8_t dtype = rd8(obj_va + 0x22Bu);
+        if (dtype >= 1u && dtype <= 6u && rf_range_ok(obj_va + 0x249u, 1u, 1)) {
+            is_door = 1;
+            pre_249 = (int8_t)rd8(obj_va + 0x249u);
+            const uint32_t frame = rf_read_frame_counter();
+            if (frame != s_door_last_frame) {
+                s_door_last_frame = frame;
+                const float dt = rf_read_guest_dt(0x01B035BCu);
+                if (dt > 0.0f && dt < (1.0f / 30.5f)) {
+                    s_door_accum_30hz += dt * 30.0f;
+                    if (s_door_accum_30hz >= 1.0f) {
+                        s_door_accum_30hz -= 1.0f;
+                        if (s_door_accum_30hz > 2.0f) s_door_accum_30hz = 0.0f;
+                        s_door_tick_now = 1;
+                    } else {
+                        s_door_tick_now = 0;
+                    }
+                } else {
+                    s_door_accum_30hz = 0.0f;
+                    s_door_tick_now = 1;
+                }
+            }
+        }
+    }
+    gta4_call_lifted_orig(s_orig_obj_process_control, c);
+    if (is_door && pre_249 != 0 && !s_door_tick_now && rf_range_ok(obj_va + 0x249u, 1u, 1)) {
+        const int8_t post_249 = (int8_t)rd8(obj_va + 0x249u);
+        if (abs((int)post_249 - (int)pre_249) == 1) {
+            wr8(obj_va + 0x249u, (uint8_t)pre_249);
+        }
+    }
+}
+
+static void override_CObject_ProcessPhysics(CPU *c)
+{
+    /* __thiscall ret 0xC: [esp+4]=step_dt, [esp+8]=bCanPostpone, [esp+12]=nSlice */
+    const uint32_t obj_va = c->ecx;
+    const float frame_dt = rf_read_guest_dt(0x01B035BCu);
+    const int32_t n_slice = rf_range_ok(c->esp + 12u, 4u, 0) ? (int32_t)rd32(c->esp + 12u) : 0;
+    if (g_cfg.door_physics_fix && n_slice > 0 &&
+        frame_dt > 0.0f && frame_dt < (1.0f / 30.5f) &&
+        obj_va >= 0x00400000u &&
+        rf_range_ok(obj_va + 0x22Bu, 1u, 0)) {
+        const uint8_t dtype = rd8(obj_va + 0x22Bu);
+        if ((dtype == 1u || dtype == 4u) && rf_range_ok(obj_va + 0x240u, 8u, 1)) {
+            const float saved_244 = rf_rd_f32(obj_va + 0x244u);
+            rf_wr_f32(obj_va + 0x244u, rf_rd_f32(obj_va + 0x240u));
+            gta4_call_lifted_orig(s_orig_obj_process_physics, c);
+            rf_wr_f32(obj_va + 0x244u, saved_244);
+            return;
+        }
+    }
+    gta4_call_lifted_orig(s_orig_obj_process_physics, c);
+}
+
+static void override_GET_MOUSE_INPUT(CPU *c)
+{
+    const uint32_t ctx_va = rf_range_ok(c->esp + 4u, 4u, 0) ? rd32(c->esp + 4u) : 0u;
+    gta4_call_lifted_orig(s_orig_get_mouse_input, c);
+    if (!g_cfg.cursor_speed_fix || ctx_va < 0x00400000u) return;
+    if (!rf_range_ok(0x024DBBE2u, 1u, 0) || rd8(0x024DBBE2u) == 0u) return;
+    if (!rf_range_ok(ctx_va, 12u, 0)) return;
+    const uint32_t arg_cnt = rd32(ctx_va + 0x04u);
+    const uint32_t args_va = rd32(ctx_va + 0x08u);
+    if (arg_cnt < 2u || !rf_range_ok(args_va, 8u, 0)) return;
+    const uint32_t p_dx = rd32(args_va + 0x00u);
+    const uint32_t p_dy = rd32(args_va + 0x04u);
+    if (g_whm_home_pending.exchange(0, std::memory_order_acq_rel) != 0) {
+        g_whm_cur_x.store(0, std::memory_order_relaxed);
+        g_whm_cur_y.store(0, std::memory_order_relaxed);
+        if (rf_range_ok(p_dx, 4u, 1)) wr32(p_dx, (uint32_t)(-4096));
+        if (rf_range_ok(p_dy, 4u, 1)) wr32(p_dy, (uint32_t)(-4096));
+        return;
+    }
+    if (g_whm_move_pending.exchange(0, std::memory_order_acq_rel) != 0) {
+        const int32_t pdx = g_whm_pending_dx.exchange(0, std::memory_order_relaxed);
+        const int32_t pdy = g_whm_pending_dy.exchange(0, std::memory_order_relaxed);
+        if (rf_range_ok(p_dx, 4u, 1)) wr32(p_dx, (uint32_t)pdx);
+        if (rf_range_ok(p_dy, 4u, 1)) wr32(p_dy, (uint32_t)pdy);
+        return;
+    }
+    if (rf_range_ok(p_dx, 4u, 1) && rf_range_ok(0x01B0E6DCu, 4u, 0)) {
+        wr32(p_dx, rd32(0x01B0E6DCu));
+    }
+    if (rf_range_ok(p_dy, 4u, 1) && rf_range_ok(0x01B0E6E0u, 4u, 0)) {
+        wr32(p_dy, rd32(0x01B0E6E0u));
+    }
+}
+
+static void apply_tbogt_parachute_sprite_override(CPU *c, gta4_lifted_fn orig_fn)
+{
+    const uint64_t cw = g_touch_context_word.load(std::memory_order_relaxed);
+    const uint64_t st = cw & 0xFull;
+    const uint64_t ep = (cw >> 4) & 0x3ull;
+    if (st == (uint64_t)GTA4_CTX_PARACHUTE && ep == 2ull) {
+        const float aspect_comp = rf_get_display_aspect_comp();
+        if (fabsf(aspect_comp - 1.0f) >= 1e-4f && rf_range_ok(c->esp + 4u, 4u, 0)) {
+            const uint32_t ctx_va = rd32(c->esp + 4u);
+            if (ctx_va >= 0x00400000u && rf_range_ok(ctx_va, 12u, 0)) {
+                const uint32_t arg_cnt = rd32(ctx_va + 0x04u);
+                const uint32_t args_va = rd32(ctx_va + 0x08u);
+                if (arg_cnt >= 5u && rf_range_ok(args_va, 20u, 1)) {
+                    const float cx = rf_rd_f32(args_va + 0x04u);
+                    const float cy = rf_rd_f32(args_va + 0x08u);
+                    const float orig_w = rf_rd_f32(args_va + 0x0Cu);
+                    if (cx > 0.02f && cx < 0.30f &&
+                        cy > 0.65f && cy < 0.98f &&
+                        orig_w > 0.02f && orig_w < 0.35f) {
+                        rf_wr_f32(args_va + 0x0Cu, orig_w * aspect_comp);
+                        gta4_call_lifted_orig(orig_fn, c);
+                        rf_wr_f32(args_va + 0x0Cu, orig_w);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    gta4_call_lifted_orig(orig_fn, c);
+}
+
+static void override_DRAW_SPRITE(CPU *c)
+{
+    apply_tbogt_parachute_sprite_override(c, s_orig_draw_sprite);
+}
+
+static void override_DRAW_SPRITE_WITH_UV(CPU *c)
+{
+    apply_tbogt_parachute_sprite_override(c, s_orig_draw_sprite_uv);
+}
+
+static void override_CViewportMobilePhone_ResetWindow(CPU *c)
+{
+    const uint32_t vp = c->ecx;
+    gta4_call_lifted_orig(s_orig_phone_reset_window, c);
+    if (vp < 0x00400000u || !rf_range_ok(vp, 0x310u, 1) || !rf_range_ok(0x0197881Cu, 0x40u, 0)) {
+        return;
+    }
+    const int32_t W = (int32_t)rd32(vp + 0x2C0u);
+    const int32_t H = (int32_t)rd32(vp + 0x2C4u);
+    if (W < 320 || H < 200) return;
+    const float aspect = (float)W / (float)H;
+    if (aspect >= 1.72f) return;
+    const float aspect_comp = (16.0f / 9.0f) / aspect;
+    const int32_t orig_y = (int32_t)((float)H * rf_rd_f32(0x01978830u));
+    const int32_t orig_h = orig_y;
+    const int32_t orig_w = (int32_t)((float)W * rf_rd_f32(0x0197881Cu));
+    const int32_t orig_x = (int32_t)((float)W * rf_rd_f32(0x01978858u));
+    int32_t w_new = (int32_t)lroundf((float)orig_w * aspect_comp);
+    if (w_new < 1) w_new = 1;
+    if (w_new > W) w_new = W;
+    int32_t x_new = (orig_x + orig_w) - w_new;
+    if (x_new < 0) x_new = 0;
+
+    gta4_lifted_fn set_win = gta4_dispatch_lookup(0x00DC1110u);
+    if (set_win && rf_range_ok(c->esp - 32u, 32u, 1)) {
+        const CPU saved_cpu = *c;
+        c->ecx = vp + 0x10u;
+        rf_push32(c, 0x3F800000u);      /* maxZ = 1.0f */
+        rf_push32(c, 0x00000000u);      /* minZ = 0.0f */
+        rf_push32(c, (uint32_t)orig_h); /* h */
+        rf_push32(c, (uint32_t)w_new);  /* w */
+        rf_push32(c, (uint32_t)orig_y); /* y */
+        rf_push32(c, (uint32_t)x_new);  /* x */
+        rf_push32(c, 0x00F64C2Bu);      /* return addr */
+        gta4_call_lifted_orig(set_win, c);
+        *c = saved_cpu;
+    }
+}
+
+static void override_GET_POSITION_OF_ANALOGUE_STICKS(CPU *c)
+{
+    /* args[0] is padIndex BY VALUE — NEVER dereference it! args[1..4] are output int32_t* pointers. */
+    const uint32_t ctx_va = rf_range_ok(c->esp + 4u, 4u, 0) ? rd32(c->esp + 4u) : 0u;
+    gta4_call_lifted_orig(s_orig_get_analogue_sticks, c);
+    if (!g_cfg.cursor_speed_fix || ctx_va < 0x00400000u || !rf_is_cursor_scale_script()) return;
+    const float dt = rf_read_guest_dt(0x01B035CCu);
+    if (dt <= 0.0f || dt >= (1.0f / 30.5f)) return;
+    const float scale = fminf(1.0f, 30.0f * dt);
+    if (!rf_range_ok(ctx_va, 12u, 0)) return;
+    const uint32_t arg_cnt = rd32(ctx_va + 0x04u);
+    const uint32_t args_va = rd32(ctx_va + 0x08u);
+    if (arg_cnt < 5u || !rf_range_ok(args_va, 20u, 0)) return;
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t ptr_va = rd32(args_va + 4u * (uint32_t)(i + 1));
+        if (!rf_range_ok(ptr_va, 4u, 1)) continue;
+        const int32_t raw_v = (int32_t)rd32(ptr_va);
+        if (raw_v == 0) {
+            s_stick_rem[i] = 0.0f;
+            continue;
+        }
+        const float acc = (float)raw_v * scale + s_stick_rem[i];
+        const int32_t out_v = (int32_t)acc;
+        s_stick_rem[i] = acc - (float)out_v;
+        wr32(ptr_va, (uint32_t)out_v);
+    }
+}
+
+static int register_fix_hook(uint32_t va, gta4_lifted_fn *slot, gta4_lifted_fn override_fn)
+{
+    gta4_lifted_fn cur = gta4_dispatch_lookup(va);
+    if (cur && cur != override_fn) {
+        *slot = cur;
+    }
+    if (*slot) {
+        return gta4_dispatch_register_override(va, override_fn) == 0 ? 1 : 0;
+    }
+    return 0;
 }
 
 extern "C" {
@@ -209,6 +918,25 @@ void gta4_register_rage_fixes(void)
 {
     ensure_initialized();
     g_has_deadline = 0;
+    int hooked = 0;
+    hooked += register_fix_hook(0x01528490u, &s_orig_is_btn_just_pressed,    override_IS_BUTTON_JUST_PRESSED);
+    hooked += register_fix_hook(0x01528450u, &s_orig_is_ctrl_just_pressed,   override_IS_CONTROL_JUST_PRESSED);
+    hooked += register_fix_hook(0x0167CF20u, &s_orig_bike_process_physics,   override_CBike_ProcessPhysics);
+    hooked += register_fix_hook(0x015D7660u, &s_orig_cam_scripted_process,   override_CCamScripted_Process);
+    hooked += register_fix_hook(0x015D6560u, &s_orig_cam_final_process,      override_CCamFinal_ProcessVirtual);
+    hooked += register_fix_hook(0x015DBF30u, &s_orig_cam_fps_weapon_process, override_CCamFpsWeapon_Process);
+    hooked += register_fix_hook(0x013B6BC0u, &s_orig_cam_aim_weapon_process, override_CCamAimWeapon_Process);
+    hooked += register_fix_hook(0x014A65D0u, &s_orig_obj_process_control,    override_CObject_ProcessControl);
+    hooked += register_fix_hook(0x014A7000u, &s_orig_obj_process_physics,    override_CObject_ProcessPhysics);
+    hooked += register_fix_hook(0x015282E0u, &s_orig_get_mouse_input,        override_GET_MOUSE_INPUT);
+    hooked += register_fix_hook(0x015283D0u, &s_orig_get_analogue_sticks,    override_GET_POSITION_OF_ANALOGUE_STICKS);
+    hooked += register_fix_hook(0x01563D20u, &s_orig_draw_sprite,            override_DRAW_SPRITE);
+    hooked += register_fix_hook(0x01563D80u, &s_orig_draw_sprite_uv,         override_DRAW_SPRITE_WITH_UV);
+    hooked += register_fix_hook(0x00F64B80u, &s_orig_phone_reset_window,     override_CViewportMobilePhone_ResetWindow);
+    if (hooked > 0) {
+        fprintf(stderr, "[rage_fixes] Registered %d/14 60+ FPS physics/QTE/camera/cursor/16:10 hooks\n", hooked);
+        fflush(stderr);
+    }
 }
 
 void gta4_fixes_init_defaults(gta4_rage_fixes_config_t *cfg)
@@ -224,6 +952,7 @@ void gta4_fixes_set_config(const gta4_rage_fixes_config_t *cfg)
     gta4_rage_fixes_config_t copy = *cfg;
     sanitize_config(&copy);
     g_cfg = copy;
+    g_live_target_fps.store(copy.target_fps, std::memory_order_release);
 }
 
 void gta4_fixes_get_config(gta4_rage_fixes_config_t *out_cfg)
@@ -231,6 +960,15 @@ void gta4_fixes_get_config(gta4_rage_fixes_config_t *out_cfg)
     if (!out_cfg) return;
     ensure_initialized();
     *out_cfg = g_cfg;
+    out_cfg->target_fps = g_live_target_fps.load(std::memory_order_acquire);
+}
+
+void gta4_fixes_set_live_target_fps(int target_fps)
+{
+    ensure_initialized();
+    const int clamped = (target_fps > 0) ? target_fps : 0;
+    g_cfg.target_fps = clamped;
+    g_live_target_fps.store(clamped, std::memory_order_release);
 }
 
 void gta4_fixes_set_ui_scale_mode(int mode)
@@ -248,21 +986,42 @@ int gta4_fixes_get_ui_scale_mode(void)
     return g_cfg.ui_scale_mode;
 }
 
+void gta4_fixes_set_skip_intro(int enabled)
+{
+    ensure_initialized();
+    g_cfg.skip_intro = enabled ? 1 : 0;
+}
+
+int gta4_fixes_get_skip_intro(void)
+{
+    ensure_initialized();
+    return g_cfg.skip_intro ? 1 : 0;
+}
+
 void gta4_fixes_set_rp6_preset_mode(int preset_mode)
 {
     ensure_initialized();
     const int norm = (preset_mode >= 0 && preset_mode <= 3) ? preset_mode : -1;
     g_rp6_preset_mode.store(norm);
-    if (norm == 2 || norm == 3) {
+    if (norm >= 0 && norm <= 3) {
+#if defined(__APPLE__)
+        const int hi_sh = (norm >= 2) ? 1 : 0;
+#else
+        const char *hrs_env = getenv("GTA4_HIGH_RES_SHADOWS");
+        const int allow_hi_sh = (hrs_env && hrs_env[0] == '1') ? 1 : 0;
+        const int hi_sh = (norm >= 2 && allow_hi_sh) ? 1 : 0;
+#endif
         g_cfg.force_shadow_filter           = GTA4_SHADOW_FILTER_4TAP;
         g_cfg.shadow_softness               = 1.5f;
         g_cfg.shadow_bias                   = 5.0f;
         g_cfg.extra_dynamic_shadows         = 0;
         g_cfg.dynamic_shadow_for_trees      = 0;
-        g_cfg.high_resolution_shadows       = 0;
-        g_cfg.high_resolution_night_shadows = 0;
-        g_cfg.vehicle_night_shadows         = 0;
-        g_cfg.anisotropic_filter            = 16;
+        g_cfg.high_resolution_shadows       = hi_sh;
+        g_cfg.high_resolution_night_shadows = hi_sh;
+        g_cfg.vehicle_night_shadows         = hi_sh;
+        const char *af16_env = getenv("GTA4_ULTRA_AF16");
+        const int allow_af16 = (af16_env && af16_env[0] == '1') ? 1 : 0;
+        g_cfg.anisotropic_filter            = (norm == 1) ? 4 : ((norm >= 2 && allow_af16) ? 16 : 8);
         g_cfg.aa_mode                       = GTA4_AA_FXAA;
     }
 }
@@ -276,9 +1035,11 @@ int gta4_fixes_get_rp6_preset_mode(void)
 void gta4_fixes_set_upscaler_mode(int mode)
 {
     ensure_initialized();
-    if (mode < 0 || mode > 2) {
+    if (mode < 0 || mode > 3) {
 #if defined(__APPLE__)
         mode = 1;
+#elif defined(__ANDROID__)
+        mode = 3;
 #else
         mode = 0;
 #endif
@@ -321,20 +1082,18 @@ void gta4_fixes_apply_guest_engine_preset(void)
         write_guest_settings_table(0x01AF0E80u, mode);
     }
 
-    if (mode == 2 || mode == 3) {
-        prot = 0;
-        if (gta4_mem_query(GVA(0x01AF128Cu), NULL, NULL, &prot) == 1 &&
-            (prot & GTA4_PROT_WRITE) != 0) {
-            write_guest_settings_table(0x01AF128Cu, mode);
-        }
-        /* Default Audio Output to Stereo (1) rather than Headphone crossfeed (0) or >1 */
-        prot = 0;
-        if (gta4_mem_query(GVA(0x01AF0D74u), NULL, NULL, &prot) == 1 &&
-            (prot & GTA4_PROT_WRITE) != 0) {
-            uint32_t out_mode = rd32(GVA(0x01AF0D74u));
-            if (out_mode != 1u) {
-                wr32(GVA(0x01AF0D74u), 1u);
-            }
+    prot = 0;
+    if (gta4_mem_query(GVA(0x01AF128Cu), NULL, NULL, &prot) == 1 &&
+        (prot & GTA4_PROT_WRITE) != 0) {
+        write_guest_settings_table(0x01AF128Cu, mode);
+    }
+    /* Default Audio Output to Stereo (1) rather than Headphone crossfeed (0) or >1 */
+    prot = 0;
+    if (gta4_mem_query(GVA(0x01AF0D74u), NULL, NULL, &prot) == 1 &&
+        (prot & GTA4_PROT_WRITE) != 0) {
+        uint32_t out_mode = rd32(GVA(0x01AF0D74u));
+        if (out_mode != 1u) {
+            wr32(GVA(0x01AF0D74u), 1u);
         }
     }
 
@@ -348,6 +1107,22 @@ void gta4_fixes_apply_guest_engine_preset(void)
     if (gta4_mem_query(GVA(0x01B328F0u), NULL, NULL, &prot) == 1 &&
         (prot & GTA4_PROT_WRITE) != 0) {
         wr8(GVA(0x01B328F0u), 1u);
+    }
+
+    /* Disable CMenuManager::m_PrefsClipCapture (CReplay background recording) by default
+     * to avoid 90s ring-buffer scan decay during gameplay. Opt back in via GTA4_ENABLE_CLIP_CAPTURE=1
+     * or automatically preserve it for -benchmark runs. */
+    const char *cc_env = getenv("GTA4_ENABLE_CLIP_CAPTURE");
+    const char *cmd_line = gta4_win32_get_command_line();
+    const int is_bench_cmd = (cmd_line && strstr(cmd_line, "-benchmark") != NULL);
+    const int keep_clip_capture = is_bench_cmd || (cc_env && cc_env[0] == '1');
+    if (!keep_clip_capture) {
+        prot = 0;
+        if (gta4_mem_query(GVA(0x01AF0EB8u), NULL, NULL, &prot) == 1 &&
+            (prot & GTA4_PROT_WRITE) != 0 &&
+            rd32(GVA(0x01AF0EB8u)) != 0u) {
+            wr32(GVA(0x01AF0EB8u), 0u);
+        }
     }
 }
 
@@ -383,41 +1158,830 @@ int gta4_fixes_is_paused(void)
 int gta4_fixes_get_active_fps_limit(void)
 {
     ensure_initialized();
-    if (g_loading_active.load()) {
-        /* Automatic CLoadingScreens 30 FPS guard (FrameLimitType = 2) */
+    if (g_loading_active.load() || g_guest_loading_active.load() ||
+        g_autoload_transition_loading.load(std::memory_order_acquire)) {
+        /* Automatic CLoadingScreens 30 FPS guard (FrameLimitType = 2), including post-START pre-CPed save load */
         return g_cfg.loading_fps_limit > 0 ? g_cfg.loading_fps_limit : 30;
     }
-    return g_cfg.target_fps;
+    const int live_fps = g_live_target_fps.load(std::memory_order_acquire);
+#if !defined(_WIN32)
+    if (gta4_d3d9_get_frame_pacer && gta4_d3d9_get_frame_pacer() == 0) {
+        if (g_guest_cutscene_active.load() && live_fps > 60) {
+            return g_cfg.cutscene_fps_limit > 0 ? g_cfg.cutscene_fps_limit : 60;
+        }
+        return 0;
+    }
+#endif
+    if (g_guest_cutscene_active.load()) {
+        /* Keep scripted/mocap cutscenes capped at 60 FPS for audio/camera sync */
+        return g_cfg.cutscene_fps_limit > 0 ? g_cfg.cutscene_fps_limit : 60;
+    }
+    return live_fps;
+}
+
+typedef struct {
+    uint32_t page[16];
+    uint8_t  prot[16];
+    uint32_t next;
+    uint32_t count;
+} SnapPageCache;
+
+static inline int snap_page_readable(SnapPageCache *cache, uint32_t page_va)
+{
+    for (uint32_t i = 0u; i < cache->count; ++i) {
+        if (cache->page[i] == page_va) {
+            return (cache->prot[i] & GTA4_PROT_READ) != 0;
+        }
+    }
+    int prot = 0;
+    const uint8_t stored = (gta4_mem_query(page_va, NULL, NULL, &prot) == 1)
+                               ? (uint8_t)(prot & 0xFF)
+                               : 0u;
+    const uint32_t slot = cache->next & 15u;
+    cache->page[slot] = page_va;
+    cache->prot[slot] = stored;
+    cache->next = (slot + 1u) & 15u;
+    if (cache->count < 16u) {
+        cache->count++;
+    }
+    return (stored & GTA4_PROT_READ) != 0;
+}
+
+static inline int safe_guest_read8(SnapPageCache *cache, uint32_t va, uint8_t *out)
+{
+    if (!g_gta4_mem_base || va < 0x00400000u ||
+        !snap_page_readable(cache, va & ~0xFFFu)) {
+        return 0;
+    }
+    *out = rd8(va);
+    return 1;
+}
+
+static inline int safe_guest_read16(SnapPageCache *cache, uint32_t va, uint16_t *out)
+{
+    if (!g_gta4_mem_base || va < 0x00400000u || va > 0xFFFFFFFEu) {
+        return 0;
+    }
+    const uint32_t p0 = va & ~0xFFFu;
+    const uint32_t p1 = (va + 1u) & ~0xFFFu;
+    if (!snap_page_readable(cache, p0) ||
+        (p1 != p0 && !snap_page_readable(cache, p1))) {
+        return 0;
+    }
+    *out = rd16(va);
+    return 1;
+}
+
+static inline int safe_guest_read32(SnapPageCache *cache, uint32_t va, uint32_t *out)
+{
+    if (!g_gta4_mem_base || va < 0x00400000u || va > 0xFFFFFFFCu) {
+        return 0;
+    }
+    const uint32_t p0 = va & ~0xFFFu;
+    const uint32_t p1 = (va + 3u) & ~0xFFFu;
+    if (!snap_page_readable(cache, p0) ||
+        (p1 != p0 && !snap_page_readable(cache, p1))) {
+        return 0;
+    }
+    *out = rd32(va);
+    return 1;
+}
+
+static inline uint32_t safe_read_task_type(SnapPageCache *cache, uint32_t task_va)
+{
+    uint32_t vtbl = 0u, fn = 0u;
+    if (!safe_guest_read32(cache, task_va, &vtbl) || !safe_guest_read32(cache, vtbl + 0x0Cu, &fn)) {
+        return 0xFFFFFFFFu;
+    }
+    if (fn == 0x01401D90u) return 0x416u; /* CTaskComplexPlayerInCover::GetTaskType */
+    uint8_t b0 = 0u, b1 = 0u, b2 = 0u, b5 = 0u;
+    if (safe_guest_read8(cache, fn, &b0)) {
+        if (b0 == 0xB8u && safe_guest_read8(cache, fn + 5u, &b5) && b5 == 0xC3u) {
+            uint32_t imm = 0u;
+            if (safe_guest_read32(cache, fn + 1u, &imm)) return imm;
+        } else if (b0 == 0x6Au && safe_guest_read8(cache, fn + 2u, &b2) && b2 == 0x58u) {
+            uint8_t b3 = 0u;
+            if (safe_guest_read8(cache, fn + 3u, &b3) && b3 == 0xC3u && safe_guest_read8(cache, fn + 1u, &b1)) {
+                return (uint32_t)(int32_t)(int8_t)b1;
+            }
+        } else if ((b0 == 0x33u || b0 == 0x31u) &&
+                   safe_guest_read8(cache, fn + 1u, &b1) && b1 == 0xC0u &&
+                   safe_guest_read8(cache, fn + 2u, &b2) && b2 == 0xC3u) {
+            return 0u;
+        }
+    }
+    return 0xFFFFFFFFu;
+}
+
+static inline void inspect_ped_tasks(SnapPageCache *cache, uint32_t ped_va,
+                                     int *out_in_cover, int *out_aiming,
+                                     int *out_melee, int *out_parachute_task)
+{
+    *out_in_cover = 0;
+    *out_aiming = 0;
+    *out_melee = 0;
+    *out_parachute_task = 0;
+
+    uint32_t tm = 0u;
+    if (!safe_guest_read32(cache, ped_va + 0x224u, &tm) || tm < 0x00400000u) return;
+
+    const uint32_t tm44 = tm + 0x44u;
+    auto walk_chain = [&](uint32_t head, int skip_flag1) {
+        uint32_t cur = head;
+        for (int depth = 0; depth < 16 && cur >= 0x00400000u; ++depth) {
+            uint8_t fl = 0u;
+            if (skip_flag1 && (!safe_guest_read8(cache, cur + 0x0Cu, &fl) || (fl & 1u) != 0u)) {
+                break;
+            }
+            const uint32_t tid = safe_read_task_type(cache, cur);
+            if (tid == 0x416u) {
+                *out_in_cover = 1;
+                uint32_t sub14 = 0u;
+                if (safe_guest_read32(cache, cur + 0x14u, &sub14) && sub14 != 0u) {
+                    *out_aiming = 1;
+                }
+            } else if (tid == 0x6u) {
+                *out_aiming = 1;
+            } else if (tid == 0x1AFu) {
+                *out_melee = 1;
+            } else if (tid == 0x191u) {
+                *out_parachute_task = 1;
+            }
+            uint32_t next = 0u;
+            if (!safe_guest_read32(cache, cur + 8u, &next)) break;
+            cur = next;
+        }
+    };
+
+    for (uint32_t i = 0u; i < 5u; ++i) {
+        uint32_t head = 0u;
+        if (safe_guest_read32(cache, tm44 + i * 4u, &head) && head != 0u) {
+            walk_chain(head, 0);
+        }
+    }
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        uint32_t head = 0u;
+        if (safe_guest_read32(cache, tm44 + 0x2Cu + i * 4u, &head) && head != 0u) {
+            walk_chain(head, 1);
+        }
+    }
+    for (uint32_t i = 0u; i < 6u; ++i) {
+        uint32_t head = 0u;
+        if (safe_guest_read32(cache, tm44 + 0x14u + i * 4u, &head) && head != 0u) {
+            walk_chain(head, 0);
+        }
+    }
+}
+
+static void log_touch_ctx_transition(uint64_t state, uint32_t sentinel, uint8_t pause_flag,
+                                     uint32_t pause_mode, uint32_t pidx, uint32_t pinfo_va,
+                                     uint32_t ped_va, uint32_t veh_va)
+{
+    const int s = (int)(state & 0xFull);
+    int prev = g_last_logged_touch_state.load(std::memory_order_relaxed);
+    if (prev != s && g_last_logged_touch_state.exchange(s, std::memory_order_relaxed) != s) {
+        fprintf(stderr,
+                "[touch_ctx] state=%d sentinel=0x%08X pause_flag=%u pause_mode=%u "
+                "pidx=%u pinfo_va=0x%08X ped_va=0x%08X veh_va=0x%08X\n",
+                s, sentinel, (unsigned)pause_flag, pause_mode,
+                pidx, pinfo_va, ped_va, veh_va);
+        fflush(stderr);
+    }
+}
+
+static void update_touch_context_snapshot(void)
+{
+    const uint64_t now_ns = monotonic_now_ns();
+    const uint64_t prev_ns = g_last_snapshot_ns.load(std::memory_order_acquire);
+    if (prev_ns != 0ull && (now_ns - prev_ns) < 16000000ULL) {
+        return;
+    }
+
+#if defined(__cplusplus)
+    std::lock_guard<std::mutex> lock(g_snapshot_mutex);
+    const uint64_t locked_prev_ns = g_last_snapshot_ns.load(std::memory_order_relaxed);
+    const uint64_t locked_now_ns = monotonic_now_ns();
+    if (locked_prev_ns != 0ull && (locked_now_ns - locked_prev_ns) < 16000000ULL) {
+        return;
+    }
+    g_last_snapshot_ns.store(locked_now_ns, std::memory_order_release);
+#else
+    g_last_snapshot_ns.store(now_ns, std::memory_order_release);
+#endif
+
+    SnapPageCache cache = {};
+    uint32_t sentinel = 0u;
+    const int loading_host = g_loading_active.load() ? 1 : 0;
+    if (!g_gta4_mem_base ||
+        !safe_guest_read32(&cache, 0x01933688u, &sentinel) ||
+        sentinel != 0x61A90B24u) {
+        g_guest_loading_active.store(0);
+        g_guest_cutscene_active.store(0);
+        const uint64_t fallback_state = loading_host ? (uint64_t)GTA4_CTX_CUTSCENE_LOADING : (uint64_t)GTA4_CTX_FRONTEND_MENU;
+        const uint64_t fallback = fallback_state | (0xFull << 20);
+        g_touch_context_word.store(fallback, std::memory_order_release);
+        log_touch_ctx_transition(fallback_state, sentinel, 0u, 0u, 0xFFFFFFFFu, 0u, 0u, 0u);
+        return;
+    }
+
+    uint32_t episode = 0u;
+    if (!safe_guest_read32(&cache, 0x01B66FD4u, &episode) || episode > 2u) {
+        episode = (episode > 2u) ? 2u : 0u;
+    }
+
+    uint8_t load_d2 = 0u, load_c2 = 0u, load_d5 = 0u;
+    uint32_t cutscene_ptr = 0u;
+    (void)safe_guest_read8(&cache, 0x01B066D2u, &load_d2);
+    (void)safe_guest_read8(&cache, 0x01AFC252u, &load_c2);
+    (void)safe_guest_read8(&cache, 0x01B066D5u, &load_d5);
+    (void)safe_guest_read32(&cache, 0x01C2475Cu, &cutscene_ptr);
+    (void)load_c2; /* 0x01AFC252 is bDrawSlideshowArtwork (0 during post-frontend "Loading..." spinner) */
+    const int guest_loading = (load_d2 != 0u || load_d5 != 0u) ? 1 : 0;
+    const int guest_cutscene = (cutscene_ptr != 0u) ? 1 : 0;
+    g_guest_loading_active.store(guest_loading);
+    g_guest_cutscene_active.store(guest_cutscene);
+    const int autoload_transition = (g_autoload_transition_loading.load(std::memory_order_acquire) != 0) ? 1 : 0;
+
+    uint8_t pause_flag = 0u, whm_flag = 0u;
+    uint32_t pause_mode = 0u, pause_screen = 0u, ep_sel = 0u;
+    (void)safe_guest_read8(&cache, 0x01AF09F6u, &pause_flag);
+    (void)safe_guest_read32(&cache, 0x01AF0C24u, &pause_mode);
+    (void)safe_guest_read32(&cache, 0x01AF0C40u, &pause_screen);
+    (void)safe_guest_read8(&cache, 0x024DBBE2u, &whm_flag);
+    (void)safe_guest_read32(&cache, 0x02246EF8u, &ep_sel);
+    const int is_pause_active = (pause_flag != 0u && pause_mode != 2u && pause_mode != 6u);
+    const int is_pause_map_tab = (is_pause_active && pause_screen == 4u) ? 1 : 0;
+    const int is_whm_browser = (whm_flag != 0u) ? 1 : 0;
+    const int prev_whm = g_whm_prev_flag.exchange(is_whm_browser, std::memory_order_acq_rel);
+    if (prev_whm == 0 && is_whm_browser == 1) {
+        g_whm_home_pending.store(1, std::memory_order_release);
+        g_whm_click_phase.store(0, std::memory_order_release);
+        g_whm_cur_x.store(0, std::memory_order_relaxed);
+        g_whm_cur_y.store(0, std::memory_order_relaxed);
+    }
+
+    uint32_t phone_flags = 0u, phone_obj = 0u;
+    uint8_t phone_vis = 0u, phone_cam = 0u;
+    (void)safe_guest_read32(&cache, 0x02246EA4u, &phone_flags);
+    (void)safe_guest_read8(&cache, 0x02246ED7u, &phone_vis);
+    (void)safe_guest_read8(&cache, 0x02246EDDu, &phone_cam);
+    (void)safe_guest_read32(&cache, 0x02246EBCu, &phone_obj);
+    const int is_phone_ringing = ((phone_flags & 0x1800u) != 0u) ? 1 : 0;
+    const int is_phone_camera  = (phone_vis != 0u && phone_cam != 0u) ? 1 : 0;
+    const int is_phone_open    = (phone_vis != 0u && (is_phone_camera || phone_obj != 0u ||
+                                                      (phone_flags & 0x2C0u) != 0u)) ? 1 : 0;
+
+    /* Player CPed lookup (L_012620E0) */
+    uint32_t ped_va = 0u, pinfo_va = 0u, veh_va = 0u;
+    uint32_t pidx = 0xFFFFFFFFu;
+    if (safe_guest_read32(&cache, 0x019C6F14u, &pidx) && pidx < 32u) {
+        if (safe_guest_read32(&cache, 0x01B38808u + pidx * 4u, &pinfo_va) && pinfo_va >= 0x00400000u) {
+            (void)safe_guest_read32(&cache, pinfo_va + 0x598u, &ped_va);
+        }
+    }
+
+    int in_cover = 0, is_aiming = 0, is_sniper_scoped = 0, is_melee_engaged = 0;
+    int in_veh = 0, is_motorcycle = 0, is_boat = 0, is_helicopter = 0, is_plane = 0;
+    int para_task = 0, parachute_active = 0, has_parachute_equipped = 0, has_sticky_bomb_equipped = 0;
+    uint32_t ped29c = 0u;
+    uint32_t armed_heli_kind = 0u;
+    uint32_t cur_slot = 0xFu;
+    uint32_t cur_weapon_id = 0u;
+    uint32_t owned_slots_mask = 0u;
+
+    if (ped_va >= 0x00400000u) {
+        uint8_t ped26c = 0u;
+        uint32_t ped398 = 0u;
+        (void)safe_guest_read8(&cache, ped_va + 0x26Cu, &ped26c);
+        (void)safe_guest_read32(&cache, ped_va + 0x29Cu, &ped29c);
+        (void)safe_guest_read32(&cache, ped_va + 0x398u, &ped398);
+
+        inspect_ped_tasks(&cache, ped_va, &in_cover, &is_aiming, &is_melee_engaged, &para_task);
+        if (ped398 != 0u || (ped29c & 0x08000000u) != 0u) {
+            is_aiming = 1;
+        }
+
+        if ((ped26c & 0x04u) != 0u &&
+            safe_guest_read32(&cache, ped_va + 0xB30u, &veh_va) &&
+            veh_va >= 0x00400000u) {
+            in_veh = 1;
+            uint32_t vt_1300 = 0xFFFFFFFFu, vt_1304 = 0xFFFFFFFFu;
+            (void)safe_guest_read32(&cache, veh_va + 0x1300u, &vt_1300);
+            (void)safe_guest_read32(&cache, veh_va + 0x1304u, &vt_1304);
+            is_motorcycle = (vt_1300 == 1u) ? 1 : 0;
+            is_boat       = (vt_1300 == 2u) ? 1 : 0;
+            is_helicopter = (vt_1304 == 4u) ? 1 : 0;
+            is_plane      = (vt_1304 == 5u) ? 1 : 0;
+
+            if (is_helicopter) {
+                uint16_t raw_model = 0xFFFFu;
+                if (safe_guest_read16(&cache, veh_va + 0x2Eu, &raw_model)) {
+                    const int16_t model_idx = (int16_t)raw_model;
+                    if (model_idx >= 0) {
+                        uint32_t m_ann1 = 0xFFFFFFFFu, m_ann2 = 0xFFFFFFFFu;
+                        uint32_t m_buz1 = 0xFFFFFFFFu, m_buz2 = 0xFFFFFFFFu;
+                        (void)safe_guest_read32(&cache, 0x01C8A074u, &m_ann1);
+                        (void)safe_guest_read32(&cache, 0x01C8A1A0u, &m_ann2);
+                        (void)safe_guest_read32(&cache, 0x01C89EF4u, &m_buz1);
+                        (void)safe_guest_read32(&cache, 0x01C8A668u, &m_buz2);
+                        if (model_idx == (int16_t)m_ann1 || model_idx == (int16_t)m_ann2) {
+                            armed_heli_kind = 1u; /* Annihilator */
+                        } else if (model_idx == (int16_t)m_buz1 || model_idx == (int16_t)m_buz2) {
+                            armed_heli_kind = 2u; /* Buzzard */
+                        }
+                    }
+                }
+            }
+        }
+
+        /* CPedInventory at ped + 0x2B0 */
+        uint32_t inv_slot = 0xFu;
+        if (safe_guest_read32(&cache, ped_va + 0x2B0u, &inv_slot) && inv_slot < 12u) {
+            cur_slot = inv_slot;
+        }
+        owned_slots_mask |= 1u; /* slot 0 (Unarmed) always available on valid CPed */
+        for (uint32_t s = 1u; s < 12u; ++s) {
+            uint32_t swid = 0u;
+            if (safe_guest_read32(&cache, ped_va + 0x2B0u + (s + 3u) * 12u, &swid) &&
+                swid > 0u && swid < 0x40u) {
+                owned_slots_mask |= (1u << s);
+                if (s == 10u && swid == 0x29u) {
+                    has_parachute_equipped = 1;
+                }
+            }
+        }
+        uint32_t cweapon_va = 0u;
+        if (!in_veh &&
+            safe_guest_read32(&cache, ped_va + 0x25Cu, &cweapon_va) &&
+            cweapon_va >= 0x00400000u) {
+            (void)safe_guest_read32(&cache, cweapon_va + 0x18u, &cur_weapon_id);
+        } else if (cur_slot < 12u) {
+            (void)safe_guest_read32(&cache, ped_va + 0x2B0u + (cur_slot + 3u) * 12u, &cur_weapon_id);
+        }
+        if (cur_weapon_id < 0x3Cu) {
+            uint32_t info_slot = 0xFu;
+            if (safe_guest_read32(&cache, 0x01F88BC0u + cur_weapon_id * 0x110u + 0x04u, &info_slot) &&
+                info_slot < 12u) {
+                cur_slot = info_slot;
+            }
+        } else {
+            cur_weapon_id &= 0x3Fu;
+        }
+        if (cur_weapon_id == 0x29u || cur_slot == 10u) {
+            has_parachute_equipped = 1;
+        }
+        parachute_active = (episode == 2u && !in_veh &&
+                            (para_task || ((ped29c & 0x2000u) != 0u && has_parachute_equipped))) ? 1 : 0;
+        if (episode == 2u && cur_weapon_id == 0x24u) {
+            has_sticky_bomb_equipped = 1; /* EPISODIC_16 (Sticky Bomb) */
+        }
+
+        if (cur_slot == 6u || cur_weapon_id == 0x10u || cur_weapon_id == 0x11u) {
+            uint8_t fps_wpn = 0u, cam_ret = 0u;
+            uint32_t pref_ret = 1u;
+            (void)safe_guest_read8(&cache, 0x019D90A8u, &fps_wpn);
+            (void)safe_guest_read8(&cache, 0x01C4D191u, &cam_ret);
+            (void)safe_guest_read32(&cache, 0x01AF0E78u, &pref_ret);
+            if (is_aiming || (fps_wpn != 0u && cam_ret != 0u && pref_ret == 0u)) {
+                is_sniper_scoped = 1;
+            }
+        }
+    }
+
+    uint64_t state = GTA4_CTX_ON_FOOT; /* 0=ON_FOOT */
+    if (ep_sel != 0u || ped_va < 0x00400000u ||
+        ((loading_host || guest_loading || autoload_transition) && !guest_cutscene)) {
+        state = GTA4_CTX_FRONTEND_MENU; /* 9=Frontend / Episode Selector / Loading */
+    } else if (is_pause_active) {
+        state = GTA4_CTX_PAUSE_MENU_MAP; /* 7=Pause Menu / Map (beats cutscene) */
+    } else if (guest_cutscene != 0) {
+        state = GTA4_CTX_CUTSCENE_LOADING; /* 8=Cutscene (tap to reveal Skip capsule) */
+    } else if (is_whm_browser) {
+        state = GTA4_CTX_WHM_BROWSER;
+    } else if (is_phone_open) {
+        state = GTA4_CTX_PHONE_OR_CAMERA;
+    } else if (parachute_active) {
+        state = GTA4_CTX_PARACHUTE;
+    } else if (in_veh) {
+        state = (is_helicopter || is_boat || is_plane) ? GTA4_CTX_VEHICLE_HELI_BOAT : GTA4_CTX_VEHICLE_LAND;
+    } else if (is_aiming || in_cover || is_sniper_scoped) {
+        state = GTA4_CTX_AIM_OR_COVER;
+    }
+
+    uint64_t word = 0ull;
+    word |= (state & 0xFull);
+    word |= ((uint64_t)(episode & 0x3u) << 4);
+    if (in_cover)                 word |= (1ull << 6);
+    if (is_aiming)                word |= (1ull << 7);
+    if (is_sniper_scoped)         word |= (1ull << 8);
+    if (is_melee_engaged)         word |= (1ull << 9);
+    if (is_phone_ringing)         word |= (1ull << 10);
+    if (is_phone_camera)          word |= (1ull << 11);
+    if (is_pause_map_tab)         word |= (1ull << 12);
+    if (is_motorcycle)            word |= (1ull << 13);
+    if (is_boat)                  word |= (1ull << 14);
+    if (is_helicopter)            word |= (1ull << 15);
+    word |= ((uint64_t)(armed_heli_kind & 0x3u) << 16);
+    if (has_parachute_equipped)   word |= (1ull << 18);
+    if (has_sticky_bomb_equipped) word |= (1ull << 19);
+    word |= ((uint64_t)(cur_slot & 0xFu) << 20);
+    word |= ((uint64_t)(cur_weapon_id & 0xFFu) << 24);
+    word |= ((uint64_t)(owned_slots_mask & 0xFFFFu) << 32);
+
+    g_touch_context_word.store(word, std::memory_order_release);
+    log_touch_ctx_transition(state, sentinel, pause_flag, pause_mode, pidx, pinfo_va, ped_va, veh_va);
+}
+
+static int parse_load_save_slot(const char *spec)
+{
+    if (!spec || !spec[0]) return -2; /* disabled */
+    if (strcasecmp(spec, "continue") == 0 ||
+        strcasecmp(spec, "latest") == 0 ||
+        strcasecmp(spec, "auto") == 0) {
+        return -1; /* load latest slot across episodes */
+    }
+    if (strncasecmp(spec, "SGTA4", 5) == 0) {
+        char *endp = NULL;
+        long idx = strtol(spec + 5, &endp, 10);
+        if (endp != spec + 5 && idx >= 0 && idx <= 15) {
+            return (idx == 15) ? 0 : (int)idx; /* L_01259670 only scans 0..14 */
+        }
+    }
+    {
+        char *endp = NULL;
+        long idx = strtol(spec, &endp, 10);
+        if (endp != spec && *endp == '\0' && idx >= 0 && idx <= 15) {
+            return (idx == 15) ? 0 : (int)idx;
+        }
+    }
+    return -1;
+}
+
+static void maybe_skip_startup_intro_screens(uint32_t present_count)
+{
+    static int s_intro_skip_logged = 0;
+    static int s_frontend_ready_logged = 0;
+    if (present_count == 1u) {
+        s_intro_skip_logged = 0;
+        s_frontend_ready_logged = 0;
+    }
+
+    int skip_intro = g_cfg.skip_intro ? 1 : 0;
+    const char *env = getenv("GTA4_SKIP_INTRO");
+    if (env && env[0]) {
+        if (strcmp(env, "0") == 0 || strcasecmp(env, "false") == 0 || strcasecmp(env, "off") == 0) {
+            skip_intro = 0;
+        } else if (strcmp(env, "1") == 0 || strcasecmp(env, "true") == 0 || strcasecmp(env, "on") == 0) {
+            skip_intro = 1;
+        }
+    }
+    if (!g_gta4_mem_base) {
+        return;
+    }
+
+    int id_prot = 0;
+    if (gta4_mem_query(GVA(0x01933688u), NULL, NULL, &id_prot) != 1 ||
+        (id_prot & GTA4_PROT_READ) == 0 ||
+        rd32(GVA(0x01933688u)) != 0x61A90B24u) {
+        return;
+    }
+
+    int cnt_prot = 0, done_prot = 0, ep_prot = 0;
+    uint32_t num_screens = 0u;
+    uint8_t legal_done = 0u;
+    uint32_t ep_sel = 0u;
+    if (gta4_mem_query(GVA(0x02246F3Cu), NULL, NULL, &cnt_prot) == 1 && (cnt_prot & GTA4_PROT_READ) != 0) {
+        num_screens = rd32(GVA(0x02246F3Cu));
+    }
+    if (gta4_mem_query(GVA(0x02246F36u), NULL, NULL, &done_prot) == 1 && (done_prot & GTA4_PROT_READ) != 0) {
+        legal_done = rd8(GVA(0x02246F36u));
+    }
+    if (gta4_mem_query(GVA(0x02246EF8u), NULL, NULL, &ep_prot) == 1 && (ep_prot & GTA4_PROT_READ) != 0) {
+        ep_sel = rd32(GVA(0x02246EF8u));
+    }
+
+    if (!s_frontend_ready_logged && (legal_done != 0u || ep_sel != 0u)) {
+        s_frontend_ready_logged = 1;
+        fprintf(stderr, "[rage_fixes] Frontend ready at frame #%u (legal_done=%u ep_sel=%u)\n",
+                present_count, (unsigned)legal_done, ep_sel);
+        fflush(stderr);
+    }
+
+    if (skip_intro == 1 && legal_done == 0u && num_screens >= 1u && num_screens <= 18u) {
+        const uint32_t start_va = 0x02363B60u;
+        const uint32_t end_va = start_va + num_screens * 0x190u - 1u;
+        int p0 = 0, p1 = 0;
+        const int rw = (GTA4_PROT_READ | GTA4_PROT_WRITE);
+        if (gta4_mem_query(GVA(start_va), NULL, NULL, &p0) == 1 && (p0 & rw) == rw &&
+            gta4_mem_query(GVA(end_va), NULL, NULL, &p1) == 1 && (p1 & rw) == rw) {
+            uint32_t patched = 0u;
+            for (uint32_t i = 0u; i < num_screens; ++i) {
+                const uint32_t entry_va = start_va + i * 0x190u;
+                const uint32_t screen_type = rd32(GVA(entry_va + 0x08u));
+                if (screen_type == 6u) {
+                    break;
+                }
+                /* Zero duration (+0x00) and fade (+0x0C) for ALL pre-loading slides (including type 0 NONE and type 7 LEGAL2)
+                 * while keeping screen_type (+0x08) intact so L_00F5C170 runs type 2/7/4 init transitions cleanly. */
+                if (rd32(GVA(entry_va + 0x00u)) != 0u || rd32(GVA(entry_va + 0x0Cu)) != 0u) {
+                    wr32(GVA(entry_va + 0x00u), 0u);
+                    wr32(GVA(entry_va + 0x0Cu), 0u);
+                    patched++;
+                }
+            }
+            if (patched > 0u && !s_intro_skip_logged) {
+                s_intro_skip_logged = 1;
+                fprintf(stderr, "[rage_fixes] Skipped %u startup intro slides (ms_numScreens=%u, GTA4_SKIP_INTRO=1)\n",
+                        patched, num_screens);
+                fflush(stderr);
+            }
+        }
+    }
+}
+
+static void maybe_advance_direct_save_autoload(uint32_t present_count)
+{
+    static int s_stage = 0;           /* 0=wait frontend/slot scan, 1=pin slot & push START, 2=done */
+    static uint32_t s_ready_frames = 0u;
+    static uint32_t s_start_pushes = 0u;
+    static uint32_t s_stage1_frames = 0u;
+    static int s_frontend_exited = 0;
+    static int s_slot_pinned = 0;
+    if (present_count == 1u) {
+        s_stage = 0;
+        s_ready_frames = 0u;
+        s_start_pushes = 0u;
+        s_stage1_frames = 0u;
+        s_frontend_exited = 0;
+        s_slot_pinned = 0;
+        g_autoload_transition_loading.store(0, std::memory_order_release);
+    }
+    if (s_stage >= 2 || !g_gta4_mem_base) {
+        return;
+    }
+    const char *load_env = getenv("GTA4_LOAD_SAVE");
+    const int target_slot = parse_load_save_slot(load_env);
+    if (target_slot == -2) {
+        g_autoload_transition_loading.store(0, std::memory_order_release);
+        return; /* normal manual launch -> stay on frontend menu */
+    }
+
+    int prot = 0;
+    const int rw = (GTA4_PROT_READ | GTA4_PROT_WRITE);
+    if (gta4_mem_query(GVA(0x01933688u), NULL, NULL, &prot) != 1 ||
+        (prot & GTA4_PROT_READ) == 0 ||
+        rd32(GVA(0x01933688u)) != 0x61A90B24u) {
+        return;
+    }
+
+    uint8_t legal_done = 0u, pause_flag = 0u, load_d2 = 0u, load_d5 = 0u;
+    uint32_t pause_mode = 0u, ped_va = 0u;
+    if (gta4_mem_query(GVA(0x02246F36u), NULL, NULL, &prot) == 1 && (prot & GTA4_PROT_READ)) {
+        legal_done = rd8(GVA(0x02246F36u));
+    }
+    if (gta4_mem_query(GVA(0x01AF09F6u), NULL, NULL, &prot) == 1 && (prot & GTA4_PROT_READ)) {
+        pause_flag = rd8(GVA(0x01AF09F6u));
+    }
+    if (gta4_mem_query(GVA(0x01B066D2u), NULL, NULL, &prot) == 1 && (prot & GTA4_PROT_READ)) {
+        load_d2 = rd8(GVA(0x01B066D2u));
+    }
+    if (gta4_mem_query(GVA(0x01B066D5u), NULL, NULL, &prot) == 1 && (prot & GTA4_PROT_READ)) {
+        load_d5 = rd8(GVA(0x01B066D5u));
+    }
+    if (gta4_mem_query(GVA(0x01AF0C24u), NULL, NULL, &prot) == 1 && (prot & rw) == rw) {
+        pause_mode = rd32(GVA(0x01AF0C24u));
+    }
+    if (gta4_mem_query(GVA(0x019C6F14u), NULL, NULL, &prot) == 1 && (prot & GTA4_PROT_READ)) {
+        uint32_t pidx = rd32(GVA(0x019C6F14u));
+        if (pidx < 32u && gta4_mem_query(GVA(0x01B38808u + pidx * 4u), NULL, NULL, &prot) == 1 && (prot & GTA4_PROT_READ)) {
+            uint32_t pinfo = rd32(GVA(0x01B38808u + pidx * 4u));
+            if (pinfo >= 0x00400000u && gta4_mem_query(GVA(pinfo + 0x598u), NULL, NULL, &prot) == 1 && (prot & GTA4_PROT_READ)) {
+                ped_va = rd32(GVA(pinfo + 0x598u));
+            }
+        }
+    }
+
+    auto try_pin_target_slot = [&]() -> bool {
+        if (target_slot >= 0 && target_slot <= 14) {
+            const uint32_t slot_valid_va = 0x01AFD290u + (uint32_t)target_slot * 0x134u + 0x126u;
+            if (gta4_mem_query(GVA(slot_valid_va), NULL, NULL, &prot) == 1 &&
+                (prot & GTA4_PROT_READ) &&
+                rd8(GVA(slot_valid_va)) != 0u) {
+                if (gta4_mem_query(GVA(0x01B03117u), NULL, NULL, &prot) == 1 && (prot & rw) == rw) {
+                    wr8(GVA(0x01B03117u), 0u);
+                }
+                if (gta4_mem_query(GVA(0x019C1F28u), NULL, NULL, &prot) == 1 && (prot & rw) == rw) {
+                    wr32(GVA(0x019C1F28u), 0xFFFFFFFFu);
+                }
+                if (gta4_mem_query(GVA(0x019C1BB8u), NULL, NULL, &prot) == 1 && (prot & rw) == rw) {
+                    wr32(GVA(0x019C1BB8u), (uint32_t)target_slot);
+                }
+                uint32_t save_ep = 0xFFFFFFFFu;
+                const uint32_t save_ep_va = 0x01B02D50u + (uint32_t)target_slot * 4u;
+                if (gta4_mem_query(GVA(save_ep_va), NULL, NULL, &prot) == 1 && (prot & GTA4_PROT_READ)) {
+                    save_ep = rd32(GVA(save_ep_va));
+                }
+                if (save_ep <= 2u && gta4_mem_query(GVA(0x01B03240u), NULL, NULL, &prot) == 1 && (prot & rw) == rw) {
+                    wr32(GVA(0x01B03240u), save_ep);
+                }
+                if (!s_slot_pinned) {
+                    s_slot_pinned = 1;
+                    fprintf(stderr,
+                            "[rage_fixes] Direct save autoload: pinned slot=%d save_ep=%u pushes=%u at frame=#%u\n",
+                            target_slot, save_ep, s_start_pushes, present_count);
+                    fflush(stderr);
+                }
+                return true;
+            }
+            return false;
+        }
+        if (target_slot == -1) {
+            for (uint32_t slot = 0u; slot <= 14u; ++slot) {
+                const uint32_t slot_valid_va = 0x01AFD290u + slot * 0x134u + 0x126u;
+                if (gta4_mem_query(GVA(slot_valid_va), NULL, NULL, &prot) == 1 &&
+                    (prot & GTA4_PROT_READ) &&
+                    rd8(GVA(slot_valid_va)) != 0u) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return true;
+    };
+
+    if (s_stage == 0) {
+        const bool slot_ready = try_pin_target_slot();
+        if (present_count == 60u || present_count == 120u || present_count == 180u) {
+            fprintf(stderr,
+                    "[rage_fixes] Direct save wait f=#%u legal=%u pause_flag=%u pause_mode=0x%X load=%u/%u ped=0x%08X slot_ready=%d target='%s' slot=%d\n",
+                    present_count, (unsigned)legal_done, (unsigned)pause_flag, pause_mode,
+                    (unsigned)load_d2, (unsigned)load_d5, ped_va, slot_ready ? 1 : 0, load_env, target_slot);
+            fflush(stderr);
+        }
+        if (legal_done != 0u && pause_flag != 0u && ped_va < 0x00400000u &&
+            load_d2 == 0u && load_d5 == 0u) {
+            const bool cond_fast = (pause_mode == 0x0Eu && slot_ready);
+            const bool cond_slot = (slot_ready && present_count >= 90u);
+            const bool cond_menu = (pause_mode == 0x0Eu && present_count >= 180u);
+            const bool cond_fallback = (present_count >= 240u);
+            if (cond_fast || cond_slot || cond_menu || cond_fallback) {
+                s_ready_frames++;
+                const uint32_t need_frames = cond_fast ? 8u : 10u;
+                if (s_ready_frames >= need_frames) {
+                    s_stage = 1;
+                    g_autoload_transition_loading.store(1, std::memory_order_release);
+                    fprintf(stderr,
+                            "[rage_fixes] Direct save autoload: advancing frontend 0x%X -> START (target='%s', slot=%d, slot_ready=%d, frame=#%u)\n",
+                            pause_mode, load_env, target_slot, slot_ready ? 1 : 0, present_count);
+                    fflush(stderr);
+                }
+            } else {
+                s_ready_frames = 0u;
+            }
+        } else {
+            s_ready_frames = 0u;
+        }
+    }
+
+    if (s_stage == 1) {
+        s_stage1_frames++;
+        const uint32_t last_fdraws = gta4_d3d9_get_last_frame_draws();
+        if ((ped_va >= 0x00400000u && last_fdraws >= 150u) || s_stage1_frames > 1500u) {
+            g_autoload_transition_loading.store(0, std::memory_order_release);
+            s_stage = 2;
+            return;
+        }
+        if (!s_slot_pinned) {
+            (void)try_pin_target_slot();
+        }
+        /* Latch frontend exit immediately once loading/gameplay begins so 0x01AF0C24 is NEVER touched again. */
+        if (pause_flag == 0u || load_d2 != 0u || load_d5 != 0u) {
+            s_frontend_exited = 1;
+        }
+        if (!s_frontend_exited && s_start_pushes < 30u) {
+            if (gta4_mem_query(GVA(0x01B03117u), NULL, NULL, &prot) == 1 && (prot & rw) == rw) {
+                wr8(GVA(0x01B03117u), 0u);
+            }
+            if (gta4_mem_query(GVA(0x019C1F28u), NULL, NULL, &prot) == 1 && (prot & rw) == rw) {
+                wr32(GVA(0x019C1F28u), 0xFFFFFFFFu);
+            }
+            if (gta4_mem_query(GVA(0x019C1BB1u), NULL, NULL, &prot) == 1 && (prot & rw) == rw) {
+                wr8(GVA(0x019C1BB1u), 1u);
+            }
+            if (gta4_mem_query(GVA(0x01AF0C24u), NULL, NULL, &prot) == 1 && (prot & rw) == rw) {
+                wr32(GVA(0x01AF0C24u), 5u);
+            }
+            s_start_pushes++;
+        }
+    }
 }
 
 void gta4_fixes_on_frame_present(void)
 {
     ensure_initialized();
 
-    /* Apply Ultra preset + Stereo audio once right after engine init / settings load */
+    /* Apply preset + settings table right after engine init / settings load (all presets 0..3) */
     static uint32_t s_present_count = 0u;
+    static int      s_prev_fps_limit = -1;
+    static int      s_onfoot_preset_applied = 0;
+    static int      s_prev_loading = 0;
+    static uint32_t s_post_load_countdown = 0u;
     s_present_count++;
+    maybe_skip_startup_intro_screens(s_present_count);
+    maybe_advance_direct_save_autoload(s_present_count);
+    const int cur_loading = (g_loading_active.load(std::memory_order_acquire) ||
+                             g_guest_loading_active.load(std::memory_order_acquire) ||
+                             g_autoload_transition_loading.load(std::memory_order_acquire)) ? 1 : 0;
     const int pmode = g_rp6_preset_mode.load();
-    if ((pmode == 2 || pmode == 3) &&
-        (s_present_count == 1u || s_present_count == 30u || s_present_count == 120u)) {
+    if ((pmode >= 0 && pmode <= 3) &&
+        (s_present_count == 1u || s_present_count == 30u ||
+         s_present_count == 120u || s_present_count == 300u ||
+         s_present_count == 600u || s_present_count == 900u)) {
         gta4_fixes_apply_guest_engine_preset();
     }
+    if (cur_loading == 0 && s_prev_loading == 1) {
+        if (pmode >= 0 && pmode <= 3) {
+            gta4_fixes_apply_guest_engine_preset();
+        }
+        s_post_load_countdown = 60u;
+    } else if (s_post_load_countdown > 0u && --s_post_load_countdown == 0u) {
+        if (pmode >= 0 && pmode <= 3) {
+            gta4_fixes_apply_guest_engine_preset();
+        }
+    }
+    s_prev_loading = cur_loading;
 
-    /* Suppress modal SG_AUTO_SL_OVR prompt (bPromptBeforeAutosaveOverwrite at 0x019C1BA7) */
-    if (g_gta4_mem_base) {
+    /* Suppress modal SG_AUTO_SL_OVR prompt (bPromptBeforeAutosaveOverwrite at 0x019C1BA7)
+     * and keep CMenuManager::m_PrefsClipCapture (0x01AF0EB8) disabled, throttled every 30 frames. */
+    if (g_gta4_mem_base && (s_present_count % 30u) == 1u) {
         int id_prot = 0;
         if (gta4_mem_query(GVA(0x01933688u), NULL, NULL, &id_prot) == 1 &&
             (id_prot & GTA4_PROT_READ) != 0 &&
             rd32(GVA(0x01933688u)) == 0x61A90B24u) {
             int save_prot = 0;
             if (gta4_mem_query(GVA(0x019C1BA7u), NULL, NULL, &save_prot) == 1 &&
-                (save_prot & GTA4_PROT_WRITE) != 0) {
+                (save_prot & GTA4_PROT_WRITE) != 0 &&
+                rd8(GVA(0x019C1BA7u)) != 0u) {
                 wr8(GVA(0x019C1BA7u), 0u);
+            }
+            const char *cc_env = getenv("GTA4_ENABLE_CLIP_CAPTURE");
+            const char *cmd_line = gta4_win32_get_command_line();
+            const int is_bench_cmd = (cmd_line && strstr(cmd_line, "-benchmark") != NULL);
+            if (!is_bench_cmd && !(cc_env && cc_env[0] == '1')) {
+                int cc_prot = 0;
+                if (gta4_mem_query(GVA(0x01AF0EB8u), NULL, NULL, &cc_prot) == 1 &&
+                    (cc_prot & GTA4_PROT_WRITE) != 0 &&
+                    rd32(GVA(0x01AF0EB8u)) != 0u) {
+                    wr32(GVA(0x01AF0EB8u), 0u);
+                }
             }
         }
     }
 
+    update_touch_context_snapshot();
+
+    /* Step queued multi-frame direct-touch mouse click sequences (Pause Map RMB waypoint & Tw@ LMB tap) */
+#if !defined(_WIN32)
+    if (gta4_input_push_mouse_delta) {
+        int rmb_left = g_pause_rmb_hold_frames.load(std::memory_order_relaxed);
+        if (rmb_left > 0) {
+            if (rmb_left == 1) {
+                g_pause_rmb_hold_frames.store(0, std::memory_order_relaxed);
+                gta4_input_push_mouse_delta(0.0f, 0.0f, 0x00u, 0.0f);
+            } else {
+                g_pause_rmb_hold_frames.store(rmb_left - 1, std::memory_order_relaxed);
+                gta4_input_push_mouse_delta(0.0f, 0.0f, 0x02u, 0.0f);
+            }
+        }
+        int wp = g_whm_click_phase.load(std::memory_order_acquire);
+        if (wp > 0) {
+            if (wp == 1) {
+                /* Frame N: cursor delta already armed with btn=0 */
+                gta4_input_push_mouse_delta(0.0f, 0.0f, 0x00u, 0.0f);
+                g_whm_click_phase.store(2, std::memory_order_release);
+            } else if (wp == 2 || wp == 3) {
+                /* Frame N+1..N+2: hold LMB with zero delta */
+                gta4_input_push_mouse_delta(0.0f, 0.0f, 0x01u, 0.0f);
+                g_whm_click_phase.store(wp + 1, std::memory_order_release);
+            } else {
+                /* Frame N+3: release */
+                gta4_input_push_mouse_delta(0.0f, 0.0f, 0x00u, 0.0f);
+                g_whm_click_phase.store(0, std::memory_order_release);
+            }
+        }
+    }
+#endif
+    if (!s_onfoot_preset_applied && (pmode >= 0 && pmode <= 3) &&
+        (g_touch_context_word.load(std::memory_order_acquire) & 0xFull) == (uint64_t)GTA4_CTX_ON_FOOT) {
+        s_onfoot_preset_applied = 1;
+        gta4_fixes_apply_guest_engine_preset();
+    }
+
     const int fps_limit = gta4_fixes_get_active_fps_limit();
+    if (fps_limit != s_prev_fps_limit) {
+        g_has_deadline = 0;
+        s_prev_fps_limit = fps_limit;
+    }
 
 #if defined(__APPLE__)
     static uint64_t s_prev_frame_mach = 0ull;
@@ -454,7 +2018,8 @@ void gta4_fixes_on_frame_present(void)
     } else if (s_has_prev && after >= s_prev_frame_mach) {
         double dt = (double)(after - s_prev_frame_mach) *
                     ((double)g_mach_tb.numer / (double)g_mach_tb.denom) * 1e-9;
-        if (dt < 0.0) dt = 0.0;
+        if (!isfinite(dt) || dt < 0.0) dt = 0.0;
+        else if (dt > 0.0 && dt < 0.0005) dt = 0.0005;
         if (dt > 0.1) dt = 0.1;
         g_last_dt_bits.store(float_to_bits((float)dt));
     }
@@ -501,7 +2066,8 @@ void gta4_fixes_on_frame_present(void)
     } else if (s_has_prev) {
         double dt = (double)(after.tv_sec - s_prev_frame.tv_sec) +
                     (double)(after.tv_nsec - s_prev_frame.tv_nsec) * 1e-9;
-        if (dt < 0.0) dt = 0.0;
+        if (!isfinite(dt) || dt < 0.0) dt = 0.0;
+        else if (dt > 0.0 && dt < 0.0005) dt = 0.0005;
         if (dt > 0.1) dt = 0.1; /* Prevent spiral of death across suspend/resume */
         g_last_dt_bits.store(float_to_bits((float)dt));
     }
@@ -540,7 +2106,8 @@ void gta4_fixes_on_frame_present(void)
         g_last_dt_bits.store(float_to_bits(0.0f));
     } else if (s_has_prev && g_qpc_freq.QuadPart > 0) {
         double dt = (double)(after.QuadPart - s_prev_qpc.QuadPart) / (double)g_qpc_freq.QuadPart;
-        if (dt < 0.0) dt = 0.0;
+        if (!isfinite(dt) || dt < 0.0) dt = 0.0;
+        else if (dt > 0.0 && dt < 0.0005) dt = 0.0005;
         if (dt > 0.1) dt = 0.1;
         g_last_dt_bits.store(float_to_bits((float)dt));
     }
@@ -556,41 +2123,52 @@ float gta4_fixes_get_last_frame_dt(void)
     return bits_to_float(g_last_dt_bits.load());
 }
 
+static inline float clamp_physics_dt(float dt)
+{
+    if (!isfinite(dt) || dt <= 0.0f) return 0.0f;
+    if (dt < 0.0005f) return 0.0005f;
+    if (dt > 0.1f) return 0.1f;
+    return dt;
+}
+
 float gta4_fixes_motorcycle_grip_scale(float dt)
 {
     ensure_initialized();
-    if (dt <= 0.0f || g_paused.load()) return 0.0f;
+    const float cdt = clamp_physics_dt(dt);
+    if (cdt <= 0.0f || g_paused.load()) return 0.0f;
     if (!g_cfg.motorcycle_grip_fix) {
         return 1.0f;
     }
-    /* Decouples lateral tire traction from 30Hz step: sqrt(30 * dt) */
-    return sqrtf(30.0f * dt);
+    /* Decouples lateral tire traction from 30Hz step across 60..165 Hz: sqrt(30 * dt) */
+    return sqrtf(30.0f * cdt);
 }
 
 float gta4_fixes_dt_scale_30hz(float dt)
 {
     ensure_initialized();
-    if (dt <= 0.0f || g_paused.load()) return 0.0f;
-    return 30.0f * dt;
+    const float cdt = clamp_physics_dt(dt);
+    if (cdt <= 0.0f || g_paused.load()) return 0.0f;
+    return 30.0f * cdt;
 }
 
 float gta4_fixes_heli_qte_decay(float base_decay_30hz, float dt)
 {
     ensure_initialized();
-    if (dt <= 0.0f || g_paused.load()) return 1.0f;
-    if (base_decay_30hz <= 0.0f) return 0.0f;
+    const float cdt = clamp_physics_dt(dt);
+    if (cdt <= 0.0f || g_paused.load()) return 1.0f;
+    if (!isfinite(base_decay_30hz) || base_decay_30hz <= 0.0f) return 0.0f;
+    if (base_decay_30hz >= 1.0f) return 1.0f;
     if (!g_cfg.helicopter_qte_fix) return base_decay_30hz;
     /* Frame-rate invariant exponential decay anchored to 30Hz reference step */
-    return powf(base_decay_30hz, 30.0f * dt);
+    return (float)pow((double)base_decay_30hz, 30.0 * (double)cdt);
 }
 
 float gta4_fixes_clamp_cutscene_fov(float fov_deg)
 {
     ensure_initialized();
-    float limit = g_cfg.script_cutscene_fov_limit;
-    if (limit > 0.0f && fov_deg > limit) {
-        return limit;
-    }
+    if (!isfinite(fov_deg)) return 45.0f;
+    if (fov_deg < 5.0f) return 5.0f;
+    if (fov_deg > 130.0f) return 130.0f;
     return fov_deg;
 }
 
@@ -624,6 +2202,110 @@ int gta4_fixes_get_aa_mode(void)
 {
     ensure_initialized();
     return g_cfg.aa_mode;
+}
+
+uint64_t gta4_fixes_get_touch_context_word(void)
+{
+    update_touch_context_snapshot();
+    return g_touch_context_word.load(std::memory_order_acquire);
+}
+
+void gta4_fixes_on_direct_touch_cursor(float norm_x, float norm_y, int action, float wheel_delta)
+{
+    ensure_initialized();
+    if (!g_gta4_mem_base) return;
+    if (norm_x < 0.0f) norm_x = 0.0f;
+    if (norm_x > 1.0f) norm_x = 1.0f;
+    if (norm_y < 0.0f) norm_y = 0.0f;
+    if (norm_y > 1.0f) norm_y = 1.0f;
+
+    int32_t gw = 1520;
+    int32_t gh = 952;
+    if (rf_range_ok(0x0213CCECu, 4u, 0) && rf_range_ok(0x0213CCDCu, 4u, 0)) {
+        int32_t rw = (int32_t)rd32(0x0213CCECu);
+        int32_t rh = (int32_t)rd32(0x0213CCDCu);
+        if (rw >= 320 && rw <= 8192) gw = rw;
+        if (rh >= 200 && rh <= 8192) gh = rh;
+    }
+    int32_t gx = (int32_t)lroundf(norm_x * (float)gw);
+    int32_t gy = (int32_t)lroundf(norm_y * (float)gh);
+    if (gx < 0) gx = 0;
+    if (gx >= gw) gx = gw - 1;
+    if (gy < 0) gy = 0;
+    if (gy >= gh) gy = gh - 1;
+
+    if (rf_range_ok(0x02247A80u, 4u, 1)) wr32(0x02247A80u, (uint32_t)gx);
+    if (rf_range_ok(0x02247A8Cu, 4u, 1)) wr32(0x02247A8Cu, (uint32_t)gy);
+
+    const uint64_t cw = g_touch_context_word.load(std::memory_order_acquire);
+    const uint32_t st = (uint32_t)(cw & 0xFull);
+    const int is_whm = (st == GTA4_CTX_WHM_BROWSER) || (rf_range_ok(0x024DBBE2u, 1u, 0) && rd8(0x024DBBE2u) != 0u);
+
+    if (is_whm) {
+        const int32_t prev_x = g_whm_cur_x.exchange(gx, std::memory_order_relaxed);
+        const int32_t prev_y = g_whm_cur_y.exchange(gy, std::memory_order_relaxed);
+        if (action == 0) {
+            g_whm_pending_dx.store(gx - prev_x, std::memory_order_relaxed);
+            g_whm_pending_dy.store(gy - prev_y, std::memory_order_relaxed);
+            g_whm_move_pending.store(1, std::memory_order_release);
+        } else if (action == 1) {
+            g_whm_pending_dx.store(gx - prev_x, std::memory_order_relaxed);
+            g_whm_pending_dy.store(gy - prev_y, std::memory_order_relaxed);
+            g_whm_move_pending.store(1, std::memory_order_release);
+#if !defined(_WIN32)
+            if (gta4_input_push_mouse_delta) {
+                gta4_input_push_mouse_delta((float)(gx - prev_x), (float)(gy - prev_y), 0x01u, wheel_delta);
+            }
+#endif
+        } else if (action == 2) {
+            g_whm_pending_dx.store(gx - prev_x, std::memory_order_relaxed);
+            g_whm_pending_dy.store(gy - prev_y, std::memory_order_relaxed);
+            g_whm_move_pending.store(1, std::memory_order_release);
+            g_whm_click_phase.store(1, std::memory_order_release);
+        } else if (action == 4) {
+#if !defined(_WIN32)
+            if (gta4_input_push_mouse_delta) {
+                gta4_input_push_mouse_delta(0.0f, 0.0f, 0x00u, wheel_delta);
+            }
+#endif
+        }
+        return;
+    }
+
+    if (st == GTA4_CTX_PAUSE_MENU_MAP) {
+        if (action == 0) {
+            g_pause_prev_gx.store(gx, std::memory_order_relaxed);
+            g_pause_prev_gy.store(gy, std::memory_order_relaxed);
+            g_pause_prev_valid.store(1, std::memory_order_release);
+        } else if (action == 1) {
+            const int had_prev = g_pause_prev_valid.exchange(1, std::memory_order_acq_rel);
+            const int32_t px = g_pause_prev_gx.exchange(gx, std::memory_order_relaxed);
+            const int32_t py = g_pause_prev_gy.exchange(gy, std::memory_order_relaxed);
+#if !defined(_WIN32)
+            if (gta4_input_push_mouse_delta) {
+                const float dx = had_prev ? (float)(gx - px) : 0.0f;
+                const float dy = had_prev ? (float)(gy - py) : 0.0f;
+                gta4_input_push_mouse_delta(dx, dy, 0x01u, wheel_delta);
+            }
+#endif
+        } else if (action == 3) {
+            /* 3-frame RMB waypoint click with zeroed (lX, lY) so map doesn't jump */
+            g_pause_rmb_hold_frames.store(3, std::memory_order_release);
+#if !defined(_WIN32)
+            if (gta4_input_push_mouse_delta) {
+                gta4_input_push_mouse_delta(0.0f, 0.0f, 0x02u, 0.0f);
+            }
+#endif
+        } else if (action == 4) {
+            g_pause_prev_valid.store(0, std::memory_order_release);
+#if !defined(_WIN32)
+            if (gta4_input_push_mouse_delta && g_pause_rmb_hold_frames.load(std::memory_order_relaxed) == 0) {
+                gta4_input_push_mouse_delta(0.0f, 0.0f, 0x00u, wheel_delta);
+            }
+#endif
+        }
+        return;
+    }
 }
 
 } /* extern "C" */

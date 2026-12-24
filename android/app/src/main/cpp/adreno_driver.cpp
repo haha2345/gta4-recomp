@@ -531,29 +531,36 @@ bool ExtractAdrenoToolsZip(const std::string &zip_path,
 }
 
 void ApplyAdreno740Environment(const AdrenoDriverConfig &cfg) {
-    SetOrUnsetEnv("TU_DEBUG", cfg.tu_debug);
-    SetOrUnsetEnv("FD_DEV_FEATURES", cfg.fd_dev_features);
+    if (cfg.use_custom_driver) {
+        SetOrUnsetEnv("TU_DEBUG", cfg.tu_debug);
+        SetOrUnsetEnv("FD_DEV_FEATURES", cfg.fd_dev_features);
+    } else {
+        unsetenv("TU_DEBUG");
+        unsetenv("FD_DEV_FEATURES");
+    }
     SetOrUnsetEnv("DXVK_HUD", cfg.dxvk_hud);
 
     const std::string &persist_dir = !cfg.internal_data_dir.empty() ? cfg.internal_data_dir : cfg.cache_dir;
     if (!persist_dir.empty()) {
         const std::string dxvk_cache = EnsureTrailingSlash(persist_dir) + "dxvk_shader_cache";
         const std::string dxvk_state_cache = EnsureTrailingSlash(persist_dir) + "dxvk_state_cache";
-        const std::string mesa_cache = EnsureTrailingSlash(persist_dir) + "mesa_shader_cache";
         MakeDirsRecursive(dxvk_cache);
         MakeDirsRecursive(dxvk_state_cache);
-        MakeDirsRecursive(mesa_cache);
         setenv("DXVK_SHADER_CACHE_PATH", dxvk_cache.c_str(), 1);
         setenv("DXVK_STATE_CACHE", "1", 1);
         setenv("DXVK_STATE_CACHE_PATH", dxvk_state_cache.c_str(), 1);
-        setenv("MESA_SHADER_CACHE_DIR", mesa_cache.c_str(), 1);
+        if (cfg.use_custom_driver) {
+            const std::string mesa_cache = EnsureTrailingSlash(persist_dir) + "mesa_shader_cache";
+            MakeDirsRecursive(mesa_cache);
+            setenv("MESA_SHADER_CACHE_DIR", mesa_cache.c_str(), 1);
+        }
     }
 
-    GTA4_DRV_LOGI("Applied Adreno 740 env: TU_DEBUG='%s' FD_DEV_FEATURES='%s' gpu_power=%d DXVK_HUD='%s'",
-                  cfg.tu_debug.c_str(),
-                  cfg.fd_dev_features.c_str(),
+    GTA4_DRV_LOGI("Applied Vulkan env (customTurnip=%d, gpu_power=%d, DXVK_HUD='%s', TU_DEBUG='%s')",
+                  cfg.use_custom_driver ? 1 : 0,
                   cfg.gpu_power_mode,
-                  cfg.dxvk_hud.c_str());
+                  cfg.dxvk_hud.c_str(),
+                  cfg.use_custom_driver ? cfg.tu_debug.c_str() : "");
 }
 
 bool LoadAdrenoVulkanDriver(const AdrenoDriverConfig &cfg, AdrenoDriverState *out_state) {
@@ -573,6 +580,13 @@ bool LoadAdrenoVulkanDriver(const AdrenoDriverConfig &cfg, AdrenoDriverState *ou
         ApplyAdreno740Environment(cfg);
         ApplyTurboLocked(cfg.gpu_power_mode == 2);
         g_active_state.tu_debug = cfg.tu_debug;
+        if (!g_active_state.using_turnip) {
+            if (!getenv("GTA4_ALLOW_HOST_CACHED_VK_MEM")) {
+                setenv("GTA4_ALLOW_HOST_CACHED_VK_MEM", "1", 1);
+            }
+        } else {
+            unsetenv("GTA4_ALLOW_HOST_CACHED_VK_MEM");
+        }
         if (req_key != g_active_driver_key && g_dxvk_in_use) {
             GTA4_DRV_LOGW("Reusing active Vulkan handle across relaunch (restart app to swap driver .so)");
         } else {
@@ -680,6 +694,18 @@ bool LoadAdrenoVulkanDriver(const AdrenoDriverConfig &cfg, AdrenoDriverState *ou
         state.meta.library_name = "libvulkan.so";
         GTA4_DRV_LOGI("Loaded fallback system libvulkan.so handle=%p (vkGetInstanceProcAddr=%p)",
                       sys_vk, state.vk_get_instance_proc_addr);
+    }
+
+    if (!state.using_turnip) {
+        if (!getenv("GTA4_ALLOW_HOST_CACHED_VK_MEM")) {
+            setenv("GTA4_ALLOW_HOST_CACHED_VK_MEM", "1", 1);
+            GTA4_DRV_LOGI("Stock Adreno Vulkan active: set GTA4_ALLOW_HOST_CACHED_VK_MEM=1");
+        } else {
+            GTA4_DRV_LOGI("Stock Adreno Vulkan active: honoring pre-set GTA4_ALLOW_HOST_CACHED_VK_MEM=%s",
+                          getenv("GTA4_ALLOW_HOST_CACHED_VK_MEM"));
+        }
+    } else {
+        unsetenv("GTA4_ALLOW_HOST_CACHED_VK_MEM");
     }
 
     g_active_state = state;

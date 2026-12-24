@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 #if defined(__aarch64__)
@@ -1443,10 +1444,34 @@ static void grc_replay_cmdbuf_loop(CPU *c, uint32_t dev_va, uint32_t cmd_va,
     }
 }
 
+static std::atomic<int> g_cmdbuf_env_state{-1}; /* -1=uninit, 0=enabled, 1=disabled */
+
+static int cmdbuf_env_truthy(const char *name) {
+    const char *v = std::getenv(name);
+    return (v && v[0] && std::strcmp(v, "0") != 0 &&
+            std::strcmp(v, "false") != 0 && std::strcmp(v, "FALSE") != 0) ? 1 : 0;
+}
+
+extern "C" void gta4_rage_hash_math_refresh_env(void) {
+    int disabled = (cmdbuf_env_truthy("GTA4_NO_CMDBUF_FASTPATH") ||
+                    cmdbuf_env_truthy("GTA4_NO_NATIVE_OVERRIDES")) ? 1 : 0;
+    g_cmdbuf_env_state.store(disabled, std::memory_order_relaxed);
+}
+
+static inline int cmdbuf_fastpath_disabled(void) {
+    int s = g_cmdbuf_env_state.load(std::memory_order_relaxed);
+    if (__builtin_expect(s < 0, 0)) {
+        gta4_rage_hash_math_refresh_env();
+        s = g_cmdbuf_env_state.load(std::memory_order_relaxed);
+    }
+    return s != 0;
+}
+
 /* 0x00DB55C0: __fastcall(ECX=cmdbuf_obj, EDX=mask) -> ret */
 extern "C" void gta4_native_grc_replay_cmdbuf_single(CPU *c) {
     uint32_t dev_va = rd32(0x0226D464u);
-    if (!gta4_d3d9_is_fast_device || !gta4_d3d9_is_fast_device(dev_va)) {
+    if (__builtin_expect(cmdbuf_fastpath_disabled(), 0) ||
+        !gta4_d3d9_is_fast_device || !gta4_d3d9_is_fast_device(dev_va)) {
         if (L_00DB55C0_orig) {
             L_00DB55C0_orig(c);
             return;
@@ -1470,7 +1495,8 @@ extern "C" void gta4_native_grc_replay_cmdbuf_single(CPU *c) {
 /* 0x010334F0: __thiscall(ECX=model_obj, unused, cmdbuf_obj) -> ret 8 */
 extern "C" void gta4_native_grc_replay_cmdbuf_multi(CPU *c) {
     uint32_t dev_va = rd32(0x0226D464u);
-    if (!gta4_d3d9_is_fast_device || !gta4_d3d9_is_fast_device(dev_va)) {
+    if (__builtin_expect(cmdbuf_fastpath_disabled(), 0) ||
+        !gta4_d3d9_is_fast_device || !gta4_d3d9_is_fast_device(dev_va)) {
         if (L_010334F0_orig) {
             L_010334F0_orig(c);
             return;

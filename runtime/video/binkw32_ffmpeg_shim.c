@@ -290,10 +290,23 @@ static void write_avframe_zero_copy(bink_inst_t *b, const AVFrame *f) {
         }
     }
 
-    if (y_buf)  g_bink_stats.last_y_crc32 = bink_plane_crc((const uint8_t *)GTA4_PTR(y_buf),  y_pitch  ? y_pitch  : w,  w,  h);
-    if (cb_buf) g_bink_stats.last_u_crc32 = bink_plane_crc((const uint8_t *)GTA4_PTR(cb_buf), cb_pitch ? cb_pitch : cw, cw, ch);
-    if (cr_buf) g_bink_stats.last_v_crc32 = bink_plane_crc((const uint8_t *)GTA4_PTR(cr_buf), cr_pitch ? cr_pitch : cw, cw, ch);
-    if (a_buf)  g_bink_stats.last_a_crc32 = bink_plane_crc((const uint8_t *)GTA4_PTR(a_buf),  a_pitch  ? a_pitch  : w,  w,  h);
+#ifdef GTA4_BINK_DEBUG_CRC
+    const int compute_plane_crc = 1;
+#else
+    /* Always hash frame 0 so smoke_test 9.6 validates decoded plane contents, skipping hot frames unless GTA4_BINK_DEBUG_CRC=1 */
+    static int s_bink_dbg_crc = -1;
+    if (s_bink_dbg_crc < 0) {
+        const char *env = getenv("GTA4_BINK_DEBUG_CRC");
+        s_bink_dbg_crc = (env && atoi(env) != 0) ? 1 : 0;
+    }
+    const int compute_plane_crc = (g_bink_stats.frames_decoded == 0u || s_bink_dbg_crc != 0);
+#endif
+    if (compute_plane_crc) {
+        if (y_buf)  g_bink_stats.last_y_crc32 = bink_plane_crc((const uint8_t *)GTA4_PTR(y_buf),  y_pitch  ? y_pitch  : w,  w,  h);
+        if (cb_buf) g_bink_stats.last_u_crc32 = bink_plane_crc((const uint8_t *)GTA4_PTR(cb_buf), cb_pitch ? cb_pitch : cw, cw, ch);
+        if (cr_buf) g_bink_stats.last_v_crc32 = bink_plane_crc((const uint8_t *)GTA4_PTR(cr_buf), cr_pitch ? cr_pitch : cw, cw, ch);
+        if (a_buf)  g_bink_stats.last_a_crc32 = bink_plane_crc((const uint8_t *)GTA4_PTR(a_buf),  a_pitch  ? a_pitch  : w,  w,  h);
+    }
     (void)bink_crc32;
 }
 
@@ -470,6 +483,10 @@ static void shim_BinkOpen(CPU *c) {
         return;
     }
     b->v_dec = avcodec_alloc_context3(vcodec);
+    if (b->v_dec) {
+        b->v_dec->thread_count = 2;
+        b->v_dec->thread_type = FF_THREAD_SLICE | FF_THREAD_FRAME;
+    }
     if (!b->v_dec || avcodec_parameters_to_context(b->v_dec, vst->codecpar) < 0 ||
         avcodec_open2(b->v_dec, vcodec, NULL) < 0) {
         close_bink_inst_locked(b);
