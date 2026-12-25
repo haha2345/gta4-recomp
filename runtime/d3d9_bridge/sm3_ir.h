@@ -299,7 +299,8 @@ struct Fp16Analysis {
                  uint32_t ps_allowed_loc_mask,
                  uint32_t ps_fp32_rt_mask,
                  bool disable_depth_out,
-                 bool adreno_relaxed_fp16 = false);
+                 bool adreno_relaxed_fp16 = false,
+                 uint32_t fp32_sampler_mask = 0u);
 };
 
 uint32_t fallback_sm2_op_dwords(uint32_t op);

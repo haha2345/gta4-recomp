@@ -411,7 +411,7 @@ data class DrivingTouchConfig(
     var arrowRampMs: Int = 90,
     var tiltDeadzoneDeg: Float = 3.0f,
     var tiltMaxDeg: Float = 28.0f,
-    var analogPedals: Boolean = true
+    var analogPedals: Boolean = false
 ) {
     fun toJson() = JSONObject().apply {
         put("steeringMode", steeringMode.name)
@@ -427,7 +427,7 @@ data class DrivingTouchConfig(
             arrowRampMs = o.optInt("arrowRampMs", 90).coerceIn(40, 200),
             tiltDeadzoneDeg = o.optDouble("tiltDeadzoneDeg", 3.0).toFloat().coerceIn(1.0f, 10.0f),
             tiltMaxDeg = o.optDouble("tiltMaxDeg", 28.0).toFloat().coerceIn(15.0f, 45.0f),
-            analogPedals = o.optBoolean("analogPedals", true)
+            analogPedals = o.optBoolean("analogPedals", false)
         )
     }
 }
@@ -633,7 +633,7 @@ data class TouchControlProfile(
     }
 
     companion object {
-        const val CURRENT_SCHEMA_VERSION = 2
+        const val CURRENT_SCHEMA_VERSION = 4
 
         fun fromJson(root: JSONObject): TouchControlProfile {
             val id = root.optString("activeProfileId", TouchPresetFactory.PRESET_SA_2FINGER)
@@ -742,7 +742,9 @@ object TouchPresetFactory {
             TouchButtonSpec("phone_up", "手机", mx(0.065f), 0.16f, 0.82f, 0.38f, 0.88f, true, TouchShape.CIRCLE,
                 TouchActionSpec.xbtn(TouchConstants.XINPUT_DPAD_UP), TouchActionSpec.xbtn(TouchConstants.XINPUT_DPAD_UP)),
             TouchButtonSpec("cam_back", "视角", mx(0.065f), 0.29f, 0.78f, 0.32f, 0.82f, true, TouchShape.PILL,
-                TouchActionSpec.xbtn(TouchConstants.XINPUT_BACK), TouchActionSpec.xbtn(TouchConstants.XINPUT_BACK))
+                TouchActionSpec.xbtn(TouchConstants.XINPUT_BACK), TouchActionSpec.xbtn(TouchConstants.XINPUT_BACK)),
+            TouchButtonSpec("start_menu", "菜单", mx(0.145f), 0.048f, 0.78f, 0.34f, 0.84f, true, TouchShape.PILL,
+                TouchActionSpec.xbtn(TouchConstants.XINPUT_START), TouchActionSpec.xbtn(TouchConstants.XINPUT_START))
         )
 
         // 2. VEH_LAND (陆地载具 / 摩托 / 船只 / TLAD 棒球棍)
@@ -753,7 +755,7 @@ object TouchPresetFactory {
                 TouchActionSpec(TouchActionKind.XINPUT_AXIS_LT, 4), TouchActionSpec(TouchActionKind.XINPUT_AXIS_LT, 4)),
             TouchButtonSpec("handbrake_rb", "手刹", mx(0.92f), 0.48f, 0.90f, 0.38f, 0.88f, true, TouchShape.CIRCLE,
                 TouchActionSpec.xbtn(TouchConstants.XINPUT_RIGHT_SHOULDER), TouchActionSpec.xbtn(TouchConstants.XINPUT_A)),
-            TouchButtonSpec("driveby_lb", "开火", mx(0.08f), 0.26f, 0.96f, 0.38f, 0.88f, true, TouchShape.CIRCLE,
+            TouchButtonSpec("driveby_lb", "开火", mx(0.81f), 0.36f, 0.94f, 0.38f, 0.88f, true, TouchShape.CIRCLE,
                 TouchActionSpec.macro("DRAG_AIM_LB"), TouchActionSpec.macro("DRAG_AIM_LB")),
             TouchButtonSpec("exit_y", "下车", mx(0.71f), 0.83f, 0.88f, 0.38f, 0.88f, true, TouchShape.CIRCLE,
                 TouchActionSpec.xbtn(TouchConstants.XINPUT_Y), TouchActionSpec.macro("ENGINE_OFF_HOLD_Y")),
@@ -761,15 +763,23 @@ object TouchPresetFactory {
                 TouchActionSpec.xbtn(TouchConstants.XINPUT_X), TouchActionSpec.macro("HIGH_BEAM_HOLD_X")),
             TouchButtonSpec("horn_l3", "鸣笛", mx(0.70f), 0.64f, 0.84f, 0.35f, 0.86f, true, TouchShape.CIRCLE,
                 TouchActionSpec.xbtn(TouchConstants.XINPUT_LEFT_THUMB), TouchActionSpec.xbtn(TouchConstants.XINPUT_LEFT_THUMB)),
-            TouchButtonSpec("radio_btn", "电台", mx(0.065f), 0.14f, 0.80f, 0.34f, 0.85f, true, TouchShape.PILL,
+            TouchButtonSpec("phone_up", "手机", mx(0.065f), 0.25f, 0.80f, 0.36f, 0.86f, true, TouchShape.CIRCLE,
+                TouchActionSpec.xbtn(TouchConstants.XINPUT_DPAD_UP), TouchActionSpec.xbtn(TouchConstants.XINPUT_DPAD_UP)),
+            TouchButtonSpec("radio_btn", "电台/关", mx(0.065f), 0.14f, 0.80f, 0.34f, 0.85f, true, TouchShape.PILL,
                 TouchActionSpec.xbtn(TouchConstants.XINPUT_DPAD_RIGHT), TouchActionSpec.macro("RADIO_OFF_DPAD_DOWN")),
-            TouchButtonSpec("cam_cin_b", "视角", mx(0.15f), 0.14f, 0.80f, 0.34f, 0.85f, true, TouchShape.PILL,
+            TouchButtonSpec("cam_cin_b", "视角", mx(0.165f), 0.14f, 0.80f, 0.34f, 0.85f, true, TouchShape.PILL,
                 TouchActionSpec.xbtn(TouchConstants.XINPUT_BACK), TouchActionSpec.xbtn(TouchConstants.XINPUT_B)),
+            TouchButtonSpec("start_menu", "菜单", mx(0.145f), 0.048f, 0.78f, 0.34f, 0.84f, true, TouchShape.PILL,
+                TouchActionSpec.xbtn(TouchConstants.XINPUT_START), TouchActionSpec.xbtn(TouchConstants.XINPUT_START)),
             TouchButtonSpec("steer_left", "<", mx(0.10f), 0.64f, 1.08f, 0.40f, 0.88f, true, TouchShape.CIRCLE,
                 TouchActionSpec.macro("STEER_LEFT"), TouchActionSpec.macro("STEER_LEFT")),
             TouchButtonSpec("steer_right", ">", mx(0.22f), 0.64f, 1.08f, 0.40f, 0.88f, true, TouchShape.CIRCLE,
                 TouchActionSpec.macro("STEER_RIGHT"), TouchActionSpec.macro("STEER_RIGHT")),
-            TouchButtonSpec("detonate_down", "引爆", mx(0.71f), 0.42f, 0.88f, 0.42f, 0.90f, true, TouchShape.CIRCLE,
+            TouchButtonSpec("moto_lean_fwd", "前倾", mx(0.16f), 0.44f, 0.78f, 0.34f, 0.86f, true, TouchShape.PILL,
+                TouchActionSpec.macro("MOTO_LEAN_FWD"), TouchActionSpec.macro("MOTO_LEAN_FWD")),
+            TouchButtonSpec("moto_wheelie", "抬头", mx(0.16f), 0.54f, 0.78f, 0.34f, 0.86f, true, TouchShape.PILL,
+                TouchActionSpec.macro("MOTO_WHEELIE"), TouchActionSpec.macro("MOTO_WHEELIE")),
+            TouchButtonSpec("detonate_down", "引爆", mx(0.71f), 0.30f, 0.74f, 0.20f, 0.78f, true, TouchShape.PILL,
                 TouchActionSpec.xbtn(TouchConstants.XINPUT_DPAD_DOWN), TouchActionSpec.xbtn(TouchConstants.XINPUT_DPAD_DOWN))
         )
 
@@ -789,17 +799,23 @@ object TouchPresetFactory {
                 TouchActionSpec.xbtn(TouchConstants.XINPUT_X), TouchActionSpec.xbtn(TouchConstants.XINPUT_X)),
             TouchButtonSpec("heli_exit_y", "离机", mx(0.70f), 0.83f, 0.88f, 0.38f, 0.88f, true, TouchShape.CIRCLE,
                 TouchActionSpec.xbtn(TouchConstants.XINPUT_Y), TouchActionSpec.xbtn(TouchConstants.XINPUT_Y)),
+            TouchButtonSpec("phone_up", "手机", mx(0.08f), 0.37f, 0.80f, 0.36f, 0.86f, true, TouchShape.CIRCLE,
+                TouchActionSpec.xbtn(TouchConstants.XINPUT_DPAD_UP), TouchActionSpec.xbtn(TouchConstants.XINPUT_DPAD_UP)),
             TouchButtonSpec("heli_cam_back", "视角", mx(0.08f), 0.14f, 0.80f, 0.34f, 0.84f, true, TouchShape.PILL,
-                TouchActionSpec.xbtn(TouchConstants.XINPUT_BACK), TouchActionSpec.xbtn(TouchConstants.XINPUT_B))
+                TouchActionSpec.xbtn(TouchConstants.XINPUT_BACK), TouchActionSpec.xbtn(TouchConstants.XINPUT_B)),
+            TouchButtonSpec("radio_btn", "电台/关", mx(0.17f), 0.14f, 0.78f, 0.34f, 0.84f, true, TouchShape.PILL,
+                TouchActionSpec.xbtn(TouchConstants.XINPUT_DPAD_RIGHT), TouchActionSpec.macro("RADIO_OFF_DPAD_DOWN")),
+            TouchButtonSpec("start_menu", "菜单", mx(0.145f), 0.048f, 0.78f, 0.34f, 0.84f, true, TouchShape.PILL,
+                TouchActionSpec.xbtn(TouchConstants.XINPUT_START), TouchActionSpec.xbtn(TouchConstants.XINPUT_START))
         )
 
         // 4. UI_SPECIAL (手机 / 拍照 / 狙击缩放 / Tw@ 网吧)
         prof.contexts[TouchConstants.TAB_UI_SPECIAL] = mutableListOf(
-            TouchButtonSpec("phone_ok_a", "确认", mx(0.88f), 0.72f, 1.00f, 0.42f, 0.90f, true, TouchShape.CIRCLE,
+            TouchButtonSpec("phone_ok_a", "确认", mx(0.73f), 0.72f, 1.00f, 0.44f, 0.90f, true, TouchShape.CIRCLE,
                 TouchActionSpec.xbtn(TouchConstants.XINPUT_A), TouchActionSpec.xbtn(TouchConstants.XINPUT_A)),
-            TouchButtonSpec("phone_back_b", "返回", mx(0.76f), 0.78f, 0.95f, 0.42f, 0.90f, true, TouchShape.CIRCLE,
+            TouchButtonSpec("phone_back_b", "返回", mx(0.64f), 0.80f, 0.95f, 0.44f, 0.90f, true, TouchShape.CIRCLE,
                 TouchActionSpec.xbtn(TouchConstants.XINPUT_B), TouchActionSpec.xbtn(TouchConstants.XINPUT_B)),
-            TouchButtonSpec("phone_del_x", "删除", mx(0.76f), 0.58f, 0.88f, 0.38f, 0.88f, true, TouchShape.CIRCLE,
+            TouchButtonSpec("phone_del_x", "删除", mx(0.64f), 0.60f, 0.88f, 0.40f, 0.88f, true, TouchShape.CIRCLE,
                 TouchActionSpec.xbtn(TouchConstants.XINPUT_X), TouchActionSpec.xbtn(TouchConstants.XINPUT_X)),
             TouchButtonSpec("ui_dpad_u", "上", mx(0.14f), 0.48f, 0.88f, 0.38f, 0.88f, true, TouchShape.CIRCLE,
                 TouchActionSpec.xbtn(TouchConstants.XINPUT_DPAD_UP), TouchActionSpec.xbtn(TouchConstants.XINPUT_DPAD_UP)),
@@ -832,7 +848,9 @@ object TouchPresetFactory {
             TouchButtonSpec("chute_cut_y", "解伞", mx(0.74f), 0.82f, 0.88f, 0.40f, 0.88f, true, TouchShape.CIRCLE,
                 TouchActionSpec.xbtn(TouchConstants.XINPUT_Y), TouchActionSpec.xbtn(TouchConstants.XINPUT_Y)),
             TouchButtonSpec("chute_cam_b", "视角", mx(0.08f), 0.12f, 0.80f, 0.34f, 0.85f, true, TouchShape.PILL,
-                TouchActionSpec.xbtn(TouchConstants.XINPUT_B), TouchActionSpec.xbtn(TouchConstants.XINPUT_BACK))
+                TouchActionSpec.xbtn(TouchConstants.XINPUT_B), TouchActionSpec.xbtn(TouchConstants.XINPUT_BACK)),
+            TouchButtonSpec("phone_up", "手机", mx(0.09f), 0.35f, 0.80f, 0.36f, 0.86f, true, TouchShape.CIRCLE,
+                TouchActionSpec.xbtn(TouchConstants.XINPUT_DPAD_UP), TouchActionSpec.xbtn(TouchConstants.XINPUT_DPAD_UP))
         )
 
         return prof
@@ -850,28 +868,106 @@ object TouchProfileStore {
         if (!f.exists()) return TouchPresetFactory.buildPreset(TouchPresetFactory.PRESET_SA_2FINGER)
         return try {
             val loaded = TouchControlProfile.fromJson(JSONObject(f.readText()))
-            if (loaded.schemaVersion < TouchControlProfile.CURRENT_SCHEMA_VERSION) {
-                val targetId = if (loaded.activeProfileId == TouchPresetFactory.PRESET_4FINGER_CLAW) {
-                    TouchPresetFactory.PRESET_SA_2FINGER
-                } else {
-                    loaded.activeProfileId
+            if (loaded.schemaVersion < 3) {
+                // B3.3: Preserve user custom layouts, scales, visibility, customShortcut buttons, and stick/cam/driving tuning.
+                val base = TouchPresetFactory.buildPreset(loaded.activeProfileId)
+                TouchConstants.EDITOR_TABS.forEach { (tab, _) ->
+                    val list = loaded.buttonsForTab(tab)
+                    if (list.isEmpty()) {
+                        list.addAll(base.buttonsForTab(tab).map { it.copy() })
+                    } else {
+                        base.buttonsForTab(tab).forEach { defBtn ->
+                            if (list.none { it.id == defBtn.id }) {
+                                list.add(defBtn.copy())
+                            }
+                        }
+                    }
                 }
-                val migrated = TouchPresetFactory.buildPreset(targetId).apply {
-                    gamepad = loaded.gamepad
-                    kbm = loaded.kbm
-                    gyro = loaded.gyro
-                    touchEnabled = loaded.touchEnabled
-                    autoHideOnPad = loaded.autoHideOnPad
-                    hapticStrength = loaded.hapticStrength
-                    schemaVersion = TouchControlProfile.CURRENT_SCHEMA_VERSION
-                }
-                saveActive(ctx, migrated)
-                migrated
+                migrateV3ToV4(loaded)
+                saveActive(ctx, loaded)
+                loaded
+            } else if (loaded.schemaVersion < TouchControlProfile.CURRENT_SCHEMA_VERSION) {
+                migrateV3ToV4(loaded)
+                saveActive(ctx, loaded)
+                loaded
             } else {
+                // Ensure newly added context buttons exist without disturbing user layouts.
+                ensureAdditiveButtons(loaded)
                 loaded
             }
         } catch (_: Exception) {
             TouchPresetFactory.buildPreset(TouchPresetFactory.PRESET_SA_2FINGER)
+        }
+    }
+
+    private fun migrateV3ToV4(profile: TouchControlProfile) {
+        val base = TouchPresetFactory.buildPreset(profile.activeProfileId)
+        val leftHanded = (profile.activeProfileId == TouchPresetFactory.PRESET_LEFT_HANDED)
+        fun near(a: Float, b: Float) = kotlin.math.abs(a - b) <= 0.025f
+        fun shiftIfDefault(btn: TouchButtonSpec, oldNx: Float, oldNy: Float, newNx: Float, newNy: Float) {
+            val checkOldX = if (leftHanded) (1.0f - oldNx).coerceIn(0.05f, 0.95f) else oldNx
+            val targetNewX = if (leftHanded) (1.0f - newNx).coerceIn(0.05f, 0.95f) else newNx
+            if (near(btn.nx, checkOldX) && near(btn.ny, oldNy)) {
+                btn.nx = targetNewX
+                btn.ny = newNy
+            }
+        }
+
+        // Shift default v3 phone action buttons clear of the lifted 3D phone viewport (0.805..0.955).
+        profile.buttonsForTab(TouchConstants.TAB_UI_SPECIAL).forEach { b ->
+            when (b.id) {
+                "phone_ok_a" -> shiftIfDefault(b, 0.88f, 0.72f, 0.73f, 0.72f)
+                "phone_back_b" -> shiftIfDefault(b, 0.76f, 0.78f, 0.64f, 0.80f)
+                "phone_del_x" -> shiftIfDefault(b, 0.76f, 0.58f, 0.64f, 0.60f)
+            }
+        }
+
+        // Ensure phone_up exists on veh_land / veh_heli / parachute tabs without disturbing custom layouts.
+        for (tab in arrayOf(TouchConstants.TAB_VEH_LAND, TouchConstants.TAB_VEH_HELI, TouchConstants.TAB_PARACHUTE)) {
+            val list = profile.buttonsForTab(tab)
+            if (list.none { it.id == "phone_up" }) {
+                base.buttonsForTab(tab).firstOrNull { it.id == "phone_up" }?.let { list.add(it.copy()) }
+            }
+        }
+
+        // Ensure newly added context buttons exist without disturbing user layouts.
+        ensureAdditiveButtons(profile)
+
+        // Default pedals to crisp full-throttle response on v3->v4 upgrade.
+        profile.driving.analogPedals = false
+        profile.schemaVersion = TouchControlProfile.CURRENT_SCHEMA_VERSION
+    }
+
+    private fun ensureAdditiveButtons(profile: TouchControlProfile) {
+        val base = TouchPresetFactory.buildPreset(profile.activeProfileId)
+        val leftHanded = (profile.activeProfileId == TouchPresetFactory.PRESET_LEFT_HANDED)
+        fun near(a: Float, b: Float) = kotlin.math.abs(a - b) <= 0.025f
+        fun shiftIfDefault(btn: TouchButtonSpec, oldNx: Float, oldNy: Float, newNx: Float, newNy: Float) {
+            val checkOldX = if (leftHanded) (1.0f - oldNx).coerceIn(0.05f, 0.95f) else oldNx
+            val targetNewX = if (leftHanded) (1.0f - newNx).coerceIn(0.05f, 0.95f) else newNx
+            if (near(btn.nx, checkOldX) && near(btn.ny, oldNy)) {
+                btn.nx = targetNewX
+                btn.ny = newNy
+            }
+        }
+        // Shift untouched default start_menu clear of weaponZoneRect / weaponDrawerRects.
+        for (tab in arrayOf(TouchConstants.TAB_ON_FOOT, TouchConstants.TAB_VEH_LAND, TouchConstants.TAB_VEH_HELI)) {
+            profile.buttonsForTab(tab).firstOrNull { it.id == "start_menu" }?.let {
+                shiftIfDefault(it, 0.93f, 0.18f, 0.145f, 0.048f)
+            }
+        }
+        // Ensure moto_lean_fwd / moto_wheelie exist on veh_land and radio_btn exists on veh_heli.
+        val vehLand = profile.buttonsForTab(TouchConstants.TAB_VEH_LAND)
+        for (id in arrayOf("moto_lean_fwd", "moto_wheelie")) {
+            if (vehLand.none { it.id == id }) {
+                base.buttonsForTab(TouchConstants.TAB_VEH_LAND).firstOrNull { it.id == id }?.let { vehLand.add(it.copy()) }
+            }
+        }
+        vehLand.firstOrNull { it.id == "radio_btn" }?.let { if (it.label == "电台") it.label = "电台/关" }
+        vehLand.firstOrNull { it.id == "cam_cin_b" }?.let { shiftIfDefault(it, 0.15f, 0.14f, 0.165f, 0.14f) }
+        val vehHeli = profile.buttonsForTab(TouchConstants.TAB_VEH_HELI)
+        if (vehHeli.none { it.id == "radio_btn" }) {
+            base.buttonsForTab(TouchConstants.TAB_VEH_HELI).firstOrNull { it.id == "radio_btn" }?.let { vehHeli.add(it.copy()) }
         }
     }
 

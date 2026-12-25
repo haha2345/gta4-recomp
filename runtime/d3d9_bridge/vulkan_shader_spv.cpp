@@ -59,9 +59,11 @@ enum SpvOp : uint32_t {
     SpvOpVectorShuffle          = 79,
     SpvOpCompositeConstruct     = 80,
     SpvOpCompositeExtract       = 81,
-    SpvOpImageSampleImplicitLod = 87,
-    SpvOpImageSampleExplicitLod = 88,
-    SpvOpImageRead              = 98,
+    SpvOpImageSampleImplicitLod     = 87,
+    SpvOpImageSampleExplicitLod     = 88,
+    SpvOpImageSampleDrefImplicitLod = 89,
+    SpvOpImageSampleDrefExplicitLod = 90,
+    SpvOpImageRead                  = 98,
     SpvOpConvertFToS            = 110,
     SpvOpConvertSToF            = 111,
     SpvOpFNegate                = 127,
@@ -164,7 +166,7 @@ enum Glsl450 : uint32_t {
     GLSL_Sin         = 13,
     GLSL_Cos         = 14,
     GLSL_Pow         = 26,
-    GLSL_Exp2        = 28,
+    GLSL_Exp2        = 29, /* 28 is Log (ln); 29 is Exp2 (2^x) in GLSL.std.450! */
     GLSL_Log2        = 30,
     GLSL_Sqrt        = 31,
     GLSL_InverseSqrt = 32,
@@ -236,6 +238,7 @@ public:
     std::unordered_map<uint64_t, uint32_t> arr_types_;
     std::unordered_map<uint32_t, uint32_t> img_types_;
     std::unordered_map<uint32_t, uint32_t> samp_img_types_;
+    std::unordered_map<uint32_t, uint32_t> samp_depth_img_types_;
 
     /* Deduplicated constants */
     std::unordered_map<uint32_t, uint32_t> c_f32_;
@@ -325,6 +328,17 @@ public:
         uint32_t si = alloc_id();
         emit_inst(sec_types_, SpvOpTypeSampledImage, {si, img});
         samp_img_types_[dim] = si;
+        return si;
+    }
+
+    uint32_t sampled_depth_img_type(uint32_t dim) {
+        auto it = samp_depth_img_types_.find(dim);
+        if (it != samp_depth_img_types_.end()) return it->second;
+        uint32_t img = alloc_id();
+        emit_inst(sec_types_, SpvOpTypeImage, {img, t_f32_, dim, 1u, 0u, 0u, 1u, 0u});
+        uint32_t si = alloc_id();
+        emit_inst(sec_types_, SpvOpTypeSampledImage, {si, img});
+        samp_depth_img_types_[dim] = si;
         return si;
     }
 
@@ -539,8 +553,9 @@ public:
         return var;
     }
 
-    uint32_t add_sampler(uint32_t set, uint32_t binding, uint32_t dim) {
-        uint32_t var = add_global_var(SC_UniformConstant, sampled_img_type(dim));
+    uint32_t add_sampler(uint32_t set, uint32_t binding, uint32_t dim, bool is_depth_cmp = false) {
+        uint32_t var = add_global_var(SC_UniformConstant,
+                                      is_depth_cmp ? sampled_depth_img_type(dim) : sampled_img_type(dim));
         decorate(var, DecDescriptorSet, set);
         decorate(var, DecBinding, binding);
         return var;
@@ -745,7 +760,8 @@ public:
         const bool allow_fp16    = (opts_.disable_fp16 == 0);
         const bool adreno_fp16   = allow_fp16 && (opts_.strict_fp16_taint == 0);
         if (ps_.is_ps && allow_fp16) {
-            fp16_.analyze(ps_, opts_.ps_allowed_loc_mask, opts_.ps_fp32_rt_mask, disable_depth, adreno_fp16);
+            const uint32_t fp32_samps = opts_.depth_sampler_mask | opts_.local_read_depth_mask;
+            fp16_.analyze(ps_, opts_.ps_allowed_loc_mask, opts_.ps_fp32_rt_mask, disable_depth, adreno_fp16, fp32_samps);
         }
 
         bool uses_dyn_int = false;
@@ -801,7 +817,7 @@ public:
         insn_live_.assign(n_insns, 1u);
         if (ps_.is_ps && disable_depth && ps_.writes_depth) {
             insn_live_.assign(n_insns, 0u);
-            std::vector<uint8_t> temp_live(std::max(1u, ps_.max_temp), 0u);
+            std::vector<uint8_t> temp_live(static_cast<size_t>(ps_.max_temp) + 1u, 0u);
             for (size_t idx = n_insns; idx-- > 0;) {
                 const auto &in = ps_.insns[idx];
                 if (in.op == OP_IF || in.op == OP_IFC || in.op == OP_ELSE || in.op == OP_ENDIF ||
@@ -814,18 +830,24 @@ public:
                     insn_live_[idx] = 0u;
                 }
             }
-            for (int pass = 0; pass < 2; ++pass) {
+            bool changed = true;
+            for (int iter = 0; iter < 64 && changed; ++iter) {
+                changed = false;
                 for (size_t idx = n_insns; idx-- > 0;) {
                     const auto &in = ps_.insns[idx];
-                    if (insn_has_dst(in.op) && !in.ops.empty() && in.ops[0].rtype == REG_TEMP) {
+                    if (!insn_live_[idx] && insn_has_dst(in.op) && !in.ops.empty() && in.ops[0].rtype == REG_TEMP) {
                         uint32_t r = in.ops[0].rnum;
-                        if (r < temp_live.size() && temp_live[r]) insn_live_[idx] = 1u;
+                        if (r < temp_live.size() && temp_live[r]) {
+                            insn_live_[idx] = 1u;
+                            changed = true;
+                        }
                     }
                     if (!insn_live_[idx]) continue;
                     size_t sk = insn_has_dst(in.op) ? 1u : 0u;
                     for (size_t k = sk; k < in.ops.size(); ++k) {
-                        if (in.ops[k].rtype == REG_TEMP && in.ops[k].rnum < temp_live.size()) {
+                        if (in.ops[k].rtype == REG_TEMP && in.ops[k].rnum < temp_live.size() && !temp_live[in.ops[k].rnum]) {
                             temp_live[in.ops[k].rnum] = 1u;
+                            changed = true;
                         }
                     }
                 }
@@ -853,7 +875,8 @@ public:
                 if (ps_.samplers[s].stype == SAMP_CUBE) dim = DimCube;
                 else if (ps_.samplers[s].stype == SAMP_VOLUME) dim = Dim3D;
                 uint32_t bind = ps_.is_ps ? s : (GTA4_VK_VS_SAMP_BIND_BASE + s);
-                samp_vars_[s] = mod_.add_sampler(1u, bind, dim);
+                const bool is_hw_pcf = ps_.is_ps && (dim == Dim2D) && (((opts_.hw_pcf_mask >> s) & 1u) != 0u);
+                samp_vars_[s] = mod_.add_sampler(1u, bind, dim, is_hw_pcf);
             }
         }
 
@@ -1499,9 +1522,13 @@ private:
             return;
         }
 
+        const bool is_hw_pcf = ps_.is_ps && (stype != SAMP_CUBE && stype != SAMP_VOLUME) &&
+                               (((opts_.hw_pcf_mask >> s_idx) & 1u) != 0u);
         uint32_t cv = read_src(i, coord, 0xFu, false);
-        uint32_t si = samp_vars_[s_idx] ? mod_.load_var(mod_.sampled_img_type(
-            stype == SAMP_CUBE ? DimCube : stype == SAMP_VOLUME ? Dim3D : Dim2D), samp_vars_[s_idx]) : 0u;
+        uint32_t si_ty = is_hw_pcf
+            ? mod_.sampled_depth_img_type(Dim2D)
+            : mod_.sampled_img_type(stype == SAMP_CUBE ? DimCube : stype == SAMP_VOLUME ? Dim3D : Dim2D);
+        uint32_t si = samp_vars_[s_idx] ? mod_.load_var(si_ty, samp_vars_[s_idx]) : 0u;
         if (!si) {
             write_dst(i, dst, mod_.const_v4f32_splat(0.0f), false);
             return;
@@ -1551,42 +1578,63 @@ private:
                     ref_z = mod_.binop(SpvOpFMul, mod_.t_f32_, ref_z, invw);
                 }
             }
-            if (insn.op == OP_TEXLDL) {
-                uint32_t lod = mod_.extract(mod_.t_f32_, cv, 3);
-                tex_res = mod_.alloc_id();
-                emit_inst(mod_.sec_body_, SpvOpImageSampleExplicitLod, {mod_.t_v4f32_, tex_res, si, uv, ImgOpLod, lod});
-            } else if (insn.op == OP_TEXLDD && insn.ops.size() >= 5u) {
-                uint32_t dx4 = read_src(i, insn.ops[3], 0xFu, false);
-                uint32_t dy4 = read_src(i, insn.ops[4], 0xFu, false);
-                uint32_t dx = mod_.shuffle(mod_.t_v2f32_, dx4, dx4, {0u, 1u});
-                uint32_t dy = mod_.shuffle(mod_.t_v2f32_, dy4, dy4, {0u, 1u});
-                tex_res = mod_.alloc_id();
-                emit_inst(mod_.sec_body_, SpvOpImageSampleExplicitLod, {mod_.t_v4f32_, tex_res, si, uv, ImgOpGrad, dx, dy});
-            } else if (insn.op == OP_TEXLD && (insn.spec & 3u) == 2u) {
-                uint32_t bias = mod_.extract(mod_.t_f32_, cv, 3);
-                tex_res = mod_.alloc_id();
-                emit_inst(mod_.sec_body_, SpvOpImageSampleImplicitLod, {mod_.t_v4f32_, tex_res, si, uv, ImgOpBias, bias});
-            } else if (!ps_.is_ps) {
-                tex_res = mod_.alloc_id();
-                emit_inst(mod_.sec_body_, SpvOpImageSampleExplicitLod, {mod_.t_v4f32_, tex_res, si, uv, ImgOpLod, mod_.const_f32(0.0f)});
+            if (is_hw_pcf) {
+                uint32_t dref_res = mod_.alloc_id();
+                if (insn.op == OP_TEXLDL) {
+                    uint32_t lod = mod_.extract(mod_.t_f32_, cv, 3);
+                    emit_inst(mod_.sec_body_, SpvOpImageSampleDrefExplicitLod, {mod_.t_f32_, dref_res, si, uv, ref_z, ImgOpLod, lod});
+                } else if (insn.op == OP_TEXLDD && insn.ops.size() >= 5u) {
+                    uint32_t dx4 = read_src(i, insn.ops[3], 0xFu, false);
+                    uint32_t dy4 = read_src(i, insn.ops[4], 0xFu, false);
+                    uint32_t dx = mod_.shuffle(mod_.t_v2f32_, dx4, dx4, {0u, 1u});
+                    uint32_t dy = mod_.shuffle(mod_.t_v2f32_, dy4, dy4, {0u, 1u});
+                    emit_inst(mod_.sec_body_, SpvOpImageSampleDrefExplicitLod, {mod_.t_f32_, dref_res, si, uv, ref_z, ImgOpGrad, dx, dy});
+                } else if (insn.op == OP_TEXLD && (insn.spec & 3u) == 2u) {
+                    uint32_t bias = mod_.extract(mod_.t_f32_, cv, 3);
+                    emit_inst(mod_.sec_body_, SpvOpImageSampleDrefImplicitLod, {mod_.t_f32_, dref_res, si, uv, ref_z, ImgOpBias, bias});
+                } else {
+                    emit_inst(mod_.sec_body_, SpvOpImageSampleDrefImplicitLod, {mod_.t_f32_, dref_res, si, uv, ref_z});
+                }
+                tex_res = mod_.splat_v4(dref_res);
             } else {
-                tex_res = mod_.alloc_id();
-                emit_inst(mod_.sec_body_, SpvOpImageSampleImplicitLod, {mod_.t_v4f32_, tex_res, si, uv});
-            }
+                if (insn.op == OP_TEXLDL) {
+                    uint32_t lod = mod_.extract(mod_.t_f32_, cv, 3);
+                    tex_res = mod_.alloc_id();
+                    emit_inst(mod_.sec_body_, SpvOpImageSampleExplicitLod, {mod_.t_v4f32_, tex_res, si, uv, ImgOpLod, lod});
+                } else if (insn.op == OP_TEXLDD && insn.ops.size() >= 5u) {
+                    uint32_t dx4 = read_src(i, insn.ops[3], 0xFu, false);
+                    uint32_t dy4 = read_src(i, insn.ops[4], 0xFu, false);
+                    uint32_t dx = mod_.shuffle(mod_.t_v2f32_, dx4, dx4, {0u, 1u});
+                    uint32_t dy = mod_.shuffle(mod_.t_v2f32_, dy4, dy4, {0u, 1u});
+                    tex_res = mod_.alloc_id();
+                    emit_inst(mod_.sec_body_, SpvOpImageSampleExplicitLod, {mod_.t_v4f32_, tex_res, si, uv, ImgOpGrad, dx, dy});
+                } else if (insn.op == OP_TEXLD && (insn.spec & 3u) == 2u) {
+                    uint32_t bias = mod_.extract(mod_.t_f32_, cv, 3);
+                    tex_res = mod_.alloc_id();
+                    emit_inst(mod_.sec_body_, SpvOpImageSampleImplicitLod, {mod_.t_v4f32_, tex_res, si, uv, ImgOpBias, bias});
+                } else if (!ps_.is_ps) {
+                    tex_res = mod_.alloc_id();
+                    emit_inst(mod_.sec_body_, SpvOpImageSampleExplicitLod, {mod_.t_v4f32_, tex_res, si, uv, ImgOpLod, mod_.const_f32(0.0f)});
+                } else {
+                    tex_res = mod_.alloc_id();
+                    emit_inst(mod_.sec_body_, SpvOpImageSampleImplicitLod, {mod_.t_v4f32_, tex_res, si, uv});
+                }
 
-            if (ps_.is_ps) {
-                uint32_t dmask = mod_.load_pc(6u, mod_.t_u32_);
-                uint32_t dbit = mod_.binop(SpvOpBitwiseAnd, mod_.t_u32_,
-                    mod_.binop(SpvOpShiftRightLogical, mod_.t_u32_, dmask, mod_.const_u32(s_idx)), mod_.const_u32(1u));
-                uint32_t dcond = mod_.binop(SpvOpINotEqual, mod_.t_bool_, dbit, mod_.const_u32(0u));
-                uint32_t sr = mod_.extract(mod_.t_f32_, tex_res, 0);
-                uint32_t pass = mod_.binop(SpvOpFOrdLessThanEqual, mod_.t_bool_, ref_z, sr);
-                uint32_t dval = mod_.splat_v4(mod_.select_val(mod_.t_f32_, pass, mod_.const_f32(1.0f), mod_.const_f32(0.0f)));
-                tex_res = mod_.select_val(mod_.t_v4f32_, dcond, dval, tex_res);
+                if (ps_.is_ps) {
+                    uint32_t dmask = mod_.load_pc(6u, mod_.t_u32_);
+                    uint32_t dbit = mod_.binop(SpvOpBitwiseAnd, mod_.t_u32_,
+                        mod_.binop(SpvOpShiftRightLogical, mod_.t_u32_, dmask, mod_.const_u32(s_idx)), mod_.const_u32(1u));
+                    uint32_t dcond = mod_.binop(SpvOpINotEqual, mod_.t_bool_, dbit, mod_.const_u32(0u));
+                    uint32_t sr = mod_.extract(mod_.t_f32_, tex_res, 0);
+                    uint32_t pass = mod_.binop(SpvOpFOrdLessThanEqual, mod_.t_bool_, ref_z, sr);
+                    uint32_t dval = mod_.splat_v4(mod_.select_val(mod_.t_f32_, pass, mod_.const_f32(1.0f), mod_.const_f32(0.0f)));
+                    tex_res = mod_.select_val(mod_.t_v4f32_, dcond, dval, tex_res);
+                }
             }
         }
 
-        const bool tex_res_fp16 = ps_.is_ps && fp16_.enabled && !opts_.disable_fp16 && !fp16_.is_fp32_out[i];
+        const bool is_depth_samp = ps_.is_ps && (((opts_.depth_sampler_mask >> s_idx) & 1u) != 0u);
+        const bool tex_res_fp16 = ps_.is_ps && !is_depth_samp && fp16_.enabled && !opts_.disable_fp16 && !fp16_.is_fp32_out[i];
         uint32_t sswiz = decode_swizzle(samp.token);
         if (sswiz != 0xE4u) {
             tex_res = mod_.shuffle(mod_.t_v4f32_, tex_res, tex_res, {sswiz & 3u, (sswiz >> 2) & 3u, (sswiz >> 4) & 3u, (sswiz >> 6) & 3u}, tex_res_fp16);
@@ -2639,8 +2687,8 @@ static void build_fs_sgsr2_upscale(std::vector<uint32_t> &out) {
     uint32_t bmin = m.binop(SpvOpFSub, m.t_v3f32_, mu, m.binop(SpvOpVectorTimesScalar, m.t_v3f32_, sd, gamma, true), true);
     uint32_t bmax = m.binop(SpvOpFAdd, m.t_v3f32_, mu, m.binop(SpvOpVectorTimesScalar, m.t_v3f32_, sd, gamma, true), true);
 
-    /* Motion-reprojected history sample (strict FP32 UV!) */
-    uint32_t mvd = sample_2d_lod0(m, imv, uv, false);
+    /* Motion-reprojected history sample (strict FP32 UV; align MV lookup with jittered depth/color layout!) */
+    uint32_t mvd = sample_2d_lod0(m, imv, uv_unjit, false);
     uint32_t mv  = m.shuffle(m.t_v2f32_, mvd, mvd, {0u, 1u});
     uint32_t conf = m.extract(m.t_f32_, mvd, 3);
     uint32_t prev_uv = m.binop(SpvOpFAdd, m.t_v2f32_, uv, mv);

@@ -201,6 +201,30 @@ object ControllerRemapDialog {
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f))
         form.addView(padRow)
 
+        // Axis inversion checkboxes (for all 6 canonical logical axes)
+        form.addView(hdr("轴方向反转 (Axis Invert)"))
+        val invRow1 = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+        val invRow2 = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+        val shortAxisLabels = listOf(
+            0 to "LS X 反转", 1 to "LS Y 反转", 2 to "RS X 反转",
+            3 to "RS Y 反转", 4 to "LT 反转", 5 to "RT 反转"
+        )
+        shortAxisLabels.forEachIndexed { idx, (axisIdx, label) ->
+            val cb = CheckBox(ctx).apply {
+                text = label
+                isChecked = padMap.axisInvert.contains(axisIdx)
+                setTextColor(Color.WHITE)
+                textSize = 11f
+                setOnCheckedChangeListener { _, checked ->
+                    if (checked) padMap.axisInvert.add(axisIdx) else padMap.axisInvert.remove(axisIdx)
+                }
+            }
+            val targetRow = if (idx < 3) invRow1 else invRow2
+            targetRow.addView(cb, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        form.addView(invRow1)
+        form.addView(invRow2)
+
         // 3. Physical Keyboard & Mouse Remapping
         form.addView(hdr("2. 实体键盘与鼠标设置 (KBM / PointerCapture)"))
         form.addView(CheckBox(ctx).apply {
@@ -307,19 +331,26 @@ object ControllerRemapDialog {
         }
 
         prompt.isFocusableInTouchMode = true
+        val candidates = intArrayOf(
+            MotionEvent.AXIS_X, MotionEvent.AXIS_Y, MotionEvent.AXIS_Z,
+            MotionEvent.AXIS_RX, MotionEvent.AXIS_RY, MotionEvent.AXIS_RZ,
+            MotionEvent.AXIS_LTRIGGER, MotionEvent.AXIS_RTRIGGER,
+            MotionEvent.AXIS_BRAKE, MotionEvent.AXIS_GAS
+        )
+        var baseline: FloatArray? = null
         prompt.setOnGenericMotionListener { _, ev ->
             if (isAxis && ev.action == MotionEvent.ACTION_MOVE) {
-                val candidates = intArrayOf(
-                    MotionEvent.AXIS_X, MotionEvent.AXIS_Y, MotionEvent.AXIS_Z,
-                    MotionEvent.AXIS_RX, MotionEvent.AXIS_RY, MotionEvent.AXIS_RZ,
-                    MotionEvent.AXIS_LTRIGGER, MotionEvent.AXIS_RTRIGGER,
-                    MotionEvent.AXIS_BRAKE, MotionEvent.AXIS_GAS
-                )
+                val base = baseline
+                if (base == null) {
+                    baseline = FloatArray(candidates.size) { i -> ev.getAxisValue(candidates[i]) }
+                    return@setOnGenericMotionListener true
+                }
                 var bestAxis = -1
-                var bestMag = 0.45f
-                for (a in candidates) {
-                    val v = abs(ev.getAxisValue(a))
-                    if (v > bestMag) { bestMag = v; bestAxis = a }
+                var bestDelta = 0.45f
+                for (i in candidates.indices) {
+                    val a = candidates[i]
+                    val delta = abs(ev.getAxisValue(a) - base[i])
+                    if (delta > bestDelta) { bestDelta = delta; bestAxis = a }
                 }
                 if (bestAxis >= 0) {
                     dlg.dismiss()

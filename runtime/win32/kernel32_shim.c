@@ -1837,7 +1837,10 @@ static void win32_wake_all_waiters(void) {
 /* ============================================================================
  * CriticalSection Registry (O(1) lock-free tag at CS+0x10 LockSemaphore)
  * ============================================================================ */
-#define GTA4_MAX_CS        4096u
+#define GTA4_MAX_CS        16384u
+#define GTA4_CS_IDX_MASK   0x3FFFu
+#define GTA4_CS_GEN_SHIFT  14u
+#define GTA4_CS_GEN_MASK   0x3FFu
 #define GTA4_CS_MAGIC_MASK 0xFF000000u
 #define GTA4_CS_MAGIC_VAL  0xC5000000u
 
@@ -1851,6 +1854,8 @@ typedef struct {
 
 static pthread_mutex_t g_cs_lock = PTHREAD_MUTEX_INITIALIZER;
 static cs_entry_t      g_cs_tbl[GTA4_MAX_CS];
+static uint32_t        g_cs_hwm = 0u;
+static uint32_t        g_cs_overflow_logs = 0u;
 
 static inline uint32_t cs_load_tag(uint32_t guest_va) {
     if (GTA4_LIKELY(((guest_va + 0x10u) & 3u) == 0u)) {
@@ -1872,7 +1877,7 @@ static pthread_mutex_t *cs_get_or_create_slow(uint32_t guest_va) {
     pthread_mutex_lock(&g_cs_lock);
     for (uint32_t i = 0; i < GTA4_MAX_CS; ++i) {
         if (g_cs_tbl[i].in_use && g_cs_tbl[i].guest_va == guest_va) {
-            uint32_t tag = GTA4_CS_MAGIC_VAL | ((g_cs_tbl[i].gen & 0xFFFu) << 12) | i;
+            uint32_t tag = GTA4_CS_MAGIC_VAL | ((g_cs_tbl[i].gen & GTA4_CS_GEN_MASK) << GTA4_CS_GEN_SHIFT) | i;
             cs_store_tag(guest_va, tag);
             pthread_mutex_unlock(&g_cs_lock);
             return &g_cs_tbl[i].mtx;
@@ -1888,18 +1893,31 @@ static pthread_mutex_t *cs_get_or_create_slow(uint32_t guest_va) {
                 pthread_mutexattr_destroy(&attr);
                 g_cs_tbl[i].mtx_inited = 1;
             }
-            uint32_t next_gen = (g_cs_tbl[i].gen & 0xFFFu) + 1u;
-            if (next_gen == 0u || next_gen > 0xFFFu) next_gen = 1u;
+            uint32_t next_gen = (g_cs_tbl[i].gen & GTA4_CS_GEN_MASK) + 1u;
+            if (next_gen == 0u || next_gen > GTA4_CS_GEN_MASK) next_gen = 1u;
             __atomic_store_n(&g_cs_tbl[i].gen, next_gen, __ATOMIC_RELAXED);
             g_cs_tbl[i].in_use = 1;
             __atomic_store_n(&g_cs_tbl[i].guest_va, guest_va, __ATOMIC_RELEASE);
-            uint32_t tag = GTA4_CS_MAGIC_VAL | (next_gen << 12) | i;
+            if (i + 1u > g_cs_hwm) {
+                uint32_t prev = g_cs_hwm;
+                g_cs_hwm = i + 1u;
+                if ((prev < 4096u && g_cs_hwm >= 4096u) ||
+                    (prev < 8192u && g_cs_hwm >= 8192u) ||
+                    (prev < 12288u && g_cs_hwm >= 12288u)) {
+                    fprintf(stderr, "[k32/CS] high-water mark reached %u / %u\n", g_cs_hwm, GTA4_MAX_CS);
+                }
+            }
+            uint32_t tag = GTA4_CS_MAGIC_VAL | (next_gen << GTA4_CS_GEN_SHIFT) | i;
             if (rd32(guest_va) == 0u) wr32(guest_va, 0xFFFFFFFFu);
             if (rd32(guest_va + 4u) == 0u) wr32(guest_va + 4u, 0xFFFFFFFFu);
             cs_store_tag(guest_va, tag);
             pthread_mutex_unlock(&g_cs_lock);
             return &g_cs_tbl[i].mtx;
         }
+    }
+    if (g_cs_overflow_logs < 16u) {
+        g_cs_overflow_logs++;
+        fprintf(stderr, "[k32/CS] OVERFLOW cap=%u va=0x%08x (lock will be skipped!)\n", GTA4_MAX_CS, guest_va);
     }
     pthread_mutex_unlock(&g_cs_lock);
     return NULL;
@@ -1909,8 +1927,8 @@ static inline pthread_mutex_t *cs_get_or_create(uint32_t guest_va) {
     if (GTA4_UNLIKELY(guest_va < 0x10000u)) return NULL;
     uint32_t tag = cs_load_tag(guest_va);
     if (GTA4_LIKELY((tag & GTA4_CS_MAGIC_MASK) == GTA4_CS_MAGIC_VAL)) {
-        uint32_t idx = tag & 0xFFFu;
-        uint32_t gen = (tag >> 12) & 0xFFFu;
+        uint32_t idx = tag & GTA4_CS_IDX_MASK;
+        uint32_t gen = (tag >> GTA4_CS_GEN_SHIFT) & GTA4_CS_GEN_MASK;
         if (GTA4_LIKELY(__atomic_load_n(&g_cs_tbl[idx].guest_va, __ATOMIC_ACQUIRE) == guest_va &&
                         __atomic_load_n(&g_cs_tbl[idx].gen, __ATOMIC_RELAXED) == gen)) {
             return &g_cs_tbl[idx].mtx;
@@ -1924,7 +1942,7 @@ static void cs_delete(uint32_t guest_va) {
     pthread_mutex_lock(&g_cs_lock);
     uint32_t tag = cs_load_tag(guest_va);
     if ((tag & GTA4_CS_MAGIC_MASK) == GTA4_CS_MAGIC_VAL) {
-        uint32_t idx = tag & 0xFFFu;
+        uint32_t idx = tag & GTA4_CS_IDX_MASK;
         if (g_cs_tbl[idx].in_use && g_cs_tbl[idx].guest_va == guest_va) {
             __atomic_store_n(&g_cs_tbl[idx].guest_va, 0u, __ATOMIC_RELEASE);
             g_cs_tbl[idx].in_use = 0;
@@ -2788,6 +2806,8 @@ void gta4_win32_shutdown(void) {
             if (g_cs_tbl[i].mtx_inited) pthread_mutex_destroy(&g_cs_tbl[i].mtx);
         }
         memset(g_cs_tbl, 0, sizeof(g_cs_tbl));
+        g_cs_hwm = 0u;
+        g_cs_overflow_logs = 0u;
         pthread_mutex_unlock(&g_cs_lock);
     }
 
@@ -4810,9 +4830,12 @@ typedef struct {
     uint32_t  ovl_va;
 } gta4_async_io_job_t;
 
-static pthread_mutex_t     g_async_io_mtx     = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t      g_async_io_cv      = PTHREAD_COND_INITIALIZER;
-static pthread_cond_t      g_async_io_done_cv = PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t     g_async_io_mtx          = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t      g_async_io_cv           = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t      g_async_io_done_cv      = PTHREAD_COND_INITIALIZER;
+static pthread_once_t      g_async_io_done_cv_once = PTHREAD_ONCE_INIT;
+static void async_io_init_done_cv_once(void) { init_monotonic_cond(&g_async_io_done_cv); }
+static inline void async_io_ensure_done_cv_init(void) { pthread_once(&g_async_io_done_cv_once, async_io_init_done_cv_once); }
 static gta4_async_io_job_t g_async_io_q[GTA4_ASYNC_IO_CAP];
 static uint32_t            g_async_io_head    = 0u;
 static uint32_t            g_async_io_tail    = 0u;
@@ -4873,6 +4896,7 @@ static void *async_io_worker_main(void *arg) {
         __atomic_store_n((uint32_t *)GTA4_PTR(job.ovl_va + 0u),
                          err ? 0xC0000001u : 0u, __ATOMIC_RELEASE);
         __atomic_sub_fetch(&job.obj->u.file.inflight_io, 1, __ATOMIC_ACQ_REL);
+        async_io_ensure_done_cv_init();
         pthread_mutex_lock(&g_async_io_mtx);
         pthread_cond_broadcast(&g_async_io_done_cv);
         pthread_mutex_unlock(&g_async_io_mtx);
@@ -4898,6 +4922,7 @@ static void async_io_ensure_started(void) {
 
 static void async_io_shutdown(void) {
     int started = 0;
+    async_io_ensure_done_cv_init();
     pthread_mutex_lock(&g_async_io_mtx);
     started = g_async_io_started;
     g_async_io_stop = 1;
@@ -5076,7 +5101,8 @@ static void k32_GetOverlappedResult(CPU *c) {
         return;
     }
     uint32_t internal = __atomic_load_n((uint32_t *)GTA4_PTR(ovl_va + 0u), __ATOMIC_ACQUIRE);
-    while (internal == 0x00000103u) { /* STATUS_PENDING */
+    uint32_t wait_slices = 0u;
+    while (internal == 0x00000103u && !__atomic_load_n(&g_async_io_stop, __ATOMIC_ACQUIRE)) { /* STATUS_PENDING */
         uint32_t hev = rd32(ovl_va + 16u);
         if (!bwait) {
             gta4_set_last_error(c, GTA4_ERROR_IO_INCOMPLETE);
@@ -5084,19 +5110,36 @@ static void k32_GetOverlappedResult(CPU *c) {
             return;
         }
         if (hev) {
-            (void)gta4_wait_handle(hev, 0xFFFFFFFFu);
+            uint32_t wrc = gta4_wait_handle(hev, 2000u);
+            if (wrc == GTA4_WAIT_TIMEOUT) {
+                wait_slices++;
+                fprintf(stderr, "[k32/ovl] WAIT STALL handle=0x%x ovl=0x%x hev=0x%x elapsed~%ums\n",
+                        h, ovl_va, hev, wait_slices * 2000u);
+            }
         }
         internal = __atomic_load_n((uint32_t *)GTA4_PTR(ovl_va + 0u), __ATOMIC_ACQUIRE);
-        if (internal == 0x00000103u) {
+        if (internal == 0x00000103u && !__atomic_load_n(&g_async_io_stop, __ATOMIC_ACQUIRE)) {
+            async_io_ensure_done_cv_init();
             pthread_mutex_lock(&g_async_io_mtx);
             while (__atomic_load_n((uint32_t *)GTA4_PTR(ovl_va + 0u), __ATOMIC_ACQUIRE) == 0x00000103u &&
                    !g_async_io_stop) {
-                pthread_cond_wait(&g_async_io_done_cv, &g_async_io_mtx);
+                struct timespec ts;
+                make_abs_timeout(&ts, 2000u);
+                int cr = cond_timedwait_monotonic_abs(&g_async_io_done_cv, &g_async_io_mtx, &ts);
+                if (cr == ETIMEDOUT) {
+                    wait_slices++;
+                    fprintf(stderr, "[k32/ovl] COND STALL handle=0x%x ovl=0x%x hev=0x%x elapsed~%ums\n",
+                            h, ovl_va, hev, wait_slices * 2000u);
+                }
             }
             pthread_mutex_unlock(&g_async_io_mtx);
             internal = __atomic_load_n((uint32_t *)GTA4_PTR(ovl_va + 0u), __ATOMIC_ACQUIRE);
-            if (g_async_io_stop) break;
         }
+    }
+    if (internal == 0x00000103u) {
+        gta4_set_last_error(c, GTA4_ERROR_IO_INCOMPLETE);
+        GTA4_RET_STDCALL(c, 4, 0u);
+        return;
     }
     uint32_t bytes = rd32(ovl_va + 4u);
     if (xfer_va) wr32(xfer_va, bytes);

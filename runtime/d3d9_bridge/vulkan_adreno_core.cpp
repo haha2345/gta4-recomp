@@ -1343,18 +1343,49 @@ uint64_t VkAdrenoContext::dma_upload_buffer(VkBuffer dst, VkDeviceSize dst_off,
 
 void VkAdrenoContext::dma_wait(uint64_t value) {
     if (!dma_timeline || value == 0ull) return;
-    if (vk.GetSemaphoreCounterValue) {
-        uint64_t cur = 0ull;
-        if (vk.GetSemaphoreCounterValue(device, dma_timeline, &cur) == VK_SUCCESS && cur >= value) {
+    constexpr uint64_t kSliceNs = 500000000ull; /* 500 ms */
+    constexpr uint32_t kMaxSlices = 20u;        /* 10 s total */
+    VkResult vr = VK_TIMEOUT;
+    for (uint32_t s = 0u; s < kMaxSlices; ++s) {
+        if (vk.GetSemaphoreCounterValue) {
+            uint64_t cur = 0ull;
+            VkResult cvr = vk.GetSemaphoreCounterValue(device, dma_timeline, &cur);
+            if (cvr == VK_SUCCESS && cur >= value) {
+                if (s > 0u) {
+                    VK_LOGW("[VK_DMA_WAIT] recovered target=%llu cur=%llu after ~%u ms",
+                            static_cast<unsigned long long>(value),
+                            static_cast<unsigned long long>(cur), s * 500u);
+                }
+                return;
+            }
+            if (cvr == VK_ERROR_DEVICE_LOST) {
+                VK_LOGW("[VK_DMA_WAIT] device lost polling target=%llu", static_cast<unsigned long long>(value));
+                return;
+            }
+        }
+        VkSemaphoreWaitInfo wi{};
+        wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+        wi.semaphoreCount = 1u;
+        wi.pSemaphores = &dma_timeline;
+        wi.pValues = &value;
+        vr = vk.WaitSemaphores(device, &wi, kSliceNs);
+        if (vr == VK_SUCCESS) {
+            if (s > 0u) {
+                VK_LOGW("[VK_DMA_WAIT] recovered target=%llu after ~%u ms",
+                        static_cast<unsigned long long>(value), (s + 1u) * 500u);
+            }
             return;
         }
+        if (vr != VK_TIMEOUT) {
+            VK_LOGW("[VK_DMA_WAIT] target=%llu failed vr=%d",
+                    static_cast<unsigned long long>(value), static_cast<int>(vr));
+            return;
+        }
+        VK_LOGW("[VK_DMA_WAIT_TIMEOUT] target=%llu waited=%u ms",
+                static_cast<unsigned long long>(value), (s + 1u) * 500u);
     }
-    VkSemaphoreWaitInfo wi{};
-    wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
-    wi.semaphoreCount = 1u;
-    wi.pSemaphores = &dma_timeline;
-    wi.pValues = &value;
-    vk.WaitSemaphores(device, &wi, UINT64_MAX);
+    VK_LOGW("[VK_DMA_WAIT_STALL] target=%llu aborted after %u ms (vr=%d)",
+            static_cast<unsigned long long>(value), kMaxSlices * 500u, static_cast<int>(vr));
 }
 
 /* ============================================================================
@@ -1549,7 +1580,7 @@ static constexpr uint32_t kG4SpvMagic = 0x56505334u; /* '4SPV' */
 static constexpr uint32_t kG4SpvVer   = 1u;
 static constexpr uint32_t kG4VkMagic  = 0x4B563447u; /* 'G4VK' */
 static constexpr uint32_t kG4VkVer    = 1u;
-static constexpr uint32_t kTranslatorAbi = 4u;
+static constexpr uint32_t kTranslatorAbi = 7u;
 
 struct G4SpvHeader {
     uint32_t magic          = kG4SpvMagic;
@@ -1732,6 +1763,7 @@ bool VkAdrenoContext::create_shader_from_sm3(const uint32_t *bytecode, uint32_t 
         if (spv_disk_map.find(gk) == spv_disk_map.end()) {
             spv_disk_map.emplace(gk, std::move(de));
             spv_dirty.store(true, std::memory_order_release);
+            spv_dirty_count.fetch_add(1u, std::memory_order_relaxed);
         }
     }
     gta4_vk_free_shader_info(&info);
@@ -1892,14 +1924,27 @@ void VkAdrenoContext::load_spv_cache() {
         ++loaded;
     }
     if (hdr.flags & 8u) spv_scan_done.store(true, std::memory_order_release);
+    spv_last_save_ms.store(static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count()), std::memory_order_relaxed);
     VK_LOGI("[VK_SPV_CACHE] Loaded %u SPIR-V variants from %s (scan_done=%d)",
             loaded, spv_cache_path.c_str(), (hdr.flags & 8u) ? 1 : 0);
 }
 
-void VkAdrenoContext::save_spv_cache() {
+void VkAdrenoContext::save_spv_cache(bool force) {
     if (spv_cache_path.empty() || !spv_dirty.load(std::memory_order_acquire)) return;
+    const uint64_t now_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    const uint32_t new_cnt = spv_dirty_count.load(std::memory_order_relaxed);
+    const uint64_t last_ms = spv_last_save_ms.load(std::memory_order_relaxed);
+    if (!force && new_cnt < 64u && (last_ms == 0ull || (now_ms - last_ms) < 120000ull || new_cnt < 8u)) {
+        if (last_ms == 0ull) spv_last_save_ms.store(now_ms, std::memory_order_relaxed);
+        return;
+    }
     std::vector<uint8_t> raw;
     uint32_t count = 0u;
+    uint32_t snap_dirty = 0u;
     {
         std::lock_guard<std::mutex> lk(spv_cache_mtx);
         raw.resize(sizeof(G4SpvHeader));
@@ -1916,7 +1961,7 @@ void VkAdrenoContext::save_spv_cache() {
                         kv.second.spv_words.data(), static_cast<size_t>(wc) * 4u);
             ++count;
         }
-        spv_dirty.store(false, std::memory_order_release);
+        snap_dirty = spv_dirty_count.load(std::memory_order_relaxed);
     }
     if (count == 0u) return;
     G4SpvHeader hdr{};
@@ -1931,7 +1976,16 @@ void VkAdrenoContext::save_spv_cache() {
     std::memcpy(hdr.cache_uuid, caps.pipeline_cache_uuid, 16u);
     hdr.payload_fnv1a64 = fnv1a64(raw.data() + sizeof(hdr), raw.size() - sizeof(hdr));
     std::memcpy(raw.data(), &hdr, sizeof(hdr));
+    spv_last_save_ms.store(now_ms, std::memory_order_relaxed);
     if (write_file_atomic(spv_cache_path, raw.data(), raw.size())) {
+        std::lock_guard<std::mutex> lk(spv_cache_mtx);
+        const uint32_t cur_dirty = spv_dirty_count.load(std::memory_order_relaxed);
+        if (cur_dirty <= snap_dirty) {
+            spv_dirty_count.store(0u, std::memory_order_relaxed);
+            spv_dirty.store(false, std::memory_order_release);
+        } else {
+            spv_dirty_count.store(cur_dirty - snap_dirty, std::memory_order_relaxed);
+        }
         VK_LOGI("[VK_SPV_CACHE] Saved %u SPIR-V variants (%.2f MB) to %s",
                 count, static_cast<double>(raw.size()) / (1024.0 * 1024.0), spv_cache_path.c_str());
     }
@@ -2163,6 +2217,7 @@ void VkAdrenoContext::start_byog_fxc_scan_if_needed() {
                                     std::lock_guard<std::mutex> lk(spv_cache_mtx);
                                     spv_disk_map.emplace(gk, std::move(de));
                                     spv_dirty.store(true, std::memory_order_release);
+            spv_dirty_count.fetch_add(1u, std::memory_order_relaxed);
                                     ++unique_added;
                                 }
                                 gta4_vk_free_shader_info(&info);
@@ -2208,6 +2263,7 @@ VkPipeline VkAdrenoContext::build_pipeline_internal(const VkAdrenoPsoJob &job, b
 
     VkPipelineRasterizationStateCreateInfo rs{};
     rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs.depthBiasEnable = VK_TRUE; /* Required for dynamic vkCmdSetDepthBias (0,0,0 = no-op) */
     rs.polygonMode = (job.key.flags & 4u) ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
     rs.frontFace = VK_FRONT_FACE_CLOCKWISE;
     rs.lineWidth = 1.0f;
@@ -2317,14 +2373,16 @@ VkPipeline VkAdrenoContext::build_pipeline_internal(const VkAdrenoPsoJob &job, b
     VkResult vr = vk.CreateGraphicsPipelines(device, pipeline_cache, 1u, &gpci, nullptr, &pipe);
     static std::atomic<uint32_t> s_pso_err_logs{0u};
     const bool benign_cache_miss = (fail_on_compile_req && vr == VK_PIPELINE_COMPILE_REQUIRED);
-    if ((vr != VK_SUCCESS || !pipe) && !benign_cache_miss &&
-        s_pso_err_logs.fetch_add(1u, std::memory_order_relaxed) < 24u) {
-        VK_LOGW("[VK_PSO_CREATE] vr=%d pipe=%p fail_req=%d vs=%016llx ps=%016llx rts=%u fmt0=%d ds=%d vb=%u va=%u flags=0x%x",
-                static_cast<int>(vr), static_cast<void *>(pipe), fail_on_compile_req ? 1 : 0,
-                static_cast<unsigned long long>(job.key.vs_hash),
-                static_cast<unsigned long long>(job.key.ps_hash),
-                job.key.rt_count, static_cast<int>(color_fmts[0]), static_cast<int>(rci.depthAttachmentFormat),
-                job.vtx_binding_count, job.vtx_attr_count, job.key.flags);
+    if ((vr != VK_SUCCESS || !pipe) && !benign_cache_miss) {
+        stat_pso_failed.fetch_add(1u, std::memory_order_relaxed);
+        if (s_pso_err_logs.fetch_add(1u, std::memory_order_relaxed) < 24u) {
+            VK_LOGW("[VK_PSO_CREATE] vr=%d pipe=%p fail_req=%d vs=%016llx ps=%016llx rts=%u fmt0=%d ds=%d vb=%u va=%u flags=0x%x",
+                    static_cast<int>(vr), static_cast<void *>(pipe), fail_on_compile_req ? 1 : 0,
+                    static_cast<unsigned long long>(job.key.vs_hash),
+                    static_cast<unsigned long long>(job.key.ps_hash),
+                    job.key.rt_count, static_cast<int>(color_fmts[0]), static_cast<int>(rci.depthAttachmentFormat),
+                    job.vtx_binding_count, job.vtx_attr_count, job.key.flags);
+        }
     }
     return (vr == VK_SUCCESS) ? pipe : VK_NULL_HANDLE;
 }
@@ -2494,7 +2552,7 @@ void VkAdrenoContext::start_pso_workers() {
                     }
                 }
                 if (do_save) {
-                    save_pipeline_cache(true);
+                    save_pipeline_cache(true, false);
                     continue;
                 }
                 if (!has_job) continue;
@@ -2528,7 +2586,7 @@ void VkAdrenoContext::request_save_pipeline_cache() {
     pso_cv.notify_one();
 }
 
-void VkAdrenoContext::save_pipeline_cache(bool flush_spv_disk) {
+void VkAdrenoContext::save_pipeline_cache(bool flush_spv_disk, bool force_spv_save) {
     std::lock_guard<std::mutex> slk(pso_save_mtx);
     if (!pipeline_cache || pso_cache_path.empty()) return;
     size_t sz = 0;
@@ -2537,7 +2595,7 @@ void VkAdrenoContext::save_pipeline_cache(bool flush_spv_disk) {
     if (vk.GetPipelineCacheData(device, pipeline_cache, &sz, buf.data()) != VK_SUCCESS) return;
     (void)write_file_atomic(pso_cache_path, buf.data(), sz);
     if (flush_spv_disk) {
-        save_spv_cache();
+        save_spv_cache(force_spv_save);
     }
     save_pso_recipes();
 }

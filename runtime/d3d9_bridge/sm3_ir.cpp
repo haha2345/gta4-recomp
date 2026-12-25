@@ -958,7 +958,8 @@ void Fp16Analysis::analyze(const ParsedShader &ps,
                            uint32_t ps_allowed_loc_mask,
                            uint32_t ps_fp32_rt_mask,
                            bool disable_depth_out,
-                           bool adreno_relaxed_fp16) {
+                           bool adreno_relaxed_fp16,
+                           uint32_t fp32_sampler_mask) {
     const size_t n_insns = ps.insns.size();
     enabled     = false;
     any_r_temp  = ps.uses_temp;
@@ -1197,6 +1198,7 @@ void Fp16Analysis::analyze(const ParsedShader &ps,
     }
 
     is_fp32_out.assign(n_insns, 0u);
+    std::vector<uint8_t> is_depth_taint(n_insns, 0u);
     changed = true;
     while (changed) {
         changed = false;
@@ -1208,8 +1210,56 @@ void Fp16Analysis::analyze(const ParsedShader &ps,
             const bool     has_sat = (dmod & 0x1u) != 0u;
             const bool     has_pp  = (dmod & 0x2u) != 0u;
 
+            bool depth_taint_src = false;
+            bool cmp_sel_depth_taint = false;
+            if (fp32_sampler_mask != 0u &&
+                insn.op != OP_TEXLD && insn.op != OP_TEXLDL && insn.op != OP_TEXLDD) {
+                for (size_t k = 1; k < insn.ops.size(); ++k) {
+                    if (insn.op == OP_SINCOS && k > 1u) break;
+                    const Operand &opr = insn.ops[k];
+                    if (opr.rtype != REG_TEMP) continue;
+                    const uint32_t lanes  = operand_needed_lanes(insn, k);
+                    const uint32_t swiz   = decode_swizzle(opr.token);
+                    const uint32_t rows   = (k == 2u) ? matrix_rows_for_op(insn.op) : 1u;
+                    const uint32_t n_regs = (rows > 0u) ? rows : 1u;
+                    bool hit = false;
+                    for (uint32_t r_off = 0u; r_off < n_regs && !hit; ++r_off) {
+                        for (uint32_t lane = 0u; lane < 4u && !hit; ++lane) {
+                            if (!((lanes >> lane) & 1u)) continue;
+                            const uint32_t sc = (swiz >> (lane * 2u)) & 0x3u;
+                            const RegDefSet *rds = find_rdef(i, opr.rnum + r_off, sc);
+                            if (!rds) continue;
+                            for (uint16_t d : rds->defs) {
+                                if (is_depth_taint[d]) { hit = true; break; }
+                            }
+                        }
+                    }
+                    if (hit) {
+                        if (insn.op == OP_CMP && k == 1u) {
+                            cmp_sel_depth_taint = true;
+                        } else {
+                            depth_taint_src = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            bool is_fp32_samp_tex = false;
+            if ((insn.op == OP_TEXLD || insn.op == OP_TEXLDL || insn.op == OP_TEXLDD) &&
+                fp32_sampler_mask != 0u && insn.ops.size() >= 3u) {
+                is_fp32_samp_tex = ((fp32_sampler_mask >> (insn.ops[2].rnum & 0xFu)) & 1u) != 0u;
+            }
+
             bool out_fp32 = false;
-            if (is_fp32_sink_def[i]) {
+            bool out_depth_taint = false;
+            if (is_fp32_samp_tex) {
+                out_fp32 = true;
+                out_depth_taint = true;
+            } else if (depth_taint_src || cmp_sel_depth_taint) {
+                out_fp32 = true;
+                out_depth_taint = depth_taint_src && !has_sat;
+            } else if (is_fp32_sink_def[i]) {
                 out_fp32 = true;
             } else if (insn.op == OP_TEXLD || insn.op == OP_TEXLDL || insn.op == OP_TEXLDD) {
                 out_fp32 = adreno_relaxed_fp16 ? false : !(has_pp || has_sat);
@@ -1241,8 +1291,10 @@ void Fp16Analysis::analyze(const ParsedShader &ps,
             }
 
             const uint8_t v = out_fp32 ? 1u : 0u;
-            if (is_fp32_out[i] != v) {
+            const uint8_t dt = out_depth_taint ? 1u : 0u;
+            if (is_fp32_out[i] != v || is_depth_taint[i] != dt) {
                 is_fp32_out[i] = v;
+                is_depth_taint[i] = dt;
                 changed = true;
             }
         }

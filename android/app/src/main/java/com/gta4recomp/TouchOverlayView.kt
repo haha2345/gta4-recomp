@@ -69,6 +69,7 @@ class TouchOverlayView(
     private var gameActive = false
     private var physicalPadConnected = false
     private var hiddenByPhysicalPad = false
+    private var userForcedTouchVisible = false
     private var lastPadActivityMs = 0L
     private var runningLoop = false
     private var choreographerPosted = false
@@ -87,6 +88,7 @@ class TouchOverlayView(
     private val idlePollRunnable = Runnable {
         if (!runningLoop) return@Runnable
         throttledIdleMode = false
+        lastFrameTimeNanos = 0L
         stepContextAndEmit(0.033f, SystemClock.uptimeMillis())
         scheduleNextTick()
     }
@@ -138,6 +140,10 @@ class TouchOverlayView(
             zoomSliderPointerId == -1 &&
             hudZonePointerId == -1 &&
             trackpadPointerId == -1 &&
+            pauseZoomPulseDir == 0 &&
+            menuDpadPointerId == -1 &&
+            menuConfirmPointerId == -1 &&
+            menuBackPointerId == -1 &&
             pulseButtons.isEmpty() &&
             pulseKeys.isEmpty() &&
             abs(lookVelX) < 1e-4f &&
@@ -148,6 +154,7 @@ class TouchOverlayView(
         if (runningLoop && throttledIdleMode) {
             removeCallbacks(idlePollRunnable)
             throttledIdleMode = false
+            lastFrameTimeNanos = 0L
             if (!choreographerPosted) {
                 choreographerPosted = true
                 Choreographer.getInstance().postFrameCallback(this)
@@ -245,6 +252,8 @@ class TouchOverlayView(
     private var lookPendingDy = 0f
     private var lookVelX = 0f
     private var lookVelY = 0f
+    private var lookPeakMag = 0f
+    private var lookFromWeaponZone = false
 
     private var zoomSliderPointerId = -1
     private var zoomSliderVal = 0f // -1 (zoom out) .. +1 (zoom in)
@@ -286,12 +295,37 @@ class TouchOverlayView(
 
     // Direct-touch Niko 3D Phone zone (right-anchored 16:10 viewport)
     private val phoneDirectRect = RectF()
+    private val pauseTabPrevBtnRect = RectF()
+    private val pauseTabNextBtnRect = RectF()
+    private val pauseLegendBtnRect = RectF()
     private val pauseWaypointBtnRect = RectF()
+    private val pauseZoomInBtnRect = RectF()
+    private val pauseZoomOutBtnRect = RectF()
     private val pauseBackBtnRect = RectF()
+    private var pauseZoomPulseDir = 0 // -1 = LT zoom out, +1 = RT zoom in
+    private var pauseZoomPulseUntilMs = 0L
     private val cutsceneSkipBtnRect = RectF()
     private val cutscenePauseBtnRect = RectF()
     private val camShutterBtnRect = RectF()
     private val camExitBtnRect = RectF()
+
+    // Mobile Menu Navigation cluster (Frontend Episode Selector + non-map Pause Menu tabs)
+    private val menuDpadCenter = FloatArray(2)
+    private var menuDpadRadius = 0f
+    private val menuDpadUpRect = RectF()
+    private val menuDpadDownRect = RectF()
+    private val menuDpadLeftRect = RectF()
+    private val menuDpadRightRect = RectF()
+    private val menuConfirmRect = RectF()
+    private val menuBackRect = RectF()
+    private var menuGeoIsPause = false
+    private var menuDpadPointerId = -1
+    private var menuDpadMask = 0
+    private var menuConfirmPointerId = -1
+    private var menuConfirmDownMs = 0L
+    private var menuBackPointerId = -1
+    private var menuBackDownMs = 0L
+    private var menuDpadDownMs = 0L
 
     // Arrow steering ramp state
     private var arrowLeftHeldSinceMs = 0L
@@ -338,7 +372,6 @@ class TouchOverlayView(
     }
 
     private val gearRect = RectF()
-    private val restorePillRect = RectF()
     private val zoomSliderRect = RectF()
     private val weaponZoneRect = RectF()
     private val radarZoneRect = RectF()
@@ -385,12 +418,18 @@ class TouchOverlayView(
         onPadAutoHideStateChanged?.invoke(gameActive && profile.touchEnabled && hiddenByPhysicalPad)
     }
 
+    private fun shouldEmitTouch(): Boolean =
+        gameActive && profile.touchEnabled && !hiddenByPhysicalPad
+
     fun restoreFromPhysicalPadHide() {
         hiddenByPhysicalPad = false
-        if (gameActive && profile.touchEnabled) {
-            pushTouchActive(true)
+        userForcedTouchVisible = true
+        if (gameActive) {
+            pushTouchActive(shouldEmitTouch())
+            syncVisibilityWithPadState()
+        } else {
+            pushTouchActive(false)
         }
-        syncVisibilityWithPadState()
         needsRedraw = true
         invalidate()
     }
@@ -417,18 +456,17 @@ class TouchOverlayView(
     fun onPhysicalPadInventoryChanged(connected: Boolean) {
         physicalPadConnected = connected
         if (connected && profile.autoHideOnPad) {
-            if (!hiddenByPhysicalPad) {
+            if (!userForcedTouchVisible && !hiddenByPhysicalPad) {
                 hiddenByPhysicalPad = true
                 releaseAllActiveTouches()
                 pushTouchActive(false)
                 needsRedraw = true
             }
         } else if (!connected) {
+            userForcedTouchVisible = false
             if (hiddenByPhysicalPad) needsRedraw = true
             hiddenByPhysicalPad = false
-            if (gameActive && profile.touchEnabled) {
-                pushTouchActive(true)
-            }
+            pushTouchActive(if (gameActive) shouldEmitTouch() else false)
         }
         if (gameActive) {
             syncVisibilityWithPadState()
@@ -438,7 +476,7 @@ class TouchOverlayView(
 
     fun notifyPhysicalGamepadActivity() {
         lastPadActivityMs = SystemClock.uptimeMillis()
-        if (profile.autoHideOnPad && !hiddenByPhysicalPad) {
+        if (profile.autoHideOnPad && !userForcedTouchVisible && !hiddenByPhysicalPad) {
             hiddenByPhysicalPad = true
             releaseAllActiveTouches()
             pushTouchActive(false)
@@ -485,6 +523,12 @@ class TouchOverlayView(
         trackpadPointerId = -1
         pauseMapPointerId = -1
         pauseMapDragging = false
+        pauseZoomPulseDir = 0
+        pauseZoomPulseUntilMs = 0L
+        menuDpadPointerId = -1
+        menuDpadMask = 0
+        menuConfirmPointerId = -1
+        menuBackPointerId = -1
         pinchActive = false
         phonePinchZoomActive = false
         phonePinchZoomVal = 0f
@@ -563,6 +607,7 @@ class TouchOverlayView(
     private fun stepContextAndEmit(dtSec: Float, now: Long) {
         // 1. Poll Contract B 64-bit guest context word (zero allocation)
         val oldState = ctx.state
+        val oldIsPauseMapTab = ctx.isPauseMapTab
         val oldMajor = TouchConstants.editorTabForContext(oldState)
         val newWord = pollContextWord()
         if (newWord != lastPollWord) {
@@ -580,49 +625,206 @@ class TouchOverlayView(
             lastLoggedCtxState = ctx.state
             needsRedraw = true
         }
-        if (ctx.state != oldState) {
-            // Clear stuck holds when transitioning into/out of Frontend, Pause, Cutscene, Phone, or WHM
+        if (ctx.state != oldState || ctx.isPauseMapTab != oldIsPauseMapTab) {
+            // Preserve continuous steering/camera/throttle touches across gameplay <-> vehicle transitions;
+            // clear stuck holds when entering/leaving Frontend, Pause, Cutscene, Phone, WHM, or Parachute.
             val newMajor = TouchConstants.editorTabForContext(ctx.state)
-            if (oldMajor != newMajor ||
+            val isGameplayTabOld = (oldMajor == TouchConstants.TAB_ON_FOOT ||
+                oldMajor == TouchConstants.TAB_VEH_LAND ||
+                oldMajor == TouchConstants.TAB_VEH_HELI) &&
+                oldState != TouchConstants.CTX_FRONTEND_MENU &&
+                oldState != TouchConstants.CTX_CUTSCENE_LOADING &&
+                oldState != TouchConstants.CTX_PAUSE_MENU_MAP
+            val isGameplayTabNew = (newMajor == TouchConstants.TAB_ON_FOOT ||
+                newMajor == TouchConstants.TAB_VEH_LAND ||
+                newMajor == TouchConstants.TAB_VEH_HELI) &&
+                ctx.state != TouchConstants.CTX_FRONTEND_MENU &&
+                ctx.state != TouchConstants.CTX_CUTSCENE_LOADING &&
+                ctx.state != TouchConstants.CTX_PAUSE_MENU_MAP
+
+            if (isGameplayTabOld && isGameplayTabNew && oldMajor != newMajor) {
+                val newUsesStick = (newMajor == TouchConstants.TAB_ON_FOOT ||
+                    newMajor == TouchConstants.TAB_VEH_HELI ||
+                    (newMajor == TouchConstants.TAB_VEH_LAND && profile.driving.steeringMode == SteeringMode.STICK))
+                if (!newUsesStick) {
+                    stickPointerId = -1
+                    stickDx = 0f; stickDy = 0f
+                    stickHighZoneSinceMs = 0L
+                    sprintLocked = false
+                }
+                val viewW = width.toFloat()
+                val viewH = height.toFloat()
+                val oldButtons = profile.buttonsForTab(oldMajor)
+                val newButtons = profile.buttonsForTab(newMajor)
+                fun continuousFamily(act: TouchActionSpec): Int = when (act.kind) {
+                    TouchActionKind.XINPUT_AXIS_RT -> 1
+                    TouchActionKind.XINPUT_AXIS_LT -> 2
+                    TouchActionKind.MACRO -> when (act.macroId) {
+                        "LOCK_AIM_FULL_LT", "FREE_AIM_HALF_LT" -> 2
+                        "DRAG_AIM_LB" -> 3
+                        "STEER_LEFT" -> 4
+                        "STEER_RIGHT" -> 5
+                        else -> 0
+                    }
+                    else -> 0
+                }
+                for (i in 0 until activeBtnPool.size) {
+                    val t = activeBtnPool[i]
+                    if (t.pointerId == -1) continue
+                    val oldSpec = findSpecById(oldButtons, t.specId)
+                    val oldFam = oldSpec?.let { continuousFamily(it.tapAction) } ?: 0
+                    var mapped = if (viewW > 0f && viewH > 0f) hitTestButton(t.curX, t.curY, viewW, viewH) else null
+                    // If holding fire_rt on its left edge and entering a vehicle, bridge small circle->pedal shift.
+                    if (oldFam == 1 && (mapped == null || continuousFamily(mapped.tapAction) != 1) && viewW > 0f && viewH > 0f) {
+                        val rtBtn = newButtons.firstOrNull { isButtonVisibleInCurrentContext(it) && continuousFamily(it.tapAction) == 1 }
+                        if (rtBtn != null) {
+                            computeButtonRect(rtBtn, viewW, viewH, tmpTouchRect)
+                            tmpTouchRect.inset(-dp(32f), -dp(16f))
+                            if (tmpTouchRect.contains(t.curX, t.curY)) {
+                                mapped = rtBtn
+                            }
+                        }
+                    }
+                    val target = mapped
+                    if (target != null && oldFam != 0 && continuousFamily(target.tapAction) == oldFam) {
+                        computeButtonRect(target, viewW, viewH, tmpTouchRect)
+                        t.specId = target.id
+                        t.downMs = now
+                        t.triggeredHold = false
+                        t.analogSlide = if (target.shape == TouchShape.PEDAL) {
+                            computePedalAnalogValue(tmpTouchRect, t.curY)
+                        } else 1.0f
+                    } else {
+                        if (oldSpec != null && oldSpec.tapAction.kind == TouchActionKind.DIK_KEY) {
+                            onInjectKey(oldSpec.tapAction.code, false)
+                        }
+                        t.pointerId = -1
+                    }
+                }
+                weaponDrawerOpen = false
+                pauseMapPointerId = -1
+                pauseMapDragging = false
+                pauseZoomPulseDir = 0
+                pauseZoomPulseUntilMs = 0L
+                menuDpadPointerId = -1
+                menuDpadMask = 0
+                menuConfirmPointerId = -1
+                menuBackPointerId = -1
+                arrowLeftHeldSinceMs = 0L
+                arrowRightHeldSinceMs = 0L
+                onGyroHoldOverride(false)
+                needsRedraw = true
+            } else if (oldMajor != newMajor ||
+                ctx.isPauseMapTab != oldIsPauseMapTab ||
                 ctx.state == TouchConstants.CTX_FRONTEND_MENU ||
                 ctx.state >= TouchConstants.CTX_PHONE_OR_CAMERA
             ) {
-                clearActiveBtnPool()
-                stickPointerId = -1
-                stickDx = 0f; stickDy = 0f
-                lookPointerId = -1
-                lookPendingDx = 0f; lookPendingDy = 0f
-                lookVelX = 0f; lookVelY = 0f
-                zoomSliderPointerId = -1
-                zoomSliderVal = 0f
+                cancelAllGameplayPointers(now, logCancel = false)
+                pauseMapPointerId = -1
+                pauseMapDragging = false
+                pauseZoomPulseDir = 0
+                pauseZoomPulseUntilMs = 0L
+                menuDpadPointerId = -1
+                menuDpadMask = 0
+                menuConfirmPointerId = -1
+                menuBackPointerId = -1
                 weaponDrawerOpen = false
-                onGyroHoldOverride(false)
                 needsRedraw = true
             }
         }
 
         // 2. Sync Android DIMOUSESTATE2 mouse enable state for Tw@ browser, Pause Map, or physical mouse
         val wantMouse = (ctx.state == TouchConstants.CTX_WHM_BROWSER) ||
-            (ctx.state == TouchConstants.CTX_PAUSE_MENU_MAP && ctx.isPauseMapTab) ||
+            (ctx.state == TouchConstants.CTX_PAUSE_MENU_MAP) ||
             physicalMouseAttached
         setMouseEnabledState(wantMouse)
 
         // 3. Timestamped dt-aware camera look velocity smoothing (replaces choppy 0.35x frame decay)
         updateLookVelocity(dtSec, now)
 
-        // 4. Emit Touch Lane B state (suppressed on frontend/pause menus so menu touches pass through)
-        val shouldEmit = gameActive && profile.touchEnabled && !hiddenByPhysicalPad && !isMenuHiddenContext()
+        // 4. Emit Touch Lane B state (on Frontend/Pause menus emit D-pad + A/B + LB/RB + pulses cleanly)
+        val shouldEmit = shouldEmitTouch()
         pushTouchActive(shouldEmit)
         if (shouldEmit) {
-            emitLaneBState(now)
+            if (isMenuHiddenContext()) {
+                for (i in pulseButtons.size - 1 downTo 0) {
+                    if (pulseButtons[i].untilMs <= now) {
+                        pulseButtons.removeAt(i)
+                    }
+                }
+                var menuBtns = menuDpadMask or
+                    (if (menuConfirmPointerId != -1) TouchConstants.XINPUT_A else 0) or
+                    (if (menuBackPointerId != -1) TouchConstants.XINPUT_B else 0)
+                for (i in 0 until pulseButtons.size) {
+                    menuBtns = menuBtns or pulseButtons[i].mask
+                }
+                onTouchStateChanged(menuBtns, 0f, 0f, 0f, 0f, 0f, 0f)
+            } else {
+                emitLaneBState(now)
+            }
         }
 
-        if (hasActiveHoldRingButton() || !pulseButtons.isEmpty() || !pulseKeys.isEmpty()) {
+        if (hasActiveHoldRingButton() || !pulseButtons.isEmpty() || !pulseKeys.isEmpty() ||
+            pauseZoomPulseUntilMs > now) {
             needsRedraw = true
         }
         if (needsRedraw) {
             needsRedraw = false
             invalidate()
+        }
+    }
+
+    private fun computePedalAnalogValue(rect: RectF, y: Float): Float {
+        if (!profile.driving.analogPedals) return 1.0f
+        // Even in analog mode, keep bottom/"油门" taps responsive (>= 0.85) and hit full 1.0 above lower 35%.
+        val t = ((rect.bottom - y) / rect.height().coerceAtLeast(1f)).coerceIn(0f, 1f)
+        return (0.85f + 0.15f * (t / 0.35f).coerceIn(0f, 1f)).coerceIn(0.85f, 1.0f)
+    }
+
+    private fun cancelAllGameplayPointers(now: Long, logCancel: Boolean) {
+        val hadLook = (lookPointerId != -1)
+        val hadStick = (stickPointerId != -1)
+        val buttons = profile.buttonsForTab(activeTab())
+        for (i in 0 until activeBtnPool.size) {
+            val bt = activeBtnPool[i]
+            if (bt.pointerId == -1) continue
+            val spec = findSpecById(buttons, bt.specId)
+            bt.pointerId = -1
+            if (spec != null && spec.tapAction.kind == TouchActionKind.DIK_KEY) {
+                onInjectKey(spec.tapAction.code, false)
+            }
+        }
+        if (mouseButtonsMask != 0) {
+            mouseButtonsMask = 0
+            onMouseDelta(0f, 0f, 0, 0f)
+        }
+        stickPointerId = -1
+        stickDx = 0f; stickDy = 0f
+        stickHighZoneSinceMs = 0L
+        sprintLocked = false
+        lookPointerId = -1
+        lookPendingDx = 0f; lookPendingDy = 0f
+        lookVelX = 0f; lookVelY = 0f
+        lookPeakMag = 0f
+        lookFromWeaponZone = false
+        zoomSliderPointerId = -1
+        zoomSliderVal = 0f
+        hudZonePointerId = -1
+        hudZoneType = 0
+        weaponDrawerOpen = false
+        weaponDrawerHoverIdx = -1
+        trackpadPointerId = -1
+        pinchActive = false
+        phonePinchZoomActive = false
+        phonePinchZoomVal = 0f
+        arrowLeftHeldSinceMs = 0L
+        arrowRightHeldSinceMs = 0L
+        onGyroHoldOverride(false)
+        if (shouldEmitTouch()) {
+            onTouchStateChanged(0, 0f, 0f, 0f, 0f, 0f, 0f)
+        }
+        if (logCancel) {
+            Log.i("GTA4Touch", "ACTION_CANCEL cleared all pointers (hadLook=$hadLook hadStick=$hadStick t=$now)")
         }
     }
 
@@ -635,20 +837,31 @@ class TouchOverlayView(
         if (abs(dx) > 1e-3f || abs(dy) > 1e-3f) {
             val aimMult = if (ctx.isAiming) profile.camera.aimMult else 1.0f
             val invY = if (profile.camera.invertY) -1f else 1f
-            val refSpeedPxPerSec = dp(1800f).coerceAtLeast(1f)
-            val vxRaw = ((dx / dtSec) / refSpeedPxPerSec) * profile.camera.sensX * aimMult
-            val vyRaw = ((dy / dtSec) / refSpeedPxPerSec) * profile.camera.sensY * aimMult * invY
-            val expVal = profile.camera.accelExp
-            val targetVx = signPow(vxRaw.coerceIn(-1.5f, 1.5f), expVal).coerceIn(-1f, 1f)
-            val targetVy = signPow(vyRaw.coerceIn(-1.5f, 1.5f), expVal).coerceIn(-1f, 1f)
-            val alpha = (1f - exp(-dtSec / 0.018f)).coerceIn(0.18f, 1.0f)
+            // Clamp effective dt so an idle-wake or late frame never attenuates initial swipe speed.
+            val effDt = dtSec.coerceIn(0.004f, 0.025f)
+            val refSpeedPxPerSec = dp(900f).coerceAtLeast(1f)
+            val vxRaw = ((dx / effDt) / refSpeedPxPerSec) * profile.camera.sensX * aimMult
+            val vyRaw = ((dy / effDt) / refSpeedPxPerSec) * profile.camera.sensY * aimMult * invY
+            val magRaw = hypot(vxRaw.toDouble(), vyRaw.toDouble()).toFloat()
+            val expVal = profile.camera.accelExp.coerceIn(0.85f, 1.35f)
+            // Lift slow intentional drags above GTA IV's internal ~15% right-stick deadzone,
+            // while ramping smoothly from 0 over micro-jitter (< ~0.025 normalized speed).
+            val dzLift = 0.20f
+            val liftScale = (magRaw / 0.025f).coerceIn(0f, 1f)
+            val magCurved = (dzLift * liftScale + (1f - dzLift) * magRaw.coerceIn(0f, 1f).pow(expVal)).coerceIn(0f, 1f)
+            val dirScale = if (magRaw > 1e-5f) (magCurved / magRaw) else 0f
+            val targetVx = (vxRaw * dirScale).coerceIn(-1f, 1f)
+            val targetVy = (vyRaw * dirScale).coerceIn(-1f, 1f)
+            val alpha = (1f - exp(-effDt / 0.014f)).coerceIn(0.28f, 1.0f)
             lookVelX += (targetVx - lookVelX) * alpha
             lookVelY += (targetVy - lookVelY) * alpha
+            val curMag = hypot(lookVelX.toDouble(), lookVelY.toDouble()).toFloat()
+            if (curMag > lookPeakMag) lookPeakMag = curMag
         } else {
             val tau = when {
-                lookPointerId != -1 && (now - lookLastEventMs) < 35L -> 0.028f
-                lookPointerId != -1 -> 0.018f
-                else -> 0.045f
+                lookPointerId != -1 && (now - lookLastEventMs) < 40L -> 0.038f
+                lookPointerId != -1 -> 0.024f
+                else -> 0.030f
             }
             val decay = exp(-dtSec / tau)
             lookVelX *= decay
@@ -680,22 +893,23 @@ class TouchOverlayView(
             TouchConstants.TAB_VEH_LAND -> {
                 when (b.id) {
                     "steer_left", "steer_right" -> profile.driving.steeringMode == SteeringMode.ARROWS
+                    "moto_lean_fwd", "moto_wheelie" -> ctx.isMotorcycle && profile.driving.steeringMode != SteeringMode.STICK
                     "detonate_down" -> ctx.hasStickyBomb
                     else -> true
                 }
             }
             TouchConstants.TAB_VEH_HELI -> {
                 when (b.id) {
-                    "heli_gun_a" -> ctx.armedHeliKind == 2 // TBoGT Buzzard miniguns on A
-                    "heli_rkt_x" -> ctx.armedHeliKind != 0 // Annihilator minigun / Buzzard rockets on X
+                    "heli_gun_a" -> !ctx.isBoat && ctx.armedHeliKind == 2 // TBoGT Buzzard miniguns on A
+                    "heli_rkt_x" -> !ctx.isBoat && ctx.armedHeliKind != 0 // Annihilator minigun / Buzzard rockets on X
+                    "yaw_l_lb", "yaw_r_rb" -> !ctx.isBoat
                     else -> true
                 }
             }
             TouchConstants.TAB_UI_SPECIAL -> {
                 when (b.id) {
                     "whm_lmb", "whm_rmb", "whm_ime", "whm_esc" -> ctx.state == TouchConstants.CTX_WHM_BROWSER
-                    "phone_del_x" -> ctx.isPhoneCamera || ctx.state == TouchConstants.CTX_PHONE_OR_CAMERA
-                    else -> ctx.state != TouchConstants.CTX_WHM_BROWSER
+                    else -> ctx.state == TouchConstants.CTX_PHONE_OR_CAMERA && !ctx.isPhoneCamera
                 }
             }
             TouchConstants.TAB_ON_FOOT -> {
@@ -748,6 +962,10 @@ class TouchOverlayView(
                 return "机枪"
             }
         }
+        if (ctx.state == TouchConstants.CTX_PHONE_OR_CAMERA && !ctx.isPhoneCamera && ctx.isPhoneRinging) {
+            if (b.id == "phone_ok_a") return "接听"
+            if (b.id == "phone_back_b") return "挂断"
+        }
         if (ctx.state == TouchConstants.CTX_PHONE_OR_CAMERA && ctx.isPhoneCamera && b.id == "phone_ok_a") {
             return "拍照"
         }
@@ -772,13 +990,60 @@ class TouchOverlayView(
         }
     }
 
-    private fun updateStaticRects(w: Float, h: Float) {
-        // Gear pill (top center-left clear of wanted stars & micro-HUD)
-        gearRect.set(w * 0.36f - dp(26f), dp(6f), w * 0.36f + dp(26f), dp(34f))
-        restorePillRect.set(w - dp(92f), dp(8f), w - dp(10f), dp(38f))
+    private fun updateMenuNavRects(w: Float, h: Float, isPauseNonMap: Boolean) {
+        menuGeoIsPause = isPauseNonMap
+        val dpadR = if (isPauseNonMap) {
+            (minOf(w, h) * 0.112f).coerceIn(dp(50f), dp(82f))
+        } else {
+            (minOf(w, h) * 0.145f).coerceIn(dp(64f), dp(112f))
+        }
+        // On non-map pause tabs, lift D-pad & A/B cleanly above the horizontal separator (y≈0.81h) and bottom legend bar
+        val bottomMargin = if (isPauseNonMap) h * 0.22f else dp(24f)
+        val leftMargin = if (isPauseNonMap) w * 0.045f else dp(24f)
+        val dpadCx = leftMargin + dpadR
+        val dpadCy = h - bottomMargin - dpadR
+        menuDpadCenter[0] = dpadCx
+        menuDpadCenter[1] = dpadCy
+        menuDpadRadius = dpadR
+        val armW = dpadR * 0.42f
+        val armL = dpadR * 0.96f
+        menuDpadUpRect.set(dpadCx - armW, dpadCy - armL, dpadCx + armW, dpadCy - armW * 0.35f)
+        menuDpadDownRect.set(dpadCx - armW, dpadCy + armW * 0.35f, dpadCx + armW, dpadCy + armL)
+        menuDpadLeftRect.set(dpadCx - armL, dpadCy - armW, dpadCx - armW * 0.35f, dpadCy + armW)
+        menuDpadRightRect.set(dpadCx + armW * 0.35f, dpadCy - armW, dpadCx + armL, dpadCy + armW)
+        if (isPauseNonMap) {
+            // Place Confirm (A) / Back (B) pills in the empty top-right header row next to Prev/Next tab
+            // so the Stats table's rightmost rows and bottom legend bar are never covered.
+            menuConfirmRect.set(w - dp(210f), dp(46f), w - dp(112f), dp(82f))
+            menuBackRect.set(w - dp(104f), dp(46f), w - dp(12f), dp(82f))
+        } else {
+            val rightMargin = dp(32f)
+            val btnR = (minOf(w, h) * 0.068f).coerceIn(dp(30f), dp(48f))
+            val confirmCx = w - rightMargin - btnR
+            val confirmCy = h - bottomMargin - btnR
+            menuConfirmRect.set(confirmCx - btnR, confirmCy - btnR, confirmCx + btnR, confirmCy + btnR)
+            val backCx = confirmCx - btnR * 2.40f
+            val backCy = confirmCy + btnR * 0.18f
+            menuBackRect.set(backCx - btnR * 0.88f, backCy - btnR * 0.88f, backCx + btnR * 0.88f, backCy + btnR * 0.88f)
+        }
+    }
 
-        // Sniper or Phone Camera LS Y zoom slider (right-inner edge)
-        zoomSliderRect.set(w * 0.91f, h * 0.28f, w * 0.97f, h * 0.56f)
+    private fun ensureMenuNavGeometry(w: Float, h: Float) {
+        val isPauseNonMap = (ctx.state == TouchConstants.CTX_PAUSE_MENU_MAP && !ctx.isPauseMapTab)
+        if (menuGeoIsPause != isPauseNonMap && w > 0f && h > 0f) {
+            updateMenuNavRects(w, h, isPauseNonMap)
+        }
+    }
+
+    private fun updateStaticRects(w: Float, h: Float) {
+        // Gear pill (top-left clear of top-center micro-HUD, wanted stars & weapon wheel)
+        gearRect.set(dp(12f), dp(8f), dp(86f), dp(36f))
+
+        // Mobile Menu Navigation cluster (Frontend Episode Selector + non-map Pause Menu)
+        updateMenuNavRects(w, h, ctx.state == TouchConstants.CTX_PAUSE_MENU_MAP && !ctx.isPauseMapTab)
+
+        // Sniper or Phone Camera LS Y zoom slider (positioned clear above jump_x at ny=0.56)
+        zoomSliderRect.set(w * 0.91f, h * 0.21f, w * 0.97f, h * 0.45f)
 
         // HUD Direct-Touch Hotzones aligned to vfs_hud_scaler.cpp (kHudRp6Defaults)
         val sc = hudScaleFactor()
@@ -790,12 +1055,18 @@ class TouchOverlayView(
         val radH = (0.243f * sc * h).coerceAtLeast(dp(110f))
         radarZoneRect.set(w * 0.045f, h * 0.728f, w * 0.045f + radW, (h * 0.728f + radH).coerceAtMost(h - dp(4f)))
 
-        phoneZoneRect.set(w * 0.075f, h * 0.64f, w * 0.145f, h * 0.72f)
-        // Right-anchored 16:10 Niko 3D Phone direct-tap bounds
-        phoneDirectRect.set(w * 0.730f, h * 0.530f, w * 0.950f, h * 0.985f)
-        // Pause Map top-right pills
-        pauseWaypointBtnRect.set(w - dp(196f), dp(42f), w - dp(104f), dp(76f))
-        pauseBackBtnRect.set(w - dp(96f), dp(42f), w - dp(12f), dp(76f))
+        // Keep fallback phoneZoneRect clear of the left stick (anchorNy=0.52) and radar.
+        phoneZoneRect.set(w * 0.02f, h * 0.34f, w * 0.075f, h * 0.41f)
+        // Right-anchored 16:10 Niko 3D Phone direct-tap bounds (aligned to lifted ResetWindow viewport)
+        phoneDirectRect.set(w * 0.805f, h * 0.520f, w * 0.955f, h * 0.955f)
+        // Pause Menu mobile touch controls (clear of top tab bar and bottom legend)
+        pauseTabPrevBtnRect.set(w - dp(494f), dp(46f), w - dp(438f), dp(82f))
+        pauseTabNextBtnRect.set(w - dp(432f), dp(46f), w - dp(376f), dp(82f))
+        pauseLegendBtnRect.set(w - dp(368f), dp(46f), w - dp(300f), dp(82f))
+        pauseWaypointBtnRect.set(w - dp(292f), dp(46f), w - dp(198f), dp(82f))
+        pauseZoomOutBtnRect.set(w - dp(190f), dp(46f), w - dp(148f), dp(82f))
+        pauseZoomInBtnRect.set(w - dp(142f), dp(46f), w - dp(100f), dp(82f))
+        pauseBackBtnRect.set(w - dp(92f), dp(46f), w - dp(12f), dp(82f))
         // Cutscene tap-to-reveal capsules
         cutsceneSkipBtnRect.set(w - dp(144f), h - dp(58f), w - dp(18f), h - dp(20f))
         cutscenePauseBtnRect.set(w - dp(264f), h - dp(58f), w - dp(152f), h - dp(20f))
@@ -865,6 +1136,12 @@ class TouchOverlayView(
         for (i in 0 until pulseButtons.size) {
             xbtns = xbtns or pulseButtons[i].mask
         }
+        if (pauseZoomPulseUntilMs > now) {
+            if (pauseZoomPulseDir < 0) lt = 1.0f
+            else if (pauseZoomPulseDir > 0) rt = 1.0f
+        } else if (pauseZoomPulseDir != 0) {
+            pauseZoomPulseDir = 0
+        }
 
         // Left stick / Steering
         if (activeTab() == TouchConstants.TAB_VEH_LAND) {
@@ -927,7 +1204,11 @@ class TouchOverlayView(
             val heldElapsed = now - touch.downMs
             val hasDistinctHold = (spec.holdAction != spec.tapAction) && (spec.holdAction.kind != TouchActionKind.NONE)
             var justTriggeredHold = false
-            val action = if (hasDistinctHold && heldElapsed >= holdMs) {
+            val tladBikeSwingRight = (ctx.episode == 1 && ctx.isMotorcycle &&
+                ctx.state == TouchConstants.CTX_VEHICLE_LAND && spec.id == "cam_cin_b")
+            val action = if (tladBikeSwingRight) {
+                TouchActionSpec.xbtn(TouchConstants.XINPUT_B)
+            } else if (hasDistinctHold && heldElapsed >= holdMs) {
                 if (!touch.triggeredHold) {
                     touch.triggeredHold = true
                     justTriggeredHold = true
@@ -965,6 +1246,8 @@ class TouchOverlayView(
                     "DRAG_AIM_LB" -> xbtns = xbtns or TouchConstants.XINPUT_LEFT_SHOULDER
                     "STEER_LEFT" -> if (arrowLeftHeldSinceMs == 0L) arrowLeftHeldSinceMs = now
                     "STEER_RIGHT" -> if (arrowRightHeldSinceMs == 0L) arrowRightHeldSinceMs = now
+                    "MOTO_LEAN_FWD" -> ly = -1.0f
+                    "MOTO_WHEELIE" -> ly = 1.0f
                     else -> {}
                 }
                 TouchActionKind.NONE -> {}
@@ -987,7 +1270,7 @@ class TouchOverlayView(
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (!gameActive || !profile.touchEnabled) return false
+        if (!gameActive || !profile.touchEnabled || hiddenByPhysicalPad) return false
 
         val w = width.toFloat()
         val h = height.toFloat()
@@ -999,26 +1282,6 @@ class TouchOverlayView(
         val ax = event.getX(actionIdx)
         val ay = event.getY(actionIdx)
         val now = SystemClock.uptimeMillis()
-
-        // Physical pad hidden mode: restore immediately on any real touchscreen touch (plus legacy pill fallback)
-        if (hiddenByPhysicalPad) {
-            val isTouchscreen = (event.source and InputDevice.SOURCE_TOUCHSCREEN) == InputDevice.SOURCE_TOUCHSCREEN
-            val isDownAction = (event.actionMasked == MotionEvent.ACTION_DOWN ||
-                event.actionMasked == MotionEvent.ACTION_POINTER_DOWN)
-            if (isDownAction && (isTouchscreen || restorePillRect.contains(ax, ay) || (now - lastPadActivityMs > 500L))) {
-                hiddenByPhysicalPad = false
-                pushTouchActive(gameActive && profile.touchEnabled && !isMenuHiddenContext())
-                markDirtyAndWake()
-                if (restorePillRect.contains(ax, ay)) {
-                    return true
-                }
-                if (!isTouchscreen) {
-                    return true
-                }
-            } else {
-                return false
-            }
-        }
 
         // Cutscene tap-to-reveal Skip / Pause capsules
         if (ctx.state == TouchConstants.CTX_CUTSCENE_LOADING) {
@@ -1061,9 +1324,38 @@ class TouchOverlayView(
                         onOpenEditorRequested()
                         return true
                     }
+                    if (pauseTabPrevBtnRect.contains(ax, ay)) {
+                        triggerHaptic()
+                        pulseButton(TouchConstants.XINPUT_DPAD_LEFT, 90L)
+                        return true
+                    }
+                    if (pauseTabNextBtnRect.contains(ax, ay)) {
+                        triggerHaptic()
+                        pulseButton(TouchConstants.XINPUT_DPAD_RIGHT, 90L)
+                        return true
+                    }
+                    if (pauseLegendBtnRect.contains(ax, ay)) {
+                        triggerHaptic()
+                        // On GTA IV's pause map, Toggle Legend is the North face button (Xbox Y / 0x8000;
+                        // Retro glyph packs label this North button "X" with the top dot).
+                        pulseButton(TouchConstants.XINPUT_Y, 140L)
+                        return true
+                    }
                     if (pauseWaypointBtnRect.contains(ax, ay)) {
                         triggerHaptic()
-                        onDirectTouchCursor(0.5f, 0.5f, 3, 0f)
+                        pulseButton(TouchConstants.XINPUT_A, 90L)
+                        return true
+                    }
+                    if (pauseZoomInBtnRect.contains(ax, ay)) {
+                        triggerHaptic()
+                        pauseZoomPulseDir = 1
+                        pauseZoomPulseUntilMs = now + 220L
+                        return true
+                    }
+                    if (pauseZoomOutBtnRect.contains(ax, ay)) {
+                        triggerHaptic()
+                        pauseZoomPulseDir = -1
+                        pauseZoomPulseUntilMs = now + 220L
                         return true
                     }
                     if (pauseBackBtnRect.contains(ax, ay)) {
@@ -1071,7 +1363,12 @@ class TouchOverlayView(
                         pulseButton(TouchConstants.XINPUT_B, 90L)
                         return true
                     }
-                    if (ay < h * 0.14f) return false // Let top pause tab strip handle clicks directly
+                    if (ay < h * 0.19f) {
+                        // Forward taps on the Pause Map top tab strip directly as LMB click instead of dropping them.
+                        triggerHaptic()
+                        onDirectTouchCursor(ax / w, ay / h, 2, 0f)
+                        return true
+                    }
                     pauseMapPointerId = pid
                     pauseMapDownX = ax; pauseMapDownY = ay; pauseMapDownMs = now
                     pauseMapDragging = false
@@ -1146,12 +1443,118 @@ class TouchOverlayView(
             return true
         }
 
-        // Menu hidden mode (Frontend Episode Selector / non-map Pause tabs): let taps reach SDL directly except gear pill
+        // Mobile Menu Navigation (Frontend Episode Selector / non-map Pause tabs):
+        // Provide crisp mobile D-pad + Confirm (A) + Back (B); let taps outside pass through.
         if (isMenuHiddenContext()) {
-            if (event.actionMasked == MotionEvent.ACTION_DOWN && gearRect.contains(ax, ay)) {
-                triggerHaptic()
-                onOpenEditorRequested()
-                return true
+            ensureMenuNavGeometry(w, h)
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                    markDirtyAndWake()
+                    if (gearRect.contains(ax, ay)) {
+                        triggerHaptic()
+                        onOpenEditorRequested()
+                        return true
+                    }
+                    if (ctx.state == TouchConstants.CTX_PAUSE_MENU_MAP && pauseTabPrevBtnRect.contains(ax, ay)) {
+                        triggerHaptic()
+                        pulseButton(TouchConstants.XINPUT_DPAD_LEFT, 90L)
+                        return true
+                    }
+                    if (ctx.state == TouchConstants.CTX_PAUSE_MENU_MAP && pauseTabNextBtnRect.contains(ax, ay)) {
+                        triggerHaptic()
+                        pulseButton(TouchConstants.XINPUT_DPAD_RIGHT, 90L)
+                        return true
+                    }
+                    if (menuConfirmRect.contains(ax, ay)) {
+                        menuConfirmPointerId = pid
+                        menuConfirmDownMs = now
+                        triggerHaptic()
+                        needsRedraw = true
+                        invalidate()
+                        return true
+                    }
+                    if (menuBackRect.contains(ax, ay)) {
+                        menuBackPointerId = pid
+                        menuBackDownMs = now
+                        triggerHaptic()
+                        needsRedraw = true
+                        invalidate()
+                        return true
+                    }
+                    val ddx = ax - menuDpadCenter[0]
+                    val ddy = ay - menuDpadCenter[1]
+                    if (hypot(ddx.toDouble(), ddy.toDouble()) <= menuDpadRadius * 1.15f) {
+                        menuDpadPointerId = pid
+                        menuDpadDownMs = now
+                        menuDpadMask = computeMenuDpadMask(ddx, ddy)
+                        triggerHaptic()
+                        needsRedraw = true
+                        invalidate()
+                        return true
+                    }
+                    if (ctx.state == TouchConstants.CTX_PAUSE_MENU_MAP) {
+                        // Forward taps outside mobile D-pad/pills on non-map pause tabs as LMB click.
+                        triggerHaptic()
+                        onDirectTouchCursor(ax / w, ay / h, 2, 0f)
+                        return true
+                    }
+                    return false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (menuDpadPointerId != -1) {
+                        val idx = event.findPointerIndex(menuDpadPointerId)
+                        if (idx >= 0) {
+                            val nm = computeMenuDpadMask(
+                                event.getX(idx) - menuDpadCenter[0],
+                                event.getY(idx) - menuDpadCenter[1]
+                            )
+                            if (nm != menuDpadMask) {
+                                menuDpadMask = nm
+                                needsRedraw = true
+                                invalidate()
+                            }
+                            return true
+                        }
+                    }
+                    return menuConfirmPointerId != -1 || menuBackPointerId != -1
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_CANCEL -> {
+                    var handled = false
+                    if (event.actionMasked == MotionEvent.ACTION_CANCEL || pid == menuDpadPointerId) {
+                        if (menuDpadPointerId != -1) {
+                            if (event.actionMasked != MotionEvent.ACTION_CANCEL && menuDpadMask != 0 && (now - menuDpadDownMs) < 95L) {
+                                pulseButton(menuDpadMask, 90L)
+                            }
+                            menuDpadPointerId = -1
+                            menuDpadMask = 0
+                            handled = true
+                        }
+                    }
+                    if (event.actionMasked == MotionEvent.ACTION_CANCEL || pid == menuConfirmPointerId) {
+                        if (menuConfirmPointerId != -1) {
+                            if (event.actionMasked != MotionEvent.ACTION_CANCEL && (now - menuConfirmDownMs) < 95L) {
+                                pulseButton(TouchConstants.XINPUT_A, 90L)
+                            }
+                            menuConfirmPointerId = -1
+                            handled = true
+                        }
+                    }
+                    if (event.actionMasked == MotionEvent.ACTION_CANCEL || pid == menuBackPointerId) {
+                        if (menuBackPointerId != -1) {
+                            if (event.actionMasked != MotionEvent.ACTION_CANCEL && (now - menuBackDownMs) < 95L) {
+                                pulseButton(TouchConstants.XINPUT_B, 90L)
+                            }
+                            menuBackPointerId = -1
+                            handled = true
+                        }
+                    }
+                    if (handled) {
+                        markDirtyAndWake()
+                        needsRedraw = true
+                        invalidate()
+                    }
+                    return handled
+                }
             }
             return false
         }
@@ -1159,10 +1562,16 @@ class TouchOverlayView(
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 markDirtyAndWake()
-                if (event.actionMasked == MotionEvent.ACTION_DOWN &&
-                    Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE
-                ) {
-                    requestUnbufferedDispatch(event)
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        requestUnbufferedDispatch(event)
+                    }
+                    // Defensive cleanup in case a previous ACTION_UP/CANCEL was dropped by the OS
+                    if (event.pointerCount == 1 && (lookPointerId != -1 || stickPointerId != -1 ||
+                            zoomSliderPointerId != -1 || hudZonePointerId != -1 || trackpadPointerId != -1 ||
+                            hasActiveButtonTouch())) {
+                        cancelAllGameplayPointers(now, logCancel = false)
+                    }
                 }
                 // 1. Floating editor gear pill
                 if (gearRect.contains(ax, ay)) {
@@ -1212,31 +1621,12 @@ class TouchOverlayView(
                     return true
                 }
 
-                // 3b. Niko 3D Phone Direct Tap hit-zones (non-camera mode)
-                if (ctx.state == TouchConstants.CTX_PHONE_OR_CAMERA && !ctx.isPhoneCamera && phoneDirectRect.contains(ax, ay)) {
-                    val nx = ax / w
-                    val ny = ay / h
-                    triggerHaptic()
-                    when {
-                        ny in 0.560f..0.655f -> pulseButton(TouchConstants.XINPUT_DPAD_UP, 75L)
-                        ny in 0.655f..0.745f -> pulseButton(TouchConstants.XINPUT_A, 75L)
-                        ny in 0.745f..0.830f -> pulseButton(TouchConstants.XINPUT_DPAD_DOWN, 75L)
-                        ny in 0.830f..0.895f && nx <= 0.825f -> pulseButton(TouchConstants.XINPUT_A, 75L)
-                        ny in 0.830f..0.895f && nx >= 0.855f -> pulseButton(TouchConstants.XINPUT_B, 75L)
-                        ny > 0.895f && nx < 0.805f -> pulseButton(TouchConstants.XINPUT_DPAD_LEFT, 75L)
-                        ny > 0.895f && nx > 0.875f -> pulseButton(TouchConstants.XINPUT_DPAD_RIGHT, 75L)
-                        ny > 0.895f -> pulseButton(TouchConstants.XINPUT_A, 75L)
-                        else -> pulseButton(TouchConstants.XINPUT_A, 75L)
-                    }
-                    return true
-                }
-
-                // 4. Context buttons
+                // 4. Context buttons (checked BEFORE phoneDirectRect so phone_ok_a/back_b/del_x are never hijacked)
                 val hitBtn = hitTestButton(ax, ay, w, h)
                 if (hitBtn != null) {
                     computeButtonRect(hitBtn, w, h, tmpTouchRect)
-                    val analog = if (hitBtn.shape == TouchShape.PEDAL && profile.driving.analogPedals) {
-                        ((tmpTouchRect.bottom - ay) / tmpTouchRect.height()).coerceIn(0.15f, 1.0f)
+                    val analog = if (hitBtn.shape == TouchShape.PEDAL) {
+                        computePedalAnalogValue(tmpTouchRect, ay)
                     } else 1.0f
 
                     allocActiveBtn(pid, hitBtn.id, now, ax, ay, analog)
@@ -1260,8 +1650,28 @@ class TouchOverlayView(
                     return true
                 }
 
+                // 4b. Niko 3D Phone Direct Tap hit-zones (non-camera mode, only where no explicit button sits)
+                if (ctx.state == TouchConstants.CTX_PHONE_OR_CAMERA && !ctx.isPhoneCamera && phoneDirectRect.contains(ax, ay)) {
+                    val u = ((ax - phoneDirectRect.left) / phoneDirectRect.width().coerceAtLeast(1f)).coerceIn(0f, 1f)
+                    val v = ((ay - phoneDirectRect.top) / phoneDirectRect.height().coerceAtLeast(1f)).coerceIn(0f, 1f)
+                    triggerHaptic()
+                    when {
+                        v < 0.22f -> pulseButton(TouchConstants.XINPUT_DPAD_UP, 75L)
+                        v < 0.42f -> pulseButton(TouchConstants.XINPUT_A, 75L)
+                        v < 0.55f -> pulseButton(TouchConstants.XINPUT_DPAD_DOWN, 75L)
+                        v < 0.68f && u <= 0.48f -> pulseButton(TouchConstants.XINPUT_A, 75L)
+                        v < 0.68f && u >= 0.52f -> pulseButton(TouchConstants.XINPUT_B, 75L)
+                        u < 0.34f -> pulseButton(TouchConstants.XINPUT_DPAD_LEFT, 75L)
+                        u > 0.66f -> pulseButton(TouchConstants.XINPUT_DPAD_RIGHT, 75L)
+                        else -> pulseButton(TouchConstants.XINPUT_A, 75L)
+                    }
+                    return true
+                }
+
                 // 5. HUD Direct-Touch Hotzones (Weapon, Radar, Phone)
-                if (touchShortcutsEnabled && hudZonePointerId == -1 && ctx.state != TouchConstants.CTX_CUTSCENE_LOADING) {
+                if (touchShortcutsEnabled && hudZonePointerId == -1 &&
+                    ctx.state != TouchConstants.CTX_CUTSCENE_LOADING &&
+                    ctx.state != TouchConstants.CTX_PHONE_OR_CAMERA) {
                     when {
                         weaponZoneRect.contains(ax, ay) -> {
                             hudZonePointerId = pid; hudZoneType = 1; hudDownX = ax; hudDownY = ay; hudDownMs = now
@@ -1271,7 +1681,9 @@ class TouchOverlayView(
                             hudZonePointerId = pid; hudZoneType = 2; hudDownX = ax; hudDownY = ay; hudDownMs = now
                             return true
                         }
-                        phoneZoneRect.contains(ax, ay) && ctx.state == TouchConstants.CTX_ON_FOOT -> {
+                        phoneZoneRect.contains(ax, ay) &&
+                            ctx.state == TouchConstants.CTX_ON_FOOT &&
+                            profile.buttonsForTab(TouchConstants.TAB_ON_FOOT).none { it.id == "phone_up" && it.visible } -> {
                             hudZonePointerId = pid; hudZoneType = 3; hudDownX = ax; hudDownY = ay; hudDownMs = now
                             return true
                         }
@@ -1319,12 +1731,17 @@ class TouchOverlayView(
                 }
 
                 // 8. Right-half Touch Camera Look (using 120Hz historical samples)
-                if (lookPointerId == -1) {
+                val tiltDrive = (activeTab() == TouchConstants.TAB_VEH_LAND &&
+                    profile.driving.steeringMode == SteeringMode.TILT)
+                val allowLook = tiltDrive || ax >= w * 0.42f
+                if (allowLook && lookPointerId == -1) {
                     lookPointerId = pid
                     lookLastX = ax; lookLastY = ay
                     lookDownX = ax; lookDownY = ay
                     lookDownMs = now
                     lookLastEventMs = now
+                    lookPeakMag = 0f
+                    lookFromWeaponZone = false
                     return true
                 }
             }
@@ -1364,11 +1781,27 @@ class TouchOverlayView(
                         updateZoomSlider(my)
                         needsRedraw = true
                     } else if (mpid == trackpadPointerId) {
-                        val ddx = mx - trackpadLastX
-                        val ddy = my - trackpadLastY
                         trackpadLastX = mx; trackpadLastY = my
+                        // Single source of truth: rage_fixes.cpp accumulates absolute cursor delta for WHM.
                         onDirectTouchCursor(mx / w, my / h, 1, 0f)
-                        onMouseDelta(ddx, ddy, mouseButtonsMask, 0f)
+                    } else if (mpid == hudZonePointerId && hudZoneType == 1) {
+                        // Dragging out of top-right weaponZoneRect before hold drawer opens hands off to camera look.
+                        if (lookPointerId == -1 && (now - hudDownMs) < 350L &&
+                            hypot((mx - hudDownX).toDouble(), (my - hudDownY).toDouble()) > dp(14f)) {
+                            hudZonePointerId = -1
+                            hudZoneType = 0
+                            lookPointerId = mpid
+                            lookLastX = hudDownX; lookLastY = hudDownY
+                            lookDownX = hudDownX; lookDownY = hudDownY
+                            lookDownMs = hudDownMs
+                            lookLastEventMs = now
+                            lookPeakMag = 0f
+                            lookFromWeaponZone = true
+                            lookPendingDx += (mx - hudDownX)
+                            lookPendingDy += (my - hudDownY)
+                            lookLastX = mx; lookLastY = my
+                            Log.i("GTA4Touch", "weaponZone drag handed off to camera look (dx=${(mx - hudDownX).roundToInt()}, dy=${(my - hudDownY).roundToInt()})")
+                        }
                     } else if (mpid == hudZonePointerId && hudZoneType == 4) {
                         for (s in 0 until 9) {
                             if (weaponDrawerRects[s].contains(mx, my)) weaponDrawerHoverIdx = s
@@ -1378,9 +1811,9 @@ class TouchOverlayView(
                         val bt = findActiveBtnByPointer(mpid)
                         if (bt != null) {
                             val spec = findSpecById(profile.buttonsForTab(activeTab()), bt.specId)
-                            if (spec?.shape == TouchShape.PEDAL && profile.driving.analogPedals) {
+                            if (spec?.shape == TouchShape.PEDAL) {
                                 computeButtonRect(spec, w, h, tmpTouchRect)
-                                bt.analogSlide = ((tmpTouchRect.bottom - my) / tmpTouchRect.height()).coerceIn(0.15f, 1.0f)
+                                bt.analogSlide = computePedalAnalogValue(tmpTouchRect, my)
                                 needsRedraw = true
                             }
                             if (spec?.tapAction?.macroId == "DRAG_AIM_LB") {
@@ -1411,6 +1844,51 @@ class TouchOverlayView(
                         }
                     }
                 }
+                if (lookPointerId != -1 && event.findPointerIndex(lookPointerId) < 0) {
+                    lookPointerId = -1
+                    lookFromWeaponZone = false
+                    lookPeakMag = 0f
+                }
+                if (stickPointerId != -1 && event.findPointerIndex(stickPointerId) < 0) {
+                    stickPointerId = -1
+                    stickDx = 0f; stickDy = 0f
+                    stickHighZoneSinceMs = 0L
+                }
+                if (zoomSliderPointerId != -1 && event.findPointerIndex(zoomSliderPointerId) < 0) {
+                    zoomSliderPointerId = -1
+                    zoomSliderVal = 0f
+                }
+                if (hudZonePointerId != -1 && event.findPointerIndex(hudZonePointerId) < 0) {
+                    hudZonePointerId = -1
+                    hudZoneType = 0
+                    weaponDrawerHoverIdx = -1
+                }
+                if (trackpadPointerId != -1 && event.findPointerIndex(trackpadPointerId) < 0) {
+                    trackpadPointerId = -1
+                }
+                for (i in 0 until activeBtnPool.size) {
+                    val bt = activeBtnPool[i]
+                    if (bt.pointerId != -1 && event.findPointerIndex(bt.pointerId) < 0) {
+                        val spec = findSpecById(profile.buttonsForTab(activeTab()), bt.specId)
+                        bt.pointerId = -1
+                        if (spec != null) {
+                            if (spec.tapAction.kind == TouchActionKind.DIK_KEY) {
+                                onInjectKey(spec.tapAction.code, false)
+                            } else if (spec.tapAction.kind == TouchActionKind.MACRO) {
+                                when (spec.tapAction.macroId) {
+                                    "MOUSE_LMB" -> {
+                                        mouseButtonsMask = mouseButtonsMask and 1.inv()
+                                        onMouseDelta(0f, 0f, mouseButtonsMask, 0f)
+                                    }
+                                    "MOUSE_RMB" -> {
+                                        mouseButtonsMask = mouseButtonsMask and 2.inv()
+                                        onMouseDelta(0f, 0f, mouseButtonsMask, 0f)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if (needsRedraw) {
                     needsRedraw = false
                     invalidate()
@@ -1418,7 +1896,15 @@ class TouchOverlayView(
                 return true
             }
 
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_CANCEL -> {
+            MotionEvent.ACTION_CANCEL -> {
+                markDirtyAndWake()
+                cancelAllGameplayPointers(now, logCancel = true)
+                needsRedraw = false
+                invalidate()
+                return true
+            }
+
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                 needsRedraw = true
                 if (event.pointerCount <= 2) {
                     pinchActive = false
@@ -1430,14 +1916,24 @@ class TouchOverlayView(
                     stickDx = 0f; stickDy = 0f
                     stickHighZoneSinceMs = 0L
                 } else if (pid == lookPointerId) {
+                    val dispDx = ax - lookDownX
+                    val dispDy = ay - lookDownY
+                    if (hypot(dispDx.toDouble(), dispDy.toDouble()) >= dp(6f)) {
+                        Log.i(
+                            "GTA4Touch",
+                            "lookUp disp=(${dispDx.roundToInt()},${dispDy.roundToInt()}) " +
+                                "peak=${"%.2f".format(lookPeakMag)} fromWpn=$lookFromWeaponZone dt=${now - lookDownMs}ms"
+                        )
+                    }
                     // Target flick while aiming
                     if (ctx.isAiming && (now - lookDownMs) < 220L) {
-                        val flickDx = ax - lookDownX
-                        if (abs(flickDx) > dp(42f)) {
-                            lookVelX = if (flickDx > 0f) 1.0f else -1.0f
+                        if (abs(dispDx) > dp(42f)) {
+                            lookVelX = if (dispDx > 0f) 1.0f else -1.0f
                         }
                     }
                     lookPointerId = -1
+                    lookFromWeaponZone = false
+                    lookPeakMag = 0f
                 } else if (pid == zoomSliderPointerId) {
                     zoomSliderPointerId = -1
                     zoomSliderVal = 0f
@@ -1474,7 +1970,8 @@ class TouchOverlayView(
                             }
                             // Quick tap with hold-capable button: emit short tap pulse if released before holdRingMs
                             if (!bt.triggeredHold && spec.tapAction.kind == TouchActionKind.XINPUT_BTN && (now - bt.downMs) < 120L) {
-                                pulseButton(spec.tapAction.code, 55L)
+                                pulseButton(spec.tapAction.code, 90L)
+                                markDirtyAndWake()
                             }
                         }
                     }
@@ -1574,12 +2071,12 @@ class TouchOverlayView(
     }
 
     private fun hitTestButton(x: Float, y: Float, w: Float, h: Float): TouchButtonSpec? {
-        val pad = dp(8f)
         val list = profile.buttonsForTab(activeTab())
         for (i in list.indices.reversed()) {
             val b = list[i]
             if (!isButtonVisibleInCurrentContext(b)) continue
             computeButtonRect(b, w, h, tmpHitRect)
+            val pad = if (b.shape == TouchShape.PEDAL) dp(4f) else dp(2f)
             tmpHitRect.inset(-pad, -pad)
             if (tmpHitRect.contains(x, y)) return b
         }
@@ -1601,16 +2098,8 @@ class TouchOverlayView(
         if (w <= 0f || h <= 0f) return
         updateStaticRects(w, h)
 
-        // If auto-hidden by physical gamepad, draw minimal 1-tap restore pill only
-        if (hiddenByPhysicalPad) {
-            fillPaint.color = Color.argb(42, 20, 25, 35)
-            strokePaint.color = Color.argb(80, 79, 195, 247)
-            canvas.drawRoundRect(restorePillRect, dp(14f), dp(14f), fillPaint)
-            canvas.drawRoundRect(restorePillRect, dp(14f), dp(14f), strokePaint)
-            textPaint.color = Color.argb(140, 236, 239, 241)
-            canvas.drawText("TOUCH", restorePillRect.centerX(), restorePillRect.centerY() + dp(4f), textPaint)
-            return
-        }
+        // Hidden mode is handled via View.GONE + MainActivity.touchRestorePillView
+        if (hiddenByPhysicalPad) return
 
         val now = SystemClock.uptimeMillis()
 
@@ -1639,22 +2128,43 @@ class TouchOverlayView(
             return
         }
 
-        // Pause Menu Map tab: render minimal Waypoint + Back pills only
+        // Pause Menu Map tab: render sleek mobile Tab Prev/Next + Legend + Waypoint + Zoom -/+ + Back pills only
         if (ctx.state == TouchConstants.CTX_PAUSE_MENU_MAP && ctx.isPauseMapTab) {
-            fillPaint.color = Color.argb(165, 18, 24, 34)
-            strokePaint.color = Color.argb(200, 79, 195, 247)
-            canvas.drawRoundRect(pauseWaypointBtnRect, dp(12f), dp(12f), fillPaint)
-            canvas.drawRoundRect(pauseWaypointBtnRect, dp(12f), dp(12f), strokePaint)
-            canvas.drawRoundRect(pauseBackBtnRect, dp(12f), dp(12f), fillPaint)
-            canvas.drawRoundRect(pauseBackBtnRect, dp(12f), dp(12f), strokePaint)
+            fillPaint.color = Color.argb(175, 16, 22, 32)
+            strokePaint.color = Color.argb(210, 79, 195, 247)
+            for (r in arrayOf(
+                pauseTabPrevBtnRect, pauseTabNextBtnRect, pauseLegendBtnRect,
+                pauseWaypointBtnRect, pauseZoomOutBtnRect, pauseZoomInBtnRect, pauseBackBtnRect
+            )) {
+                canvas.drawRoundRect(r, dp(12f), dp(12f), fillPaint)
+                canvas.drawRoundRect(r, dp(12f), dp(12f), strokePaint)
+            }
             textPaint.color = Color.WHITE
+            canvas.drawText("‹ 上页", pauseTabPrevBtnRect.centerX(), pauseTabPrevBtnRect.centerY() + dp(4f), textPaint)
+            canvas.drawText("下页 ›", pauseTabNextBtnRect.centerX(), pauseTabNextBtnRect.centerY() + dp(4f), textPaint)
+            canvas.drawText("图例 Y", pauseLegendBtnRect.centerX(), pauseLegendBtnRect.centerY() + dp(4f), textPaint)
             canvas.drawText("标记路点", pauseWaypointBtnRect.centerX(), pauseWaypointBtnRect.centerY() + dp(4f), textPaint)
-            canvas.drawText("返回 (B)", pauseBackBtnRect.centerX(), pauseBackBtnRect.centerY() + dp(4f), textPaint)
+            canvas.drawText("－", pauseZoomOutBtnRect.centerX(), pauseZoomOutBtnRect.centerY() + dp(4f), textPaint)
+            canvas.drawText("＋", pauseZoomInBtnRect.centerX(), pauseZoomInBtnRect.centerY() + dp(4f), textPaint)
+            canvas.drawText("返回 B", pauseBackBtnRect.centerX(), pauseBackBtnRect.centerY() + dp(4f), textPaint)
             return
         }
 
-        // Hide all gameplay touch clusters on Frontend Episode Selector & non-map Pause menus
+        // Frontend Episode Selector & non-map Pause menus: render mobile D-pad + Confirm (A) + Back (B)
         if (isMenuHiddenContext()) {
+            ensureMenuNavGeometry(width.toFloat(), height.toFloat())
+            drawMenuNavigationCluster(canvas)
+            if (ctx.state == TouchConstants.CTX_PAUSE_MENU_MAP) {
+                fillPaint.color = Color.argb(175, 16, 22, 32)
+                strokePaint.color = Color.argb(210, 79, 195, 247)
+                canvas.drawRoundRect(pauseTabPrevBtnRect, dp(12f), dp(12f), fillPaint)
+                canvas.drawRoundRect(pauseTabPrevBtnRect, dp(12f), dp(12f), strokePaint)
+                canvas.drawRoundRect(pauseTabNextBtnRect, dp(12f), dp(12f), fillPaint)
+                canvas.drawRoundRect(pauseTabNextBtnRect, dp(12f), dp(12f), strokePaint)
+                textPaint.color = Color.WHITE
+                canvas.drawText("‹ 上页", pauseTabPrevBtnRect.centerX(), pauseTabPrevBtnRect.centerY() + dp(4f), textPaint)
+                canvas.drawText("下页 ›", pauseTabNextBtnRect.centerX(), pauseTabNextBtnRect.centerY() + dp(4f), textPaint)
+            }
             return
         }
 
@@ -1671,6 +2181,16 @@ class TouchOverlayView(
             textPaint.color = Color.WHITE
             canvas.drawText("快门 (A)", camShutterBtnRect.centerX(), camShutterBtnRect.centerY() + dp(4f), textPaint)
             canvas.drawText("退出 (B)", camExitBtnRect.centerX(), camExitBtnRect.centerY() + dp(4f), textPaint)
+        } else if (ctx.state == TouchConstants.CTX_PHONE_OR_CAMERA && ctx.isPhoneRinging) {
+            // Subtle incoming-call status badge above the 3D phone body
+            val badge = tmpArcRect
+            badge.set(phoneDirectRect.centerX() - dp(44f), phoneDirectRect.top - dp(28f), phoneDirectRect.centerX() + dp(44f), phoneDirectRect.top - dp(4f))
+            fillPaint.color = Color.argb(185, 24, 78, 38)
+            strokePaint.color = Color.argb(235, 129, 230, 146)
+            canvas.drawRoundRect(badge, dp(12f), dp(12f), fillPaint)
+            canvas.drawRoundRect(badge, dp(12f), dp(12f), strokePaint)
+            textPaint.color = Color.WHITE
+            canvas.drawText("来电中", badge.centerX(), badge.centerY() + dp(3.8f), textPaint)
         }
 
         // 2. Left Stick Visual — always visibly anchored at rest above the radar (GTA:SA style)
@@ -1726,8 +2246,20 @@ class TouchOverlayView(
             val isPressed = activeTouch != null
             val alpha = ((if (isPressed) b.activeAlpha else b.idleAlpha) * 255f).roundToInt().coerceIn(28, 255)
 
-            fillPaint.color = if (isPressed) Color.argb(alpha, 34, 118, 184) else Color.argb(alpha, 14, 19, 28)
-            strokePaint.color = if (isPressed) Color.argb(245, 129, 212, 250) else Color.argb((alpha * 1.15f).roundToInt().coerceAtMost(215), 216, 228, 238)
+            val isRingAnswer = ctx.state == TouchConstants.CTX_PHONE_OR_CAMERA && ctx.isPhoneRinging && b.id == "phone_ok_a"
+            val isRingDecline = ctx.state == TouchConstants.CTX_PHONE_OR_CAMERA && ctx.isPhoneRinging && b.id == "phone_back_b"
+            fillPaint.color = when {
+                isRingAnswer -> Color.argb(if (isPressed) 225 else 155, 42, 148, 62)
+                isRingDecline -> Color.argb(if (isPressed) 225 else 150, 192, 48, 48)
+                isPressed -> Color.argb(alpha, 34, 118, 184)
+                else -> Color.argb(alpha, 14, 19, 28)
+            }
+            strokePaint.color = when {
+                isRingAnswer -> Color.argb(240, 150, 240, 165)
+                isRingDecline -> Color.argb(240, 255, 160, 160)
+                isPressed -> Color.argb(245, 129, 212, 250)
+                else -> Color.argb((alpha * 1.15f).roundToInt().coerceAtMost(215), 216, 228, 238)
+            }
 
             when (b.shape) {
                 TouchShape.CIRCLE -> {
@@ -1981,5 +2513,85 @@ class TouchOverlayView(
             }
             else -> return false
         }
+    }
+
+    private fun computeMenuDpadMask(dx: Float, dy: Float): Int {
+        val dead = menuDpadRadius * 0.16f
+        if (hypot(dx.toDouble(), dy.toDouble()) < dead) return 0
+        var mask = 0
+        val ax = abs(dx)
+        val ay = abs(dy)
+        if (ax >= ay * 0.45f) {
+            mask = mask or (if (dx < 0f) TouchConstants.XINPUT_DPAD_LEFT else TouchConstants.XINPUT_DPAD_RIGHT)
+        }
+        if (ay >= ax * 0.45f) {
+            mask = mask or (if (dy < 0f) TouchConstants.XINPUT_DPAD_UP else TouchConstants.XINPUT_DPAD_DOWN)
+        }
+        return mask
+    }
+
+    private fun drawMenuNavigationCluster(canvas: Canvas) {
+        val cx = menuDpadCenter[0]
+        val cy = menuDpadCenter[1]
+        val r = menuDpadRadius
+
+        // Outer D-pad ring
+        fillPaint.color = Color.argb(72, 16, 22, 30)
+        strokePaint.color = Color.argb(128, 200, 225, 245)
+        canvas.drawCircle(cx, cy, r, fillPaint)
+        canvas.drawCircle(cx, cy, r, strokePaint)
+
+        fun drawArm(rect: RectF, active: Boolean, arrowDir: Int) {
+            fillPaint.color = if (active) Color.argb(170, 79, 195, 247) else Color.argb(105, 28, 36, 48)
+            strokePaint.color = if (active) Color.argb(235, 224, 247, 250) else Color.argb(140, 176, 205, 226)
+            canvas.drawRoundRect(rect, dp(10f), dp(10f), fillPaint)
+            canvas.drawRoundRect(rect, dp(10f), dp(10f), strokePaint)
+            val acx = rect.centerX()
+            val acy = rect.centerY()
+            val s = minOf(rect.width(), rect.height()) * 0.24f
+            iconPath.reset()
+            when (arrowDir) {
+                0 -> { iconPath.moveTo(acx, acy - s); iconPath.lineTo(acx - s, acy + s * 0.7f); iconPath.lineTo(acx + s, acy + s * 0.7f) }
+                1 -> { iconPath.moveTo(acx, acy + s); iconPath.lineTo(acx - s, acy - s * 0.7f); iconPath.lineTo(acx + s, acy - s * 0.7f) }
+                2 -> { iconPath.moveTo(acx - s, acy); iconPath.lineTo(acx + s * 0.7f, acy - s); iconPath.lineTo(acx + s * 0.7f, acy + s) }
+                else -> { iconPath.moveTo(acx + s, acy); iconPath.lineTo(acx - s * 0.7f, acy - s); iconPath.lineTo(acx - s * 0.7f, acy + s) }
+            }
+            iconPath.close()
+            fillPaint.color = if (active) Color.WHITE else Color.argb(210, 232, 242, 248)
+            canvas.drawPath(iconPath, fillPaint)
+        }
+
+        drawArm(menuDpadUpRect, (menuDpadMask and TouchConstants.XINPUT_DPAD_UP) != 0, 0)
+        drawArm(menuDpadDownRect, (menuDpadMask and TouchConstants.XINPUT_DPAD_DOWN) != 0, 1)
+        drawArm(menuDpadLeftRect, (menuDpadMask and TouchConstants.XINPUT_DPAD_LEFT) != 0, 2)
+        drawArm(menuDpadRightRect, (menuDpadMask and TouchConstants.XINPUT_DPAD_RIGHT) != 0, 3)
+
+        // Confirm (A) button
+        val confActive = menuConfirmPointerId != -1
+        fillPaint.color = if (confActive) Color.argb(190, 46, 160, 67) else Color.argb(128, 22, 62, 34)
+        strokePaint.color = if (confActive) Color.argb(245, 220, 255, 226) else Color.argb(185, 118, 222, 138)
+        if (menuGeoIsPause) {
+            canvas.drawRoundRect(menuConfirmRect, dp(12f), dp(12f), fillPaint)
+            canvas.drawRoundRect(menuConfirmRect, dp(12f), dp(12f), strokePaint)
+        } else {
+            canvas.drawOval(menuConfirmRect, fillPaint)
+            canvas.drawOval(menuConfirmRect, strokePaint)
+        }
+        textPaint.color = Color.WHITE
+        canvas.drawText("确认 A", menuConfirmRect.centerX(), menuConfirmRect.centerY() + dp(4f), textPaint)
+
+        // Back (B) button
+        val backActive = menuBackPointerId != -1
+        fillPaint.color = if (backActive) Color.argb(190, 211, 47, 47) else Color.argb(122, 64, 24, 28)
+        strokePaint.color = if (backActive) Color.argb(245, 255, 224, 224) else Color.argb(180, 239, 154, 154)
+        if (menuGeoIsPause) {
+            canvas.drawRoundRect(menuBackRect, dp(12f), dp(12f), fillPaint)
+            canvas.drawRoundRect(menuBackRect, dp(12f), dp(12f), strokePaint)
+        } else {
+            canvas.drawOval(menuBackRect, fillPaint)
+            canvas.drawOval(menuBackRect, strokePaint)
+        }
+        textPaint.color = Color.WHITE
+        canvas.drawText("返回 B", menuBackRect.centerX(), menuBackRect.centerY() + dp(4f), textPaint)
     }
 }

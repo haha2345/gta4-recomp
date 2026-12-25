@@ -60,6 +60,8 @@ static atomic_int g_initialized(0);
 static atomic_int g_loading_active(0);
 static atomic_int g_guest_loading_active(0);
 static atomic_int g_guest_cutscene_active(0);
+static atomic_int g_cutscene_cam_hold(0);
+static atomic_uint64_t g_last_scripted_cam_ns(0);
 static atomic_int g_autoload_transition_loading(0);
 static atomic_int g_paused(0);
 static atomic_int g_live_target_fps(60);
@@ -255,9 +257,9 @@ static void write_guest_settings_table(uint32_t base_va, int mode)
         }
     }
     const char *ns_env = getenv("GTA4_NIGHT_SHADOWS");
-    const uint32_t night_shadows  = (ns_env && atoi(ns_env) > 0) ? 1u : 0u;
+    const uint32_t night_shadows  = (ns_env && ns_env[0]) ? ((atoi(ns_env) > 0) ? 1u : 0u) : ((mode >= 2) ? 1u : 0u);
     const char *hrs_env = getenv("GTA4_HIGH_RES_SHADOWS");
-    const uint32_t shadow_quality = (mode >= 2 && hrs_env && hrs_env[0] == '1') ? 2u : 1u;
+    const uint32_t shadow_quality = (hrs_env && hrs_env[0]) ? ((hrs_env[0] == '1') ? 2u : 1u) : ((mode >= 2) ? 2u : 1u);
     const char *hrr_env = getenv("GTA4_HIGH_RES_REFL");
     const uint32_t refl_res       = (mode >= 2 && hrr_env && hrr_env[0] == '1') ? 2u : 1u;
     const uint32_t water_quality  = (mode >= 2) ? 2u : 1u;
@@ -409,6 +411,7 @@ static atomic_int g_whm_cur_x(0);
 static atomic_int g_whm_cur_y(0);
 static atomic_int g_whm_click_phase(0); /* 0=idle, 1=frame N move(btn=0), 2..3=LMB hold(0,0), 4=release */
 static atomic_int g_pause_rmb_hold_frames(0);
+static atomic_int g_pause_lmb_hold_frames(0);
 static atomic_int g_pause_prev_valid(0);
 static atomic_int g_pause_prev_gx(0);
 static atomic_int g_pause_prev_gy(0);
@@ -540,6 +543,7 @@ static void override_CBike_ProcessPhysics(CPU *c)
 static void override_CCamScripted_Process(CPU *c)
 {
     const uint32_t cam_va = c->ecx;
+    g_last_scripted_cam_ns.store(monotonic_now_ns(), std::memory_order_relaxed);
     const float dt = rf_read_guest_dt(0x01B035CCu);
     const uint32_t frame = rf_read_frame_counter();
     if (cam_va >= 0x00400000u && rf_range_ok(cam_va + 0x60u, 4u, 1)) {
@@ -850,11 +854,43 @@ static void override_CViewportMobilePhone_ResetWindow(CPU *c)
     const int32_t orig_h = orig_y;
     const int32_t orig_w = (int32_t)((float)W * rf_rd_f32(0x0197881Cu));
     const int32_t orig_x = (int32_t)((float)W * rf_rd_f32(0x01978858u));
+    const float orig_asp = rf_rd_f32(vp + 0x2CCu);
     int32_t w_new = (int32_t)lroundf((float)orig_w * aspect_comp);
     if (w_new < 1) w_new = 1;
     if (w_new > W) w_new = W;
     int32_t x_new = (orig_x + orig_w) - w_new;
     if (x_new < 0) x_new = 0;
+
+    /* Lift 3D phone viewport on 16:10 so the bottom keypad row (* 0 #) and bezel
+     * are not clipped past y = H, and compensate [vp+0x2CC] camera aspect for w_new. */
+    const int32_t margin_y = (int32_t)lroundf((float)H * 0.045f);
+    int32_t y_new = orig_y - margin_y;
+    if (y_new < 0) y_new = 0;
+    int32_t h_new = orig_h;
+    if (y_new + h_new > H - margin_y) {
+        h_new = (H - margin_y) - y_new;
+    }
+    if (h_new < 1) h_new = 1;
+
+    float new_asp = orig_asp;
+    if (orig_asp >= 0.4f && orig_asp <= 2.5f) {
+        new_asp = orig_asp * aspect_comp;
+        if (new_asp < 0.4f) new_asp = 0.4f;
+        if (new_asp > 2.5f) new_asp = 2.5f;
+        uint32_t asp_bits = 0u;
+        memcpy(&asp_bits, &new_asp, sizeof(asp_bits));
+        wr32(vp + 0x2CCu, asp_bits);
+    }
+
+    static int32_t s_last_W = -1, s_last_H = -1, s_last_y = -1, s_last_h = -1, s_last_w = -1;
+    if (s_last_W != W || s_last_H != H || s_last_y != y_new || s_last_h != h_new || s_last_w != w_new) {
+        s_last_W = W; s_last_H = H; s_last_y = y_new; s_last_h = h_new; s_last_w = w_new;
+        fprintf(stderr,
+                "[phone_vp] %dx%d asp=%.3f comp=%.4f orig=(%d,%d %dx%d asp=%.3f) -> new=(%d,%d %dx%d asp=%.3f)\n",
+                W, H, aspect, aspect_comp, orig_x, orig_y, orig_w, orig_h, orig_asp,
+                x_new, y_new, w_new, h_new, new_asp);
+        fflush(stderr);
+    }
 
     gta4_lifted_fn set_win = gta4_dispatch_lookup(0x00DC1110u);
     if (set_win && rf_range_ok(c->esp - 32u, 32u, 1)) {
@@ -862,9 +898,9 @@ static void override_CViewportMobilePhone_ResetWindow(CPU *c)
         c->ecx = vp + 0x10u;
         rf_push32(c, 0x3F800000u);      /* maxZ = 1.0f */
         rf_push32(c, 0x00000000u);      /* minZ = 0.0f */
-        rf_push32(c, (uint32_t)orig_h); /* h */
+        rf_push32(c, (uint32_t)h_new);  /* h */
         rf_push32(c, (uint32_t)w_new);  /* w */
-        rf_push32(c, (uint32_t)orig_y); /* y */
+        rf_push32(c, (uint32_t)y_new);  /* y */
         rf_push32(c, (uint32_t)x_new);  /* x */
         rf_push32(c, 0x00F64C2Bu);      /* return addr */
         gta4_call_lifted_orig(set_win, c);
@@ -1006,10 +1042,12 @@ void gta4_fixes_set_rp6_preset_mode(int preset_mode)
     if (norm >= 0 && norm <= 3) {
 #if defined(__APPLE__)
         const int hi_sh = (norm >= 2) ? 1 : 0;
+        const int ns_en = (norm >= 2) ? 1 : 0;
 #else
         const char *hrs_env = getenv("GTA4_HIGH_RES_SHADOWS");
-        const int allow_hi_sh = (hrs_env && hrs_env[0] == '1') ? 1 : 0;
-        const int hi_sh = (norm >= 2 && allow_hi_sh) ? 1 : 0;
+        const int hi_sh = (hrs_env && hrs_env[0]) ? ((hrs_env[0] == '1') ? 1 : 0) : ((norm >= 2) ? 1 : 0);
+        const char *ns_env = getenv("GTA4_NIGHT_SHADOWS");
+        const int ns_en = (ns_env && ns_env[0]) ? ((atoi(ns_env) > 0) ? 1 : 0) : ((norm >= 2) ? 1 : 0);
 #endif
         g_cfg.force_shadow_filter           = GTA4_SHADOW_FILTER_4TAP;
         g_cfg.shadow_softness               = 1.5f;
@@ -1017,8 +1055,8 @@ void gta4_fixes_set_rp6_preset_mode(int preset_mode)
         g_cfg.extra_dynamic_shadows         = 0;
         g_cfg.dynamic_shadow_for_trees      = 0;
         g_cfg.high_resolution_shadows       = hi_sh;
-        g_cfg.high_resolution_night_shadows = hi_sh;
-        g_cfg.vehicle_night_shadows         = hi_sh;
+        g_cfg.high_resolution_night_shadows = ns_en;
+        g_cfg.vehicle_night_shadows         = ns_en;
         const char *af16_env = getenv("GTA4_ULTRA_AF16");
         const int allow_af16 = (af16_env && af16_env[0] == '1') ? 1 : 0;
         g_cfg.anisotropic_filter            = (norm == 1) ? 4 : ((norm >= 2 && allow_af16) ? 16 : 8);
@@ -1333,18 +1371,37 @@ static inline void inspect_ped_tasks(SnapPageCache *cache, uint32_t ped_va,
     }
 }
 
+static std::atomic<int> g_last_logged_pause_screen{-1};
 static void log_touch_ctx_transition(uint64_t state, uint32_t sentinel, uint8_t pause_flag,
-                                     uint32_t pause_mode, uint32_t pidx, uint32_t pinfo_va,
-                                     uint32_t ped_va, uint32_t veh_va)
+                                     uint32_t pause_mode, uint32_t pause_screen,
+                                     int is_pause_map_tab, uint32_t pidx, uint32_t pinfo_va,
+                                     uint32_t ped_va, uint32_t veh_va,
+                                     uint8_t phone_vis, uint8_t phone_cam, uint32_t phone_flags)
 {
     const int s = (int)(state & 0xFull);
-    int prev = g_last_logged_touch_state.load(std::memory_order_relaxed);
-    if (prev != s && g_last_logged_touch_state.exchange(s, std::memory_order_relaxed) != s) {
-        fprintf(stderr,
-                "[touch_ctx] state=%d sentinel=0x%08X pause_flag=%u pause_mode=%u "
-                "pidx=%u pinfo_va=0x%08X ped_va=0x%08X veh_va=0x%08X\n",
-                s, sentinel, (unsigned)pause_flag, pause_mode,
-                pidx, pinfo_va, ped_va, veh_va);
+    const int prev = g_last_logged_touch_state.load(std::memory_order_relaxed);
+    const int ps = (s == (int)GTA4_CTX_PAUSE_MENU_MAP) ? (int)pause_screen : -1;
+    const int prev_ps = g_last_logged_pause_screen.load(std::memory_order_relaxed);
+    if ((prev != s && g_last_logged_touch_state.exchange(s, std::memory_order_relaxed) != s) ||
+        (ps != prev_ps && g_last_logged_pause_screen.exchange(ps, std::memory_order_relaxed) != ps)) {
+        g_last_logged_touch_state.store(s, std::memory_order_relaxed);
+        g_last_logged_pause_screen.store(ps, std::memory_order_relaxed);
+        if (s == (int)GTA4_CTX_PHONE_OR_CAMERA || prev == (int)GTA4_CTX_PHONE_OR_CAMERA) {
+            fprintf(stderr,
+                    "[touch_ctx] state=%d sentinel=0x%08X pause_flag=%u pause_mode=%u "
+                    "pause_screen=%u map_tab=%d phone_vis=%u phone_cam=%u phone_flags=0x%08X "
+                    "pidx=%u pinfo_va=0x%08X ped_va=0x%08X veh_va=0x%08X\n",
+                    s, sentinel, (unsigned)pause_flag, pause_mode,
+                    pause_screen, is_pause_map_tab,
+                    (unsigned)phone_vis, (unsigned)phone_cam, phone_flags,
+                    pidx, pinfo_va, ped_va, veh_va);
+        } else {
+            fprintf(stderr,
+                    "[touch_ctx] state=%d sentinel=0x%08X pause_flag=%u pause_mode=%u "
+                    "pause_screen=%u map_tab=%d pidx=%u pinfo_va=0x%08X ped_va=0x%08X veh_va=0x%08X\n",
+                    s, sentinel, (unsigned)pause_flag, pause_mode,
+                    pause_screen, is_pause_map_tab, pidx, pinfo_va, ped_va, veh_va);
+        }
         fflush(stderr);
     }
 }
@@ -1380,7 +1437,7 @@ static void update_touch_context_snapshot(void)
         const uint64_t fallback_state = loading_host ? (uint64_t)GTA4_CTX_CUTSCENE_LOADING : (uint64_t)GTA4_CTX_FRONTEND_MENU;
         const uint64_t fallback = fallback_state | (0xFull << 20);
         g_touch_context_word.store(fallback, std::memory_order_release);
-        log_touch_ctx_transition(fallback_state, sentinel, 0u, 0u, 0xFFFFFFFFu, 0u, 0u, 0u);
+        log_touch_ctx_transition(fallback_state, sentinel, 0u, 0u, 0u, 0, 0xFFFFFFFFu, 0u, 0u, 0u, 0u, 0u, 0u);
         return;
     }
 
@@ -1390,14 +1447,26 @@ static void update_touch_context_snapshot(void)
     }
 
     uint8_t load_d2 = 0u, load_c2 = 0u, load_d5 = 0u;
-    uint32_t cutscene_ptr = 0u;
+    uint32_t cutscene_state = 0u, cutscene_queued = 0u;
     (void)safe_guest_read8(&cache, 0x01B066D2u, &load_d2);
     (void)safe_guest_read8(&cache, 0x01AFC252u, &load_c2);
     (void)safe_guest_read8(&cache, 0x01B066D5u, &load_d5);
-    (void)safe_guest_read32(&cache, 0x01C2475Cu, &cutscene_ptr);
+    (void)safe_guest_read32(&cache, 0x01C2475Cu, &cutscene_state);
+    (void)safe_guest_read32(&cache, 0x01C25760u, &cutscene_queued);
     (void)load_c2; /* 0x01AFC252 is bDrawSlideshowArtwork (0 during post-frontend "Loading..." spinner) */
     const int guest_loading = (load_d2 != 0u || load_d5 != 0u) ? 1 : 0;
-    const int guest_cutscene = (cutscene_ptr != 0u) ? 1 : 0;
+    const int raw_cutscene = (cutscene_state != 0u || cutscene_queued != 0u) ? 1 : 0;
+    const uint64_t last_scam_ns = g_last_scripted_cam_ns.load(std::memory_order_relaxed);
+    const int scam_active = (last_scam_ns != 0ull && locked_now_ns >= last_scam_ns &&
+                             (locked_now_ns - last_scam_ns) <= 250000000ULL) ? 1 : 0;
+    if (raw_cutscene) {
+        g_cutscene_cam_hold.store(1, std::memory_order_relaxed);
+    } else if (!scam_active) {
+        g_cutscene_cam_hold.store(0, std::memory_order_relaxed);
+    }
+    /* Keep state=8 during TLAD/episode opening title subtitle handoffs while CCamScripted
+     * runs unbroken right after CCutsceneMgr::ms_state/ms_queued drops to 0. */
+    const int guest_cutscene = (raw_cutscene || (g_cutscene_cam_hold.load(std::memory_order_relaxed) && scam_active)) ? 1 : 0;
     g_guest_loading_active.store(guest_loading);
     g_guest_cutscene_active.store(guest_cutscene);
     const int autoload_transition = (g_autoload_transition_loading.load(std::memory_order_acquire) != 0) ? 1 : 0;
@@ -1410,26 +1479,31 @@ static void update_touch_context_snapshot(void)
     (void)safe_guest_read8(&cache, 0x024DBBE2u, &whm_flag);
     (void)safe_guest_read32(&cache, 0x02246EF8u, &ep_sel);
     const int is_pause_active = (pause_flag != 0u && pause_mode != 2u && pause_mode != 6u);
-    const int is_pause_map_tab = (is_pause_active && pause_screen == 4u) ? 1 : 0;
+    /* Verified on TB323FU GTA IV v1.2.0.59: 0x01AF0C40 == 3u is the Pause Map tab (not 4u). */
+    const int is_pause_map_tab = (is_pause_active && pause_screen == 3u) ? 1 : 0;
     const int is_whm_browser = (whm_flag != 0u) ? 1 : 0;
     const int prev_whm = g_whm_prev_flag.exchange(is_whm_browser, std::memory_order_acq_rel);
     if (prev_whm == 0 && is_whm_browser == 1) {
         g_whm_home_pending.store(1, std::memory_order_release);
+        g_whm_move_pending.store(0, std::memory_order_release);
+        g_whm_pending_dx.store(0, std::memory_order_relaxed);
+        g_whm_pending_dy.store(0, std::memory_order_relaxed);
         g_whm_click_phase.store(0, std::memory_order_release);
         g_whm_cur_x.store(0, std::memory_order_relaxed);
         g_whm_cur_y.store(0, std::memory_order_relaxed);
     }
 
-    uint32_t phone_flags = 0u, phone_obj = 0u;
+    uint32_t phone_flags = 0u;
     uint8_t phone_vis = 0u, phone_cam = 0u;
     (void)safe_guest_read32(&cache, 0x02246EA4u, &phone_flags);
     (void)safe_guest_read8(&cache, 0x02246ED7u, &phone_vis);
     (void)safe_guest_read8(&cache, 0x02246EDDu, &phone_cam);
-    (void)safe_guest_read32(&cache, 0x02246EBCu, &phone_obj);
     const int is_phone_ringing = ((phone_flags & 0x1800u) != 0u) ? 1 : 0;
     const int is_phone_camera  = (phone_vis != 0u && phone_cam != 0u) ? 1 : 0;
-    const int is_phone_open    = (phone_vis != 0u && (is_phone_camera || phone_obj != 0u ||
-                                                      (phone_flags & 0x2C0u) != 0u)) ? 1 : 0;
+    /* Verified against .text 0x00F4FB60 / 0x00F55885 / CREATE_MOBILE_PHONE (0x00F762D0):
+     * 0x02246ED7 (phone_vis) is the authoritative phone-open flag; 0x02246EBC and
+     * (phone_flags & 0x2C0u) are only populated during active calls. */
+    const int is_phone_open    = (phone_vis != 0u) ? 1 : 0;
 
     /* Player CPed lookup (L_012620E0) */
     uint32_t ped_va = 0u, pinfo_va = 0u, veh_va = 0u;
@@ -1589,7 +1663,7 @@ static void update_touch_context_snapshot(void)
     word |= ((uint64_t)(owned_slots_mask & 0xFFFFu) << 32);
 
     g_touch_context_word.store(word, std::memory_order_release);
-    log_touch_ctx_transition(state, sentinel, pause_flag, pause_mode, pidx, pinfo_va, ped_va, veh_va);
+    log_touch_ctx_transition(state, sentinel, pause_flag, pause_mode, pause_screen, is_pause_map_tab, pidx, pinfo_va, ped_va, veh_va, phone_vis, phone_cam, phone_flags);
 }
 
 static int parse_load_save_slot(const char *spec)
@@ -1940,9 +2014,19 @@ void gta4_fixes_on_frame_present(void)
 
     update_touch_context_snapshot();
 
-    /* Step queued multi-frame direct-touch mouse click sequences (Pause Map RMB waypoint & Tw@ LMB tap) */
+    /* Step queued multi-frame direct-touch mouse click sequences (Pause Map LMB/RMB & Tw@ LMB tap) */
 #if !defined(_WIN32)
     if (gta4_input_push_mouse_delta) {
+        int lmb_left = g_pause_lmb_hold_frames.load(std::memory_order_relaxed);
+        if (lmb_left > 0) {
+            if (lmb_left == 1) {
+                g_pause_lmb_hold_frames.store(0, std::memory_order_relaxed);
+                gta4_input_push_mouse_delta(0.0f, 0.0f, 0x00u, 0.0f);
+            } else {
+                g_pause_lmb_hold_frames.store(lmb_left - 1, std::memory_order_relaxed);
+                gta4_input_push_mouse_delta(0.0f, 0.0f, 0x01u, 0.0f);
+            }
+        }
         int rmb_left = g_pause_rmb_hold_frames.load(std::memory_order_relaxed);
         if (rmb_left > 0) {
             if (rmb_left == 1) {
@@ -2244,22 +2328,25 @@ void gta4_fixes_on_direct_touch_cursor(float norm_x, float norm_y, int action, f
     if (is_whm) {
         const int32_t prev_x = g_whm_cur_x.exchange(gx, std::memory_order_relaxed);
         const int32_t prev_y = g_whm_cur_y.exchange(gy, std::memory_order_relaxed);
+        const int32_t ddx = gx - prev_x;
+        const int32_t ddy = gy - prev_y;
         if (action == 0) {
-            g_whm_pending_dx.store(gx - prev_x, std::memory_order_relaxed);
-            g_whm_pending_dy.store(gy - prev_y, std::memory_order_relaxed);
+            g_whm_pending_dx.fetch_add(ddx, std::memory_order_relaxed);
+            g_whm_pending_dy.fetch_add(ddy, std::memory_order_relaxed);
             g_whm_move_pending.store(1, std::memory_order_release);
         } else if (action == 1) {
-            g_whm_pending_dx.store(gx - prev_x, std::memory_order_relaxed);
-            g_whm_pending_dy.store(gy - prev_y, std::memory_order_relaxed);
+            /* Single source of truth: accumulate into override_GET_MOUSE_INPUT only (no double-push). */
+            g_whm_pending_dx.fetch_add(ddx, std::memory_order_relaxed);
+            g_whm_pending_dy.fetch_add(ddy, std::memory_order_relaxed);
             g_whm_move_pending.store(1, std::memory_order_release);
 #if !defined(_WIN32)
-            if (gta4_input_push_mouse_delta) {
-                gta4_input_push_mouse_delta((float)(gx - prev_x), (float)(gy - prev_y), 0x01u, wheel_delta);
+            if (wheel_delta != 0.0f && gta4_input_push_mouse_delta) {
+                gta4_input_push_mouse_delta(0.0f, 0.0f, 0x00u, wheel_delta);
             }
 #endif
         } else if (action == 2) {
-            g_whm_pending_dx.store(gx - prev_x, std::memory_order_relaxed);
-            g_whm_pending_dy.store(gy - prev_y, std::memory_order_relaxed);
+            g_whm_pending_dx.fetch_add(ddx, std::memory_order_relaxed);
+            g_whm_pending_dy.fetch_add(ddy, std::memory_order_relaxed);
             g_whm_move_pending.store(1, std::memory_order_release);
             g_whm_click_phase.store(1, std::memory_order_release);
         } else if (action == 4) {
@@ -2285,7 +2372,19 @@ void gta4_fixes_on_direct_touch_cursor(float norm_x, float norm_y, int action, f
             if (gta4_input_push_mouse_delta) {
                 const float dx = had_prev ? (float)(gx - px) : 0.0f;
                 const float dy = had_prev ? (float)(gy - py) : 0.0f;
-                gta4_input_push_mouse_delta(dx, dy, 0x01u, wheel_delta);
+                const uint32_t btn_mask = (dx == 0.0f && dy == 0.0f && wheel_delta != 0.0f) ? 0x00u : 0x01u;
+                gta4_input_push_mouse_delta(dx, dy, btn_mask, wheel_delta);
+            }
+#endif
+        } else if (action == 2) {
+            /* 3-frame LMB click at (gx, gy) for Pause Menu top tabs & non-map list rows */
+            g_pause_prev_gx.store(gx, std::memory_order_relaxed);
+            g_pause_prev_gy.store(gy, std::memory_order_relaxed);
+            g_pause_prev_valid.store(1, std::memory_order_release);
+            g_pause_lmb_hold_frames.store(3, std::memory_order_release);
+#if !defined(_WIN32)
+            if (gta4_input_push_mouse_delta) {
+                gta4_input_push_mouse_delta(0.0f, 0.0f, 0x01u, 0.0f);
             }
 #endif
         } else if (action == 3) {
@@ -2299,7 +2398,9 @@ void gta4_fixes_on_direct_touch_cursor(float norm_x, float norm_y, int action, f
         } else if (action == 4) {
             g_pause_prev_valid.store(0, std::memory_order_release);
 #if !defined(_WIN32)
-            if (gta4_input_push_mouse_delta && g_pause_rmb_hold_frames.load(std::memory_order_relaxed) == 0) {
+            if (gta4_input_push_mouse_delta &&
+                g_pause_rmb_hold_frames.load(std::memory_order_relaxed) == 0 &&
+                g_pause_lmb_hold_frames.load(std::memory_order_relaxed) == 0) {
                 gta4_input_push_mouse_delta(0.0f, 0.0f, 0x00u, wheel_delta);
             }
 #endif

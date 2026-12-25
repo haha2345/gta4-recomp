@@ -1302,15 +1302,14 @@ extern "C" void gta4_native_aud_dir_atten_5ch(CPU *c) {
             const uint32x4_t gt = vcgtq_f32(cur, cand);
             vst1q_f32(out_f + blk, vbslq_f32(gt, cur, cand));
         }
-        /* Vectorize 4x3-float directional slots (skipping slots 2 and 3): out_f[12..23] */
+        /* Vectorize 4x3-float directional slots (out_f[12..23]): matches L_01236EB0_orig,
+         * which skips eax==2 and eax==3 without advancing ecx/edx, packing c_idx 0,1,4,5 contiguously. */
         for (int blk = 12; blk < 24; blk += 4) {
             const float32x4_t cand = vmulq_n_f32(vld1q_f32(src_f + blk), lw);
             const float32x4_t cur  = vld1q_f32(out_f + blk);
             const uint32x4_t gt = vcgtq_f32(cur, cand);
             vst1q_f32(out_f + blk, vbslq_f32(gt, cur, cand));
         }
-        /* Restore slots 2 and 3 (indices 18..23)? Actually slots 2,3 weren't skipped in 6-lane?
-         * Wait: 4 slots * 3 floats = 12 floats = indices 12..23 (for c_idx = 0,1,4,5)! */
 #else
         for (int m = 0; m < 12; ++m) {
             const float cand = src_f[m] * lw;
@@ -2878,6 +2877,8 @@ extern "C" void gta4_native_aud_ima_adpcm_decode(CPU *c) {
         }
         int32_t pred = static_cast<int32_t>(static_cast<int16_t>(rd16(state_va)));
         int32_t idx  = static_cast<int32_t>(rd8(state_va + 2u));
+        if (idx < 0) idx = 0;
+        else if (idx > 0x58) idx = 0x58;
         const uint16_t *step_tbl = reinterpret_cast<const uint16_t *>(GTA4_PTR(GVA(0x01808EB0u)));
         const int32_t  *idx_tbl  = reinterpret_cast<const int32_t  *>(GTA4_PTR(GVA(0x01808F64u)));
         while (cur_dst < end_va) {

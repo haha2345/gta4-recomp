@@ -87,6 +87,8 @@ typedef struct {
     uint8_t  point_sprite_enable;  /* 1: substitute BuiltInPointCoord in PS for POINTLIST sprites */
     uint8_t  override_depth_out;   /* 1: honor disable_depth_out verbatim instead of global env */
     uint8_t  ps_fp16_rt_clamp_mask;/* bit i: MRT i is R16F/G16R16F/A16B16G16R16F -> NClamp(±65504) */
+    uint32_t hw_pcf_mask;          /* bit s: PS 2D sampler s uses OpImageSampleDref* + compareEnable=VK_TRUE */
+    uint32_t depth_sampler_mask;   /* bit s: PS sampler s reads depth/INTZ/R32F texture (keep FP32 + taint downstream) */
 } gta4_vk_spv_options_t;
 
 typedef struct {

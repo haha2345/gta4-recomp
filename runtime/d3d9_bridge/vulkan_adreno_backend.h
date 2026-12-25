@@ -619,6 +619,7 @@ public:
     std::atomic<uint64_t>                                           stat_pso_misses{0};
     std::atomic<uint64_t>                                           stat_pso_async_done{0};
     std::atomic<uint64_t>                                           stat_pso_prewarmed{0};
+    std::atomic<uint64_t>                                           stat_pso_failed{0};
     std::atomic<uint64_t>                                           stat_spv_cache_hits{0};
 
     /* Clean-room device-local SPIR-V & G4VK PSO recipe caches (zero Rockstar assets in repo!) */
@@ -628,6 +629,8 @@ public:
     std::unordered_map<G4SpvKey, VkAdrenoShader, G4SpvKeyHash>      global_spv_cache;
     std::unordered_map<G4SpvKey, G4SpvDiskEntry, G4SpvKeyHash>      spv_disk_map;
     std::atomic<bool>                                               spv_dirty{false};
+    std::atomic<uint32_t>                                           spv_dirty_count{0};
+    std::atomic<uint64_t>                                           spv_last_save_ms{0};
     std::atomic<bool>                                               spv_scan_done{false};
     std::mutex                                                      recipes_mtx;
     std::unordered_map<VkAdrenoPsoKey, G4VkRecipeEntry, VkAdrenoPsoKeyHash> pso_recipes;
@@ -689,10 +692,10 @@ public:
                                 uint64_t raw_vs_hash = 0ull, uint64_t vs_vkey = 0ull,
                                 uint64_t raw_ps_hash = 0ull, uint64_t ps_vkey = 0ull);
     void prewarm_builtin_helper_psos(VkFormat hist_fmt);
-    void save_pipeline_cache(bool flush_spv_disk = true);
+    void save_pipeline_cache(bool flush_spv_disk = true, bool force_spv_save = true);
     void request_save_pipeline_cache();
     void load_spv_cache();
-    void save_spv_cache();
+    void save_spv_cache(bool force = true);
     void load_pso_recipes();
     void save_pso_recipes();
     void prewarm_saved_recipes();

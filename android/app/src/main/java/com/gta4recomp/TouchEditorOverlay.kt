@@ -53,12 +53,14 @@ class TouchEditorOverlay(
     private var gridSnapEnabled = true
     private var symmetryGuidesEnabled = true
     private var inspectorMode = 0 // 0=Selected Button, 1=Stick/Cam/Steer/Gyro Global Tuning
+    private var drawerExpanded = true
 
     private val tabButtons = mutableMapOf<String, Button>()
     private lateinit var canvasView: EditorCanvasView
     private lateinit var inspectorScroll: ScrollView
     private lateinit var inspectorHost: LinearLayout
     private lateinit var inspectorModeBtn: Button
+    private lateinit var drawerToggleBtn: Button
 
     private fun dp(v: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
@@ -120,6 +122,25 @@ class TouchEditorOverlay(
             rebuildInspector()
         }
         topBar.addView(inspectorModeBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+            marginEnd = dp(4)
+        })
+
+        drawerToggleBtn = makeCompactBtn("收起属性") {
+            drawerExpanded = !drawerExpanded
+            inspectorScroll.visibility = if (drawerExpanded) View.VISIBLE else View.GONE
+            drawerToggleBtn.text = if (drawerExpanded) "收起属性" else "展开属性"
+            canvasView.invalidate()
+        }
+        topBar.addView(drawerToggleBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+            marginEnd = dp(4)
+        })
+
+        topBar.addView(makeCompactBtn("取消") {
+            visibility = View.GONE
+            onCloseEditor()
+        }.apply {
+            setBackgroundColor(Color.parseColor("#5C2323"))
+        }, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
             marginEnd = dp(4)
         })
 
@@ -382,7 +403,7 @@ class TouchEditorOverlay(
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(10), dp(16), dp(6))
         }
-        val labelEt = EditText(context).apply { hint = "按键名称 (例如: 狙击 / 快速保存)"; setText("CUSTOM") }
+        val labelEt = EditText(context).apply { hint = "按键名称 (例如: 狙击 / 快速保存)"; setText("KEY") }
         val shapeSpin = makeSimpleSpinner(arrayOf("圆形", "胶囊", "踏板"), 1) {}
         var tapSpec = TouchActionSpec.dik(TouchConstants.DIK_7)
         var holdSpec = TouchActionSpec()
@@ -586,8 +607,11 @@ class TouchEditorOverlay(
             }
         }
 
+        private fun effectiveCanvasWidth(): Float =
+            if (drawerExpanded) (width - dp(295)).toFloat().coerceAtLeast(width * 0.55f) else width.toFloat()
+
         override fun onTouchEvent(event: MotionEvent): Boolean {
-            val w = (width - dp(295)).toFloat().coerceAtLeast(width * 0.55f)
+            val w = effectiveCanvasWidth()
             val h = height.toFloat()
             val x = event.x; val y = event.y
             val r = RectF()
@@ -597,14 +621,14 @@ class TouchEditorOverlay(
                     val list = workingProfile.buttonsForTab(currentTab)
                     for (i in list.indices.reversed()) {
                         val b = list[i]
-                        btnRect(b, width.toFloat(), h, r)
+                        btnRect(b, w, h, r)
                         r.inset(-dpf(8f), -dpf(8f))
                         if (r.contains(x, y)) {
                             draggingId = b.id
                             selectedButtonId = b.id
                             inspectorMode = 0
                             inspectorModeBtn.text = "摇杆/视角/陀螺仪"
-                            dragOffX = b.nx * width - x
+                            dragOffX = b.nx * w - x
                             dragOffY = b.ny * h - y
                             rebuildInspector()
                             invalidate()
@@ -614,7 +638,7 @@ class TouchEditorOverlay(
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val b = workingProfile.buttonsForTab(currentTab).firstOrNull { it.id == draggingId } ?: return false
-                    var nx = ((x + dragOffX) / width.toFloat()).coerceIn(0.04f, 0.96f)
+                    var nx = ((x + dragOffX) / w).coerceIn(0.04f, 0.96f)
                     var ny = ((y + dragOffY) / h).coerceIn(0.06f, 0.94f)
                     if (gridSnapEnabled) {
                         nx = (nx * 50f).roundToInt() / 50f
@@ -635,7 +659,7 @@ class TouchEditorOverlay(
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            val w = width.toFloat()
+            val w = effectiveCanvasWidth()
             val h = height.toFloat()
             if (w <= 0f || h <= 0f) return
 

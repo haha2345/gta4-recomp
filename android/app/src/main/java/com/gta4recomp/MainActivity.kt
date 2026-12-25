@@ -70,14 +70,15 @@ import kotlin.math.asin
 import kotlin.math.atan2
 
 /**
- * Retroid Pocket 6 (Snapdragon 8 Gen 2 / Adreno 740, arm64-v8a) Launcher & Game Activity
+ * Android ARM64 (Snapdragon 8 Elite Gen 5 / Adreno 840) Mobile-Native Landscape Launcher & Game Activity
  * for Grand Theft Auto IV: The Complete Edition (gta4-recomp).
  *
- * - Dark AMOLED (#0B0E14 / #141923) handheld-first UI with GTA IV / TLAD / TBoGT selector cards
- * - Single-row Performance Preset, 1.0x/1.25x/1.40x UI scale, Auto(FW)/Retro/Xbox glyph mode
- * - 200Hz L2-gated IMU Gyro fine-aiming, [FW: Retro/Xbox] swap = userSwap xor hwRetroSwap
- * - SELECT + L1 toggleable Micro-HUD (FPS / P99 / Watt / SoC°C), BYOG check, PC <-> RP6 saves
- * - Pocket lifecycle: onPause/screen-off freeze, <20ms surface resume, <=5% / 30s Suspend Guard
+ * - Full-screen mobile-native landscape UI with GTA IV / TLAD / TBoGT trilogy cards
+ * - Clean Display / Controls / Saves settings cards + collapsible Advanced section
+ * - Touch-first overlay that auto-hides when a physical Bluetooth/USB gamepad is connected
+ * - 200Hz L2-gated IMU Gyro fine-aiming, customizable WYSIWYG touch layout & remap dialogs
+ * - Toggleable Micro-HUD (FPS / P99 / Watt / SoC°C), local game-data verification, PC/Mac save import/export
+ * - Pocket lifecycle: onPause/screen-off freeze, fast surface resume, <=5% / 30s Suspend Guard
  */
 class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDeviceListener, SensorEventListener {
 
@@ -106,7 +107,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
 
         private const val PREFS_NAME = "gta4_recomp_rp6_prefs"
         private const val DEFAULT_DIR_Y700 = "/sdcard/Download/GTAIV"
-        private const val DEFAULT_DIR_DOWNLOAD = "/sdcard/Download/GTAIV-RP6"
+        private const val DEFAULT_DIR_DOWNLOAD = "/sdcard/Download/GTAIV-Android"
         private const val DEFAULT_DIR_STORAGE = "/storage/emulated/0/GTAIV"
 
         private const val REQ_PICK_GAME_DIR = 2001
@@ -117,69 +118,70 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         private const val MAX_SAVE_BYTES = 16L * 1024L * 1024L
         private const val SUSPEND_GUARD_DELAY_MS = 30_000L
 
-        private val EPISODE_TITLES = arrayOf("GTA IV", "TLAD", "TBoGT")
+        private val EPISODE_TITLES = arrayOf("GTA IV", "失落与诅咒", "夜生活之曲")
         private val EPISODE_SUBS = arrayOf(
-            "Niko Bellic\n--episode=iv",
-            "The Lost & Damned\n--episode=tlad",
-            "Ballad of Gay Tony\n--episode=tbogt"
+            "尼可·贝利克 · 自由城主线",
+            "The Lost & Damned",
+            "Ballad of Gay Tony"
         )
 
         private val PRESET_LABELS = arrayOf(
-            "0: Y700 16:10 Flagship High (Auto-Bypass)",
-            "1: Y700 16:10 Eco Endurance (<4.8W)",
-            "2: Y700 16:10 Bypass Ultra (Max)"
+            "均衡高画质（推荐）",
+            "省电长续航（<4.8W）",
+            "自定义高画质"
         )
         private val TARGET_FPS_LABELS = arrayOf(
-            "60 Hz 丝滑稳帧 (120Hz 2:1 默认)",
-            "90 Hz 高刷",
-            "120 Hz 原生满帧",
-            "165 Hz",
-            "Unlocked (0)"
+            "60 FPS 稳帧（推荐）",
+            "90 FPS 高刷",
+            "120 FPS 满帧",
+            "165 FPS",
+            "不限帧率"
         )
         private val TARGET_FPS_VALUES = intArrayOf(60, 90, 120, 165, 0)
         private val SCALE_PRESET_LABELS = arrayOf(
-            "0: Performance 50% (1520x952)",
-            "1: Balanced 63% (1920x1200 Default)",
-            "2: Quality 75% (2280x1428)",
-            "3: Native 100% (3040x1904)"
+            "流畅 50%（1520×952）",
+            "均衡 63%（1920×1200）",
+            "高清 75%（2280×1428）",
+            "原生 100%（3040×1904）"
         )
+        // Order strictly matches native gta4_d3d9_upscaler_mode_t (runtime/d3d9_bridge/d3d9_backend.h)
         private val UPSCALER_LABELS = arrayOf(
-            "0: SGSR v2 时域超分 (Y700 默认推荐)",
-            "1: AMD FSR 1.0 (EASU+RCAS FP16)",
-            "2: SGSR v1 空间 5-Tap",
-            "3: Bilinear / Off"
+            "关闭 / 双线性缩放",
+            "SGSR v1 空间超分",
+            "AMD FSR 1.0 超分",
+            "SGSR v2 时域超分（推荐）"
         )
         private val UI_SCALE_LABELS = arrayOf(
-            "0: 1.0x (8.8\" Tablet Default)",
-            "1: 1.15x (Balanced)",
-            "2: 1.25x (Large)"
+            "标准 1.0x（推荐）",
+            "适中 1.15x",
+            "放大 1.25x"
         )
         private val GLYPH_MODE_LABELS = arrayOf(
-            "0: Auto [Follow FW]",
-            "1: Retro (B/A/Y/X)",
-            "2: Xbox (A/B/X/Y)",
-            "3: Original PC"
+            "自动匹配",
+            "Nintendo / 复古 (B/A/Y/X)",
+            "Xbox 布局 (A/B/X/Y)",
+            "原始 PC 按键"
         )
-        private val MICRO_HUD_LABELS = arrayOf("0: Off", "1: Compact", "2: Detailed")
+        private val MICRO_HUD_LABELS = arrayOf("关闭", "精简", "详细")
         private val BACKEND_LABELS = arrayOf(
-            "0: System Adreno Vulkan + Native Backend (Y700 默认旗舰)",
-            "1: System Adreno Vulkan + DXVK-Native (调试回退)"
+            "原生 Adreno Vulkan 1.4（默认）",
+            "DXVK-Native（调试回退）"
         )
         private val GPU_POWER_LABELS = arrayOf(
-            "0: Eco 电池续航甜点 (<5.0W 60Hz)",
-            "1: Balanced ADPF 旗舰均衡 (默认)",
-            "2: Max Turbo 旁路满血高刷 (90/120Hz)"
+            "节能模式（60Hz）",
+            "均衡模式（ADPF 推荐）",
+            "性能模式（高刷满血）"
         )
-        private val AA_LABELS = arrayOf("0: Off", "1: FXAA 3.11 (<0.7ms)", "2: SMAA 1x")
-        private val SHADOW_LABELS = arrayOf("0: Off", "1: 4-tap PCF (Default)", "2: 16-tap PCF")
+        private val AA_LABELS = arrayOf("关闭", "FXAA 抗锯齿", "SMAA 抗锯齿")
+        private val SHADOW_LABELS = arrayOf("关闭", "标准 PCF（推荐）", "高质量 16-tap PCF")
         private val TEST_SCENE_LABELS = arrayOf(
-            "0: Normal (Continue Current Save)",
-            "1: Official 3D Benchmark (-benchmark, Skip Menus)",
-            "2: Scene R1 — Night Dock & Safehouse (SGTA410)",
-            "3: Scene R2 — Star Junction Heavy Rain (SGTA411)",
-            "4: Scene R3 — Helicopter & Skyline (SGTA412)",
-            "5: Scene R4 — City Street & Interior (SGTA413)",
-            "6: Scene R5/R6 — TLAD / TBoGT Action (SGTA414)"
+            "正常开始（读取当前存档）",
+            "官方 3D 基准测试",
+            "测试场景 R1 — 夜景码头 (SGTA410)",
+            "测试场景 R2 — 暴雨星光大道 (SGTA411)",
+            "测试场景 R3 — 直升机天际线 (SGTA412)",
+            "测试场景 R4 — 白昼街道 (SGTA413)",
+            "测试场景 R6 — TBoGT 夜景 (SGTA414)"
         )
         private val TEST_SCENE_SAVES = arrayOf(
             "", "", "SGTA410", "SGTA411", "SGTA412", "SGTA413", "SGTA414"
@@ -280,7 +282,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
     private lateinit var rootFrame: FrameLayout
     private lateinit var rootLayout: LinearLayout
     private lateinit var launcherScroll: ScrollView
-    private lateinit var rightPane: LinearLayout
+    private lateinit var advancedSectionBox: LinearLayout
+    private lateinit var advancedToggleBtn: Button
     private lateinit var microHudView: TextView
     private lateinit var lowBatteryBanner: TextView
 
@@ -366,14 +369,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
     private var inputManager: InputManager? = null
     private var sensorManager: SensorManager? = null
     private var gyroSensor: Sensor? = null
-    private var retroidRetroFirmwareMode = false
-    private val slotIsRetroidController = booleanArrayOf(false, false)
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val suspendGuardRunnable = Runnable {
         if (gameRunning) {
             val res = nativeLowBatteryEmergencySave("background_30s")
-            mainHandler.post { statusText.text = "Suspend Guard: $res" }
+            mainHandler.post { statusText.text = "后台诊断快照（不含游戏存档）：$res" }
         }
     }
 
@@ -626,30 +627,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
     override fun onInputDeviceRemoved(deviceId: Int) = refreshConnectedPads()
     override fun onInputDeviceChanged(deviceId: Int) = refreshConnectedPads()
 
-    private fun queryRetroidRetroFirmwareMode(): Boolean {
-        return try {
-            val cls = Class.forName("android.os.SystemProperties")
-            val get = cls.getMethod("get", String::class.java, String::class.java)
-            val v = get.invoke(null, "persist.sys.gamepad.type", "") as? String
-            v?.trim() == "0"
-        } catch (_: Exception) {
-            false
-        }
-    }
-
-    private fun isRetroidControllerDevice(dev: InputDevice?): Boolean {
-        if (dev == null) return false
-        val name = dev.name ?: ""
-        return dev.vendorId == 0x2022 ||
-            name.contains("Retroid Pocket", ignoreCase = true) ||
-            (!dev.isExternal && Build.MODEL.contains("Retroid", ignoreCase = true))
-    }
-
-    private fun detectRetroidRetroAbxy(slot: Int = 0): Boolean =
-        retroidRetroFirmwareMode && slotIsRetroidController.getOrElse(slot) { false }
-
     private fun refreshConnectedPads() {
-        retroidRetroFirmwareMode = queryRetroidRetroFirmwareMode()
         val prev0 = padStates[0].deviceId
         val prev1 = padStates[1].deviceId
 
@@ -660,9 +638,24 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             if (dev.isVirtual) continue
             val src = dev.sources
             if ((src and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE) hasMouse = true
-            val isPad = ((src and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD) ||
+            val isPadSrc = ((src and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD) ||
                 ((src and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK)
-            if (isPad) padDevices.add(dev)
+            if (isPadSrc) {
+                val keys = dev.hasKeys(
+                    KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_BUTTON_B,
+                    KeyEvent.KEYCODE_BUTTON_X, KeyEvent.KEYCODE_BUTTON_Y
+                )
+                val hasGamepadKeys = keys.count { it } >= 2
+                val hasStickAxes = dev.getMotionRange(MotionEvent.AXIS_X) != null &&
+                    dev.getMotionRange(MotionEvent.AXIS_Y) != null
+                val hasSecondaryAxisOrHat = dev.getMotionRange(MotionEvent.AXIS_Z) != null ||
+                    dev.getMotionRange(MotionEvent.AXIS_RZ) != null ||
+                    dev.getMotionRange(MotionEvent.AXIS_HAT_X) != null ||
+                    dev.getMotionRange(MotionEvent.AXIS_HAT_Y) != null
+                if (hasGamepadKeys || (hasStickAxes && hasSecondaryAxisOrHat)) {
+                    padDevices.add(dev)
+                }
+            }
         }
 
         val internal = padDevices.firstOrNull { !it.isExternal }
@@ -687,16 +680,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             touchOverlayView.physicalMouseAttached = hasMouse
             touchOverlayView.onPhysicalPadInventoryChanged(new0 != -1)
         }
-        slotIsRetroidController[0] = isRetroidControllerDevice(slot0Dev)
-        slotIsRetroidController[1] = isRetroidControllerDevice(slot1Dev)
 
         if (::padStatusText.isInitialized) {
-            val p1Name = slot0Dev?.name ?: "Touch-First (No Physical Pad)"
-            val fwTag = if (slotIsRetroidController[0]) {
-                if (retroidRetroFirmwareMode) " [FW: Retro]" else " [FW: Xbox]"
-            } else ""
-            val p2Name = slot1Dev?.name ?: "None"
-            padStatusText.text = "P1: $p1Name$fwTag | P2: $p2Name"
+            padStatusText.text = if (slot0Dev != null) {
+                val p2Tag = if (slot1Dev != null) " · P2: ${slot1Dev.name}" else ""
+                "手柄已接入：${slot0Dev.name}$p2Tag（虚拟按键已自动隐藏）"
+            } else {
+                "触控模式（接入手柄后自动隐藏虚拟按键）"
+            }
         }
         syncInputProfileToNative()
         pushLiveUiConfig()
@@ -793,7 +784,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
 
         if (!gameRunning || launcherOverlayVisible) {
             if (action == KeyEvent.ACTION_DOWN || action == KeyEvent.ACTION_UP) {
-                val swap = (::swapAbxyCheck.isInitialized && swapAbxyCheck.isChecked) xor detectRetroidRetroAbxy()
+                val swap = (::swapAbxyCheck.isInitialized && swapAbxyCheck.isChecked)
                 val confirmKey = if (swap) KeyEvent.KEYCODE_BUTTON_B else KeyEvent.KEYCODE_BUTTON_A
                 val backKey = if (swap) KeyEvent.KEYCODE_BUTTON_A else KeyEvent.KEYCODE_BUTTON_B
                 if (keyCode == backKey || keyCode == KeyEvent.KEYCODE_BACK) {
@@ -835,14 +826,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             ((src and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK)
         val slot = resolvePadSlot(event.deviceId)
         val st = padStates[slot]
+        val eventDev = InputDevice.getDevice(event.deviceId)
+        val isRealPhysicalPad = isGamepadSource && eventDev != null && !eventDev.isVirtual
 
-        val customMapped = if (isGamepadSource && ::touchProfile.isInitialized) {
-            val dev = InputDevice.getDevice(event.deviceId)
-            val vp = if (dev != null) String.format("%04X:%04X", dev.vendorId, dev.productId) else "default"
+        val customMapped = if (isRealPhysicalPad && ::touchProfile.isInitialized) {
+            val vp = String.format("%04X:%04X", eventDev.vendorId, eventDev.productId)
             touchProfile.gamepad.remapFor(vp).keyMap[keyCode]
         } else null
 
-        if (isGamepadSource && ::touchOverlayView.isInitialized) {
+        if (isRealPhysicalPad && ::touchOverlayView.isInitialized) {
             touchOverlayView.notifyPhysicalGamepadActivity()
         }
 
@@ -926,13 +918,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             return super.dispatchGenericMotionEvent(event)
         }
 
-        if (::touchOverlayView.isInitialized) {
-            touchOverlayView.notifyPhysicalGamepadActivity()
-        }
-
         val slot = resolvePadSlot(event.deviceId)
         val st = padStates[slot]
         val dev = InputDevice.getDevice(event.deviceId)
+        if (dev != null && !dev.isVirtual && ::touchOverlayView.isInitialized) {
+            touchOverlayView.notifyPhysicalGamepadActivity()
+        }
         val vp = if (dev != null) String.format("%04X:%04X", dev.vendorId, dev.productId) else "default"
         val customAxisMap = if (::touchProfile.isInitialized) touchProfile.gamepad.remapFor(vp).axisMap else emptyMap()
 
@@ -1014,7 +1005,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         KeyEvent.KEYCODE_L -> 0x26; KeyEvent.KEYCODE_SHIFT_LEFT -> 0x2A; KeyEvent.KEYCODE_Z -> 0x2C
         KeyEvent.KEYCODE_X -> 0x2D; KeyEvent.KEYCODE_C -> 0x2E; KeyEvent.KEYCODE_V -> 0x2F
         KeyEvent.KEYCODE_B -> 0x30; KeyEvent.KEYCODE_N -> 0x31; KeyEvent.KEYCODE_M -> 0x32
+        KeyEvent.KEYCODE_MINUS -> 0x0C; KeyEvent.KEYCODE_EQUALS -> 0x0D
+        KeyEvent.KEYCODE_LEFT_BRACKET -> 0x1A; KeyEvent.KEYCODE_RIGHT_BRACKET -> 0x1B
+        KeyEvent.KEYCODE_SEMICOLON -> 0x27; KeyEvent.KEYCODE_APOSTROPHE -> 0x28
+        KeyEvent.KEYCODE_GRAVE -> 0x29; KeyEvent.KEYCODE_BACKSLASH -> 0x2B
+        KeyEvent.KEYCODE_COMMA -> 0x33; KeyEvent.KEYCODE_PERIOD -> 0x34
+        KeyEvent.KEYCODE_SLASH -> 0x35; KeyEvent.KEYCODE_SHIFT_RIGHT -> 0x36
         KeyEvent.KEYCODE_ALT_LEFT -> 0x38; KeyEvent.KEYCODE_SPACE -> 0x39
+        KeyEvent.KEYCODE_CTRL_RIGHT -> 0x9D; KeyEvent.KEYCODE_ALT_RIGHT -> 0xB8
         KeyEvent.KEYCODE_DPAD_UP -> 0xC8; KeyEvent.KEYCODE_DPAD_LEFT -> 0xCB
         KeyEvent.KEYCODE_DPAD_RIGHT -> 0xCD; KeyEvent.KEYCODE_DPAD_DOWN -> 0xD0
         else -> 0
@@ -1104,11 +1102,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             val pct = (level * 100) / scale
             if (pct in 0..5 && plugged == 0) {
                 lowBatteryBanner.visibility = View.VISIBLE
-                lowBatteryBanner.text = "LOW BATTERY ($pct%): Emergency atomic save triggered!"
+                lowBatteryBanner.text = "电量过低（$pct%）：已写入诊断快照（不含游戏存档，请手动保存）"
                 if (gameRunning && !lowBatterySaveTriggered) {
                     lowBatterySaveTriggered = true
                     val res = nativeLowBatteryEmergencySave("low_battery_${pct}pct")
-                    statusText.text = "Battery Guard: $res"
+                    statusText.text = "低电量诊断快照（不含游戏存档）：$res"
                 }
             } else if (pct > 7 || plugged != 0) {
                 lowBatterySaveTriggered = false
@@ -1217,22 +1215,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
     private fun showLauncherOverlay() {
         launcherOverlayVisible = true
         releaseHeldControls()
-        statusText.text = "Paused UI (B / BACK to resume) — ${nativeGetRuntimeStatus()}"
+        statusText.text = "已暂停返回界面（按 B / 返回继续）"
         setGameFullscreenMode(false)
     }
 
     @Suppress("DEPRECATION")
     private fun setGameFullscreenMode(fullscreen: Boolean) {
         if (fullscreen) {
-            launcherScroll.visibility = View.GONE
-            launchButton.visibility = View.GONE
-            if (::runBenchmarkButton.isInitialized) runBenchmarkButton.visibility = View.GONE
-            stopButton.visibility = View.GONE
-            rootLayout.fitsSystemWindows = false
-            rootLayout.setPadding(0, 0, 0, 0)
-            rightPane.setPadding(0, 0, 0, 0)
-            (surfaceView.layoutParams as LinearLayout.LayoutParams).bottomMargin = 0
-            surfaceView.requestLayout()
+            rootLayout.visibility = View.GONE
 
             val lp = window.attributes
             lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
@@ -1254,19 +1244,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             applyPreferredDisplayRefreshRate(resolveEffectiveTargetFps())
         } else {
             applyEdgeGestureExclusion(false)
-            launcherScroll.visibility = View.VISIBLE
+            rootLayout.visibility = View.VISIBLE
             launchButton.visibility = View.VISIBLE
             if (::runBenchmarkButton.isInitialized) {
                 runBenchmarkButton.visibility = if (gameRunning) View.GONE else View.VISIBLE
             }
             stopButton.visibility = if (gameRunning) View.VISIBLE else View.GONE
-            launchButton.text = if (gameRunning) "RESUME GAME  [BACK / B]" else "LAUNCH GAME  [START]"
-            rootLayout.fitsSystemWindows = true
-            rootLayout.setPadding(dp(20), dp(14), dp(20), dp(24))
+            launchButton.text = if (gameRunning) "继续游戏" else "开始游戏"
             rootLayout.requestApplyInsets()
-            rightPane.setPadding(dp(12), 0, 0, 0)
-            (surfaceView.layoutParams as LinearLayout.LayoutParams).bottomMargin = dp(12)
-            surfaceView.requestLayout()
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 window.insetsController?.show(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
@@ -1352,27 +1337,36 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
 
     private fun buildHandheldUi() {
         rootFrame = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#0B0E14"))
+            setBackgroundColor(Color.parseColor("#090C12"))
         }
 
+        // Full-screen game SurfaceView always stays at layer 0 (no wasted empty black pane in launcher)
+        surfaceView = SurfaceView(this).apply {
+            isFocusable = false
+            holder.setFormat(PixelFormat.RGBX_8888)
+            val (fixedW, fixedH) = getScreenLandscapeDims()
+            holder.setFixedSize(fixedW, fixedH)
+            holder.addCallback(this@MainActivity)
+        }
+        rootFrame.addView(surfaceView, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        ))
+
+        // Full-screen modern mobile landscape launcher overlay
         rootLayout = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             fitsSystemWindows = true
-            setBackgroundColor(Color.parseColor("#0B0E14"))
-            setPadding(dp(20), dp(14), dp(20), dp(24))
+            setBackgroundColor(Color.parseColor("#0B0E16"))
+            setPadding(dp(24), dp(18), dp(24), dp(18))
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 setOnApplyWindowInsetsListener { v, insets ->
-                    if (!gameRunning || launcherOverlayVisible) {
-                        val ins = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-                        v.setPadding(
-                            maxOf(dp(20), ins.left + dp(8)),
-                            maxOf(dp(14), ins.top + dp(4)),
-                            maxOf(dp(20), ins.right + dp(8)),
-                            maxOf(dp(24), ins.bottom + dp(8))
-                        )
-                    } else {
-                        v.setPadding(0, 0, 0, 0)
-                    }
+                    val ins = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                    v.setPadding(
+                        maxOf(dp(24), ins.left + dp(12)),
+                        maxOf(dp(18), ins.top + dp(8)),
+                        maxOf(dp(24), ins.right + dp(12)),
+                        maxOf(dp(18), ins.bottom + dp(8))
+                    )
                     insets
                 }
             }
@@ -1380,50 +1374,71 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
 
         val launchId = View.generateViewId()
 
-        launcherScroll = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.4f)
-            isFillViewport = true
-        }
-        val form = LinearLayout(this).apply {
+        // --- Left Hero Column (38%): Branding, Input Status, Trilogy Cards, Launch CTA ---
+        val heroPane = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(4), 0, dp(12), dp(24))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.86f).apply {
+                marginEnd = dp(18)
+            }
+            setPadding(dp(18), dp(18), dp(18), dp(16))
+            background = GradientDrawable().apply {
+                colors = intArrayOf(Color.parseColor("#131B2A"), Color.parseColor("#0E131D"))
+                orientation = GradientDrawable.Orientation.TL_BR
+                cornerRadius = dp(18).toFloat()
+                setStroke(dp(1), Color.parseColor("#243248"))
+            }
         }
-
-        form.addView(TextView(this).apply {
-            text = "GTA IV: TCE Recomp · Legion Y700 Gen5 (8.8\" 3040×1904 16:10)"
-            setTextColor(Color.WHITE)
-            textSize = 18f
+        heroPane.addView(TextView(this).apply {
+            text = "GRAND THEFT AUTO IV"
+            setTextColor(Color.parseColor("#4FC3F7"))
+            textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
+            letterSpacing = 0.14f
+        })
+        heroPane.addView(TextView(this).apply {
+            text = "GTA IV 完整版"
+            setTextColor(Color.WHITE)
+            textSize = 26f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, dp(2), 0, dp(2))
+        })
+        heroPane.addView(TextView(this).apply {
+            text = "移动端原生重编译 · 触控 / 手柄自适应"
+            setTextColor(Color.parseColor("#90A4AE"))
+            textSize = 12f
+            setPadding(0, 0, 0, dp(10))
         })
         padStatusText = TextView(this).apply {
-            text = "P1: Touch-First (No Physical Pad) | P2: None"
+            text = "触控模式（接入手柄后自动隐藏虚拟按键）"
+            setTextColor(Color.parseColor("#B3E5FC"))
+            textSize = 11f
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#172738"))
+                cornerRadius = dp(10).toFloat()
+                setStroke(dp(1), Color.parseColor("#295070"))
+            }
+        }
+        heroPane.addView(padStatusText, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(14) })
+
+        heroPane.addView(TextView(this).apply {
+            text = "选择章节"
             setTextColor(Color.parseColor("#B0BEC5"))
             textSize = 12f
-            setPadding(0, dp(2), 0, dp(2))
-        }
-        form.addView(padStatusText)
-
-        statusText = TextView(this).apply {
-            text = "Ready (D-Pad/L1/R1 navigate, A select, START launch)"
-            setTextColor(Color.parseColor("#4FC3F7"))
-            textSize = 12f
-            setPadding(0, dp(2), 0, dp(6))
-        }
-        form.addView(statusText)
-
-        // --- 1. Trilogy Episode Selector Cards ---
-        form.addView(makeSectionHeader("1. Episode Selector (GTA IV / TLAD / TBoGT)"))
-        val epRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(2), 0, dp(6))
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, 0, 0, dp(6))
+        })
+        val epCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
         }
         for (idx in 0..2) {
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER
                 isFocusable = true
                 isClickable = true
-                setPadding(dp(8), dp(10), dp(8), dp(10))
+                setPadding(dp(14), dp(11), dp(14), dp(11))
                 setOnClickListener {
                     selectEpisode(idx)
                     persistPrefs()
@@ -1433,26 +1448,101 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                     setTextColor(Color.WHITE)
                     textSize = 15f
                     typeface = Typeface.DEFAULT_BOLD
-                    gravity = Gravity.CENTER
                 })
                 addView(TextView(this@MainActivity).apply {
                     text = EPISODE_SUBS[idx]
                     setTextColor(Color.parseColor("#90A4AE"))
-                    textSize = 10f
-                    gravity = Gravity.CENTER
+                    textSize = 11f
                     setPadding(0, dp(2), 0, 0)
                 })
             }
             episodeCards[idx] = card
-            epRow.addView(card, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                if (idx < 2) marginEnd = dp(6)
-            })
+            epCol.addView(card, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { if (idx < 2) bottomMargin = dp(8) })
         }
-        form.addView(epRow)
+        heroPane.addView(epCol)
         refreshEpisodeCardStyles()
 
-        // --- 2. Performance Preset & Separated 3K Upscaler ---
-        form.addView(makeSectionHeader("2. Display, 16:10 3D Scale & Upscaler"))
+        // Flexible spacer pushes launch CTA cleanly to the bottom of the hero card
+        heroPane.addView(View(this), LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+        ))
+
+        launchButton = Button(this).apply {
+            id = launchId
+            text = "开始游戏"
+            setTextColor(Color.WHITE)
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            isAllCaps = false
+            isFocusable = true
+            setPadding(dp(16), dp(13), dp(16), dp(13))
+            background = GradientDrawable().apply {
+                colors = intArrayOf(Color.parseColor("#1E88E5"), Color.parseColor("#1565C0"))
+                orientation = GradientDrawable.Orientation.LEFT_RIGHT
+                cornerRadius = dp(12).toFloat()
+            }
+            setOnClickListener { onLaunchClicked() }
+        }
+        heroPane.addView(launchButton, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(10) })
+
+        stopButton = makeButton("退出当前游戏") { onStopClicked() }.apply {
+            visibility = View.GONE
+        }
+        heroPane.addView(stopButton, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(8) })
+
+        statusText = TextView(this).apply {
+            text = "准备就绪"
+            setTextColor(Color.parseColor("#81D4FA"))
+            textSize = 11f
+            setPadding(0, dp(8), 0, 0)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        heroPane.addView(statusText)
+        rootLayout.addView(heroPane)
+
+        // --- Right Settings Column (62%): Clean Grouped Mobile Cards ---
+        launcherScroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.38f)
+            isFillViewport = true
+            isVerticalScrollBarEnabled = false
+        }
+        val form = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 0, dp(4), dp(16))
+        }
+
+        fun makeSettingsCard(title: String): LinearLayout {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(16), dp(12), dp(16), dp(12))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#111722"))
+                    cornerRadius = dp(14).toFloat()
+                    setStroke(dp(1), Color.parseColor("#1F2B3E"))
+                }
+            }
+            card.addView(TextView(this).apply {
+                text = title
+                setTextColor(Color.parseColor("#4FC3F7"))
+                textSize = 13f
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(0, 0, 0, dp(6))
+            })
+            form.addView(card, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(12) })
+            return card
+        }
+
+        // Card 1: 显示与画质
+        val gfxCard = makeSettingsCard("显示与画质")
         presetSpinner = makeSpinner(PRESET_LABELS).apply {
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
@@ -1480,24 +1570,33 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                 override fun onNothingSelected(p: AdapterView<*>?) {}
             }
         }
-        form.addView(makeLabeledRow("Render Profile", presetSpinner))
-        form.addView(makeLabeledRow("Refresh Target", targetFpsSpinner))
-        form.addView(makeLabeledRow("3D Internal Scale", scalePresetSpinner))
-        form.addView(makeLabeledRow("3D->3K Upscaler", upscalerSpinner))
-
+        gfxCard.addView(makeLabeledRow("画质预设", presetSpinner))
+        gfxCard.addView(makeLabeledRow("目标帧率", targetFpsSpinner))
+        gfxCard.addView(makeLabeledRow("渲染清晰度", scalePresetSpinner))
+        gfxCard.addView(makeLabeledRow("超分算法", upscalerSpinner))
         customPresetBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setPadding(dp(8), dp(4), dp(8), dp(2))
         }
         aaSpinner = makeSpinner(AA_LABELS)
         shadowSpinner = makeSpinner(SHADOW_LABELS)
-        customPresetBox.addView(makeLabeledRow("Anti-Aliasing", aaSpinner))
-        customPresetBox.addView(makeLabeledRow("Cascade Shadows", shadowSpinner))
-        form.addView(customPresetBox)
+        customPresetBox.addView(makeLabeledRow("抗锯齿", aaSpinner))
+        customPresetBox.addView(makeLabeledRow("阴影质量", shadowSpinner))
+        gfxCard.addView(customPresetBox)
 
-        // --- 3. Tablet Controls, Keybindings & Micro-HUD ---
-        form.addView(makeSectionHeader("3. 8.8\" Tablet Controls, Touch Editor & Keybindings"))
+        // Card 2: 操控与体验
+        val ctrlCard = makeSettingsCard("操控与体验")
+        val quickRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(2), 0, dp(8))
+        }
+        quickRow.addView(makeButton("编辑触控按键布局") { openTouchEditor(fromGame = false) },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+        quickRow.addView(makeButton("手柄 / 键鼠映射") { openControllerRemapDialog() },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        ctrlCard.addView(quickRow)
+
         uiScaleSpinner = makeSpinner(UI_SCALE_LABELS).apply {
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) { pushLiveUiConfig() }
@@ -1510,37 +1609,25 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                 override fun onNothingSelected(p: AdapterView<*>?) {}
             }
         }
-        microHudSpinner = makeSpinner(MICRO_HUD_LABELS).apply {
-            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) { pushLiveUiConfig() }
-                override fun onNothingSelected(p: AdapterView<*>?) {}
-            }
-        }
-        form.addView(makeLabeledRow("Small-Screen UI Scale", uiScaleSpinner))
-        form.addView(makeLabeledRow("Button Glyph Mode", glyphModeSpinner))
-        form.addView(makeLabeledRow("Micro-HUD (SELECT+L1)", microHudSpinner))
+        ctrlCard.addView(makeLabeledRow("界面文字缩放", uiScaleSpinner))
+        ctrlCard.addView(makeLabeledRow("按键图标风格", glyphModeSpinner))
 
-        swapAbxyCheck = makeCheckBox("Swap ABXY (userSwap xor hwRetroSwap)", false).apply {
+        gyroCheck = makeCheckBox("开镜时启用陀螺仪微调瞄准", true).apply {
             setOnCheckedChangeListener { _, _ -> pushLiveUiConfig() }
         }
-        pillBackdropCheck = makeCheckBox("High-Contrast Subtitle/Help Pill Backdrop (>=7:1)", true).apply {
-            setOnCheckedChangeListener { _, _ -> pushLiveUiConfig() }
-        }
-        gyroCheck = makeCheckBox("L2 > 0.25 Gyroscope Fine-Aiming (200 Hz IMU)", true).apply {
-            setOnCheckedChangeListener { _, _ -> pushLiveUiConfig() }
-        }
-        touchShortcutsCheck = makeCheckBox("Tap HUD Shortcuts (Radar Map / Phone / Radio)", true).apply {
-            setOnCheckedChangeListener { _, _ -> pushLiveUiConfig() }
-        }
-        rumbleCheck = makeCheckBox("Silver-Core Dual-Motor Haptic Rumble", true).apply {
+        rumbleCheck = makeCheckBox("启用震动反馈", true).apply {
             setOnCheckedChangeListener { _, checked -> nativeSetRumbleEnabled(checked) }
         }
-        skipIntroCheck = makeCheckBox("跳过开场动画 (Skip Intro Logos & Legal · 默认开启)", true)
-        form.addView(swapAbxyCheck)
-        form.addView(pillBackdropCheck)
-        form.addView(gyroCheck)
-        form.addView(skipIntroCheck)
-
+        touchShortcutsCheck = makeCheckBox("允许点击地图 / 手机等 HUD 快捷交互", true).apply {
+            setOnCheckedChangeListener { _, _ -> pushLiveUiConfig() }
+        }
+        swapAbxyCheck = makeCheckBox("交换手柄 A/B 与 X/Y 按键", false).apply {
+            setOnCheckedChangeListener { _, _ -> pushLiveUiConfig() }
+        }
+        pillBackdropCheck = makeCheckBox("高对比度字幕底板", true).apply {
+            setOnCheckedChangeListener { _, _ -> pushLiveUiConfig() }
+        }
+        ctrlCard.addView(gyroCheck)
         gyroSensText = TextView(this).apply {
             text = "1.0x"
             setTextColor(Color.WHITE)
@@ -1559,50 +1646,25 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                 override fun onStopTrackingTouch(sb: SeekBar?) {}
             })
         }
-        form.addView(LinearLayout(this).apply {
+        ctrlCard.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), 0, 0, dp(4))
             addView(TextView(this@MainActivity).apply {
-                text = "Gyro Aim Sensitivity"
+                text = "陀螺仪灵敏度"
                 setTextColor(Color.parseColor("#CFD8DC"))
                 textSize = 12f
-            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            addView(gyroSensSeek, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.1f))
+            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f))
+            addView(gyroSensSeek, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f))
             addView(gyroSensText, LinearLayout.LayoutParams(dp(42), ViewGroup.LayoutParams.WRAP_CONTENT))
         })
-        form.addView(touchShortcutsCheck)
-        form.addView(rumbleCheck)
+        ctrlCard.addView(rumbleCheck)
+        ctrlCard.addView(touchShortcutsCheck)
+        ctrlCard.addView(swapAbxyCheck)
+        ctrlCard.addView(pillBackdropCheck)
 
-        val cfgRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(6), 0, dp(2))
-        }
-        cfgRow.addView(makeButton("编辑触控布局 (WYSIWYG)") { openTouchEditor(fromGame = false) },
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
-        cfgRow.addView(makeButton("实体手柄 / 键鼠设置") { openControllerRemapDialog() },
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        form.addView(cfgRow)
-
-        // --- 4. Y700 Adreno 840 Graphics Backend & Bypass Charging ---
-        form.addView(makeSectionHeader("4. Y700 Adreno 840 渲染后端与旁路供电"))
-        backendSpinner = makeSpinner(BACKEND_LABELS)
-        gpuPowerSpinner = makeSpinner(GPU_POWER_LABELS)
-        form.addView(makeLabeledRow("Graphics Backend", backendSpinner))
-        form.addView(makeLabeledRow("GPU Power Policy", gpuPowerSpinner))
-        bypassStatusText = TextView(this).apply {
-            text = "供电状态：检测中..."
-            setTextColor(Color.parseColor("#81C784"))
-            textSize = 11f
-            setPadding(0, dp(3), 0, dp(4))
-        }
-        form.addView(bypassStatusText)
-        btnInitBackend = makeButton("检测 System Adreno Vulkan 1.4 能力") { persistPrefs(); runDriverInit() }
-        form.addView(btnInitBackend, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(2) })
-
-        // --- 5. BYOG Directory & Save Portability ---
-        form.addView(makeSectionHeader("5. BYOG 游戏目录校验 & PC ↔ Mac ↔ Y700 存档互通"))
+        // Card 3: 游戏数据与存档
+        val dataCard = makeSettingsCard("游戏数据与存档")
         gameDirText = TextView(this).apply {
             text = currentGameDir
             setTextColor(Color.WHITE)
@@ -1611,43 +1673,66 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             ellipsize = TextUtils.TruncateAt.MIDDLE
             isFocusable = true
             isClickable = true
-            background = makeFocusableCardBg("#141923")
+            background = makeFocusableCardBg("#161E2C")
             setPadding(dp(10), dp(8), dp(10), dp(8))
             setOnClickListener { showEditGamePathDialog() }
         }
-        form.addView(gameDirText)
+        dataCard.addView(gameDirText)
         byogHealthText = TextView(this).apply {
-            text = "Health: pending verification"
+            text = "等待校验游戏文件完整性..."
             setTextColor(Color.parseColor("#A5D6A7"))
             textSize = 11f
-            setPadding(0, dp(4), 0, dp(4))
+            setPadding(0, dp(4), 0, dp(6))
         }
-        form.addView(byogHealthText)
-
+        dataCard.addView(byogHealthText)
         val dirRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        dirRow.addView(makeButton("Browse Folder") { launchFolderPicker() },
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
-        dirRow.addView(makeButton("Verify BYOG") { persistPrefs(); runAssetVerification() },
+        dirRow.addView(makeButton("选择目录") { launchFolderPicker() },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+        dirRow.addView(makeButton("校验数据") { persistPrefs(); runAssetVerification() },
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        form.addView(dirRow)
+        dataCard.addView(dirRow)
 
-        grantStorageButton = makeButton("Grant All Files Access (Android 11+ / TF Card)") {
+        grantStorageButton = makeButton("授予所有文件访问权限") {
             requestExternalStorageAccess()
         }.apply { visibility = View.GONE }
-        form.addView(grantStorageButton, LinearLayout.LayoutParams(
+        dataCard.addView(grantStorageButton, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(4) })
+        ).apply { topMargin = dp(6) })
 
         val saveRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(6), 0, dp(8))
+            setPadding(0, dp(8), 0, 0)
         }
-        importSaveButton = makeButton("导入 PC / Mac 存档") { launchImportSavePicker() }
-        exportSaveButton = makeButton("导出 Y700 存档") { launchExportSavePicker() }
-        saveRow.addView(importSaveButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        importSaveButton = makeButton("导入存档") { launchImportSavePicker() }
+        exportSaveButton = makeButton("导出存档") { launchExportSavePicker() }
+        saveRow.addView(importSaveButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
         saveRow.addView(exportSaveButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        form.addView(saveRow)
+        dataCard.addView(saveRow)
 
+        // Card 4: 高级与调试（默认折叠，保持主界面清爽）
+        advancedSectionBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(0, dp(8), 0, 0)
+        }
+        advancedToggleBtn = makeButton("展开高级与调试选项 ▾") {
+            val show = advancedSectionBox.visibility != View.VISIBLE
+            advancedSectionBox.visibility = if (show) View.VISIBLE else View.GONE
+            advancedToggleBtn.text = if (show) "收起高级与调试选项 ▴" else "展开高级与调试选项 ▾"
+        }
+        form.addView(advancedToggleBtn, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(6) })
+
+        microHudSpinner = makeSpinner(MICRO_HUD_LABELS).apply {
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) { pushLiveUiConfig() }
+                override fun onNothingSelected(p: AdapterView<*>?) {}
+            }
+        }
+        backendSpinner = makeSpinner(BACKEND_LABELS)
+        gpuPowerSpinner = makeSpinner(GPU_POWER_LABELS)
+        skipIntroCheck = makeCheckBox("跳过开场动画（默认开启）", true)
         testSceneSpinner = makeSpinner(TEST_SCENE_LABELS).apply {
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
@@ -1658,58 +1743,38 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                 override fun onNothingSelected(p: AdapterView<*>?) {}
             }
         }
-        form.addView(makeLabeledRow("Test Scene / Save Quick-Load", testSceneSpinner))
-
-        launcherScroll.addView(form)
-        rootLayout.addView(launcherScroll)
-
-        // Right pane: SurfaceView + Launch / Stop
-        rightPane = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.9f)
-            setPadding(dp(12), 0, 0, 0)
+        bypassStatusText = TextView(this).apply {
+            text = "供电状态：检测中..."
+            setTextColor(Color.parseColor("#81C784"))
+            textSize = 11f
+            setPadding(0, dp(4), 0, dp(4))
         }
-        surfaceView = SurfaceView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply {
-                bottomMargin = dp(12)
-            }
-            isFocusable = false
-            holder.setFormat(PixelFormat.RGBX_8888)
-            val (fixedW, fixedH) = getScreenLandscapeDims()
-            holder.setFixedSize(fixedW, fixedH)
-            holder.addCallback(this@MainActivity)
-        }
-        rightPane.addView(surfaceView)
-
-        launchButton = makeButton("LAUNCH GAME  [START]") { onLaunchClicked() }.apply {
-            id = launchId
-            textSize = 15f
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-        }
-        rightPane.addView(launchButton, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(8) })
-
-        runBenchmarkButton = makeButton("RUN 3D BENCHMARK") {
+        btnInitBackend = makeButton("检测 Vulkan 1.4 图形驱动能力") { persistPrefs(); runDriverInit() }
+        runBenchmarkButton = makeButton("运行官方 3D 基准测试") {
             if (::testSceneSpinner.isInitialized) {
                 testSceneSpinner.setSelection(1)
             }
             launchBenchmarkMode = true
             onLaunchClicked()
-        }.apply {
-            textSize = 13f
-            setPadding(dp(12), dp(9), dp(12), dp(9))
         }
-        rightPane.addView(runBenchmarkButton, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(8) })
 
-        stopButton = makeButton("Stop Game") { onStopClicked() }.apply { visibility = View.GONE }
-        rightPane.addView(stopButton, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ))
+        advancedSectionBox.addView(makeLabeledRow("性能监测浮窗", microHudSpinner))
+        advancedSectionBox.addView(makeLabeledRow("渲染后端", backendSpinner))
+        advancedSectionBox.addView(makeLabeledRow("功耗调度策略", gpuPowerSpinner))
+        advancedSectionBox.addView(makeLabeledRow("快速场景入口", testSceneSpinner))
+        advancedSectionBox.addView(skipIntroCheck)
+        advancedSectionBox.addView(bypassStatusText)
+        val advBtnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(4), 0, dp(4))
+        }
+        advBtnRow.addView(btnInitBackend, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+        advBtnRow.addView(runBenchmarkButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        advancedSectionBox.addView(advBtnRow)
+        form.addView(advancedSectionBox)
 
-        rootLayout.addView(rightPane)
+        launcherScroll.addView(form)
+        rootLayout.addView(launcherScroll)
         rootFrame.addView(rootLayout, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
         ))
@@ -2010,14 +2075,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         val dev = if (padStates[0].deviceId > 0) InputDevice.getDevice(padStates[0].deviceId) else null
         val vidPid = if (dev != null) String.format("%04X:%04X", dev.vendorId, dev.productId) else "default"
         val remap = touchProfile.gamepad.remapFor(vidPid)
-        val aMap = ByteArray(6) { -1 }
-        val aInv = ByteArray(6) { 0 }
-        remap.axisMap.forEach { (src, dst) ->
-            if (src in 0..5 && dst in 0..5) {
-                aMap[src] = dst.toByte()
-                aInv[src] = if (remap.axisInvert.contains(src)) 1 else 0
-            }
-        }
+        val aMap = ByteArray(6) { -1 } // Kotlin dispatchGenericMotionEvent owns MotionEvent.AXIS_* -> 0..5 mapping
+        val aInv = ByteArray(6) { i -> if (remap.axisInvert.contains(i)) 1 else 0 }
         nativeSetPadRemap(0, ByteArray(32) { -1 }, aMap, aInv)
     }
 
@@ -2084,7 +2143,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             uiScaleSpinner.selectedItemPosition,
             pillBackdropCheck.isChecked,
             effGlyph,
-            retroidRetroFirmwareMode && slotIsRetroidController[0],
+            false,
             effSwap,
             gyroCheck.isChecked,
             gyroSens,
@@ -2130,22 +2189,27 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         val dir = currentGameDir
         if (needsAllFilesAccess(dir)) {
             updateStoragePermissionBanner()
-            byogHealthText.text = "Health: Grant All Files Access to verify $dir"
+            byogHealthText.text = "请先授予「所有文件访问权限」以校验 $dir"
             byogHealthText.setTextColor(Color.parseColor("#FFB74D"))
             return "PERMISSION_REQUIRED"
         }
         val res = nativeVerifyAssets(dir)
-        byogHealthText.text = "Health: $res"
+        val isOk = res.startsWith("OK:")
+        byogHealthText.text = if (isOk) {
+            "游戏文件完整，已就绪（IV / TLAD / TBoGT）"
+        } else {
+            "游戏文件校验未通过：$res"
+        }
         byogHealthText.setTextColor(
-            if (res.startsWith("OK:")) Color.parseColor("#A5D6A7") else Color.parseColor("#EF5350")
+            if (isOk) Color.parseColor("#A5D6A7") else Color.parseColor("#EF5350")
         )
-        statusText.text = res
+        statusText.text = if (isOk) "游戏数据校验通过，点击「开始游戏」进入" else res
         return res
     }
 
     private fun onLaunchClicked() {
         if (stoppingInProgress || (!gameRunning && nativeIsGameRunning())) {
-            statusText.text = "Please wait: previous session is stopping..."
+            statusText.text = "正在退出上一局游戏，请稍候..."
             return
         }
         if (gameRunning) {
@@ -2159,7 +2223,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         if (needsAllFilesAccess(currentGameDir)) {
             updateStoragePermissionBanner()
             requestExternalStorageAccess()
-            statusText.text = "Grant All Files Access for $currentGameDir, then press Launch again"
+            statusText.text = "请先授予「所有文件访问权限」后再开始游戏"
             return
         }
         val assetCheck = runAssetVerification()
@@ -2171,7 +2235,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
 
         val useDxvk = resolveShouldUseDxvkBackend()
         if (useDxvk && !ensureDxvkLibraryLoaded()) {
-            statusText.text = "ERROR: Failed to load libdxvk_d3d9.so on demand"
+            statusText.text = "错误：未能加载 libdxvk_d3d9.so 兼容渲染后端"
             return
         }
 
@@ -2218,16 +2282,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                 registerGyroListenerIfNeeded()
                 updateMicroHudVisibility()
                 if (::touchOverlayView.isInitialized) {
-                    touchOverlayView.visibility = View.VISIBLE
                     touchOverlayView.setGameSessionActive(true)
                 }
                 val suffix = if (sceneMsg.isNotEmpty()) " [$sceneMsg]" else ""
-                statusText.text = "Launched (${EPISODE_TITLES[selectedEpisode]}) — $drvResult$suffix"
+                statusText.text = "已启动 ${EPISODE_TITLES[selectedEpisode]}$suffix"
                 pollGameLifecycle()
             } else {
                 launcherOverlayVisible = true
                 setGameFullscreenMode(false)
-                statusText.text = "Failed to start native game thread"
+                statusText.text = "启动原生游戏线程失败"
             }
         }
     }
@@ -2241,7 +2304,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             unregisterGyroListener()
             releaseHeldControls()
             updateActionButtonsEnabled()
-            statusText.text = "Exited — ${nativeGetRuntimeStatus()}"
+            statusText.text = "游戏已退出 — ${nativeGetRuntimeStatus()}"
             setGameFullscreenMode(false)
             return
         }
@@ -2257,12 +2320,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             stoppingInProgress = false
             launcherOverlayVisible = true
             updateActionButtonsEnabled()
-            statusText.text = "Stopped — ${nativeGetRuntimeStatus()}"
+            statusText.text = "游戏已停止 — ${nativeGetRuntimeStatus()}"
             setGameFullscreenMode(false)
         } else {
             stoppingInProgress = true
             updateActionButtonsEnabled()
-            launchButton.text = "STOPPING..."
+            launchButton.text = "正在退出..."
             pollStopCompletion()
         }
     }
@@ -2274,7 +2337,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             stoppingInProgress = false
             launcherOverlayVisible = true
             updateActionButtonsEnabled()
-            statusText.text = "Stopped — ${nativeGetRuntimeStatus()}"
+            statusText.text = "游戏已停止 — ${nativeGetRuntimeStatus()}"
             setGameFullscreenMode(false)
             return
         }
@@ -2399,7 +2462,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
     @Suppress("DEPRECATION")
     private fun launchImportSavePicker() {
         if (gameRunning || stoppingInProgress) {
-            statusText.text = "Stop the game before importing save files"
+            statusText.text = "请先退出当前游戏，再导入存档"
             return
         }
         startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -2434,7 +2497,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         }?.sortedByDescending { it.lastModified() } ?: emptyList()
 
         if (slots.isEmpty()) {
-            statusText.text = "No SGTA400..SGTA415 save found yet in ${saveDir.absolutePath}"
+            statusText.text = "暂未找到可导出的存档文件（SGTA400..SGTA415）"
             return
         }
         fun startCreateDoc(slotFile: File) {
@@ -2809,7 +2872,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         } else {
             scalePresetSpinner.setSelection(p.getInt("scalePreset", 0).coerceIn(0, SCALE_PRESET_LABELS.lastIndex))
         }
-        upscalerSpinner.setSelection(p.getInt("upscaler", 0).coerceIn(0, UPSCALER_LABELS.lastIndex))
+        if (!p.getBoolean("migrated_upscaler_enum_v2", false)) {
+            upscalerSpinner.setSelection(3) // Default SGSR v2 (matches GTA4_UPSCALER_SGSR2 = 3)
+            p.edit().putInt("upscaler", 3).putBoolean("migrated_upscaler_enum_v2", true).commit()
+        } else {
+            upscalerSpinner.setSelection(p.getInt("upscaler", 3).coerceIn(0, UPSCALER_LABELS.lastIndex))
+        }
         aaSpinner.setSelection(p.getInt("aaMode", 1))
         shadowSpinner.setSelection(p.getInt("shadowFilter", 1))
         uiScaleSpinner.setSelection(p.getInt("uiScale", 0).coerceIn(0, UI_SCALE_LABELS.lastIndex)) // Default 1.0x for 8.8" tablet
@@ -2836,14 +2904,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
 
     private fun dp(v: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
-
-    private fun makeSectionHeader(text: String) = TextView(this).apply {
-        this.text = text
-        setTextColor(Color.parseColor("#4FC3F7"))
-        textSize = 13f
-        typeface = Typeface.DEFAULT_BOLD
-        setPadding(0, dp(10), 0, dp(4))
-    }
 
     private fun makeSpinner(items: Array<String>): Spinner {
         val adapter = object : ArrayAdapter<String>(this, android.R.layout.simple_spinner_item, items) {

@@ -254,6 +254,11 @@ static void try_load_rp6_assets(const char *game_dir) {
         snprintf(whm_path, sizeof(whm_path), "%s/plugins/GTA4.CHS/whm_table.dat", game_dir);
         snprintf(custom_path, sizeof(custom_path), "%s/plugins/GTA4.CHS/custom_translations.json", game_dir);
         (void)gta4_font_load_chs_tables(whm_path, custom_path);
+        char btn_wtd[1024], fe_wtd[1024];
+        snprintf(btn_wtd, sizeof(btn_wtd), "%s/pc/textures/buttons_360.wtd", game_dir);
+        snprintf(fe_wtd, sizeof(fe_wtd), "%s/pc/textures/frontend_360.wtd", game_dir);
+        (void)gta4_rp6_register_button_hashes_from_wtd(btn_wtd);
+        (void)gta4_rp6_register_button_hashes_from_wtd(fe_wtd);
     }
     const char *asset_dirs[] = {
         "build/assets",

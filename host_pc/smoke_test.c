@@ -207,9 +207,10 @@ static void smoke_rumble_handler(const gta4_rumble_event_t *ev, void *user) {
 }
 
 int main(int argc, char **argv) {
+    const char *env_game_dir = getenv("GTA4_GAME_DIR");
     const char *game_dir = (argc > 1)
         ? argv[1]
-        : "/mnt/d/BaiduNetdiskDownload/Grand Theft Auto IV-TCE";
+        : ((env_game_dir && env_game_dir[0]) ? env_game_dir : "/mnt/d/BaiduNetdiskDownload/Grand Theft Auto IV-TCE");
 
     char exe_path[1024];
     snprintf(exe_path, sizeof(exe_path), "%s/GTAIV.exe", game_dir);

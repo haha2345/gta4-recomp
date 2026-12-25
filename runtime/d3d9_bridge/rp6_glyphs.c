@@ -373,13 +373,14 @@ int gta4_rp6_extract_font_atlas_bgra(const char *entry_name,
 }
 
 /* ============================================================================
- * Button Texture Hash Registry (buttons_360.wtd / controller.dds)
+ * Button Texture Hash Registry (buttons_360.wtd / frontend_360.wtd / controller.dds)
  * ============================================================================ */
 #define GTA4_BTN_HASH_CAP 256u
 
 typedef struct {
     uint32_t          width;
     uint32_t          height;
+    uint32_t          d3d_fmt; /* 0 = wildcard (legacy BGRA registration) */
     uint64_t          fnv1a64;
     gta4_rp6_btn_id_t btn_id;
 } btn_hash_entry_t;
@@ -387,15 +388,17 @@ typedef struct {
 static btn_hash_entry_t g_btn_hashes[GTA4_BTN_HASH_CAP];
 static uint32_t         g_btn_hash_cnt = 0;
 
-uint64_t gta4_rp6_hash_bgra(uint32_t width, uint32_t height, uint32_t pitch, const void *pixels) {
-    if (!pixels || width == 0u || height == 0u) return 0ull;
-    uint32_t row_bytes = width * 4u;
-    if (pitch < row_bytes) return 0ull;
+int gta4_rp6_has_button_hashes(void) {
+    return __atomic_load_n(&g_btn_hash_cnt, __ATOMIC_ACQUIRE) > 0u;
+}
+
+uint64_t gta4_rp6_hash_rows(uint32_t rows, uint32_t row_bytes, uint32_t pitch, const void *pixels) {
+    if (!pixels || rows == 0u || row_bytes == 0u || pitch < row_bytes) return 0ull;
 
     uint64_t h = 0xCBF29CE484222325ULL;
-    const uint8_t *rows = (const uint8_t *)pixels;
-    for (uint32_t y = 0; y < height; ++y) {
-        const uint8_t *p = rows + (size_t)y * (size_t)pitch;
+    const uint8_t *base = (const uint8_t *)pixels;
+    for (uint32_t y = 0; y < rows; ++y) {
+        const uint8_t *p = base + (size_t)y * (size_t)pitch;
         for (uint32_t x = 0; x < row_bytes; ++x) {
             h ^= (uint64_t)p[x];
             h *= 0x100000001B3ULL;
@@ -404,35 +407,208 @@ uint64_t gta4_rp6_hash_bgra(uint32_t width, uint32_t height, uint32_t pitch, con
     return h;
 }
 
-int gta4_rp6_register_button_hash(uint32_t width, uint32_t height, uint64_t fnv1a64, gta4_rp6_btn_id_t btn_id) {
+uint64_t gta4_rp6_hash_bgra(uint32_t width, uint32_t height, uint32_t pitch, const void *pixels) {
+    if (!pixels || width == 0u || height == 0u) return 0ull;
+    return gta4_rp6_hash_rows(height, width * 4u, pitch, pixels);
+}
+
+int gta4_rp6_register_button_hash_fmt(uint32_t width, uint32_t height, uint32_t d3d_fmt,
+                                      uint64_t fnv1a64, gta4_rp6_btn_id_t btn_id) {
     if (btn_id <= GTA4_RP6_BTN_NONE || btn_id >= GTA4_RP6_BTN_COUNT) return -1;
     pthread_mutex_lock(&g_pak_mtx);
-    for (uint32_t i = 0; i < g_btn_hash_cnt; ++i) {
+    uint32_t cnt = g_btn_hash_cnt;
+    for (uint32_t i = 0; i < cnt; ++i) {
         if (g_btn_hashes[i].width == width &&
             g_btn_hashes[i].height == height &&
+            g_btn_hashes[i].d3d_fmt == d3d_fmt &&
             g_btn_hashes[i].fnv1a64 == fnv1a64) {
             g_btn_hashes[i].btn_id = btn_id;
             pthread_mutex_unlock(&g_pak_mtx);
             return 0;
         }
     }
-    if (g_btn_hash_cnt >= GTA4_BTN_HASH_CAP) {
+    if (cnt >= GTA4_BTN_HASH_CAP) {
         pthread_mutex_unlock(&g_pak_mtx);
         return -1;
     }
-    g_btn_hashes[g_btn_hash_cnt++] = (btn_hash_entry_t){ width, height, fnv1a64, btn_id };
+    g_btn_hashes[cnt] = (btn_hash_entry_t){ width, height, d3d_fmt, fnv1a64, btn_id };
+    __atomic_store_n(&g_btn_hash_cnt, cnt + 1u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_pak_mtx);
     return 0;
 }
 
-int gta4_rp6_identify_button_tex(uint32_t width, uint32_t height, uint32_t pitch, const void *bgra_pixels) {
-    if (!bgra_pixels || width == 0u || height == 0u) return -1;
-    uint64_t h = gta4_rp6_hash_bgra(width, height, pitch, bgra_pixels);
+int gta4_rp6_register_button_hash(uint32_t width, uint32_t height, uint64_t fnv1a64, gta4_rp6_btn_id_t btn_id) {
+    return gta4_rp6_register_button_hash_fmt(width, height, 0u, fnv1a64, btn_id);
+}
+
+static int wtd_ptr_to_offset(uint32_t rsc_ptr, uint32_t vsize, size_t total, size_t *out_off) {
+    uint32_t seg = rsc_ptr >> 28;
+    uint32_t rel = rsc_ptr & 0x0FFFFFFFu;
+    size_t off;
+    if (seg == 5u) {
+        off = (size_t)rel;
+    } else if (seg == 6u) {
+        off = (size_t)vsize + (size_t)rel;
+    } else {
+        return 0;
+    }
+    if (off >= total) return 0;
+    *out_off = off;
+    return 1;
+}
+
+static gta4_rp6_btn_id_t wtd_name_to_btn_id(const char *raw_name, uint32_t w, uint32_t h) {
+    if (!raw_name || !raw_name[0]) return GTA4_RP6_BTN_NONE;
+    const char *base = raw_name;
+    const char *slash = strrchr(base, '/');
+    if (slash && slash[1]) base = slash + 1;
+    const char *bslash = strrchr(base, '\\');
+    if (bslash && bslash[1]) base = bslash + 1;
+
+    char clean[64];
+    size_t len = strlen(base);
+    if (len >= 4u && strcasecmp(base + len - 4u, ".dds") == 0) {
+        len -= 4u;
+    }
+    if (len == 0u || len >= sizeof(clean)) return GTA4_RP6_BTN_NONE;
+    memcpy(clean, base, len);
+    clean[len] = '\0';
+
+    if (strcasecmp(clean, "a_butt") == 0)     return GTA4_RP6_BTN_SOUTH;
+    if (strcasecmp(clean, "b_butt") == 0)     return GTA4_RP6_BTN_EAST;
+    if (strcasecmp(clean, "x_butt") == 0)     return GTA4_RP6_BTN_WEST;
+    if (strcasecmp(clean, "y_butt") == 0)     return GTA4_RP6_BTN_NORTH;
+    if (strcasecmp(clean, "lb_butt") == 0)    return GTA4_RP6_BTN_L1;
+    if (strcasecmp(clean, "rb_butt") == 0)    return GTA4_RP6_BTN_R1;
+    if (strcasecmp(clean, "lt_butt") == 0)    return GTA4_RP6_BTN_L2;
+    if (strcasecmp(clean, "rt_butt") == 0)    return GTA4_RP6_BTN_R2;
+    if (strcasecmp(clean, "back_butt") == 0)  return GTA4_RP6_BTN_SELECT;
+    if (strcasecmp(clean, "start_butt") == 0) return GTA4_RP6_BTN_START;
+    if (strcasecmp(clean, "controller") == 0) {
+        if (w == 512u && h == 512u) return GTA4_RP6_BTN_CONTROLLER_512;
+        if (w == 1024u && h == 1024u) return GTA4_RP6_BTN_CONTROLLER;
+    }
+    return GTA4_RP6_BTN_NONE;
+}
+
+int gta4_rp6_register_button_hashes_from_wtd(const char *wtd_path) {
+    if (!wtd_path || !wtd_path[0]) return 0;
+    FILE *fp = fopen(wtd_path, "rb");
+    if (!fp) return 0;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return 0; }
+    long fsz = ftell(fp);
+    if (fsz < 16L || fsz > 64L * 1024L * 1024L) { fclose(fp); return 0; }
+    rewind(fp);
+
+    uint8_t *file_buf = (uint8_t *)malloc((size_t)fsz);
+    if (!file_buf) { fclose(fp); return 0; }
+    if (fread(file_buf, 1u, (size_t)fsz, fp) != (size_t)fsz) {
+        free(file_buf);
+        fclose(fp);
+        return 0;
+    }
+    fclose(fp);
+
+    uint32_t magic = rd_le32(file_buf + 0);
+    uint32_t vtype = rd_le32(file_buf + 4);
+    uint32_t flags = rd_le32(file_buf + 8);
+    if (magic != 0x05435352u || vtype != 8u) {
+        free(file_buf);
+        return 0;
+    }
+    uint32_t vsize = (flags & 0x7FFu) << (((flags >> 11) & 0xFu) + 8u);
+    uint32_t psize = ((flags >> 15) & 0x7FFu) << (((flags >> 26) & 0xFu) + 8u);
+    if (vsize == 0u || (uint64_t)vsize + (uint64_t)psize > 64ull * 1024ull * 1024ull) {
+        free(file_buf);
+        return 0;
+    }
+    size_t total = (size_t)vsize + (size_t)psize;
+    uint8_t *data = (uint8_t *)malloc(total);
+    if (!data) { free(file_buf); return 0; }
+    uLongf dst_len = (uLongf)total;
+    int zrc = uncompress(data, &dst_len, file_buf + 12, (uLong)(fsz - 12L));
+    free(file_buf);
+    if (zrc != Z_OK || dst_len < (uLongf)vsize || dst_len > (uLongf)total) {
+        free(data);
+        return 0;
+    }
+    total = (size_t)dst_len;
+
+    if (total < 0x20u) { free(data); return 0; }
+    uint32_t tex_ptr = rd_le32(data + 0x18u);
+    uint16_t tex_cnt = rd_le16(data + 0x1Cu);
+    size_t tlist_off = 0u;
+    if (tex_cnt == 0u || tex_cnt > 1024u ||
+        !wtd_ptr_to_offset(tex_ptr, vsize, total, &tlist_off) ||
+        tlist_off + (size_t)tex_cnt * 4u > total) {
+        free(data);
+        return 0;
+    }
+
+    int registered = 0;
+    for (uint32_t i = 0; i < tex_cnt; ++i) {
+        uint32_t tp = rd_le32(data + tlist_off + (size_t)i * 4u);
+        size_t to = 0u;
+        if (!wtd_ptr_to_offset(tp, vsize, total, &to) || to + 0x4Cu > total) continue;
+
+        uint32_t name_p = rd_le32(data + to + 0x14u);
+        size_t no = 0u;
+        if (!wtd_ptr_to_offset(name_p, vsize, total, &no)) continue;
+        size_t max_len = total - no;
+        const char *name = (const char *)(data + no);
+        if (!memchr(name, '\0', max_len > 256u ? 256u : max_len)) continue;
+
+        uint16_t w = rd_le16(data + to + 0x1Cu);
+        uint16_t h = rd_le16(data + to + 0x1Eu);
+        uint32_t fmt = rd_le32(data + to + 0x20u);
+        uint32_t px_p = rd_le32(data + to + 0x48u);
+        if (w == 0u || h == 0u || w > 1024u || h > 1024u) continue;
+
+        gta4_rp6_btn_id_t btn_id = wtd_name_to_btn_id(name, w, h);
+        if (btn_id == GTA4_RP6_BTN_NONE) continue;
+
+        uint32_t rows = 0u, row_bytes = 0u;
+        if (fmt == 0x31545844u /* DXT1 */) {
+            rows = (h + 3u) / 4u;
+            row_bytes = ((w + 3u) / 4u) * 8u;
+        } else if (fmt == 0x33545844u /* DXT3 */ || fmt == 0x35545844u /* DXT5 */) {
+            rows = (h + 3u) / 4u;
+            row_bytes = ((w + 3u) / 4u) * 16u;
+        } else if (fmt == 21u /* A8R8G8B8 */ || fmt == 22u /* X8R8G8B8 */ ||
+                   fmt == 32u /* A8B8G8R8 */ || fmt == 33u /* X8B8G8R8 */) {
+            rows = h;
+            row_bytes = (uint32_t)w * 4u;
+        } else {
+            continue;
+        }
+        size_t px_off = 0u;
+        size_t mip0_sz = (size_t)rows * (size_t)row_bytes;
+        if (mip0_sz == 0u || !wtd_ptr_to_offset(px_p, vsize, total, &px_off) ||
+            px_off + mip0_sz > total) {
+            continue;
+        }
+        uint64_t h64 = gta4_rp6_hash_rows(rows, row_bytes, row_bytes, data + px_off);
+        if (gta4_rp6_register_button_hash_fmt(w, h, fmt, h64, btn_id) == 0) {
+            ++registered;
+        }
+    }
+
+    free(data);
+    return registered;
+}
+
+int gta4_rp6_identify_button_tex_ex(uint32_t width, uint32_t height, uint32_t d3d_fmt,
+                                    uint32_t pitch, uint32_t rows, uint32_t row_bytes, const void *pixels) {
+    if (!pixels || width == 0u || height == 0u || rows == 0u || row_bytes == 0u) return -1;
+    if (__atomic_load_n(&g_btn_hash_cnt, __ATOMIC_ACQUIRE) == 0u) return -1;
+    uint64_t h = gta4_rp6_hash_rows(rows, row_bytes, pitch, pixels);
     int res = -1;
     pthread_mutex_lock(&g_pak_mtx);
-    for (uint32_t i = 0; i < g_btn_hash_cnt; ++i) {
+    uint32_t cnt = g_btn_hash_cnt;
+    for (uint32_t i = 0; i < cnt; ++i) {
         if (g_btn_hashes[i].width == width &&
             g_btn_hashes[i].height == height &&
+            (g_btn_hashes[i].d3d_fmt == 0u || g_btn_hashes[i].d3d_fmt == d3d_fmt) &&
             g_btn_hashes[i].fnv1a64 == h) {
             res = (int)g_btn_hashes[i].btn_id;
             break;
@@ -440,6 +616,10 @@ int gta4_rp6_identify_button_tex(uint32_t width, uint32_t height, uint32_t pitch
     }
     pthread_mutex_unlock(&g_pak_mtx);
     return res;
+}
+
+int gta4_rp6_identify_button_tex(uint32_t width, uint32_t height, uint32_t pitch, const void *bgra_pixels) {
+    return gta4_rp6_identify_button_tex_ex(width, height, 21u /* A8R8G8B8 */, pitch, height, width * 4u, bgra_pixels);
 }
 
 const char *gta4_rp6_btn_to_pak_key(gta4_rp6_btn_id_t btn) {
@@ -1071,7 +1251,7 @@ void gta4_rp6_shutdown(void) {
     rp6p_free_archive_locked(&g_fonts_pak);
     g_buttons_autoprobed = 0;
     g_fonts_autoprobed   = 0;
-    g_btn_hash_cnt       = 0;
+    __atomic_store_n(&g_btn_hash_cnt, 0u, __ATOMIC_RELEASE);
     memset(g_btn_hashes, 0, sizeof(g_btn_hashes));
     pthread_mutex_unlock(&g_pak_mtx);
 }

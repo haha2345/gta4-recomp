@@ -111,10 +111,16 @@ int  gta4_rp6_extract_font_atlas_bgra(const char *entry_name,
                                       uint32_t *out_w, uint32_t *out_h,
                                       uint8_t **out_bgra);
 
-/* Texture hash identification for buttons_360.wtd / controller.dds */
+/* Texture hash identification for buttons_360.wtd / frontend_360.wtd / controller.dds */
+int      gta4_rp6_has_button_hashes(void);
+uint64_t gta4_rp6_hash_rows(uint32_t rows, uint32_t row_bytes, uint32_t pitch, const void *pixels);
 uint64_t gta4_rp6_hash_bgra(uint32_t width, uint32_t height, uint32_t pitch, const void *pixels);
 int      gta4_rp6_register_button_hash(uint32_t width, uint32_t height, uint64_t fnv1a64, gta4_rp6_btn_id_t btn_id);
+int      gta4_rp6_register_button_hash_fmt(uint32_t width, uint32_t height, uint32_t d3d_fmt, uint64_t fnv1a64, gta4_rp6_btn_id_t btn_id);
+int      gta4_rp6_register_button_hashes_from_wtd(const char *wtd_path);
 int      gta4_rp6_identify_button_tex(uint32_t width, uint32_t height, uint32_t pitch, const void *bgra_pixels);
+int      gta4_rp6_identify_button_tex_ex(uint32_t width, uint32_t height, uint32_t d3d_fmt,
+                                         uint32_t pitch, uint32_t rows, uint32_t row_bytes, const void *pixels);
 const char *gta4_rp6_btn_to_pak_key(gta4_rp6_btn_id_t btn);
 
 /* Render/fetch BGRA8888 (D3DFMT_A8R8G8B8) glyph or controller diagram:

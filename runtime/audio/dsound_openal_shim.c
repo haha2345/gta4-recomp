@@ -390,10 +390,13 @@ typedef struct {
     uint32_t        dma_ring_count;
     ds_notify_pos_t dma_ring_notifies[GTA4_DS_MAX_NOTIFIES];
     int             dma_need_fadein;
+    int             dma_primed_fresh;
     int16_t         dma_last_frame[2];
     int             dma_fade_rem;
     int             dma_startup_cleared;
     uint64_t        dma_last_unlock_ns;
+    uint64_t        dma_sig_stuck_start_ns;
+    uint64_t        dma_sig_stuck_last_log_ns;
 } ds_buffer_t;
 
 typedef struct {
@@ -1156,6 +1159,7 @@ static void dma_pull_one_slice_locked(ds_buffer_t *b, int allow_underrun_count) 
 
     int fresh_hit = (b->dma_slice_fresh[slice_idx] != 0u);
     if (fresh_hit) {
+        b->dma_primed_fresh = 1;
         b->dma_slice_fresh[slice_idx] = 0u;
         convert_guest_pcm_to_s16(GTA4_PTR(b->guest_buf_va + b->dma_pull_pos),
                                  src_bytes, b->src_channels, b->src_bits, b->src_is_float,
@@ -1173,8 +1177,9 @@ static void dma_pull_one_slice_locked(ds_buffer_t *b, int allow_underrun_count) 
         b->dma_last_frame[0] = pcm[(frames - 1u) * b->channels + 0u];
         b->dma_last_frame[1] = (b->channels > 1u) ? pcm[(frames - 1u) * b->channels + 1u] : b->dma_last_frame[0];
     } else {
-        /* Smooth decay to silence without advancing pull_pos or notify credits */
-        if (allow_underrun_count) {
+        /* Smooth decay to silence; keep play_cursor / notify credits advancing so
+         * the guest ring streamer never stalls waiting on a frozen cursor. */
+        if (allow_underrun_count && b->dma_primed_fresh) {
             g_dma_underruns++;
             b->dma_need_fadein = 1;
         }
@@ -1408,11 +1413,37 @@ static void *dma_thread_main(void *arg) {
                         break;
                     }
                 }
-                if (any_sig) continue;
+                if (any_sig) {
+                    uint64_t stuck_ms = 0ull;
+                    int should_log = 0;
+                    pthread_mutex_lock(&g_al_lock);
+                    ds_buffer_t *b = c->buf;
+                    if (b->used && b->gen == c->gen) {
+                        if (b->dma_sig_stuck_start_ns == 0ull) {
+                            b->dma_sig_stuck_start_ns = now_ns;
+                        } else if (now_ns - b->dma_sig_stuck_start_ns >= 1000000000ull &&
+                                   now_ns - b->dma_sig_stuck_last_log_ns >= 2000000000ull) {
+                            b->dma_sig_stuck_last_log_ns = now_ns;
+                            stuck_ms = (now_ns - b->dma_sig_stuck_start_ns) / 1000000ull;
+                            should_log = 1;
+                        }
+                    }
+                    pthread_mutex_unlock(&g_al_lock);
+                    if (should_log) {
+                        fprintf(stderr, "[audio/dma] WARN ring event stuck signaled for %llums (ring=%u)\n",
+                                (unsigned long long)stuck_ms,
+                                c->ring_count);
+                    }
+                    continue;
+                }
 
                 uint32_t ev_to_signal = 0u;
                 pthread_mutex_lock(&g_al_lock);
                 ds_buffer_t *b = c->buf;
+                if (b->used && b->gen == c->gen) {
+                    b->dma_sig_stuck_start_ns = 0ull;
+                    b->dma_sig_stuck_last_log_ns = 0ull;
+                }
                 if (b->used && b->gen == c->gen && b->playing && b->is_dma_ring &&
                     b->dma_notify_credits > 0u && b->dma_ring_count == c->ring_count) {
                     uint32_t idx = b->dma_next_notify_idx % b->dma_ring_count;
@@ -2388,6 +2419,9 @@ static void dsbuf_Play(CPU *c) {
                 b->dma_last_pull_bytes = 0ull;
                 b->dma_last_tick_ns = dma_now_ns();
                 b->dma_need_fadein = 1;
+                b->dma_primed_fresh = 0;
+                b->dma_sig_stuck_start_ns = 0ull;
+                b->dma_sig_stuck_last_log_ns = 0ull;
                 b->dma_last_frame[0] = 0;
                 b->dma_last_frame[1] = 0;
                 b->dma_notify_credits = (b->dma_ring_count >= 5u) ? 5u : ((b->dma_ring_count > 0u) ? 1u : 0u);
@@ -2538,6 +2572,9 @@ static void dsbuf_Stop(CPU *c) {
     ds_buffer_t *b = buf_from_obj_locked(self, NULL);
     if (b) {
         b->playing = 0;
+        b->dma_primed_fresh = 0;
+        b->dma_sig_stuck_start_ns = 0ull;
+        b->dma_sig_stuck_last_log_ns = 0ull;
         if (b->al_source) {
             alSourcePause(b->al_source);
         }
@@ -2649,6 +2686,9 @@ static void dsnotify_SetNotificationPositions(CPU *c) {
             b->dma_has_fired_once  = 0;
             b->dma_notify_credits  = 0u;
             b->dma_need_fadein     = 0;
+            b->dma_primed_fresh    = 0;
+            b->dma_sig_stuck_start_ns = 0ull;
+            b->dma_sig_stuck_last_log_ns = 0ull;
             b->dma_last_tick_ns    = dma_now_ns();
             ensure_dma_thread_locked();
             pthread_cond_broadcast(&g_dma_cond);
