@@ -739,11 +739,44 @@ int main(int argc, char **argv) {
     int drs_mode = -1;
     int async_encode = 1;
     int async_pso = 1;
+#ifdef GTA4_DEFAULT_Y700_SIM
+    int y700_sim = 1;
+#else
+    int y700_sim = 0;
+#endif
+    int y700_preset = 0;
+    if (y700_sim) {
+        backend_mode = GTA4_BACKEND_VULKAN;
+        upscaler_mode = GTA4_UPSCALER_SGSR2;
+        hud_native_res = 1;
+    }
     {
+        const char *env_y700 = getenv("GTA4_Y700_SIM");
+        if (env_y700 && env_y700[0] && env_y700[0] != '0') {
+            y700_sim = 1;
+            backend_mode = GTA4_BACKEND_VULKAN;
+            upscaler_mode = GTA4_UPSCALER_SGSR2;
+            hud_native_res = 1;
+        }
+        const char *env_sp = getenv("GTA4_3D_SCALE_PRESET");
+        if (env_sp && env_sp[0]) {
+            int sp = atoi(env_sp);
+            if (sp >= 0 && sp <= 2) y700_preset = sp;
+        }
         const char *env_be = getenv("GTA4_BACKEND");
         if (env_be && env_be[0]) {
             if (strcasecmp(env_be, "dxvk") == 0) backend_mode = GTA4_BACKEND_DXVK;
             else if (strcasecmp(env_be, "metal") == 0) backend_mode = GTA4_BACKEND_METAL;
+            else if (strcasecmp(env_be, "vulkan") == 0 || strcasecmp(env_be, "adreno") == 0) {
+                backend_mode = GTA4_BACKEND_VULKAN;
+            }
+        }
+        const char *env_up = getenv("GTA4_UPSCALER");
+        if (env_up && env_up[0]) {
+            if (strcasecmp(env_up, "sgsr2") == 0) upscaler_mode = GTA4_UPSCALER_SGSR2;
+            else if (strcasecmp(env_up, "sgsr") == 0 || strcasecmp(env_up, "sgsr1") == 0) upscaler_mode = GTA4_UPSCALER_SGSR;
+            else if (strcasecmp(env_up, "fsr1") == 0 || strcasecmp(env_up, "rcas") == 0) upscaler_mode = GTA4_UPSCALER_FSR1;
+            else if (strcasecmp(env_up, "off") == 0 || strcmp(env_up, "0") == 0) upscaler_mode = GTA4_UPSCALER_OFF;
         }
         const char *env_drs = getenv("GTA4_DRS");
         int parsed_drs = parse_drs_mode_str(env_drs);
@@ -777,6 +810,15 @@ int main(int argc, char **argv) {
             trace = 1;
         } else if (strcmp(argv[i], "--rp6-sim") == 0) {
             rp6_sim = 1;
+        } else if (strcmp(argv[i], "--y700-sim") == 0) {
+            y700_sim = 1;
+            backend_mode = GTA4_BACKEND_VULKAN;
+            upscaler_mode = GTA4_UPSCALER_SGSR2;
+            hud_native_res = 1;
+            setenv("GTA4_Y700_SIM", "1", 1);
+        } else if (strncmp(argv[i], "--y700-preset=", 14) == 0) {
+            int p = atoi(argv[i] + 14);
+            if (p >= 0 && p <= 2) y700_preset = p;
         } else if (strcmp(argv[i], "--benchmark") == 0) {
             benchmark = 1;
         } else if (strcmp(argv[i], "--skip-intro") == 0) {
@@ -811,18 +853,26 @@ int main(int argc, char **argv) {
             const char *v = argv[++i];
             if (strcasecmp(v, "dxvk") == 0) backend_mode = GTA4_BACKEND_DXVK;
             else if (strcasecmp(v, "metal") == 0) backend_mode = GTA4_BACKEND_METAL;
+            else if (strcasecmp(v, "vulkan") == 0 || strcasecmp(v, "adreno") == 0) backend_mode = GTA4_BACKEND_VULKAN;
         } else if (strncmp(argv[i], "--backend=", 10) == 0) {
             const char *v = argv[i] + 10;
             if (strcasecmp(v, "dxvk") == 0) backend_mode = GTA4_BACKEND_DXVK;
             else if (strcasecmp(v, "metal") == 0) backend_mode = GTA4_BACKEND_METAL;
+            else if (strcasecmp(v, "vulkan") == 0 || strcasecmp(v, "adreno") == 0) backend_mode = GTA4_BACKEND_VULKAN;
         } else if (strcmp(argv[i], "--upscaler") == 0 && i + 1 < argc) {
             const char *v = argv[++i];
             if (strcasecmp(v, "metalfx") == 0) upscaler_mode = GTA4_UPSCALER_METALFX;
+            else if (strcasecmp(v, "sgsr2") == 0) upscaler_mode = GTA4_UPSCALER_SGSR2;
+            else if (strcasecmp(v, "sgsr") == 0 || strcasecmp(v, "sgsr1") == 0) upscaler_mode = GTA4_UPSCALER_SGSR;
+            else if (strcasecmp(v, "fsr1") == 0) upscaler_mode = GTA4_UPSCALER_FSR1;
             else if (strcasecmp(v, "rcas") == 0) upscaler_mode = GTA4_UPSCALER_RCAS;
             else if (strcasecmp(v, "off") == 0 || strcmp(v, "0") == 0) upscaler_mode = GTA4_UPSCALER_OFF;
         } else if (strncmp(argv[i], "--upscaler=", 11) == 0) {
             const char *v = argv[i] + 11;
             if (strcasecmp(v, "metalfx") == 0) upscaler_mode = GTA4_UPSCALER_METALFX;
+            else if (strcasecmp(v, "sgsr2") == 0) upscaler_mode = GTA4_UPSCALER_SGSR2;
+            else if (strcasecmp(v, "sgsr") == 0 || strcasecmp(v, "sgsr1") == 0) upscaler_mode = GTA4_UPSCALER_SGSR;
+            else if (strcasecmp(v, "fsr1") == 0) upscaler_mode = GTA4_UPSCALER_FSR1;
             else if (strcasecmp(v, "rcas") == 0) upscaler_mode = GTA4_UPSCALER_RCAS;
             else if (strcasecmp(v, "off") == 0 || strcmp(v, "0") == 0) upscaler_mode = GTA4_UPSCALER_OFF;
         } else if (strcmp(argv[i], "--drs") == 0 && i + 1 < argc) {
@@ -963,13 +1013,20 @@ int main(int argc, char **argv) {
 
 #ifndef GTA4_ENABLE_METAL_BACKEND
     if (backend_mode == GTA4_BACKEND_METAL) {
+#ifdef GTA4_ENABLE_VULKAN_BACKEND
+        backend_mode = y700_sim ? GTA4_BACKEND_VULKAN : GTA4_BACKEND_DXVK;
+#else
         backend_mode = GTA4_BACKEND_DXVK;
+#endif
     }
-    upscaler_mode = GTA4_UPSCALER_OFF;
-    hud_native_res = 0;
+    if (backend_mode != GTA4_BACKEND_VULKAN) {
+        upscaler_mode = GTA4_UPSCALER_OFF;
+        hud_native_res = 0;
+    }
 #endif
     int is_metal = (backend_mode == GTA4_BACKEND_METAL);
-    if (!is_metal) {
+    int is_vk_adreno = (backend_mode == GTA4_BACKEND_VULKAN);
+    if (!is_metal && !is_vk_adreno) {
         upscaler_mode = GTA4_UPSCALER_OFF;
         hud_native_res = 0;
     }
@@ -1186,12 +1243,29 @@ int main(int argc, char **argv) {
             gta4_d3d9_set_upscale_config(GTA4_UPSCALER_OFF, 0, req_w, req_h);
         }
 #else
-    if (rp6_sim || benchmark) {
-        uint32_t req_w = (cli_width >= 640u) ? cli_width : 1920u;
-        uint32_t req_h = (cli_height >= 480u) ? cli_height : 1080u;
+    if (y700_sim || is_vk_adreno) {
+        gta4_fixes_set_rp6_preset_mode(y700_preset);
+        gta4_d3d9_set_drs_tier(y700_preset);
+        gta4_fixes_set_upscaler_mode((int)upscaler_mode);
+        gta4_fixes_set_hud_native_res(hud_native_res);
+        setenv("GTA4_FORCE_WINDOWED", "1", 0);
+        setenv("GTA4_16X_AF", "1", 0);
+        setenv("GTA4_MAX_AF", (y700_preset == 2) ? "16" : "8", 0);
+        setenv("GTA4_NATIVE_UI_W", "3040", 0);
+        setenv("GTA4_NATIVE_UI_H", "1904", 0);
+    }
+    if (rp6_sim || benchmark || y700_sim || is_vk_adreno) {
+        uint32_t def_host_w = (y700_sim || is_vk_adreno) ? 3040u : 1920u;
+        uint32_t def_host_h = (y700_sim || is_vk_adreno) ? 1904u : 1080u;
+        uint32_t req_w = (y700_sim || is_vk_adreno) ? 3040u : ((cli_width >= 640u) ? cli_width : def_host_w);
+        uint32_t req_h = (y700_sim || is_vk_adreno) ? 1904u : ((cli_height >= 480u) ? cli_height : def_host_h);
         uint32_t req_hz = (effective_pacer && target_fps_cli > 0) ? (uint32_t)target_fps_cli : 60u;
-        uint32_t out_w = req_w;
-        uint32_t out_h = req_h;
+        uint32_t out_w = (y700_sim || is_vk_adreno) ? 3040u : req_w;
+        uint32_t out_h = (y700_sim || is_vk_adreno) ? 1904u : req_h;
+        if (y700_sim || is_vk_adreno) {
+            gta4_d3d9_set_upscale_config(upscaler_mode, hud_native_res, out_w, out_h);
+            gta4_d3d9_refresh_env_config();
+        }
 #endif
         g_report_disp_w  = req_w;
         g_report_disp_h  = req_h;
@@ -1200,7 +1274,22 @@ int main(int argc, char **argv) {
                               (episode == GTA4_EPISODE_TBOGT) ? " --episode=tbogt" : "";
         const char *bench_flag = benchmark ? " -benchmark" : "";
         char cmdline[1024];
-        if (!rp6_sim && is_metal) {
+        if (y700_sim || is_vk_adreno) {
+            /* Match jni_bridge.cpp Y700 Gen 5 preset command line 1:1 for workload parity */
+            const char *hrs_env = getenv("GTA4_HIGH_RES_SHADOWS");
+            unsigned sh_q = (y700_preset == 0)
+                ? ((hrs_env && hrs_env[0]) ? ((hrs_env[0] == '1') ? 3u : 2u) : 1u)
+                : ((hrs_env && hrs_env[0]) ? ((hrs_env[0] == '1') ? 3u : 2u) : 2u);
+            unsigned vd = (y700_preset == 1) ? 15u : 12u;
+            unsigned dq = (y700_preset == 1) ? 12u : 10u;
+            unsigned wq = (y700_preset == 2) ? 2u : 1u;
+            snprintf(cmdline, sizeof(cmdline),
+                     "\"C:\\GTAIV\\GTAIV.exe\" -nomemrestrict -norestrictions -percentvidmem 100 "
+                     "-availablevidmem 2048 -width %u -height %u -refreshrate %u "
+                     "-texturequality 2 -renderquality 2 -shadowquality %u -reflectionquality 1 -waterquality %u "
+                     "-viewdistance %u -detailquality %u -noswapdelay -novblank -windowed%s%s",
+                     out_w, out_h, req_hz, sh_q, wq, vd, dq, ep_flag, bench_flag);
+        } else if (!rp6_sim && is_metal) {
             snprintf(cmdline, sizeof(cmdline),
                      "\"C:\\GTAIV\\GTAIV.exe\" -nomemrestrict -norestrictions -percentvidmem 100 "
                      "-availablevidmem 3072 -width %u -height %u -refreshrate %u "
@@ -1234,6 +1323,10 @@ int main(int argc, char **argv) {
                         "[host] Graphics Backend: Native Apple Metal (Upscaler=off %ux%u, Native HUD=%s)\n",
                         req_w, req_h, hud_native_res ? "on" : "off");
             }
+        } else if (is_vk_adreno) {
+            fprintf(stderr,
+                    "[host] Graphics Backend: Y700 Adreno 840 Native Vulkan 1.4 Sim (preset=%d, Native UI=%ux%u, SGSR2=%s)\n",
+                    y700_preset, out_w, out_h, (upscaler_mode != GTA4_UPSCALER_OFF) ? "on" : "off");
         } else {
             fprintf(stderr, "[host] Graphics Backend: dxvk-native Vulkan (%ux%u)\n", req_w, req_h);
         }

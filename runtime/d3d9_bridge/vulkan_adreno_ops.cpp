@@ -68,6 +68,14 @@ __attribute__((weak)) uint64_t gta4_fixes_get_touch_context_word(void);
 __attribute__((weak)) void     gta4_user32_get_display_size(uint32_t *out_w, uint32_t *out_h);
 __attribute__((weak)) int      gta4_sched_pin_vk_enc_thread(void);
 __attribute__((weak)) void     gta4_sched_clear_vk_enc_thread(void);
+#else
+__attribute__((weak)) void    *gta4_sdl_get_window(uint32_t guest_hwnd);
+__attribute__((weak)) uint32_t gta4_sdl_get_focus_guest_hwnd(void);
+__attribute__((weak)) void     gta4_host_pump_events(void);
+__attribute__((weak)) int      gta4_fixes_is_loading_active(void);
+__attribute__((weak)) void     gta4_user32_get_display_size(uint32_t *out_w, uint32_t *out_h);
+__attribute__((weak)) int      gta4_sched_pin_vk_enc_thread(void);
+__attribute__((weak)) void     gta4_sched_clear_vk_enc_thread(void);
 #endif
 }
 
@@ -2064,6 +2072,15 @@ static void init_default_render_states() {
 static void *get_native_window_helper(uint32_t hwnd) {
 #ifdef __ANDROID__
     if (gta4_host_get_native_window) return gta4_host_get_native_window(hwnd);
+#else
+    if (gta4_sdl_get_window) {
+        void *w = gta4_sdl_get_window(hwnd);
+        if (!w && gta4_sdl_get_focus_guest_hwnd) {
+            uint32_t fh = gta4_sdl_get_focus_guest_hwnd();
+            if (fh != 0u) w = gta4_sdl_get_window(fh);
+        }
+        return w;
+    }
 #endif
     (void)hwnd;
     return nullptr;
@@ -2872,7 +2889,7 @@ static void set_fused_subphase(VkCommandBuffer cmd, uint32_t phase, bool depth_i
         VkRenderingInputAttachmentIndexInfo ii{};
         ii.sType = VK_STRUCTURE_TYPE_RENDERING_INPUT_ATTACHMENT_INDEX_INFO;
         ii.colorAttachmentCount = 6u;
-        ii.pColorInputAttachmentIndices = kInLut[phase];
+        gta4_vk_set_color_input_indices(ii, kInLut[phase]);
         ii.pDepthInputAttachmentIndex = depth_in ? &kIdx4 : &kU;
         ii.pStencilInputAttachmentIndex = &kU;
         g_ctx.vk.CmdSetRenderingInputAttachmentIndices(cmd, &ii);
@@ -7417,8 +7434,28 @@ static uint32_t vk_hot_recreate_swapchain(uint32_t, uint32_t *out_us) {
     }
     return ok ? HR_OK : HR_E_FAIL;
 }
-static void vk_set_dump_frame(uint32_t, const char *) {}
-static void vk_add_dump_frame(uint32_t, const char *) {}
+struct VkDumpFrameReq {
+    uint32_t    frame;
+    std::string path;
+    bool        done;
+};
+static std::mutex                  g_vk_dump_mtx;
+static std::vector<VkDumpFrameReq> g_vk_dump_reqs;
+
+static void vk_set_dump_frame(uint32_t frame_num, const char *ppm_path) {
+    std::lock_guard<std::mutex> lk(g_vk_dump_mtx);
+    g_vk_dump_reqs.clear();
+    if (frame_num > 0u && ppm_path && ppm_path[0]) {
+        g_vk_dump_reqs.push_back({frame_num, ppm_path, false});
+    }
+}
+static void vk_add_dump_frame(uint32_t frame_num, const char *ppm_path) {
+    if (frame_num == 0u || !ppm_path || !ppm_path[0]) return;
+    std::lock_guard<std::mutex> lk(g_vk_dump_mtx);
+    if (g_vk_dump_reqs.size() < 32u) {
+        g_vk_dump_reqs.push_back({frame_num, ppm_path, false});
+    }
+}
 static void vk_flush_dynamic_buffers(void) {}
 static void vk_get_dyn_staging_stats(uint64_t *a, uint64_t *b, uint64_t *c) {
     if (a) *a = 0; if (b) *b = 0; if (c) *c = 0;
@@ -8008,6 +8045,58 @@ static uint32_t vk_dev_present_impl(uint32_t, uint32_t, uint32_t, uint32_t, uint
 
     auto &f = g_ctx.frames[g_ctx.cur_frame_idx];
     drain_dma_to_pre_cmd();
+
+    std::string pending_dump_path;
+    VkBuffer       dump_buf = VK_NULL_HANDLE;
+    VkDeviceMemory dump_mem = VK_NULL_HANDLE;
+    const uint32_t cur_present_frame = g_diag_frame + 1u;
+    const uint32_t sc_w = g_ctx.sc.extent.width;
+    const uint32_t sc_h = g_ctx.sc.extent.height;
+    {
+        std::lock_guard<std::mutex> dlk(g_vk_dump_mtx);
+        for (auto &req : g_vk_dump_reqs) {
+            if (!req.done && req.frame == cur_present_frame) {
+                pending_dump_path = req.path;
+                req.done = true;
+                break;
+            }
+        }
+    }
+    if (!pending_dump_path.empty() && sc_w > 0u && sc_h > 0u) {
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = static_cast<VkDeviceSize>(sc_w) * static_cast<VkDeviceSize>(sc_h) * 4ull;
+        bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (g_ctx.vk.CreateBuffer(g_ctx.device, &bci, nullptr, &dump_buf) == VK_SUCCESS) {
+            VkMemoryRequirements mr{};
+            g_ctx.vk.GetBufferMemoryRequirements(g_ctx.device, dump_buf, &mr);
+            uint32_t mt = g_ctx.caps.mem_type_host_cached;
+            if (mt == UINT32_MAX || ((mr.memoryTypeBits & (1u << mt)) == 0u)) {
+                mt = g_ctx.caps.mem_type_wc_upload;
+            }
+            if (mt != UINT32_MAX && ((mr.memoryTypeBits & (1u << mt)) != 0u)) {
+                VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mt};
+                if (g_ctx.vk.AllocateMemory(g_ctx.device, &mai, nullptr, &dump_mem) == VK_SUCCESS &&
+                    g_ctx.vk.BindBufferMemory(g_ctx.device, dump_buf, dump_mem, 0u) == VK_SUCCESS) {
+                    img_barrier(f.cmd_buf, g_ctx.sc.images[g_sc_img_idx], VK_IMAGE_ASPECT_COLOR_BIT,
+                                g_sc_img_layout[g_sc_img_idx & 7u], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                    g_sc_img_layout[g_sc_img_idx & 7u] = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                    VkBufferImageCopy bic{};
+                    bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+                    bic.imageExtent = {sc_w, sc_h, 1u};
+                    g_ctx.vk.CmdCopyImageToBuffer(f.cmd_buf, g_ctx.sc.images[g_sc_img_idx],
+                                                  VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dump_buf, 1u, &bic);
+                } else {
+                    if (dump_mem) { g_ctx.vk.FreeMemory(g_ctx.device, dump_mem, nullptr); dump_mem = VK_NULL_HANDLE; }
+                    g_ctx.vk.DestroyBuffer(g_ctx.device, dump_buf, nullptr); dump_buf = VK_NULL_HANDLE;
+                }
+            } else {
+                g_ctx.vk.DestroyBuffer(g_ctx.device, dump_buf, nullptr); dump_buf = VK_NULL_HANDLE;
+            }
+        }
+    }
+
     img_barrier(f.cmd_buf, g_ctx.sc.images[g_sc_img_idx], VK_IMAGE_ASPECT_COLOR_BIT,
                 g_sc_img_layout[g_sc_img_idx & 7u], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     g_sc_img_layout[g_sc_img_idx & 7u] = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
@@ -8159,6 +8248,38 @@ static uint32_t vk_dev_present_impl(uint32_t, uint32_t, uint32_t, uint32_t, uint
             pr = g_ctx.vk.QueuePresentKHR(g_ctx.gfx_queue, &pi);
             g_frame_present_wait_ns += static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - pres0).count());
+            if (dump_buf && dump_mem && !pending_dump_path.empty()) {
+                g_ctx.vk.QueueWaitIdle(g_ctx.gfx_queue);
+                void *mapped = nullptr;
+                const VkDeviceSize total_bytes = static_cast<VkDeviceSize>(sc_w) * static_cast<VkDeviceSize>(sc_h) * 4ull;
+                if (g_ctx.vk.MapMemory(g_ctx.device, dump_mem, 0u, total_bytes, 0u, &mapped) == VK_SUCCESS && mapped) {
+                    const bool is_bgra = (g_ctx.sc.format == VK_FORMAT_B8G8R8A8_UNORM ||
+                                          g_ctx.sc.format == VK_FORMAT_B8G8R8A8_SRGB);
+                    FILE *fp = std::fopen(pending_dump_path.c_str(), "wb");
+                    if (fp) {
+                        std::fprintf(fp, "P6\n%u %u\n255\n", sc_w, sc_h);
+                        std::vector<uint8_t> row(static_cast<size_t>(sc_w) * 3u);
+                        const uint8_t *src = static_cast<const uint8_t *>(mapped);
+                        for (uint32_t y = 0u; y < sc_h; ++y) {
+                            const uint8_t *srow = src + static_cast<size_t>(y) * static_cast<size_t>(sc_w) * 4u;
+                            for (uint32_t x = 0u; x < sc_w; ++x) {
+                                row[x * 3u + 0u] = srow[x * 4u + (is_bgra ? 2u : 0u)];
+                                row[x * 3u + 1u] = srow[x * 4u + 1u];
+                                row[x * 3u + 2u] = srow[x * 4u + (is_bgra ? 0u : 2u)];
+                            }
+                            std::fwrite(row.data(), 1u, row.size(), fp);
+                        }
+                        std::fclose(fp);
+                        VKO_LOGI("[VK_DUMP_FRAME] Saved frame #%u (%ux%u) -> %s",
+                                 cur_present_frame, sc_w, sc_h, pending_dump_path.c_str());
+                    }
+                    g_ctx.vk.UnmapMemory(g_ctx.device, dump_mem);
+                }
+                g_ctx.vk.FreeMemory(g_ctx.device, dump_mem, nullptr);
+                g_ctx.vk.DestroyBuffer(g_ctx.device, dump_buf, nullptr);
+                dump_mem = VK_NULL_HANDLE;
+                dump_buf = VK_NULL_HANDLE;
+            }
         }
     }
     if (spsc_pseq != 0ull) {

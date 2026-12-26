@@ -14,6 +14,7 @@ endif()
 option(GTA4_BUILD_HOST_PC "Build desktop PC host and smoke_test targets" ON)
 option(GTA4_LINK_LIFTED   "Link prebuilt build/lifted/libgta4_lifted_x64.a into gta4_host" ON)
 option(GTA4_ENABLE_DXVK   "Enable dxvk-native D3D9 Vulkan backend on desktop host" ON)
+option(GTA4_ENABLE_VK_ADRENO_HOST "Enable Y700 Adreno 840 Vulkan 1.4 backend on Linux/WSL2 host" ON)
 set(GTA4_PGO_MODE "OFF" CACHE STRING "LLVM PGO mode: OFF, GEN, or USE")
 set(GTA4_PGO_PROFILE_DIR "/tmp/gta4_pgo_raw" CACHE PATH "Directory for PGO .profraw outputs (GEN mode)")
 set(GTA4_PGO_PROFDATA "${CMAKE_CURRENT_SOURCE_DIR}/build/pgo/gta4_m4.profdata" CACHE FILEPATH "Merged .profdata path (USE mode)")
@@ -145,6 +146,21 @@ else()
     set(_GTA4_DXVK_ACTIVE FALSE)
 endif()
 
+set(_GTA4_VK_ADRENO_HOST_ACTIVE FALSE)
+set(_GTA4_Y700_SIM_KIT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../y700-sim-kit")
+if(NOT APPLE AND NOT ANDROID AND GTA4_ENABLE_VK_ADRENO_HOST)
+    list(APPEND GTA4_RUNTIME_CXX_SOURCES
+        runtime/d3d9_bridge/sm3_ir.cpp
+        runtime/d3d9_bridge/vulkan_shader_spv.cpp
+        runtime/d3d9_bridge/vulkan_adreno_core.cpp
+        runtime/d3d9_bridge/vulkan_adreno_ops.cpp
+    )
+    set(_GTA4_VK_ADRENO_HOST_ACTIVE TRUE)
+    if(EXISTS "${_GTA4_Y700_SIM_KIT_DIR}/src/y700_sim.c")
+        list(APPEND GTA4_RUNTIME_C_SOURCES "${_GTA4_Y700_SIM_KIT_DIR}/src/y700_sim.c")
+    endif()
+endif()
+
 if(APPLE)
     list(APPEND GTA4_RUNTIME_CXX_SOURCES
         runtime/d3d9_bridge/metal_shader.cpp
@@ -180,6 +196,14 @@ target_include_directories(gta4_runtime PUBLIC
 if(_GTA4_DXVK_ACTIVE)
     target_compile_definitions(gta4_runtime PUBLIC GTA4_ENABLE_DXVK_NATIVE=1)
     target_include_directories(gta4_runtime PUBLIC "${GTA4_DXVK_INC}")
+endif()
+
+if(_GTA4_VK_ADRENO_HOST_ACTIVE)
+    target_compile_definitions(gta4_runtime PUBLIC GTA4_ENABLE_VULKAN_BACKEND=1 GTA4_VK_SDL2_WSI=1)
+    if(EXISTS "${_GTA4_Y700_SIM_KIT_DIR}/include/y700_sim.h")
+        target_compile_definitions(gta4_runtime PUBLIC GTA4_HAVE_Y700_SIM_KIT=1)
+        target_include_directories(gta4_runtime PUBLIC "${_GTA4_Y700_SIM_KIT_DIR}/include")
+    endif()
 endif()
 
 if(APPLE)
@@ -654,6 +678,19 @@ if(GTA4_BUILD_HOST_PC)
                 gta4_runtime
                 "-Wl,--end-group"
             )
+
+            if(_GTA4_VK_ADRENO_HOST_ACTIVE)
+                add_executable(gta4_host_y700 host_pc/main.c)
+                target_compile_definitions(gta4_host_y700 PRIVATE GTA4_DEFAULT_Y700_SIM=1)
+                target_compile_options(gta4_host_y700 PRIVATE ${_GTA4_OPT_FLAGS} ${_GTA4_PGO_COMPILE_FLAGS})
+                target_link_options(gta4_host_y700 PRIVATE ${_GTA4_HOST_LTO_LINK} "-Wl,--gc-sections" "-rdynamic" "-Wl,-rpath,${_GTA4_RPATH}")
+                target_link_libraries(gta4_host_y700 PRIVATE
+                    "-Wl,--start-group"
+                    "${GTA4_LIFTED_ARCHIVE}"
+                    gta4_runtime
+                    "-Wl,--end-group"
+                )
+            endif()
         endif()
     endif()
 endif()

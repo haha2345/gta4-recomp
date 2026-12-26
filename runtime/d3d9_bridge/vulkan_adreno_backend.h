@@ -81,6 +81,15 @@ typedef void (VKAPI_PTR *PFN_vkCmdSetRenderingInputAttachmentIndicesKHR)(
     VkCommandBuffer, const VkRenderingInputAttachmentIndexInfo *);
 #endif
 
+template <typename T>
+inline void gta4_vk_set_color_input_indices(T &info, const uint32_t *indices) {
+    if constexpr (requires { info.pColorAttachmentInputIndices = indices; }) {
+        info.pColorAttachmentInputIndices = indices;
+    } else if constexpr (requires { info.pColorInputAttachmentIndices = indices; }) {
+        info.pColorInputAttachmentIndices = indices;
+    }
+}
+
 #ifndef VK_QCOM_tile_memory_heap
 #define VK_QCOM_tile_memory_heap 1
 #define VK_QCOM_TILE_MEMORY_HEAP_EXTENSION_NAME "VK_QCOM_tile_memory_heap"
