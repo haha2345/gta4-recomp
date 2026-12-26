@@ -133,8 +133,18 @@ typedef union GTA4_ALIGN16 {
 #endif
 } XMM;
 
-/* ---- Per-thread 4096-slot L1D-fit lock-free Inline Cache (64 KiB) ---- */
-#define GTA4_CPU_IC_SIZE 4096u
+/* ---- Per-thread 16384-slot 2-way LRU lock-free Inline Cache (256 KiB) ---- */
+#define GTA4_CPU_IC_SIZE 16384u
+
+#if defined(__clang__) && defined(__has_attribute)
+#if __has_attribute(musttail)
+#define GTA4_MUSTTAIL __attribute__((musttail))
+#else
+#define GTA4_MUSTTAIL
+#endif
+#else
+#define GTA4_MUSTTAIL
+#endif
 
 struct CPU;
 typedef void (*gta4_lifted_fn)(struct CPU *c);
@@ -144,6 +154,25 @@ typedef struct {
     uint32_t       va;
     gta4_lifted_fn fn;
 } gta4_ic_slot_t;
+
+typedef struct
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((aligned(64)))
+#endif
+{
+    gta4_ic_slot_t *table;
+    uint32_t        mask;
+    uint32_t        shift;
+    int             trace_imports;
+} gta4_disp_hot_t;
+
+#if defined(__APPLE__) && !defined(GTA4_DISPATCH_C) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((weak)) const gta4_disp_hot_t *g_disp_hot_ro = NULL;
+#elif !defined(GTA4_DISPATCH_C) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((weak)) extern const gta4_disp_hot_t *g_disp_hot_ro;
+#else
+extern const gta4_disp_hot_t *g_disp_hot_ro;
+#endif
 
 /* ---- Reentrant per-thread x86-32 CPU state ---- */
 typedef struct GTA4_ALIGN16 CPU {
@@ -181,12 +210,44 @@ static inline void dispatch_icall(CPU * __restrict c, uint32_t target_va, uint32
         slot->fn(c);
         return;
     }
-    gta4_ic_slot_t *pslot = &c->ic[(ic_slot ^ ((target_va * 0x9E3779B1u) >> 20)) & (GTA4_CPU_IC_SIZE - 1u)];
+    gta4_ic_slot_t *pslot = &c->ic[(ic_slot ^ ((target_va * 0x9E3779B1u) >> 18)) & (GTA4_CPU_IC_SIZE - 1u)];
     if (GTA4_LIKELY(pslot->va == target_va && target_va != 0u)) {
-        pslot->fn(c);
+        gta4_ic_slot_t tmp = *slot;
+        *slot = *pslot;
+        *pslot = tmp;
+        slot->fn(c);
         return;
     }
-    gta4_dispatch_ic_slow(c, target_va, (slot->va == 0u) ? slot : pslot);
+    gta4_ic_slot_t *fill = (slot->va == 0u) ? slot : pslot;
+#if defined(__APPLE__) || defined(GTA4_DISPATCH_C) || (!defined(__GNUC__) && !defined(__clang__))
+    const gta4_disp_hot_t *hot = g_disp_hot_ro;
+#else
+    const gta4_disp_hot_t *hot = (&g_disp_hot_ro != NULL) ? g_disp_hot_ro : NULL;
+#endif
+    if (GTA4_LIKELY(hot != NULL && hot->trace_imports == 0 &&
+                    target_va != 0u && target_va < 0x0E000000u && hot->table != NULL)) {
+        const gta4_ic_slot_t *tbl = hot->table;
+        uint32_t idx = (target_va * 0x9E3779B1u) >> hot->shift;
+        uint32_t mask = hot->mask;
+        if (GTA4_LIKELY(tbl[idx].va == target_va)) {
+            gta4_lifted_fn fn = tbl[idx].fn;
+            fill->fn = fn;
+            fill->va = target_va;
+            fn(c);
+            return;
+        }
+        while (tbl[idx].va != 0u) {
+            idx = (idx + 1u) & mask;
+            if (tbl[idx].va == target_va) {
+                gta4_lifted_fn fn = tbl[idx].fn;
+                fill->fn = fn;
+                fill->va = target_va;
+                fn(c);
+                return;
+            }
+        }
+    }
+    gta4_dispatch_ic_slow(c, target_va, fill);
 }
 
 #define GTA4_CALL_IC(c, site_id, target_va) \

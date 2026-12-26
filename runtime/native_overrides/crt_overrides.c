@@ -6,8 +6,10 @@
  */
 #include "native_overrides.h"
 #include "../core/dispatch.h"
+#include "../core/gta4_symbols.h"
 #include "../core/mem.h"
 
+#include <errno.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,12 +29,48 @@
 #pragma weak gta4_native_CFont_RenderChar
 
 extern void gta4_d3d9_begin_ui_phase(void) __attribute__((weak));
+extern void gta4_d3d9_set_render_phase(int phase) __attribute__((weak));
 extern void gta4_rage_hotspots_neon_refresh_env(void) __attribute__((weak));
 extern void gta4_rage_hash_math_refresh_env(void) __attribute__((weak));
-#pragma weak L_01268F70
-extern void L_01268F70(CPU *c);
-#pragma weak L_01491AB0
-extern void L_01491AB0(CPU *c);
+#pragma weak L_01268F70_orig
+extern void L_01268F70_orig(CPU *c);
+#pragma weak L_01491AB0_orig
+extern void L_01491AB0_orig(CPU *c);
+
+/* bit 32 = initialized; low 32 bits = max_va (0 = unlimited / bisection disabled) */
+static uint64_t g_bisect_max_va_state = 0u;
+
+static uint32_t parse_bisect_max_va(void) {
+    const char *v = getenv("GTA4_OVERRIDE_MAX_VA");
+    if (!v) return 0u;
+    while (*v == ' ' || *v == '\t') ++v;
+    if (*v == '\0') return 0u;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long val = strtoull(v, &end, 0);
+    if (errno != 0 || end == v) return 0u;
+    while (*end == ' ' || *end == '\t') ++end;
+    if (*end != '\0' || val == 0ULL || val > 0xFFFFFFFFULL) return 0u;
+    return (uint32_t)val;
+}
+
+static void refresh_bisect_env(void) {
+    uint32_t max_va = parse_bisect_max_va();
+    __atomic_store_n(&g_bisect_max_va_state,
+                     0x100000000ULL | (uint64_t)max_va,
+                     __ATOMIC_RELEASE);
+}
+
+int gta4_override_allowed_by_bisect(uint32_t va) {
+    uint64_t s = __atomic_load_n(&g_bisect_max_va_state, __ATOMIC_ACQUIRE);
+    if (__builtin_expect((s >> 32) == 0u, 0)) {
+        refresh_bisect_env();
+        s = __atomic_load_n(&g_bisect_max_va_state, __ATOMIC_ACQUIRE);
+    }
+    uint32_t max_va = (uint32_t)s;
+    if (max_va == 0u) return 1;
+    return (va <= max_va) ? 1 : 0;
+}
 
 static int crt_env_truthy(const char *name) {
     const char *v = getenv(name);
@@ -41,49 +79,84 @@ static int crt_env_truthy(const char *name) {
 }
 
 void gta4_native_overrides_refresh_env(void) {
+    refresh_bisect_env();
     if (gta4_rage_hotspots_neon_refresh_env) {
         gta4_rage_hotspots_neon_refresh_env();
     }
     if (gta4_rage_hash_math_refresh_env) {
         gta4_rage_hash_math_refresh_env();
     }
+    gta4_rage_vis_neon_refresh_env();
+    gta4_rage_phys_aud_neon_refresh_env();
 }
 
-static inline int crt_safe_rd32(uint32_t va, uint32_t *out) {
-    int prot0 = 0, prot1 = 0;
-    if (!g_gta4_mem_base || va == 0u || va > 0xFFFFFFFCu ||
-        gta4_mem_query(va, NULL, NULL, &prot0) != 1 ||
-        (prot0 & GTA4_PROT_READ) == 0 ||
-        gta4_mem_query(va + 3u, NULL, NULL, &prot1) != 1 ||
-        (prot1 & GTA4_PROT_READ) == 0) {
-        return 0;
-    }
-    *out = rd32(va);
-    return 1;
+static inline void crt_call_lifted_x28(gta4_lifted_fn fn, CPU *c) {
+#if defined(__aarch64__)
+    register uint64_t _r_fn __asm__("x16") = (uint64_t)(uintptr_t)fn;
+    register uint64_t _r_c  __asm__("x0")  = (uint64_t)(uintptr_t)c;
+    register uint64_t _r_b  __asm__("x17") = (uint64_t)(uintptr_t)g_gta4_mem_base;
+    __asm__ volatile(
+        "str x28, [sp, #-16]!\n\t"
+        "mov x28, %2\n\t"
+        "blr %0\n\t"
+        "ldr x28, [sp], #16\n\t"
+        : "+r"(_r_fn), "+r"(_r_c), "+r"(_r_b)
+        :
+        : "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9",
+          "x10", "x11", "x12", "x13", "x14", "x15", "x30",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+          "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31",
+          "cc", "memory"
+    );
+#else
+    fn(c);
+#endif
 }
 
-static void gta4_ui_phase_PreRenderViewport(CPU *c) {
-    if (gta4_d3d9_begin_ui_phase && c->ecx != 0u) {
+void gta4_ui_phase_PreRenderViewport(CPU *c) {
+    int pushed_hud_phase = 0;
+    if (gta4_override_allowed_by_bisect(GTA4_VA_RP_PRE_RENDER_VIEWPORT) && c->ecx != 0u) {
         uint32_t p_ortho = 0u;
-        if (crt_safe_rd32(0x01B1D804u, &p_ortho) && p_ortho != 0u && c->ecx == p_ortho) {
-            gta4_d3d9_begin_ui_phase();
+        if (gta4_safe_rd32(GTA4_VA_PRIMARY_ORTHO_VIEWPORT, &p_ortho) &&
+            p_ortho != 0u && c->ecx == p_ortho) {
+            if (gta4_d3d9_begin_ui_phase) {
+                gta4_d3d9_begin_ui_phase();
+            }
+            if (gta4_d3d9_set_render_phase) {
+                gta4_d3d9_set_render_phase(5); /* GTA4_RP_HUD */
+                pushed_hud_phase = 1;
+            }
         }
     }
-    if (L_01491AB0) {
-        L_01491AB0(c);
+    if (L_01491AB0_orig) {
+        crt_call_lifted_x28(L_01491AB0_orig, c);
     } else {
         c->esp += 4u;
+    }
+    if (pushed_hud_phase && gta4_d3d9_set_render_phase) {
+        gta4_d3d9_set_render_phase(0);
     }
 }
 
-static void gta4_ui_phase_CRenderPhaseHudOverlay(CPU *c) {
-    if (gta4_d3d9_begin_ui_phase) {
-        gta4_d3d9_begin_ui_phase();
+void gta4_ui_phase_CRenderPhaseHudOverlay(CPU *c) {
+    int pushed_hud_phase = 0;
+    if (gta4_override_allowed_by_bisect(GTA4_VA_RP_HUD_OVERLAY)) {
+        if (gta4_d3d9_begin_ui_phase) {
+            gta4_d3d9_begin_ui_phase();
+        }
+        if (gta4_d3d9_set_render_phase) {
+            gta4_d3d9_set_render_phase(5); /* GTA4_RP_HUD */
+            pushed_hud_phase = 1;
+        }
     }
-    if (L_01268F70) {
-        L_01268F70(c);
+    if (L_01268F70_orig) {
+        crt_call_lifted_x28(L_01268F70_orig, c);
     } else {
         c->esp += 4u;
+    }
+    if (pushed_hud_phase && gta4_d3d9_set_render_phase) {
+        gta4_d3d9_set_render_phase(0);
     }
 }
 
@@ -260,35 +333,16 @@ void gta4_crt_qsort_override(CPU *c) {
     c->esp += 4u;
 }
 
+static inline void register_override_bisect(uint32_t va, gta4_lifted_fn fn) {
+    if (fn && gta4_override_allowed_by_bisect(va)) {
+        gta4_dispatch_register_override(va, fn);
+    }
+}
+
 void gta4_register_native_overrides(void) {
     extern void gta4_rage_hash_math_link_anchor(void);
     extern void gta4_zlib_ng_bridge_link_anchor(void);
     extern void gta4_rage_hotspots_neon_link_anchor(void);
-    extern void gta4_native_aud_fir8_delay_mix(CPU *c);
-    extern void gta4_native_cr_anim_blend_dispatch(CPU *c);
-    extern void gta4_native_aud_biquad4_svf(CPU *c);
-    extern void gta4_native_cr_anim_eval_vec4(CPU *c);
-    extern void gta4_native_bt_sap_sweep_insert(CPU *c);
-    extern void gta4_native_ph_bucket_weight_norm(CPU *c);
-    extern void gta4_native_aud_dir_atten_5ch(CPU *c);
-    extern void gta4_native_grc_portal_frustum_cull(CPU *c);
-    extern void gta4_native_bvh_collect_aabb_leaves(CPU *c);
-    extern void gta4_native_cr_anim_eval_bone_pose(CPU *c);
-    extern void gta4_native_skel_bone_slerp_xform(CPU *c);
-    extern void gta4_native_aud_spatial_doppler_gain(CPU *c);
-    extern void gta4_native_vis_obb_hull_cull(CPU *c);
-    extern void gta4_native_Matrix34_RotateAxis(CPU *c);
-    extern void gta4_native_aud_biquad_bank_ftz(CPU *c);
-    extern void gta4_native_aud_voice_combine_params(CPU *c);
-    extern void gta4_native_cr_skel_update_world_mats(CPU *c);
-    extern void gta4_native_cr_anim_sibling_eval_a(CPU *c);
-    extern void gta4_native_aud_category_tree_walk(CPU *c);
-    extern void gta4_native_cr_anim_sibling_eval_b(CPU *c);
-    extern void gta4_native_vec4_bitwise_select(CPU *c);
-    extern void gta4_native_aud_pcm16_to_f32(CPU *c);
-    extern void gta4_native_dequant_s16x3_vertex(CPU *c);
-    extern void gta4_native_ring_slot_advance_or10(CPU *c);
-    extern void gta4_native_timecycle_calc_alpha(CPU *c);
     gta4_native_overrides_refresh_env();
     const int no_native_overrides = crt_env_truthy("GTA4_NO_NATIVE_OVERRIDES");
     const int no_cmdbuf_fastpath  = crt_env_truthy("GTA4_NO_CMDBUF_FASTPATH");
@@ -297,104 +351,118 @@ void gta4_register_native_overrides(void) {
     gta4_zlib_ng_bridge_link_anchor();
     gta4_rage_hotspots_neon_link_anchor();
     /* MSVC 2012 CRT hot-path overrides (memmove/memset symbols live in dispatch.c) */
-    gta4_dispatch_register_override(0x01789670u, gta4_crt_native_memmove);
-    gta4_dispatch_register_override(0x01789CC0u, gta4_crt_native_memset);
-    gta4_dispatch_register_override(0x01789F90u, gta4_crt_strlen_override);
-    gta4_dispatch_register_override(0x0178DF10u, gta4_crt_strcmp_override);
-    gta4_dispatch_register_override(0x0178D580u, gta4_crt_qsort_override);
+    register_override_bisect(0x01789670u, gta4_crt_native_memmove);
+    register_override_bisect(0x01789CC0u, gta4_crt_native_memset);
+    register_override_bisect(0x01789F90u, gta4_crt_strlen_override);
+    register_override_bisect(0x0178DF10u, gta4_crt_strcmp_override);
+    register_override_bisect(0x0178D580u, gta4_crt_qsort_override);
 
     /* Deterministic RAGE 3D->UI phase hooks (strictly PreRenderViewport CViewportPrimaryOrtho + HUD overlay) */
-    if (L_01491AB0) gta4_dispatch_register_override(0x01491AB0u, gta4_ui_phase_PreRenderViewport);
-    if (L_01268F70) gta4_dispatch_register_override(0x01268F70u, gta4_ui_phase_CRenderPhaseHudOverlay);
+    if (L_01491AB0_orig) register_override_bisect(GTA4_VA_RP_PRE_RENDER_VIEWPORT, gta4_ui_phase_PreRenderViewport);
+    if (L_01268F70_orig) register_override_bisect(GTA4_VA_RP_HUD_OVERLAY, gta4_ui_phase_CRenderPhaseHudOverlay);
+
+    /* Milestone 1 RAGE CRenderPhase, grcViewport, Shadow & Reflection hooks */
+    gta4_register_m1_rage_hooks();
+
+    /* Milestone 2 pointerless touch UI hooks (0x00F3DB20 PC cursor suppression) */
+    gta4_register_m2_hooks();
+
+    /* CReplay clip-capture safety hooks (enforces 0x01AF0EB8=0, 0x01B86953=0 unless enabled) */
+    register_override_bisect(0x012E2080u, gta4_hook_creplay_set_enabled);
+    register_override_bisect(0x012E3A90u, gta4_hook_creplay_init);
 
     if (!no_native_overrides) {
         /* zlib-ng bridge (both 0x010086C0..9B0 lifted slots and real RAGE inflate at 0x00DAA*) */
-        gta4_dispatch_register_override(0x010086C0u, gta4_native_inflateInit_);
-        gta4_dispatch_register_override(0x010086E0u, gta4_native_inflateInit2_);
-        gta4_dispatch_register_override(0x010088A0u, gta4_native_inflateEnd);
-        gta4_dispatch_register_override(0x010089B0u, gta4_native_inflate);
-        gta4_dispatch_register_override(0x00DAA2F0u, gta4_native_real_inflateReset);
-        gta4_dispatch_register_override(0x00DAA380u, gta4_native_real_inflateInit2_);
-        gta4_dispatch_register_override(0x00DAA540u, gta4_native_real_inflate);
-        gta4_dispatch_register_override(0x00DABA40u, gta4_native_real_inflateEnd);
+        register_override_bisect(0x010086C0u, gta4_native_inflateInit_);
+        register_override_bisect(0x010086E0u, gta4_native_inflateInit2_);
+        register_override_bisect(0x010088A0u, gta4_native_inflateEnd);
+        register_override_bisect(0x010089B0u, gta4_native_inflate);
+        register_override_bisect(0x00DAA2F0u, gta4_native_real_inflateReset);
+        register_override_bisect(0x00DAA380u, gta4_native_real_inflateInit2_);
+        register_override_bisect(0x00DAA540u, gta4_native_real_inflate);
+        register_override_bisect(0x00DABA40u, gta4_native_real_inflateEnd);
 
         /* RAGE hash, Matrix34 & Quaternion math overrides */
-        gta4_dispatch_register_override(0x00D9BA60u, gta4_native_atStringHash);
-        gta4_dispatch_register_override(0x00DC2AF0u, gta4_native_Matrix34_Set);
-        gta4_dispatch_register_override(0x00DC2A83u, gta4_native_Matrix34_Transform);
-        gta4_dispatch_register_override(0x00DC2A40u, gta4_native_Matrix34_Transform);
-        gta4_dispatch_register_override(0x00DC2820u, gta4_native_Matrix34_Dot);
-        gta4_dispatch_register_override(0x010008D0u, gta4_native_Matrix34_FromQuat);
-        gta4_dispatch_register_override(0x010012E0u, gta4_native_Quat_Slerp);
-        gta4_dispatch_register_override(0x01740220u, gta4_native_quat_unpack_comp);
-        gta4_dispatch_register_override(0x01740450u, gta4_native_quat_unpack_1010102);
-        gta4_dispatch_register_override(0x01216B50u, gta4_native_lut_lerp4);
-        gta4_dispatch_register_override(0x0178A7D5u, gta4_native_libm_sse2_pow);
-        gta4_dispatch_register_override(0x00D9F5D0u, gta4_native_rage_rsqrt_fpu);
-        gta4_dispatch_register_override(0x01213F30u, gta4_native_rage_wave_accum);
-        gta4_dispatch_register_override(0x01238120u, gta4_native_ped_bone_xform_15);
-        gta4_dispatch_register_override(0x01238230u, gta4_native_ped_bone_xform_10);
-        gta4_dispatch_register_override(0x00FC7000u, gta4_native_cr_anim_blend_add);
-        gta4_dispatch_register_override(0x00FC71F0u, gta4_native_cr_anim_blend_avg);
-        gta4_dispatch_register_override(0x00FC7660u, gta4_native_cr_anim_blend_max);
-        gta4_dispatch_register_override(0x00DC07F0u, gta4_native_Matrix44_Multiply);
+        register_override_bisect(0x00D9BA60u, gta4_native_atStringHash);
+        register_override_bisect(0x00DC2AF0u, gta4_native_Matrix34_Set);
+        register_override_bisect(0x00DC2A83u, gta4_native_Matrix34_Transform);
+        register_override_bisect(0x00DC2A40u, gta4_native_Matrix34_Transform);
+        register_override_bisect(0x00DC2820u, gta4_native_Matrix34_Dot);
+        register_override_bisect(0x010008D0u, gta4_native_Matrix34_FromQuat);
+        register_override_bisect(0x010012E0u, gta4_native_Quat_Slerp);
+        register_override_bisect(0x01740220u, gta4_native_quat_unpack_comp);
+        register_override_bisect(0x01740450u, gta4_native_quat_unpack_1010102);
+        register_override_bisect(0x01216B50u, gta4_native_lut_lerp4);
+        register_override_bisect(0x0178A7D5u, gta4_native_libm_sse2_pow);
+        register_override_bisect(0x00D9F5D0u, gta4_native_rage_rsqrt_fpu);
+        register_override_bisect(0x01213F30u, gta4_native_rage_wave_accum);
+        register_override_bisect(0x01238120u, gta4_native_ped_bone_xform_15);
+        register_override_bisect(0x01238230u, gta4_native_ped_bone_xform_10);
+        register_override_bisect(0x00FC7000u, gta4_native_cr_anim_blend_add);
+        register_override_bisect(0x00FC71F0u, gta4_native_cr_anim_blend_avg);
+        register_override_bisect(0x00FC7660u, gta4_native_cr_anim_blend_max);
+        register_override_bisect(0x00DC07F0u, gta4_native_Matrix44_Multiply);
 
         if (!no_cmdbuf_fastpath) {
-            gta4_dispatch_register_override(0x00DBC6A0u, gta4_native_grc_set_vs_const_f);
-            gta4_dispatch_register_override(0x00DBC480u, gta4_native_grc_set_ps_const_f);
-            gta4_dispatch_register_override(0x00DB20D0u, gta4_native_grc_push_vs_const_f);
-            gta4_dispatch_register_override(0x00DB25B0u, gta4_native_grc_push_ps_const_f);
-            gta4_dispatch_register_override(0x00DC1E40u, gta4_native_grc_frustum_cull_sphere);
-            gta4_dispatch_register_override(0x00DB1970u, gta4_native_grc_set_render_state);
-            gta4_dispatch_register_override(0x00DC0CD0u, gta4_native_grc_set_wvp_consts);
-            gta4_dispatch_register_override(0x00DC7C40u, gta4_native_grc_set_texture_and_samplers);
-            gta4_dispatch_register_override(0x00DC7170u, gta4_native_grc_effect_set_vs);
-            gta4_dispatch_register_override(0x00DC72B0u, gta4_native_grc_effect_set_ps);
-            gta4_dispatch_register_override(0x00DC73E0u, gta4_native_grc_effect_apply_pass);
-            gta4_dispatch_register_override(0x00DB55C0u, gta4_native_grc_replay_cmdbuf_single);
-            gta4_dispatch_register_override(0x010334F0u, gta4_native_grc_replay_cmdbuf_multi);
+            register_override_bisect(0x00DBC6A0u, gta4_native_grc_set_vs_const_f);
+            register_override_bisect(0x00DBC480u, gta4_native_grc_set_ps_const_f);
+            register_override_bisect(0x00DB20D0u, gta4_native_grc_push_vs_const_f);
+            register_override_bisect(0x00DB25B0u, gta4_native_grc_push_ps_const_f);
+            register_override_bisect(0x00DC1E40u, gta4_native_grc_frustum_cull_sphere);
+            register_override_bisect(0x00DB1970u, gta4_native_grc_set_render_state);
+            register_override_bisect(0x00DC0CD0u, gta4_native_grc_set_wvp_consts);
+            register_override_bisect(0x00DC7C40u, gta4_native_grc_set_texture_and_samplers);
+            register_override_bisect(0x00DC7170u, gta4_native_grc_effect_set_vs);
+            register_override_bisect(0x00DC72B0u, gta4_native_grc_effect_set_ps);
+            register_override_bisect(0x00DC73E0u, gta4_native_grc_effect_apply_pass);
+            register_override_bisect(0x00DB55C0u, gta4_native_grc_replay_cmdbuf_single);
+            register_override_bisect(0x010334F0u, gta4_native_grc_replay_cmdbuf_multi);
         }
 
         /* Priority 4A ARM64 NEON / native C++ hotspot overrides */
-        gta4_dispatch_register_override(0x01241F50u, gta4_native_aud_fir8_delay_mix);
-        gta4_dispatch_register_override(0x00FC7870u, gta4_native_cr_anim_blend_dispatch);
-        gta4_dispatch_register_override(0x01212AC0u, gta4_native_aud_biquad4_svf);
-        gta4_dispatch_register_override(0x00FCAFD0u, gta4_native_cr_anim_eval_vec4);
-        gta4_dispatch_register_override(0x01184450u, gta4_native_bt_sap_sweep_insert);
-        gta4_dispatch_register_override(0x014E58E0u, gta4_native_ph_bucket_weight_norm);
-        gta4_dispatch_register_override(0x01236EB0u, gta4_native_aud_dir_atten_5ch);
-        gta4_dispatch_register_override(0x00DD4C50u, gta4_native_grc_portal_frustum_cull);
-        gta4_dispatch_register_override(0x01483640u, gta4_native_bvh_collect_aabb_leaves);
-        gta4_dispatch_register_override(0x00FD5180u, gta4_native_cr_anim_eval_bone_pose);
-        gta4_dispatch_register_override(0x01583280u, gta4_native_skel_bone_slerp_xform);
-        gta4_dispatch_register_override(0x012402B0u, gta4_native_aud_spatial_doppler_gain);
-        gta4_dispatch_register_override(0x01492D30u, gta4_native_vis_obb_hull_cull);
-        gta4_dispatch_register_override(0x00F95C10u, gta4_native_Matrix34_RotateAxis);
-        gta4_dispatch_register_override(0x01241830u, gta4_native_aud_biquad_bank_ftz);
-        gta4_dispatch_register_override(0x0121FC40u, gta4_native_aud_voice_combine_params);
-        gta4_dispatch_register_override(0x00DF6BE0u, gta4_native_cr_skel_update_world_mats);
-        gta4_dispatch_register_override(0x00FCB8B0u, gta4_native_cr_anim_sibling_eval_a);
-        gta4_dispatch_register_override(0x01228280u, gta4_native_aud_category_tree_walk);
-        gta4_dispatch_register_override(0x00FD6E50u, gta4_native_cr_anim_sibling_eval_b);
-        gta4_dispatch_register_override(0x00FCAA40u, gta4_native_vec4_bitwise_select);
-        gta4_dispatch_register_override(0x01213BD0u, gta4_native_aud_pcm16_to_f32);
-        gta4_dispatch_register_override(0x010BFF30u, gta4_native_dequant_s16x3_vertex);
-        gta4_dispatch_register_override(0x012096C0u, gta4_native_ring_slot_advance_or10);
-        gta4_dispatch_register_override(0x0147E600u, gta4_native_timecycle_calc_alpha);
-        gta4_dispatch_register_override(0x01028950u, gta4_native_bitpack_read_field);
-        gta4_dispatch_register_override(0x010C2B60u, gta4_native_slot_table64_lookup_or_insert);
-        gta4_dispatch_register_override(0x01227440u, gta4_native_aud_ima_adpcm_decode);
-        gta4_dispatch_register_override(0x01352710u, gta4_native_pool_find_by_key8);
+        register_override_bisect(0x01241F50u, gta4_native_aud_fir8_delay_mix);
+        register_override_bisect(0x00FC7870u, gta4_native_cr_anim_blend_dispatch);
+        register_override_bisect(0x01212AC0u, gta4_native_aud_biquad4_svf);
+        register_override_bisect(0x00FCAFD0u, gta4_native_cr_anim_eval_vec4);
+        register_override_bisect(0x01184450u, gta4_native_bt_sap_sweep_insert);
+        register_override_bisect(0x014E58E0u, gta4_native_ph_bucket_weight_norm);
+        register_override_bisect(0x01236EB0u, gta4_native_aud_dir_atten_5ch);
+        register_override_bisect(0x00DD4C50u, gta4_native_grc_portal_frustum_cull);
+        register_override_bisect(0x01483640u, gta4_native_bvh_collect_aabb_leaves);
+        register_override_bisect(0x00FD5180u, gta4_native_cr_anim_eval_bone_pose);
+        register_override_bisect(0x01583280u, gta4_native_skel_bone_slerp_xform);
+        register_override_bisect(0x012402B0u, gta4_native_aud_spatial_doppler_gain);
+        register_override_bisect(0x01492D30u, gta4_native_vis_obb_hull_cull);
+        register_override_bisect(0x00F95C10u, gta4_native_Matrix34_RotateAxis);
+        register_override_bisect(0x01241830u, gta4_native_aud_biquad_bank_ftz);
+        register_override_bisect(0x0121FC40u, gta4_native_aud_voice_combine_params);
+        register_override_bisect(0x00DF6BE0u, gta4_native_cr_skel_update_world_mats);
+        register_override_bisect(0x00FCB8B0u, gta4_native_cr_anim_sibling_eval_a);
+        register_override_bisect(0x01228280u, gta4_native_aud_category_tree_walk);
+        register_override_bisect(0x00FD6E50u, gta4_native_cr_anim_sibling_eval_b);
+        register_override_bisect(0x00FCAA40u, gta4_native_vec4_bitwise_select);
+        register_override_bisect(0x01213BD0u, gta4_native_aud_pcm16_to_f32);
+        register_override_bisect(0x010BFF30u, gta4_native_dequant_s16x3_vertex);
+        register_override_bisect(0x012096C0u, gta4_native_ring_slot_advance_or10);
+        register_override_bisect(0x0147E600u, gta4_native_timecycle_calc_alpha);
+        register_override_bisect(0x01028950u, gta4_native_bitpack_read_field);
+        register_override_bisect(0x010C2B60u, gta4_native_slot_table64_lookup_or_insert);
+        register_override_bisect(0x01227440u, gta4_native_aud_ima_adpcm_decode);
+        register_override_bisect(0x01352710u, gta4_native_pool_find_by_key8);
+
+        /* Milestone 3 Cluster A/B/C C++20 + ARM64 NEON engine overrides */
+        gta4_register_m3_vis_neon_hooks();
+        gta4_register_m3_phys_aud_neon_hooks();
     }
 
     /* Simplified Chinese (MiSans) native CFont overrides */
-    if (gta4_native_CFont_Initialise)     gta4_dispatch_register_override(0x012AF0F0u, gta4_native_CFont_Initialise);
-    if (gta4_native_CFont_ReloadFonts)    gta4_dispatch_register_override(0x012B2BB0u, gta4_native_CFont_ReloadFonts);
-    if (gta4_native_CFont_IsAsianCodepoint) gta4_dispatch_register_override(0x012AF920u, gta4_native_CFont_IsAsianCodepoint);
-    if (gta4_native_CFont_MapChar)        gta4_dispatch_register_override(0x012A00A0u, gta4_native_CFont_MapChar);
-    if (gta4_native_CFont_GetCharSize)    gta4_dispatch_register_override(0x012AC7C0u, gta4_native_CFont_GetCharSize);
-    if (gta4_native_CFont_GetCharSizeNormal) gta4_dispatch_register_override(0x012ABDE0u, gta4_native_CFont_GetCharSizeNormal);
-    if (gta4_native_CFont_GetStringWidth) gta4_dispatch_register_override(0x012AC1E0u, gta4_native_CFont_GetStringWidth);
-    if (gta4_native_CFont_GetNextWord)    gta4_dispatch_register_override(0x012AC6C0u, gta4_native_CFont_GetNextWord);
-    if (gta4_native_CFont_RenderChar)     gta4_dispatch_register_override(0x012B1140u, gta4_native_CFont_RenderChar);
+    register_override_bisect(0x012AF0F0u, gta4_native_CFont_Initialise);
+    register_override_bisect(0x012B2BB0u, gta4_native_CFont_ReloadFonts);
+    register_override_bisect(0x012AF920u, gta4_native_CFont_IsAsianCodepoint);
+    register_override_bisect(0x012A00A0u, gta4_native_CFont_MapChar);
+    register_override_bisect(0x012AC7C0u, gta4_native_CFont_GetCharSize);
+    register_override_bisect(0x012ABDE0u, gta4_native_CFont_GetCharSizeNormal);
+    register_override_bisect(0x012AC1E0u, gta4_native_CFont_GetStringWidth);
+    register_override_bisect(0x012AC6C0u, gta4_native_CFont_GetNextWord);
+    register_override_bisect(0x012B1140u, gta4_native_CFont_RenderChar);
 }

@@ -142,7 +142,7 @@ static void resolve_adpf_v2_once(void) {
 #endif
 
 static int g_gpu_busy_pct            = 0;
-static int g_prefer_power_eff_req    = 0;
+static int g_prefer_power_eff_req    = 1; /* Default true in Tier 0 Sweet-Spot */
 static int g_prefer_power_eff_active = -1;
 static int g_dxvk_active             = 0;
 static int g_last_adpf_rc            = 0;
@@ -640,6 +640,7 @@ static void adpf_close_session_locked(void) {
         g_adpf_hooks.close_session(g_adpf_session);
     }
     g_adpf_session = NULL;
+    g_prefer_power_eff_active = -1;
 #ifdef __ANDROID__
     if (g_adpf_work_dur && g_awork_release) {
         g_awork_release(g_adpf_work_dur);
@@ -1278,6 +1279,15 @@ static void adpf_sync_session_locked(int changed, int64_t initial_target_ns) {
     if (g_adpf_session == NULL) {
         if (g_adpf_hooks.create_session != NULL) {
             g_adpf_session = g_adpf_hooks.create_session(g_adpf_tids, g_adpf_tid_count, g_adpf_target_ns);
+#ifdef __ANDROID__
+            if (g_adpf_session != NULL) {
+                pthread_once(&g_adpf_v2_once, resolve_adpf_v2_once);
+                int want_pe = __atomic_load_n(&g_prefer_power_eff_req, __ATOMIC_ACQUIRE);
+                if (g_adpf_set_power_eff != NULL && g_adpf_set_power_eff(g_adpf_session, want_pe != 0) == 0) {
+                    g_prefer_power_eff_active = want_pe;
+                }
+            }
+#endif
         }
     } else if (changed) {
         if (g_adpf_hooks.set_threads != NULL) {
@@ -1319,8 +1329,9 @@ void gta4_sched_register_worker_tid(int32_t tid) {
     pthread_once(&g_topo_once, probe_topology_once);
     const char *leg = getenv("GTA4_ADPF_LEGACY_SESSION");
     const char *w_env = getenv("GTA4_ADPF_WORKERS");
-    const int workers_on = (is_oryon_2p6() && (!w_env || w_env[0] != '0')) ||
-                           (leg && leg[0] == '1');
+    const int workers_on = (w_env && w_env[0])
+        ? (w_env[0] != '0')
+        : ((leg && leg[0] == '1') || (g_topo.heterogeneous != 0));
     if (!workers_on) return;
 #if defined(SYS_gettid) && !defined(__APPLE__)
     if (tid <= 0) tid = (int32_t)syscall(SYS_gettid);
@@ -1466,11 +1477,17 @@ static void gta4_sched_pin_dxvk_workers(void) {
                    strncmp(cname, "dxvk-frame", 10) == 0 ||
                    strncmp(cname, "Shader", 6) == 0 ||
                    strncmp(cname, "GTA4_VkPso", 10) == 0) {
-            /* Keep shader/PSO compiler threads on background cores (CPU 0..1 on Oryon 2+6) at nice=0 away from Main/Render/VkEnc/Jobs */
-            int b_cpus[GTA4_SCHED_MAX_CPUS];
-            int b_cnt = build_bg_cpus(b_cpus, GTA4_SCHED_MAX_CPUS);
-            if (b_cnt > 0) {
-                (void)try_set_affinity_pid_list(tid, b_cpus, b_cnt);
+            /* Keep shader/PSO compiler threads on background/lower Perf cores (CPU 0..3 on Oryon 2+6) at nice=0
+             * so stepping indoors->outdoors compiles new variants faster without stalling CPU 5 (VkEnc). */
+            if (g_topo.gold_count >= 6) {
+                int pso_cpus[4] = { g_topo.gold_cpus[0], g_topo.gold_cpus[1], g_topo.gold_cpus[2], g_topo.gold_cpus[3] };
+                (void)try_set_affinity_pid_list(tid, pso_cpus, 4);
+            } else {
+                int b_cpus[GTA4_SCHED_MAX_CPUS];
+                int b_cnt = build_bg_cpus(b_cpus, GTA4_SCHED_MAX_CPUS);
+                if (b_cnt > 0) {
+                    (void)try_set_affinity_pid_list(tid, b_cpus, b_cnt);
+                }
             }
             (void)setpriority(PRIO_PROCESS, (id_t)tid, 0);
         }
@@ -1520,210 +1537,46 @@ void gta4_sched_set_prefer_power_efficiency(int enabled) {
 }
 
 #if defined(__linux__) || defined(__ANDROID__)
-typedef struct {
-    int32_t  tid;
-    uint64_t ticks;
-    uint32_t seen_gen;
-} adpf_tick_entry_t;
-
-static adpf_tick_entry_t g_adpf_tick_tbl[48];
-static uint32_t          g_adpf_tick_gen = 0u;
-
-static int read_proc_task_ticks(const char *tid_str, uint64_t *out_ticks) {
-    char spath[96];
-    snprintf(spath, sizeof(spath), "/proc/self/task/%s/stat", tid_str);
-    FILE *fp = fopen(spath, "r");
-    if (!fp) return 0;
-    char buf[512];
-    size_t n = fread(buf, 1u, sizeof(buf) - 1u, fp);
-    fclose(fp);
-    if (n == 0u) return 0;
-    buf[n] = '\0';
-    char *rparen = strrchr(buf, ')');
-    if (!rparen) return 0;
-    /* Fields after ')': state(3) ppid(4) pgrp(5) session(6) tty(7) tpgid(8) flags(9)
-     * minflt(10) cminflt(11) majflt(12) cmajflt(13) utime(14) stime(15) */
-    char *p = rparen + 1;
-    unsigned long long utime = 0ull, stime = 0ull;
-    int field = 3;
-    while (*p) {
-        while (*p == ' ' || *p == '\t') ++p;
-        if (!*p) break;
-        if (field == 14) {
-            utime = strtoull(p, &p, 10);
-        } else if (field == 15) {
-            stime = strtoull(p, &p, 10);
-            if (out_ticks) *out_ticks = (uint64_t)(utime + stime);
-            return 1;
-        } else {
-            while (*p && *p != ' ' && *p != '\t') ++p;
-        }
-        ++field;
-    }
-    return 0;
-}
-
 static void adpf_refresh_active_workers_locked(void) {
     if (!is_oryon_2p6() || g_adpf_session == NULL) return;
-    const char *w_env = getenv("GTA4_ADPF_WORKERS");
-    if (w_env && w_env[0] == '0') return;
-
-    DIR *td = opendir("/proc/self/task");
-    if (!td) return;
-
-    uint32_t gen = ++g_adpf_tick_gen;
-    if (gen == 0u) gen = ++g_adpf_tick_gen;
-
-    typedef struct { int32_t tid; uint64_t delta; } cand_t;
-    cand_t cands[48];
-    int cand_cnt = 0;
 
     int32_t mtid = __atomic_load_n(&g_main_tid, __ATOMIC_ACQUIRE);
     int32_t rtid = __atomic_load_n(&g_render_tid, __ATOMIC_ACQUIRE);
     int32_t etid = __atomic_load_n(&g_vk_enc_tid, __ATOMIC_ACQUIRE);
 
-    struct dirent *ent = NULL;
-    while ((ent = readdir(td)) != NULL) {
-        if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
-        int32_t tid = (int32_t)strtol(ent->d_name, NULL, 10);
-        if (tid <= 0 || tid == mtid || tid == rtid || tid == etid) continue;
-
-        char cpath[96];
-        snprintf(cpath, sizeof(cpath), "/proc/self/task/%s/comm", ent->d_name);
-        FILE *cfp = fopen(cpath, "r");
-        if (!cfp) continue;
-        char cname[32] = "";
-        int ok = (fgets(cname, sizeof(cname), cfp) != NULL);
-        fclose(cfp);
-        if (!ok) continue;
-        if (strncmp(cname, "GTA4_Job_", 9) != 0) continue;
-
-        uint64_t cur_ticks = 0ull;
-        if (!read_proc_task_ticks(ent->d_name, &cur_ticks)) continue;
-
-        int slot = -1;
-        int free_slot = -1;
-        uint64_t prev_ticks = cur_ticks;
-        for (int i = 0; i < 48; ++i) {
-            if (g_adpf_tick_tbl[i].tid == tid) {
-                slot = i;
-                prev_ticks = g_adpf_tick_tbl[i].ticks;
-                break;
-            }
-            if (free_slot < 0 && g_adpf_tick_tbl[i].tid == 0) free_slot = i;
-        }
-        if (slot < 0) {
-            if (free_slot >= 0) slot = free_slot;
-            else {
-                for (int i = 0; i < 48; ++i) {
-                    if (g_adpf_tick_tbl[i].seen_gen != gen) { slot = i; break; }
-                }
-            }
-            prev_ticks = 0ull;
-        }
-        if (slot >= 0) {
-            g_adpf_tick_tbl[slot].tid = tid;
-            g_adpf_tick_tbl[slot].ticks = cur_ticks;
-            g_adpf_tick_tbl[slot].seen_gen = gen;
-        }
-        if (cur_ticks > prev_ticks && cand_cnt < 48) {
-            cands[cand_cnt].tid = tid;
-            cands[cand_cnt].delta = cur_ticks - prev_ticks;
-            ++cand_cnt;
-        }
-    }
-    closedir(td);
-
-    /* Evict exited TIDs from tick cache */
-    for (int i = 0; i < 48; ++i) {
-        if (g_adpf_tick_tbl[i].tid != 0 && g_adpf_tick_tbl[i].seen_gen != gen) {
-            g_adpf_tick_tbl[i].tid = 0;
-            g_adpf_tick_tbl[i].ticks = 0ull;
-        }
-    }
-
-    /* Simple descending sort by delta ticks */
-    for (int i = 0; i < cand_cnt; ++i) {
-        int best = i;
-        for (int j = i + 1; j < cand_cnt; ++j) {
-            if (cands[j].delta > cands[best].delta) best = j;
-        }
-        if (best != i) {
-            cand_t tmp = cands[i];
-            cands[i] = cands[best];
-            cands[best] = tmp;
-        }
-    }
-
-    /* Strict 6-thread frame-critical ADPF session: Main + Render + VkEnc + top 3 GTA4_Job_* workers.
-     * Apply hysteresis once latched to avoid resetting Qualcomm PowerHAL WALT filters! */
+    /* Keep critical threads (Main + Render + VkEnc) plus live registered GTA4_Job_* / DXVK workers
+     * so Oryon policy0 (CPU 0..5) scales smoothly during outdoor vehicle/ped bursts instead of starving at 787 MHz. */
     int32_t new_tids[GTA4_ADPF_MAX_CRITICAL_THREADS];
     uint8_t new_prio[GTA4_ADPF_MAX_CRITICAL_THREADS];
     int new_cnt = 0;
     if (mtid > 0) { new_tids[new_cnt] = mtid; new_prio[new_cnt] = 3u; ++new_cnt; }
     if (rtid > 0 && rtid != mtid) { new_tids[new_cnt] = rtid; new_prio[new_cnt] = 3u; ++new_cnt; }
     if (etid > 0 && etid != mtid && etid != rtid) { new_tids[new_cnt] = etid; new_prio[new_cnt] = 3u; ++new_cnt; }
-    for (int i = 0; i < cand_cnt && new_cnt < 6; ++i) {
-        new_tids[new_cnt] = cands[i].tid;
-        new_prio[new_cnt] = 1u;
-        ++new_cnt;
+
+    for (int i = 0; i < g_adpf_tid_count && new_cnt < GTA4_ADPF_MAX_CRITICAL_THREADS; ++i) {
+        int32_t wt = g_adpf_tids[i];
+        uint8_t wp = g_adpf_tid_prio[i];
+        if (wt <= 0 || wp >= 3u) continue;
+        int dup = 0;
+        for (int j = 0; j < new_cnt; ++j) {
+            if (new_tids[j] == wt) { dup = 1; break; }
+        }
+        if (dup) continue;
+        char tpath[64];
+        snprintf(tpath, sizeof(tpath), "/proc/self/task/%d", (int)wt);
+        if (access(tpath, F_OK) == 0) {
+            new_tids[new_cnt] = wt;
+            new_prio[new_cnt] = wp;
+            ++new_cnt;
+        }
     }
 
     int changed = (new_cnt != g_adpf_tid_count);
     if (!changed) {
-        int missing_latched = 0;
-        for (int k = 0; k < g_adpf_tid_count; ++k) {
-            if (g_adpf_tid_prio[k] >= 3u) {
-                int still_in = 0;
-                for (int i = 0; i < new_cnt; ++i) {
-                    if (new_tids[i] == g_adpf_tids[k]) { still_in = 1; break; }
-                }
-                if (!still_in) { missing_latched = 1; break; }
-            }
-        }
-        if (missing_latched) {
-            changed = 1;
-        } else if (g_adpf_tid_count >= 6) {
-            /* Check if any new GTA4_Job_* worker strictly exceeds 2x weakest latched worker */
-            uint64_t min_latched_d = UINT64_MAX;
-            int all_alive = 1;
-            for (int k = 0; k < g_adpf_tid_count; ++k) {
-                if (g_adpf_tid_prio[k] >= 3u) continue;
-                int found_alive = 0;
-                uint64_t d = 0ull;
-                for (int i = 0; i < 48; ++i) {
-                    if (g_adpf_tick_tbl[i].tid == g_adpf_tids[k] && g_adpf_tick_tbl[i].seen_gen == gen) {
-                        found_alive = 1;
-                        break;
-                    }
-                }
-                if (!found_alive) { all_alive = 0; break; }
-                for (int i = 0; i < cand_cnt; ++i) {
-                    if (cands[i].tid == g_adpf_tids[k]) { d = cands[i].delta; break; }
-                }
-                if (d < min_latched_d) min_latched_d = d;
-            }
-            if (!all_alive) {
+        for (int i = 0; i < new_cnt; ++i) {
+            if (g_adpf_tids[i] != new_tids[i]) {
                 changed = 1;
-            } else if (min_latched_d < UINT64_MAX) {
-                for (int i = 0; i < cand_cnt && i < 3; ++i) {
-                    int is_latched = 0;
-                    for (int k = 0; k < g_adpf_tid_count; ++k) {
-                        if (g_adpf_tids[k] == cands[i].tid) { is_latched = 1; break; }
-                    }
-                    if (!is_latched && cands[i].delta > (min_latched_d * 2ull + 2ull)) {
-                        changed = 1;
-                        break;
-                    }
-                }
-            }
-        } else {
-            for (int i = 0; i < new_cnt; ++i) {
-                int found = 0;
-                for (int k = 0; k < g_adpf_tid_count; ++k) {
-                    if (g_adpf_tids[k] == new_tids[i]) { found = 1; break; }
-                }
-                if (!found) { changed = 1; break; }
+                break;
             }
         }
     }
@@ -1798,7 +1651,8 @@ void gta4_sched_on_frame_end_v2(uint64_t wall_work_ns, uint64_t cpu_work_ns, uin
             uint64_t pipe_main_ns = main_dt + (render_dt / 2ull);
             uint64_t pipe_enc_ns  = enc_dt  + (render_dt / 2ull);
             uint64_t crit_cpu_ns  = (pipe_main_ns > pipe_enc_ns) ? pipe_main_ns : pipe_enc_ns;
-            if (cpu_work_ns > crit_cpu_ns && cpu_work_ns <= 100000000ull) {
+            const int have_thread_clks = (main_dt > 0ull || render_dt > 0ull || enc_dt > 0ull) ? 1 : 0;
+            if (!have_thread_clks && cpu_work_ns > crit_cpu_ns && cpu_work_ns <= 100000000ull) {
                 crit_cpu_ns = cpu_work_ns;
             }
             int64_t actual_cpu = (crit_cpu_ns > 0ull) ? (int64_t)crit_cpu_ns : clamped_wall;
@@ -1819,13 +1673,19 @@ void gta4_sched_on_frame_end_v2(uint64_t wall_work_ns, uint64_t cpu_work_ns, uin
             if (actual_cpu > actual_total) {
                 actual_total = actual_cpu;
             }
-            /* When a frame misses target duration on wall clock while GPU finished ahead of wall,
-             * the bottleneck is multi-thread CPU / fork-join critical path — report full clamped_wall
-             * as CPU duration so Android 16 ADPF boosts Oryon clocks instead of downclocking! */
-            if (clamped_wall > desired_ns &&
-                ((uint64_t)actual_gpu + 1500000ull < (uint64_t)clamped_wall) &&
-                actual_cpu < clamped_wall) {
-                actual_cpu = clamped_wall;
+            const int gbusy_cur = __atomic_load_n(&g_gpu_busy_pct, __ATOMIC_RELAXED);
+            const int is_gpu_bound = ((actual_gpu > desired_ns) ||
+                                      (gbusy_cur >= 88 && actual_gpu >= (desired_ns * 85LL) / 100LL)) ? 1 : 0;
+            const int cpu_has_headroom = (have_thread_clks &&
+                                          actual_cpu > 0LL &&
+                                          actual_cpu < (desired_ns * 82LL) / 100LL) ? 1 : 0;
+            int64_t report_total = actual_total;
+            int64_t report_gpu   = actual_gpu;
+            if (is_gpu_bound && cpu_has_headroom) {
+                int64_t cpu_paced_cap = (desired_ns * 92LL) / 100LL;
+                if (actual_cpu > cpu_paced_cap) cpu_paced_cap = actual_cpu;
+                if (report_total > cpu_paced_cap) report_total = cpu_paced_cap;
+                if (report_gpu > desired_ns) report_gpu = desired_ns;
             }
             int reported_v2 = 0;
 #ifdef __ANDROID__
@@ -1835,14 +1695,14 @@ void gta4_sched_on_frame_end_v2(uint64_t wall_work_ns, uint64_t cpu_work_ns, uin
                 }
                 if (g_adpf_work_dur) {
                     int64_t end_ns = (int64_t)monotonic_ns();
-                    int64_t start_ns = (end_ns > actual_total) ? (end_ns - actual_total) : 1LL;
+                    int64_t start_ns = (end_ns > report_total) ? (end_ns - report_total) : 1LL;
                     g_awork_set_start_ns(g_adpf_work_dur, start_ns);
-                    g_awork_set_total_ns(g_adpf_work_dur, actual_total);
+                    g_awork_set_total_ns(g_adpf_work_dur, report_total);
                     if (g_awork_set_cpu_ns) {
                         g_awork_set_cpu_ns(g_adpf_work_dur, actual_cpu);
                     }
                     if (g_awork_set_gpu_ns) {
-                        g_awork_set_gpu_ns(g_adpf_work_dur, actual_gpu);
+                        g_awork_set_gpu_ns(g_adpf_work_dur, report_gpu);
                     }
                     int r2_rc = g_adpf_report2(g_adpf_session, g_adpf_work_dur);
                     __atomic_store_n(&g_last_adpf_rc, r2_rc, __ATOMIC_RELAXED);
@@ -1853,7 +1713,7 @@ void gta4_sched_on_frame_end_v2(uint64_t wall_work_ns, uint64_t cpu_work_ns, uin
             }
 #endif
             if (!reported_v2 && g_adpf_hooks.report_actual_work_duration != NULL) {
-                g_adpf_hooks.report_actual_work_duration(g_adpf_session, actual_total);
+                g_adpf_hooks.report_actual_work_duration(g_adpf_session, report_total);
                 reported_v2 = 1;
             }
             if (reported_v2) {

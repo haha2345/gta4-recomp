@@ -6,7 +6,7 @@
  * (Snapdragon 8 Elite Gen 5 / Adreno 840, driver 0.842.31+).
  *
  * Binding Contract (must match vulkan_adreno_backend.cpp 100%):
- *   - Push Constants (56 B, stages = VS | FS): gta4_vk_push_constants_t
+ *   - Push Constants (72 B, stages = VS | FS): gta4_vk_push_constants_t
  *   - Set 0, Binding 0: VS float constant UBO (float4 c_buf[ubo_vec4_count])
  *   - Set 0, Binding 1: PS float constant UBO (float4 c_buf[ubo_vec4_count])
  *   - Set 1, Binding 0..15:  PS combined image samplers (s0..s15)
@@ -49,7 +49,7 @@ extern "C" {
 #define GTA4_VK_ALPHA_GREATEREQUAL  7u
 #define GTA4_VK_ALPHA_ALWAYS        8u
 
-/* 64-byte Push Constant block (fits inside Vulkan's 128-byte guaranteed minimum) */
+/* 72-byte Push Constant block (fits inside Vulkan's 128-byte guaranteed minimum) */
 typedef struct {
     float    vs_inv_vp[2];         /* offset 0  */
     uint32_t vs_bool_mask;         /* offset 8  */
@@ -64,10 +64,11 @@ typedef struct {
     uint32_t vs_clip_plane_mask;   /* offset 52 (bit k: enable clip_planes[k] in VS UBO tail) */
     float    vs_point_size;        /* offset 56 (pre-clamped D3DRS_POINTSIZE for POINTLIST) */
     float    vs_point_max;         /* offset 60 (D3DRS_POINTSIZE_MAX clamp ceiling) */
+    float    ps_rt_uv_scale[2];    /* offset 64 (DRS RT sub-rect UV scale; decoupled from ps_vpos_scale) */
 } gta4_vk_push_constants_t;
 
 #ifdef __cplusplus
-static_assert(sizeof(gta4_vk_push_constants_t) == 64, "gta4_vk_push_constants_t must be 64 bytes");
+static_assert(sizeof(gta4_vk_push_constants_t) == 72, "gta4_vk_push_constants_t must be 72 bytes");
 #endif
 
 typedef struct {
@@ -89,6 +90,14 @@ typedef struct {
     uint8_t  ps_fp16_rt_clamp_mask;/* bit i: MRT i is R16F/G16R16F/A16B16G16R16F -> NClamp(±65504) */
     uint32_t hw_pcf_mask;          /* bit s: PS 2D sampler s uses OpImageSampleDref* + compareEnable=VK_TRUE */
     uint32_t depth_sampler_mask;   /* bit s: PS sampler s reads depth/INTZ/R32F texture (keep FP32 + taint downstream) */
+    uint32_t r32f_shadow_samp_mask;/* bit s: PS 2D sampler s reads daytime FMT_R32F shadow map (NO OpImageSampleDref!) */
+    uint8_t  r32f_vogel_taps;      /* 0=off, 4=Tier 0/1 4-tap IGN Vogel PCF, 8=Tier 2 8-tap IGN Vogel PCF */
+    uint8_t  enable_schlick_fresnel;/* 1: modulate env reflection sample with Schlick Fresnel F(N,V) */
+    uint16_t _pad_r32f;
+    uint32_t schlick_refl_samp_mask;/* bit s: PS env reflection sampler bitmask for Schlick Fresnel clearcoat */
+    uint32_t rt_uv_scale_samp_mask; /* bit s: PS sampler s scales 2D UV by pc.ps_rt_uv_scale (when !uses_vpos, zero-copy DRS) */
+    float    r32f_vogel_radius;    /* Vogel disk radius in texels (default 1.5f) */
+    float    r32f_shadow_bias;     /* optional R32F compare-then-filter bias offset */
 } gta4_vk_spv_options_t;
 
 typedef struct {

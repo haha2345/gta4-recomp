@@ -5,6 +5,7 @@
  * Inline Cache (`dispatch_icall`) + native override registration + IAT import
  * thunk router + COM vtable router + modular 21-DLL registration.
  */
+#define GTA4_DISPATCH_C 1
 #include "dispatch.h"
 #include "mem.h"
 
@@ -16,19 +17,10 @@
 #include <unistd.h>
 
 /* ---- Lifted function open-addressing hash table ---- */
-typedef struct {
-    uint32_t       va;
-    gta4_lifted_fn fn;
-} fn_slot_t;
-
-typedef struct __attribute__((aligned(64))) {
-    fn_slot_t *table;
-    uint32_t   mask;
-    uint32_t   shift;
-    int        trace_imports;
-} gta4_disp_hot_t;
+typedef gta4_ic_slot_t fn_slot_t;
 
 static gta4_disp_hot_t g_disp_hot = { NULL, 0u, 0u, 0 };
+const gta4_disp_hot_t *g_disp_hot_ro = &g_disp_hot;
 
 /* Single-multiply Fibonacci hash */
 static inline uint32_t hash_va(uint32_t x) {
@@ -549,7 +541,7 @@ static GTA4_NOINLINE GTA4_COLD void trace_com_and_exec(CPU *c, uint32_t target_v
 
 static GTA4_NOINLINE GTA4_COLD void trace_jmp_and_dispatch(CPU *c, uint32_t target_va) {
     record_breadcrumb(GTA4_BC_JMP, target_va, safe_peek_ret_va(c), c->esp, NULL, NULL);
-    dispatch(c, target_va);
+    GTA4_MUSTTAIL return dispatch(c, target_va);
 }
 
 static GTA4_NOINLINE GTA4_COLD void dispatch_slow(CPU *c, uint32_t target_va, gta4_ic_slot_t *ic_slot) {
@@ -716,10 +708,9 @@ void dispatch(CPU *c, uint32_t target_va) {
 
 void dispatch_jmp(CPU *c, uint32_t target_va) {
     if (GTA4_UNLIKELY(g_disp_hot.trace_imports != 0)) {
-        trace_jmp_and_dispatch(c, target_va);
-        return;
+        GTA4_MUSTTAIL return trace_jmp_and_dispatch(c, target_va);
     }
-    dispatch(c, target_va);
+    GTA4_MUSTTAIL return dispatch(c, target_va);
 }
 
 #ifdef __APPLE__

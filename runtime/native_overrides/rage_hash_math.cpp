@@ -16,6 +16,89 @@
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
+#if defined(__APPLE__)
+#include <dlfcn.h>
+#endif
+
+#if !defined(__APPLE__)
+#pragma weak gta4_override_allowed_by_bisect
+#pragma weak L_00D9F5D0_orig
+extern "C" void L_00D9F5D0_orig(CPU *c);
+#pragma weak L_01238120_orig
+extern "C" void L_01238120_orig(CPU *c);
+#pragma weak L_01238230_orig
+extern "C" void L_01238230_orig(CPU *c);
+#endif
+
+static inline void gta4_call_lifted_x28(void (*fn)(CPU *), CPU *c) {
+    if (!fn) return;
+#if defined(__aarch64__)
+    register uint64_t _r_fn __asm__("x16") = (uint64_t)(uintptr_t)fn;
+    register uint64_t _r_c  __asm__("x0")  = (uint64_t)(uintptr_t)c;
+    register uint64_t _r_b  __asm__("x17") = (uint64_t)(uintptr_t)g_gta4_mem_base;
+    __asm__ volatile(
+        "str x28, [sp, #-16]!\n\t"
+        "mov x28, %2\n\t"
+        "blr %0\n\t"
+        "ldr x28, [sp], #16\n\t"
+        : "+r"(_r_fn), "+r"(_r_c), "+r"(_r_b)
+        :
+        : "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9",
+          "x10", "x11", "x12", "x13", "x14", "x15", "x30",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+          "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31",
+          "cc", "memory"
+    );
+#else
+    fn(c);
+#endif
+}
+
+static std::atomic<int> g_cmdbuf_env_state{-1}; /* -1=uninit, 0=enabled, 1=disabled */
+static std::atomic<int> g_hash_math_no_neon_env{-1};
+
+static int cmdbuf_env_truthy(const char *name) {
+    const char *v = std::getenv(name);
+    return (v && v[0] && std::strcmp(v, "0") != 0 &&
+            std::strcmp(v, "false") != 0 && std::strcmp(v, "FALSE") != 0) ? 1 : 0;
+}
+
+static inline int hash_math_no_neon_all(void) {
+    int s = g_hash_math_no_neon_env.load(std::memory_order_relaxed);
+    if (__builtin_expect(s < 0, 0)) {
+        s = cmdbuf_env_truthy("GTA4_NO_NEON_ALL");
+        g_hash_math_no_neon_env.store(s, std::memory_order_relaxed);
+    }
+    return s != 0;
+}
+
+static inline bool cmdbuf_bisect_allowed(uint32_t va) {
+#if defined(__APPLE__)
+    return gta4_override_allowed_by_bisect(va) != 0;
+#else
+    return (!gta4_override_allowed_by_bisect || gta4_override_allowed_by_bisect(va) != 0);
+#endif
+}
+
+static inline bool rage_hash_math_override_enabled(uint32_t va) {
+    if (__builtin_expect(hash_math_no_neon_all(), 0)) return false;
+    return cmdbuf_bisect_allowed(va);
+}
+
+static inline gta4_lifted_fn resolve_lifted_orig_sym(
+#if !defined(__APPLE__)
+    gta4_lifted_fn weak_fn, const char *
+#else
+    const char *sym_name
+#endif
+) {
+#if defined(__APPLE__)
+    return reinterpret_cast<gta4_lifted_fn>(dlsym(RTLD_DEFAULT, sym_name));
+#else
+    return weak_fn;
+#endif
+}
 
 extern "C" uint32_t gta4_at_string_hash(const char *str, uint32_t init_hash) {
     if (!str) {
@@ -597,8 +680,13 @@ extern "C" void gta4_native_lut_lerp4(CPU *c) {
  * 0x00DBC6A0 / 0x00DBC480 / 0x00DB20D0 / 0x00DB25B0:
  * RAGE grcEffect D3D9 shader constant shadow-compare & command-buffer pushers.
  * ============================================================================ */
-#pragma weak gta4_d3d9_is_fast_device
-extern "C" int gta4_d3d9_is_fast_device(uint32_t dev_va);
+extern "C" __attribute__((weak)) uint32_t g_gta4_d3d9_fast_dev_vtbl = 0u;
+
+static inline bool is_fast_d3d9_device_inline(uint32_t dev_va) {
+    const uint32_t vt = g_gta4_d3d9_fast_dev_vtbl;
+    return (__builtin_expect(dev_va != 0u && vt != 0u, 1) &&
+            __builtin_expect(rd32(dev_va) == vt, 1));
+}
 #pragma weak gta4_d3d9_try_fast_set_const_f
 extern "C" int gta4_d3d9_try_fast_set_const_f(int is_ps, uint32_t dev_va, uint32_t reg_idx,
                                               const float *src, uint32_t cnt);
@@ -644,13 +732,13 @@ extern "C" void L_00DB55C0_orig(CPU *c);
 extern "C" void L_010334F0_orig(CPU *c);
 
 static inline uint32_t unwrap_immediate_d3d9_dev(uint32_t dev_va) {
-    if (!dev_va || !gta4_d3d9_is_fast_device) return 0u;
-    if (gta4_d3d9_is_fast_device(dev_va)) return dev_va;
+    if (!dev_va) return 0u;
+    if (is_fast_d3d9_device_inline(dev_va)) return dev_va;
     if (dev_va != 0x0226C2B8u && rd32(dev_va) != 0x0195A26Cu) return 0u;
     if (rd32(0x0217D918u) != 0u) return 0u;
     if (rd32(dev_va + 0x11B4u) != 0u) return 0u;
     uint32_t raw_dev = rd32(dev_va + 0x11ACu);
-    if (raw_dev && gta4_d3d9_is_fast_device(raw_dev)) return raw_dev;
+    if (is_fast_d3d9_device_inline(raw_dev)) return raw_dev;
     return 0u;
 }
 
@@ -765,6 +853,16 @@ extern "C" void gta4_native_libm_sse2_pow(CPU *c) {
 
 /* 0x00D9F5D0: RAGE fast 1/sqrtf(x) pushed to x87 ST(0) */
 extern "C" void gta4_native_rage_rsqrt_fpu(CPU *c) {
+    if (__builtin_expect(!rage_hash_math_override_enabled(0x00D9F5D0u), 0)) {
+#if defined(__APPLE__)
+        if (gta4_lifted_fn orig = resolve_lifted_orig_sym("L_00D9F5D0_orig")) {
+#else
+        if (gta4_lifted_fn orig = resolve_lifted_orig_sym(L_00D9F5D0_orig, "L_00D9F5D0_orig")) {
+#endif
+            gta4_call_lifted_x28(orig, c);
+            return;
+        }
+    }
     float x = rdss(c->esp + 4u);
     float r = (x > 0.0f) ? (1.0f / std::sqrt(x)) : ((x != x) ? x : 0.0f);
     fpush(c, r);
@@ -871,11 +969,31 @@ static inline void ped_bone_xform_common(CPU *c, uint32_t bias) {
 
 /* 0x01238120: __thiscall(ECX=ped, out_va, in_va, bone_idx) -> ret 0xC */
 extern "C" void gta4_native_ped_bone_xform_15(CPU *c) {
+    if (__builtin_expect(!rage_hash_math_override_enabled(0x01238120u), 0)) {
+#if defined(__APPLE__)
+        if (gta4_lifted_fn orig = resolve_lifted_orig_sym("L_01238120_orig")) {
+#else
+        if (gta4_lifted_fn orig = resolve_lifted_orig_sym(L_01238120_orig, "L_01238120_orig")) {
+#endif
+            gta4_call_lifted_x28(orig, c);
+            return;
+        }
+    }
     ped_bone_xform_common(c, 15u);
 }
 
 /* 0x01238230: __thiscall(ECX=ped, out_va, in_va, bone_idx) -> ret 0xC */
 extern "C" void gta4_native_ped_bone_xform_10(CPU *c) {
+    if (__builtin_expect(!rage_hash_math_override_enabled(0x01238230u), 0)) {
+#if defined(__APPLE__)
+        if (gta4_lifted_fn orig = resolve_lifted_orig_sym("L_01238230_orig")) {
+#else
+        if (gta4_lifted_fn orig = resolve_lifted_orig_sym(L_01238230_orig, "L_01238230_orig")) {
+#endif
+            gta4_call_lifted_x28(orig, c);
+            return;
+        }
+    }
     ped_bone_xform_common(c, 10u);
 }
 
@@ -1444,18 +1562,11 @@ static void grc_replay_cmdbuf_loop(CPU *c, uint32_t dev_va, uint32_t cmd_va,
     }
 }
 
-static std::atomic<int> g_cmdbuf_env_state{-1}; /* -1=uninit, 0=enabled, 1=disabled */
-
-static int cmdbuf_env_truthy(const char *name) {
-    const char *v = std::getenv(name);
-    return (v && v[0] && std::strcmp(v, "0") != 0 &&
-            std::strcmp(v, "false") != 0 && std::strcmp(v, "FALSE") != 0) ? 1 : 0;
-}
-
 extern "C" void gta4_rage_hash_math_refresh_env(void) {
     int disabled = (cmdbuf_env_truthy("GTA4_NO_CMDBUF_FASTPATH") ||
                     cmdbuf_env_truthy("GTA4_NO_NATIVE_OVERRIDES")) ? 1 : 0;
     g_cmdbuf_env_state.store(disabled, std::memory_order_relaxed);
+    g_hash_math_no_neon_env.store(cmdbuf_env_truthy("GTA4_NO_NEON_ALL"), std::memory_order_relaxed);
 }
 
 static inline int cmdbuf_fastpath_disabled(void) {
@@ -1470,10 +1581,10 @@ static inline int cmdbuf_fastpath_disabled(void) {
 /* 0x00DB55C0: __fastcall(ECX=cmdbuf_obj, EDX=mask) -> ret */
 extern "C" void gta4_native_grc_replay_cmdbuf_single(CPU *c) {
     uint32_t dev_va = rd32(0x0226D464u);
-    if (__builtin_expect(cmdbuf_fastpath_disabled(), 0) ||
-        !gta4_d3d9_is_fast_device || !gta4_d3d9_is_fast_device(dev_va)) {
+    if (__builtin_expect(!cmdbuf_bisect_allowed(0x00DB55C0u) || cmdbuf_fastpath_disabled(), 0) ||
+        !is_fast_d3d9_device_inline(dev_va)) {
         if (L_00DB55C0_orig) {
-            L_00DB55C0_orig(c);
+            gta4_call_lifted_x28(L_00DB55C0_orig, c);
             return;
         }
     }
@@ -1495,10 +1606,10 @@ extern "C" void gta4_native_grc_replay_cmdbuf_single(CPU *c) {
 /* 0x010334F0: __thiscall(ECX=model_obj, unused, cmdbuf_obj) -> ret 8 */
 extern "C" void gta4_native_grc_replay_cmdbuf_multi(CPU *c) {
     uint32_t dev_va = rd32(0x0226D464u);
-    if (__builtin_expect(cmdbuf_fastpath_disabled(), 0) ||
-        !gta4_d3d9_is_fast_device || !gta4_d3d9_is_fast_device(dev_va)) {
+    if (__builtin_expect(!cmdbuf_bisect_allowed(0x010334F0u) || cmdbuf_fastpath_disabled(), 0) ||
+        !is_fast_d3d9_device_inline(dev_va)) {
         if (L_010334F0_orig) {
-            L_010334F0_orig(c);
+            gta4_call_lifted_x28(L_010334F0_orig, c);
             return;
         }
     }

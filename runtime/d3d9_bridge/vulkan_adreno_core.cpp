@@ -1576,10 +1576,11 @@ bool VkAdrenoContext::init_frame_slices() {
  *   - Strictly stored under app-private cache_dir (ZERO assets in repo/APK!)
  *   - Atomic write (fflush + fsync + rename) + ABI/UUID/FNV-1a64 validation
  * ============================================================================ */
-static constexpr uint32_t kG4SpvMagic = 0x56505334u; /* '4SPV' */
-static constexpr uint32_t kG4SpvVer   = 1u;
-static constexpr uint32_t kG4VkMagic  = 0x4B563447u; /* 'G4VK' */
-static constexpr uint32_t kG4VkVer    = 1u;
+static constexpr uint32_t kG4SpvMagic    = 0x56505334u; /* '4SPV' */
+static constexpr uint32_t kG4SpvVer      = 1u;
+static constexpr uint32_t kG4SpvWalMagic = 0x4C415734u; /* '4WAL' */
+static constexpr uint32_t kG4VkMagic     = 0x4B563447u; /* 'G4VK' */
+static constexpr uint32_t kG4VkVer       = 1u;
 static constexpr uint32_t kTranslatorAbi = 7u;
 
 struct G4SpvHeader {
@@ -1593,6 +1594,21 @@ struct G4SpvHeader {
     uint32_t flags          = 0u; /* bit0=disable_fp16, bit1=relaxed_fp16, bit2=keep_odepth, bit3=fxc_scan_done */
     uint8_t  cache_uuid[16]{};
     uint64_t payload_fnv1a64 = 0ull;
+};
+
+struct G4SpvWalRecordHdr {
+    uint32_t  magic          = kG4SpvWalMagic;
+    uint32_t  translator_abi = kTranslatorAbi;
+    uint32_t  vendor_id      = 0u;
+    uint32_t  device_id      = 0u;
+    uint32_t  driver_version = 0u;
+    uint32_t  env_flags      = 0u;
+    uint8_t   cache_uuid[16]{};
+    G4SpvKey  key{};
+    G4SpvMeta meta{};
+    uint32_t  word_count     = 0u;
+    uint32_t  reserved       = 0u;
+    uint64_t  record_fnv1a64 = 0ull;
 };
 
 struct G4VkHeader {
@@ -1762,6 +1778,7 @@ bool VkAdrenoContext::create_shader_from_sm3(const uint32_t *bytecode, uint32_t 
         std::lock_guard<std::mutex> lk(spv_cache_mtx);
         if (spv_disk_map.find(gk) == spv_disk_map.end()) {
             spv_disk_map.emplace(gk, std::move(de));
+            spv_pending_wal_keys.push_back(gk);
             spv_dirty.store(true, std::memory_order_release);
             spv_dirty_count.fetch_add(1u, std::memory_order_relaxed);
         }
@@ -1869,77 +1886,244 @@ VkShaderModule VkAdrenoContext::get_or_materialize_spv_mod(uint64_t hash64, uint
 
 void VkAdrenoContext::load_spv_cache() {
     if (spv_cache_path.empty()) return;
-    FILE *fp = std::fopen(spv_cache_path.c_str(), "rb");
-    if (!fp) return;
-    std::fseek(fp, 0, SEEK_END);
-    long sz = std::ftell(fp);
-    std::fseek(fp, 0, SEEK_SET);
-    if (sz < static_cast<long>(sizeof(G4SpvHeader)) || sz > 256L * 1024L * 1024L) {
-        std::fclose(fp);
-        return;
-    }
-    std::vector<uint8_t> raw(static_cast<size_t>(sz));
-    const size_t got = std::fread(raw.data(), 1u, raw.size(), fp);
-    std::fclose(fp);
-    if (got != raw.size()) return;
-    G4SpvHeader hdr{};
-    std::memcpy(&hdr, raw.data(), sizeof(hdr));
     const uint32_t want_flags = (caps.disable_fp16_env ? 1u : 0u) |
                                 (caps.relaxed_fp16_env ? 2u : 0u) |
                                 (caps.keep_odepth_env ? 4u : 0u);
-    if (hdr.magic != kG4SpvMagic || hdr.version != kG4SpvVer ||
-        hdr.translator_abi != kTranslatorAbi ||
-        hdr.vendor_id != caps.vendor_id || hdr.device_id != caps.device_id ||
-        hdr.driver_version != caps.driver_version ||
-        (hdr.flags & 7u) != want_flags ||
-        std::memcmp(hdr.cache_uuid, caps.pipeline_cache_uuid, 16u) != 0) {
-        VK_LOGW("Discarding stale shaders_v1.g4spv header");
-        return;
-    }
-    const size_t pay_off = sizeof(hdr);
-    const size_t pay_sz = raw.size() - pay_off;
-    if (fnv1a64(raw.data() + pay_off, pay_sz) != hdr.payload_fnv1a64) {
-        VK_LOGW("Discarding corrupt shaders_v1.g4spv checksum mismatch");
-        return;
-    }
-    size_t pos = pay_off;
     uint32_t loaded = 0u;
-    std::lock_guard<std::mutex> lk(spv_cache_mtx);
-    for (uint32_t i = 0u; i < hdr.entry_count; ++i) {
-        if (pos + sizeof(G4SpvKey) + sizeof(G4SpvMeta) + 4u > raw.size()) break;
-        G4SpvKey gk{};
-        G4SpvMeta meta{};
-        uint32_t wc = 0u;
-        std::memcpy(&gk, raw.data() + pos, sizeof(gk)); pos += sizeof(gk);
-        std::memcpy(&meta, raw.data() + pos, sizeof(meta)); pos += sizeof(meta);
-        std::memcpy(&wc, raw.data() + pos, 4u); pos += 4u;
-        const size_t wb = static_cast<size_t>(wc) * 4u;
-        if (wc == 0u || pos + wb > raw.size()) break;
-        G4SpvDiskEntry de{};
-        de.meta = meta;
-        de.spv_words.resize(wc);
-        std::memcpy(de.spv_words.data(), raw.data() + pos, wb);
-        pos += wb;
-        spv_disk_map.emplace(gk, std::move(de));
-        ++loaded;
+    bool scan_done_flag = false;
+
+    FILE *fp = std::fopen(spv_cache_path.c_str(), "rb");
+    if (fp) {
+        std::fseek(fp, 0, SEEK_END);
+        long sz = std::ftell(fp);
+        std::fseek(fp, 0, SEEK_SET);
+        bool valid_main = false;
+        std::vector<uint8_t> raw;
+        if (sz >= static_cast<long>(sizeof(G4SpvHeader)) && sz <= 256L * 1024L * 1024L) {
+            raw.resize(static_cast<size_t>(sz));
+            if (std::fread(raw.data(), 1u, raw.size(), fp) == raw.size()) {
+                valid_main = true;
+            }
+        }
+        std::fclose(fp);
+
+        if (valid_main) {
+            G4SpvHeader hdr{};
+            std::memcpy(&hdr, raw.data(), sizeof(hdr));
+            if (hdr.magic != kG4SpvMagic || hdr.version != kG4SpvVer ||
+                hdr.translator_abi != kTranslatorAbi ||
+                hdr.vendor_id != caps.vendor_id || hdr.device_id != caps.device_id ||
+                hdr.driver_version != caps.driver_version ||
+                (hdr.flags & 7u) != want_flags ||
+                std::memcmp(hdr.cache_uuid, caps.pipeline_cache_uuid, 16u) != 0) {
+                VK_LOGW("Discarding stale shaders_v1.g4spv header");
+                if (!spv_wal_path.empty()) std::remove(spv_wal_path.c_str());
+                return;
+            }
+            const size_t pay_off = sizeof(hdr);
+            const size_t pay_sz = raw.size() - pay_off;
+            if (fnv1a64(raw.data() + pay_off, pay_sz) != hdr.payload_fnv1a64) {
+                VK_LOGW("Discarding corrupt shaders_v1.g4spv checksum mismatch");
+                if (!spv_wal_path.empty()) std::remove(spv_wal_path.c_str());
+                return;
+            }
+            size_t pos = pay_off;
+            std::lock_guard<std::mutex> lk(spv_cache_mtx);
+            for (uint32_t i = 0u; i < hdr.entry_count; ++i) {
+                if (pos + sizeof(G4SpvKey) + sizeof(G4SpvMeta) + 4u > raw.size()) break;
+                G4SpvKey gk{};
+                G4SpvMeta meta{};
+                uint32_t wc = 0u;
+                std::memcpy(&gk, raw.data() + pos, sizeof(gk)); pos += sizeof(gk);
+                std::memcpy(&meta, raw.data() + pos, sizeof(meta)); pos += sizeof(meta);
+                std::memcpy(&wc, raw.data() + pos, 4u); pos += 4u;
+                const size_t wb = static_cast<size_t>(wc) * 4u;
+                if (wc == 0u || pos + wb > raw.size()) break;
+                G4SpvDiskEntry de{};
+                de.meta = meta;
+                de.spv_words.resize(wc);
+                std::memcpy(de.spv_words.data(), raw.data() + pos, wb);
+                pos += wb;
+                spv_disk_map.emplace(gk, std::move(de));
+                spv_appended_keys.insert(gk);
+                ++loaded;
+            }
+            scan_done_flag = (hdr.flags & 8u) != 0u;
+            if (scan_done_flag) spv_scan_done.store(true, std::memory_order_release);
+        }
     }
-    if (hdr.flags & 8u) spv_scan_done.store(true, std::memory_order_release);
+
+    uint32_t wal_replayed = 0u;
+    if (!spv_wal_path.empty()) {
+        FILE *wfp = std::fopen(spv_wal_path.c_str(), "rb");
+        if (wfp) {
+            std::fseek(wfp, 0, SEEK_END);
+            long wsz = std::ftell(wfp);
+            std::fseek(wfp, 0, SEEK_SET);
+            size_t valid_end_off = 0u;
+            bool need_truncate = false;
+            if (wsz >= static_cast<long>(sizeof(G4SpvWalRecordHdr)) && wsz <= 256L * 1024L * 1024L) {
+                std::vector<uint8_t> wraw(static_cast<size_t>(wsz));
+                if (std::fread(wraw.data(), 1u, wraw.size(), wfp) == wraw.size()) {
+                    size_t wpos = 0u;
+                    std::lock_guard<std::mutex> lk(spv_cache_mtx);
+                    while (wpos + sizeof(G4SpvWalRecordHdr) <= wraw.size()) {
+                        G4SpvWalRecordHdr rec{};
+                        std::memcpy(&rec, wraw.data() + wpos, sizeof(rec));
+                        if (rec.magic != kG4SpvWalMagic || rec.word_count == 0u ||
+                            rec.word_count > (4u * 1024u * 1024u)) {
+                            need_truncate = true;
+                            break;
+                        }
+                        const size_t wb = static_cast<size_t>(rec.word_count) * 4u;
+                        if (wpos + sizeof(rec) + wb > wraw.size()) {
+                            need_truncate = true;
+                            break;
+                        }
+                        const uint8_t *wbytes = wraw.data() + wpos + sizeof(rec);
+                        uint64_t h = fnv1a64(&rec.key, sizeof(rec.key));
+                        h = fnv1a64(&rec.meta, sizeof(rec.meta), h);
+                        h = fnv1a64(&rec.word_count, sizeof(rec.word_count), h);
+                        h = fnv1a64(wbytes, wb, h);
+                        if (h != rec.record_fnv1a64) {
+                            VK_LOGW("[VK_SPV_WAL] Stopping replay at corrupt tail record (offset=%zu)", wpos);
+                            need_truncate = true;
+                            break;
+                        }
+                        wpos += sizeof(rec) + wb;
+                        if (rec.translator_abi != kTranslatorAbi ||
+                            rec.vendor_id != caps.vendor_id ||
+                            rec.device_id != caps.device_id ||
+                            rec.driver_version != caps.driver_version ||
+                            rec.env_flags != want_flags ||
+                            std::memcmp(rec.cache_uuid, caps.pipeline_cache_uuid, 16u) != 0) {
+                            continue;
+                        }
+                        if (spv_disk_map.find(rec.key) == spv_disk_map.end()) {
+                            G4SpvDiskEntry de{};
+                            de.meta = rec.meta;
+                            de.spv_words.resize(rec.word_count);
+                            std::memcpy(de.spv_words.data(), wbytes, wb);
+                            spv_disk_map.emplace(rec.key, std::move(de));
+                            spv_appended_keys.insert(rec.key);
+                            ++wal_replayed;
+                        }
+                    }
+                    if (!need_truncate && wpos < wraw.size()) {
+                        need_truncate = true;
+                    }
+                    valid_end_off = wpos;
+                } else {
+                    need_truncate = true;
+                }
+            } else if (wsz > 0) {
+                need_truncate = true;
+            }
+            std::fclose(wfp);
+            if (need_truncate) {
+                if (::truncate(spv_wal_path.c_str(), static_cast<off_t>(valid_end_off)) == 0) {
+                    VK_LOGW("[VK_SPV_WAL] Truncated corrupt/partial WAL tail to %zu bytes", valid_end_off);
+                }
+            }
+            if (wal_replayed > 0u) {
+                spv_wal_dirty.store(true, std::memory_order_release);
+            }
+        }
+    }
+
     spv_last_save_ms.store(static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count()), std::memory_order_relaxed);
-    VK_LOGI("[VK_SPV_CACHE] Loaded %u SPIR-V variants from %s (scan_done=%d)",
-            loaded, spv_cache_path.c_str(), (hdr.flags & 8u) ? 1 : 0);
+    if (loaded > 0u || wal_replayed > 0u) {
+        VK_LOGI("[VK_SPV_CACHE] Loaded %u SPIR-V variants (+%u WAL replayed) from %s (scan_done=%d)",
+                loaded, wal_replayed, spv_cache_path.c_str(), scan_done_flag ? 1 : 0);
+    }
 }
 
 void VkAdrenoContext::save_spv_cache(bool force) {
-    if (spv_cache_path.empty() || !spv_dirty.load(std::memory_order_acquire)) return;
+    if (spv_cache_path.empty()) return;
     const uint64_t now_ms = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count());
-    const uint32_t new_cnt = spv_dirty_count.load(std::memory_order_relaxed);
-    const uint64_t last_ms = spv_last_save_ms.load(std::memory_order_relaxed);
-    if (!force && new_cnt < 64u && (last_ms == 0ull || (now_ms - last_ms) < 120000ull || new_cnt < 8u)) {
-        if (last_ms == 0ull) spv_last_save_ms.store(now_ms, std::memory_order_relaxed);
+    const uint32_t want_flags = (caps.disable_fp16_env ? 1u : 0u) |
+                                (caps.relaxed_fp16_env ? 2u : 0u) |
+                                (caps.keep_odepth_env ? 4u : 0u);
+
+    /* Gameplay incremental path: append ONLY newly compiled entries to append-only WAL */
+    if (!force) {
+        if (!spv_dirty.load(std::memory_order_acquire) || spv_wal_path.empty()) return;
+        std::vector<uint8_t> wal_buf;
+        uint32_t appended_cnt = 0u;
+        {
+            std::lock_guard<std::mutex> lk(spv_cache_mtx);
+            if (spv_pending_wal_keys.empty()) {
+                spv_dirty_count.store(0u, std::memory_order_relaxed);
+                spv_dirty.store(false, std::memory_order_release);
+                return;
+            }
+            size_t est_bytes = 0u;
+            for (const auto &gk : spv_pending_wal_keys) {
+                if (spv_appended_keys.find(gk) != spv_appended_keys.end()) continue;
+                auto it = spv_disk_map.find(gk);
+                if (it != spv_disk_map.end() && !it->second.spv_words.empty()) {
+                    est_bytes += sizeof(G4SpvWalRecordHdr) + it->second.spv_words.size() * 4u;
+                }
+            }
+            if (est_bytes > 0u) {
+                wal_buf.reserve(est_bytes);
+                for (const auto &gk : spv_pending_wal_keys) {
+                    if (spv_appended_keys.find(gk) != spv_appended_keys.end()) continue;
+                    auto it = spv_disk_map.find(gk);
+                    if (it == spv_disk_map.end() || it->second.spv_words.empty()) continue;
+                    const uint32_t wc = static_cast<uint32_t>(it->second.spv_words.size());
+                    const size_t wb = static_cast<size_t>(wc) * 4u;
+                    G4SpvWalRecordHdr rec{};
+                    rec.vendor_id = caps.vendor_id;
+                    rec.device_id = caps.device_id;
+                    rec.driver_version = caps.driver_version;
+                    rec.env_flags = want_flags;
+                    std::memcpy(rec.cache_uuid, caps.pipeline_cache_uuid, 16u);
+                    rec.key = gk;
+                    rec.meta = it->second.meta;
+                    rec.word_count = wc;
+                    uint64_t h = fnv1a64(&rec.key, sizeof(rec.key));
+                    h = fnv1a64(&rec.meta, sizeof(rec.meta), h);
+                    h = fnv1a64(&rec.word_count, sizeof(rec.word_count), h);
+                    h = fnv1a64(it->second.spv_words.data(), wb, h);
+                    rec.record_fnv1a64 = h;
+
+                    const size_t off = wal_buf.size();
+                    wal_buf.resize(off + sizeof(rec) + wb);
+                    std::memcpy(wal_buf.data() + off, &rec, sizeof(rec));
+                    std::memcpy(wal_buf.data() + off + sizeof(rec), it->second.spv_words.data(), wb);
+                    spv_appended_keys.insert(gk);
+                    ++appended_cnt;
+                }
+            }
+            spv_pending_wal_keys.clear();
+            spv_dirty_count.store(0u, std::memory_order_relaxed);
+            spv_dirty.store(false, std::memory_order_release);
+        }
+        if (appended_cnt > 0u && !wal_buf.empty()) {
+            FILE *wfp = std::fopen(spv_wal_path.c_str(), "ab");
+            if (wfp) {
+                const size_t wrote = std::fwrite(wal_buf.data(), 1u, wal_buf.size(), wfp);
+                std::fflush(wfp);
+                std::fclose(wfp);
+                if (wrote == wal_buf.size()) {
+                    spv_wal_dirty.store(true, std::memory_order_release);
+                    spv_last_save_ms.store(now_ms, std::memory_order_relaxed);
+                    VK_LOGI("[VK_SPV_WAL] Appended %u SPIR-V entries (%.1f KB) to %s",
+                            appended_cnt, static_cast<double>(wal_buf.size()) / 1024.0, spv_wal_path.c_str());
+                }
+            }
+        }
+        return;
+    }
+
+    /* Compact rewrite on onPause / shutdown / scan completion */
+    if (!spv_dirty.load(std::memory_order_acquire) &&
+        !spv_wal_dirty.load(std::memory_order_acquire)) {
         return;
     }
     std::vector<uint8_t> raw;
@@ -1947,46 +2131,57 @@ void VkAdrenoContext::save_spv_cache(bool force) {
     uint32_t snap_dirty = 0u;
     {
         std::lock_guard<std::mutex> lk(spv_cache_mtx);
+        size_t total_bytes = sizeof(G4SpvHeader);
+        for (const auto &kv : spv_disk_map) {
+            const uint32_t wc = static_cast<uint32_t>(kv.second.spv_words.size());
+            if (wc == 0u) continue;
+            total_bytes += sizeof(G4SpvKey) + sizeof(G4SpvMeta) + 4u + static_cast<size_t>(wc) * 4u;
+            ++count;
+        }
+        if (count == 0u) return;
+        raw.reserve(total_bytes);
         raw.resize(sizeof(G4SpvHeader));
         for (const auto &kv : spv_disk_map) {
             const uint32_t wc = static_cast<uint32_t>(kv.second.spv_words.size());
             if (wc == 0u) continue;
-            const size_t need = sizeof(G4SpvKey) + sizeof(G4SpvMeta) + 4u + static_cast<size_t>(wc) * 4u;
+            const size_t wb = static_cast<size_t>(wc) * 4u;
+            const size_t need = sizeof(G4SpvKey) + sizeof(G4SpvMeta) + 4u + wb;
             const size_t off = raw.size();
             raw.resize(off + need);
             std::memcpy(raw.data() + off, &kv.first, sizeof(G4SpvKey));
             std::memcpy(raw.data() + off + sizeof(G4SpvKey), &kv.second.meta, sizeof(G4SpvMeta));
             std::memcpy(raw.data() + off + sizeof(G4SpvKey) + sizeof(G4SpvMeta), &wc, 4u);
             std::memcpy(raw.data() + off + sizeof(G4SpvKey) + sizeof(G4SpvMeta) + 4u,
-                        kv.second.spv_words.data(), static_cast<size_t>(wc) * 4u);
-            ++count;
+                        kv.second.spv_words.data(), wb);
+            spv_appended_keys.insert(kv.first);
         }
+        spv_pending_wal_keys.clear();
         snap_dirty = spv_dirty_count.load(std::memory_order_relaxed);
     }
-    if (count == 0u) return;
     G4SpvHeader hdr{};
     hdr.entry_count = count;
     hdr.vendor_id = caps.vendor_id;
     hdr.device_id = caps.device_id;
     hdr.driver_version = caps.driver_version;
-    hdr.flags = (caps.disable_fp16_env ? 1u : 0u) |
-                (caps.relaxed_fp16_env ? 2u : 0u) |
-                (caps.keep_odepth_env ? 4u : 0u) |
-                (spv_scan_done.load(std::memory_order_acquire) ? 8u : 0u);
+    hdr.flags = want_flags | (spv_scan_done.load(std::memory_order_acquire) ? 8u : 0u);
     std::memcpy(hdr.cache_uuid, caps.pipeline_cache_uuid, 16u);
     hdr.payload_fnv1a64 = fnv1a64(raw.data() + sizeof(hdr), raw.size() - sizeof(hdr));
     std::memcpy(raw.data(), &hdr, sizeof(hdr));
     spv_last_save_ms.store(now_ms, std::memory_order_relaxed);
     if (write_file_atomic(spv_cache_path, raw.data(), raw.size())) {
+        if (!spv_wal_path.empty()) {
+            std::remove(spv_wal_path.c_str());
+        }
+        spv_wal_dirty.store(false, std::memory_order_release);
         std::lock_guard<std::mutex> lk(spv_cache_mtx);
-        const uint32_t cur_dirty = spv_dirty_count.load(std::memory_order_relaxed);
-        if (cur_dirty <= snap_dirty) {
+        if (spv_pending_wal_keys.empty()) {
             spv_dirty_count.store(0u, std::memory_order_relaxed);
             spv_dirty.store(false, std::memory_order_release);
         } else {
-            spv_dirty_count.store(cur_dirty - snap_dirty, std::memory_order_relaxed);
+            const uint32_t cur_dirty = spv_dirty_count.load(std::memory_order_relaxed);
+            spv_dirty_count.store((cur_dirty > snap_dirty) ? (cur_dirty - snap_dirty) : 0u, std::memory_order_relaxed);
         }
-        VK_LOGI("[VK_SPV_CACHE] Saved %u SPIR-V variants (%.2f MB) to %s",
+        VK_LOGI("[VK_SPV_CACHE] Compacted %u SPIR-V variants (%.2f MB) to %s",
                 count, static_cast<double>(raw.size()) / (1024.0 * 1024.0), spv_cache_path.c_str());
     }
 }
@@ -2215,10 +2410,13 @@ void VkAdrenoContext::start_byog_fxc_scan_if_needed() {
                                     fill_meta_from_shader(tmp_sh, &de.meta);
                                     de.spv_words.assign(info.spv_words, info.spv_words + info.spv_word_count);
                                     std::lock_guard<std::mutex> lk(spv_cache_mtx);
-                                    spv_disk_map.emplace(gk, std::move(de));
-                                    spv_dirty.store(true, std::memory_order_release);
-            spv_dirty_count.fetch_add(1u, std::memory_order_relaxed);
-                                    ++unique_added;
+                                    if (spv_disk_map.find(gk) == spv_disk_map.end()) {
+                                        spv_disk_map.emplace(gk, std::move(de));
+                                        spv_pending_wal_keys.push_back(gk);
+                                        spv_dirty.store(true, std::memory_order_release);
+                                        spv_dirty_count.fetch_add(1u, std::memory_order_relaxed);
+                                        ++unique_added;
+                                    }
                                 }
                                 gta4_vk_free_shader_info(&info);
                             }
@@ -2230,7 +2428,10 @@ void VkAdrenoContext::start_byog_fxc_scan_if_needed() {
         }
         spv_scan_done.store(true, std::memory_order_release);
         spv_dirty.store(true, std::memory_order_release);
-        save_spv_cache();
+        {
+            std::lock_guard<std::mutex> slk(pso_save_mtx);
+            save_spv_cache(true);
+        }
         VK_LOGI("[VK_SPV_SCAN] Complete: files=%u added=%u dup=%u", files_scanned, unique_added, skipped_dup);
     });
 }
@@ -2743,6 +2944,7 @@ bool VkAdrenoContext::init(const char *cache_dir) {
     if (cache_dir && cache_dir[0]) {
         pso_cache_path   = std::string(cache_dir) + "/gta4_vk_pso_v7.cache";
         spv_cache_path   = std::string(cache_dir) + "/shaders_v1.g4spv";
+        spv_wal_path     = spv_cache_path + ".wal";
         pso_recipes_path = std::string(cache_dir) + "/gta4_vk_recipes_v1.g4vk";
     }
     if (!load_vulkan_symbols() || !create_instance() ||
@@ -2774,6 +2976,8 @@ void VkAdrenoContext::shutdown() {
             }
             global_spv_cache.clear();
             spv_disk_map.clear();
+            spv_appended_keys.clear();
+            spv_pending_wal_keys.clear();
         }
         for (auto &f : frames) {
             destroy_linear_ring(&f.frame_ring);

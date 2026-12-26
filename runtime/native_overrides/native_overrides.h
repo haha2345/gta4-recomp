@@ -24,6 +24,7 @@ extern "C" {
 /* ---- Master dispatcher override registration (declared in dispatch.h) ---- */
 void gta4_register_native_overrides(void);
 void gta4_native_overrides_refresh_env(void);
+int  gta4_override_allowed_by_bisect(uint32_t va);
 
 /* ---- Direct-callable lifted function overrides ---- */
 void gta4_crt_strlen_override(CPU *c);
@@ -88,6 +89,30 @@ void gta4_native_CFont_GetCharSizeNormal(CPU *c);
 void gta4_native_CFont_GetStringWidth(CPU *c);
 void gta4_native_CFont_GetNextWord(CPU *c);
 void gta4_native_CFont_RenderChar(CPU *c);
+
+/* Priority 4A & direct-wired NEON / native C++ hotspot overrides and clean hooks */
+void gta4_native_aud_fir8_delay_mix(CPU *c);
+void gta4_native_cr_anim_blend_dispatch(CPU *c);
+void gta4_native_aud_biquad4_svf(CPU *c);
+void gta4_native_cr_anim_eval_vec4(CPU *c);
+void gta4_native_bt_sap_sweep_insert(CPU *c);
+void gta4_native_ph_bucket_weight_norm(CPU *c);
+void gta4_native_aud_dir_atten_5ch(CPU *c);
+void gta4_native_grc_portal_frustum_cull(CPU *c);
+void gta4_native_bvh_collect_aabb_leaves(CPU *c);
+void gta4_native_cr_anim_eval_bone_pose(CPU *c);
+void gta4_native_skel_bone_slerp_xform(CPU *c);
+void gta4_native_aud_spatial_doppler_gain(CPU *c);
+void gta4_native_vis_obb_hull_cull(CPU *c);
+void gta4_native_Matrix34_RotateAxis(CPU *c);
+void gta4_native_aud_biquad_bank_ftz(CPU *c);
+void gta4_native_aud_voice_combine_params(CPU *c);
+void gta4_native_cr_skel_update_world_mats(CPU *c);
+void gta4_native_cr_anim_sibling_eval_a(CPU *c);
+void gta4_native_aud_category_tree_walk(CPU *c);
+void gta4_native_cr_anim_sibling_eval_b(CPU *c);
+void gta4_native_vec4_bitwise_select(CPU *c);
+void gta4_native_aud_pcm16_to_f32(CPU *c);
 void gta4_native_dequant_s16x3_vertex(CPU *c);
 void gta4_native_ring_slot_advance_or10(CPU *c);
 void gta4_native_timecycle_calc_alpha(CPU *c);
@@ -95,6 +120,62 @@ void gta4_native_bitpack_read_field(CPU *c);
 void gta4_native_slot_table64_lookup_or_insert(CPU *c);
 void gta4_native_aud_ima_adpcm_decode(CPU *c);
 void gta4_native_pool_find_by_key8(CPU *c);
+void gta4_hook_creplay_init(CPU *c);
+void gta4_hook_creplay_set_enabled(CPU *c);
+
+/* Milestone 1 RAGE CRenderPhase, grcViewport, Shadow, Reflection & UI-phase hooks */
+void gta4_ui_phase_PreRenderViewport(CPU *c);
+void gta4_ui_phase_CRenderPhaseHudOverlay(CPU *c);
+void gta4_hook_grc_viewport_set_current(CPU *c);
+void gta4_hook_shadow_night_gate(CPU *c);
+void gta4_hook_rp_cascade_build(CPU *c);
+void gta4_hook_shadow_cascade_bounds(CPU *c);
+void gta4_hook_shadow_cascade_res(CPU *c);
+void gta4_hook_rp_cascade_render(CPU *c);
+void gta4_hook_refl_rt_dim_b(CPU *c);
+void gta4_hook_refl_rt_dim_a(CPU *c);
+void gta4_hook_rp_reflection(CPU *c);
+void gta4_hook_rp_deferred_lights(CPU *c);
+void gta4_hook_rp_deferred_tail(CPU *c);
+void gta4_hook_rp_water_refl(CPU *c);
+void gta4_hook_rp_water_surf(CPU *c);
+void gta4_register_m1_rage_hooks(void);
+
+/* Milestone 2 pointerless native touch UI hooks */
+void gta4_hook_suppress_pc_cursor(CPU *c);
+void gta4_register_m2_hooks(void);
+
+/* Milestone 3 Cluster A/B/C C++20 + ARM64 NEON engine overrides */
+void gta4_native_vis_sector_portal_traverse(CPU *c);
+void gta4_native_vis_frustum_test_a(CPU *c);
+void gta4_native_vis_frustum_test_b(CPU *c);
+void gta4_native_vis_portal_clip_poly(CPU *c);
+void gta4_native_vis_aabb_dist_lod(CPU *c);
+void gta4_native_vis_entity_batch_cull(CPU *c);
+void gta4_native_vis_interior_room_scan(CPU *c);
+void gta4_native_vis_render_list_emit_a(CPU *c);
+void gta4_native_vis_render_list_emit_b(CPU *c);
+void gta4_native_vis_lod_hierarchy_select(CPU *c);
+void gta4_native_vis_occluder_quad_test(CPU *c);
+void gta4_native_vis_occluder_hull_build(CPU *c);
+void gta4_native_vis_entity_flags_check(CPU *c);
+void gta4_register_m3_vis_neon_hooks(void);
+void gta4_rage_vis_neon_refresh_env(void);
+
+void gta4_native_ph_narrowphase_a(CPU *c);
+void gta4_native_ph_support_point_reduce(CPU *c);
+void gta4_native_ph_contact_manifold_gen(CPU *c);
+void gta4_native_ph_convex_clip_step(CPU *c);
+void gta4_native_rage_sqrt_fpu(CPU *c);
+void gta4_native_rage_vec3_dot_fpu(CPU *c);
+void gta4_native_aud_spatial_attenuate_mix(CPU *c);
+void gta4_native_aud_voice_update_3d(CPU *c);
+void gta4_native_aud_mixer_frame_step(CPU *c);
+void gta4_native_aud_env_reverb_eval(CPU *c);
+void gta4_native_aud_buffer_resample_mix(CPU *c);
+void gta4_native_aud_controller_tick(CPU *c);
+void gta4_register_m3_phys_aud_neon_hooks(void);
+void gta4_rage_phys_aud_neon_refresh_env(void);
 
 /* ---- 1. Direct zlib-ng C helpers ---- */
 int gta4_zlib_inflate_mem(const void *src, size_t src_len,

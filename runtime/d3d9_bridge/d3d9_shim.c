@@ -80,8 +80,12 @@ __attribute__((weak)) void gta4_user32_get_display_size(uint32_t *out_w, uint32_
     if (out_w) *out_w = 1920u;
     if (out_h) *out_h = 1080u;
 }
+__attribute__((weak)) void gta4_fixes_on_d3d9_reset_sync(uint32_t pp_va, int map_drs_from_req) {
+    (void)pp_va; (void)map_drs_from_req;
+}
 #else
 __attribute__((weak)) void gta4_rage_fixes_on_present(uint32_t frame_num);
+__attribute__((weak)) void gta4_fixes_on_d3d9_reset_sync(uint32_t pp_va, int map_drs_from_req);
 __attribute__((weak)) int  gta4_rage_fixes_get_target_fps(void);
 __attribute__((weak)) int  gta4_rage_fixes_get_af16_enabled(void);
 __attribute__((weak)) int  gta4_rage_fixes_get_fxaa_enabled(void);
@@ -95,6 +99,18 @@ __attribute__((weak)) uint64_t gta4_vk_adreno_get_last_gpu_ns(void);
 __attribute__((weak)) uint64_t gta4_vk_adreno_get_last_gbuf_ns(void);
 __attribute__((weak)) uint64_t gta4_vk_adreno_get_last_present_wait_ns(void);
 __attribute__((weak)) uint64_t gta4_vk_adreno_get_last_enc_cpu_ns(void);
+#ifdef GTA4_ENABLE_VULKAN_BACKEND
+__attribute__((weak)) void gta4_vulkan_notify_display_rate_changed(void);
+__attribute__((weak)) void gta4_vulkan_flush_caches_on_pause(void);
+__attribute__((weak)) void gta4_vulkan_set_drs_tier(int tier);
+__attribute__((weak)) int  gta4_vulkan_get_drs_tier(void);
+__attribute__((weak)) void gta4_vulkan_set_thermal_stage(int stage);
+__attribute__((weak)) uint32_t gta4_vulkan_get_drs_pct(void);
+__attribute__((weak)) void gta4_vulkan_set_render_phase(int phase);
+__attribute__((weak)) void gta4_vulkan_set_guest_camera(const float view16[16], const float proj16[16], const float cam_pos3[3], float fov_rad);
+__attribute__((weak)) void gta4_vulkan_set_visual_knobs(int filter_taps, float softness, float bias, float blend_range, float tree_alpha, int auto_exposure, int rain_fix, float corona_refl);
+__attribute__((weak)) void gta4_vulkan_set_reflection_cap(int max_dim);
+#endif
 __attribute__((weak)) int  gta4_sched_register_render_thread(void);
 __attribute__((weak)) void gta4_font_set_hud_draw_cb(void (*cb)(void));
 __attribute__((weak)) void gta4_host_pump_events(void);
@@ -358,6 +374,115 @@ void gta4_d3d9_begin_ui_phase(void) {
     } else if (be && be->notify_hud_text_draw) {
         be->notify_hud_text_draw();
     }
+}
+
+static int g_d3d9_drs_tier = 0; /* 0=Sweet-Spot (default), 1=Modern High, 2=Native 3K */
+static int g_d3d9_thermal_stage = 0; /* 0=Cool, 1=Warm, 2=HotGuard */
+
+void gta4_d3d9_notify_display_rate_changed(void) {
+#if !defined(__APPLE__) && defined(GTA4_ENABLE_VULKAN_BACKEND)
+    if (gta4_vulkan_notify_display_rate_changed) {
+        gta4_vulkan_notify_display_rate_changed();
+    }
+#endif
+}
+
+void gta4_d3d9_flush_caches_on_pause(void) {
+#if !defined(__APPLE__) && defined(GTA4_ENABLE_VULKAN_BACKEND)
+    if (gta4_vulkan_flush_caches_on_pause) {
+        gta4_vulkan_flush_caches_on_pause();
+    }
+#endif
+}
+
+void gta4_d3d9_set_drs_tier(int tier) {
+    if (tier < 0) tier = 0;
+    if (tier > 2) tier = 2;
+    __atomic_store_n(&g_d3d9_drs_tier, tier, __ATOMIC_RELEASE);
+#if !defined(__APPLE__) && defined(GTA4_ENABLE_VULKAN_BACKEND)
+    if (gta4_vulkan_set_drs_tier) {
+        gta4_vulkan_set_drs_tier(tier);
+    }
+#endif
+}
+
+int gta4_d3d9_get_drs_tier(void) {
+#if !defined(__APPLE__) && defined(GTA4_ENABLE_VULKAN_BACKEND)
+    if (gta4_vulkan_get_drs_tier) {
+        return gta4_vulkan_get_drs_tier();
+    }
+#endif
+    return __atomic_load_n(&g_d3d9_drs_tier, __ATOMIC_ACQUIRE);
+}
+
+void gta4_d3d9_set_thermal_stage(int stage) {
+    if (stage < 0) stage = 0;
+    if (stage > 2) stage = 2;
+    __atomic_store_n(&g_d3d9_thermal_stage, stage, __ATOMIC_RELEASE);
+#if !defined(__APPLE__) && defined(GTA4_ENABLE_VULKAN_BACKEND)
+    if (gta4_vulkan_set_thermal_stage) {
+        gta4_vulkan_set_thermal_stage(stage);
+    }
+#endif
+}
+
+int gta4_d3d9_get_thermal_stage(void) {
+    return __atomic_load_n(&g_d3d9_thermal_stage, __ATOMIC_ACQUIRE);
+}
+
+uint32_t gta4_d3d9_get_drs_pct(void) {
+#if !defined(__APPLE__) && defined(GTA4_ENABLE_VULKAN_BACKEND)
+    if (gta4_vulkan_get_drs_pct) {
+        return gta4_vulkan_get_drs_pct();
+    }
+#endif
+    int tier = __atomic_load_n(&g_d3d9_drs_tier, __ATOMIC_ACQUIRE);
+    return (tier == 2) ? 100u : ((tier == 1) ? 75u : 70u);
+}
+
+void gta4_d3d9_set_render_phase(int phase) {
+#if !defined(__APPLE__) && defined(GTA4_ENABLE_VULKAN_BACKEND)
+    if (gta4_vulkan_set_render_phase) {
+        gta4_vulkan_set_render_phase(phase);
+    }
+#else
+    (void)phase;
+#endif
+}
+
+void gta4_d3d9_set_guest_camera(const float view16[16], const float proj16[16],
+                                const float cam_pos3[3], float fov_rad) {
+#if !defined(__APPLE__) && defined(GTA4_ENABLE_VULKAN_BACKEND)
+    if (gta4_vulkan_set_guest_camera) {
+        gta4_vulkan_set_guest_camera(view16, proj16, cam_pos3, fov_rad);
+    }
+#else
+    (void)view16; (void)proj16; (void)cam_pos3; (void)fov_rad;
+#endif
+}
+
+void gta4_d3d9_set_visual_knobs(int filter_taps, float softness, float bias,
+                                float blend_range, float tree_alpha,
+                                int auto_exposure, int rain_fix, float corona_refl) {
+#if !defined(__APPLE__) && defined(GTA4_ENABLE_VULKAN_BACKEND)
+    if (gta4_vulkan_set_visual_knobs) {
+        gta4_vulkan_set_visual_knobs(filter_taps, softness, bias, blend_range,
+                                     tree_alpha, auto_exposure, rain_fix, corona_refl);
+    }
+#else
+    (void)filter_taps; (void)softness; (void)bias; (void)blend_range;
+    (void)tree_alpha; (void)auto_exposure; (void)rain_fix; (void)corona_refl;
+#endif
+}
+
+void gta4_d3d9_set_reflection_cap(int max_dim) {
+#if !defined(__APPLE__) && defined(GTA4_ENABLE_VULKAN_BACKEND)
+    if (gta4_vulkan_set_reflection_cap) {
+        gta4_vulkan_set_reflection_cap(max_dim);
+    }
+#else
+    (void)max_dim;
+#endif
 }
 
 static void d3d9_bind_active_backend(const gta4_d3d9_backend_ops_t *ops) {
@@ -1517,7 +1642,8 @@ static uint32_t g_vtbl_query           = 0;
 static uint32_t g_vtbl_swapchain  = 0;
 static uint32_t g_vtbl_d3d9       = 0;
 static uint32_t g_vtbl_d3d9ex     = 0;
-static uint32_t g_vtbl_device     = 0;
+uint32_t g_gta4_d3d9_fast_dev_vtbl = 0;
+#define g_vtbl_device g_gta4_d3d9_fast_dev_vtbl
 
 static uint32_t get_surface_vtbl(void);
 static uint32_t get_texture_vtbl(void);
@@ -1939,18 +2065,6 @@ static void d3d9_present_post_hook(uint32_t frame, uint32_t fdraws,
             : cpu_work_ns);
     uint64_t adpf_cpu_ns = (proc_cpu_work_ns < crit_wall_ns) ? proc_cpu_work_ns : crit_wall_ns;
     if (adpf_cpu_ns < cpu_work_ns) adpf_cpu_ns = cpu_work_ns;
-#if !defined(__APPLE__) && defined(GTA4_ENABLE_VULKAN_BACKEND)
-    {
-        const gta4_d3d9_backend_ops_t *be_e = gta4_be_active_fast();
-        if (be_e == &g_gta4_vulkan_backend_ops && gta4_vk_adreno_get_last_enc_cpu_ns) {
-            uint64_t enc_cpu_ns = gta4_vk_adreno_get_last_enc_cpu_ns();
-            uint64_t pipe_cpu_ns = cpu_work_ns + enc_cpu_ns;
-            if (pipe_cpu_ns > raw_wall_ns) pipe_cpu_ns = raw_wall_ns;
-            if (pipe_cpu_ns > adpf_cpu_ns) adpf_cpu_ns = pipe_cpu_ns;
-        }
-    }
-#endif
-    if (adpf_cpu_ns > work_ns) work_ns = adpf_cpu_ns;
     g_last_present_ns = t_post_wall;
     /* Uncap RAGE's internal 66.7 Hz frame-sync target (0x019C7950 -> 0x012F6A10)
        when uncapped or when the zero-power host frame pacer owns frame pacing. */
@@ -3634,8 +3748,21 @@ static void dev_Reset(CPU *c) {
     d3d9_sc_invalidate_all_owner(self);
     d3d9_reset_shader_const_cache();
     d3d9_reset_stub_gamma_ramp();
+    if (gta4_fixes_on_d3d9_reset_sync) {
+        gta4_fixes_on_d3d9_reset_sync(pp, 1);
+    }
     const gta4_d3d9_backend_ops_t *be = gta4_be_active_fast();
-    if (be) { GTA4_RET_STDCALL(c, 2, be->dev_reset(self, pp)); return; }
+    if (be) {
+        uint32_t hr = be->dev_reset(self, pp);
+        if (gta4_fixes_on_d3d9_reset_sync) {
+            gta4_fixes_on_d3d9_reset_sync(pp, 0);
+        }
+        GTA4_RET_STDCALL(c, 2, hr);
+        return;
+    }
+    if (gta4_fixes_on_d3d9_reset_sync) {
+        gta4_fixes_on_d3d9_reset_sync(pp, 0);
+    }
     (void)self; (void)pp;
     GTA4_RET_STDCALL(c, 2, GTA4_S_OK);
 }
@@ -3892,6 +4019,9 @@ static void dev_ColorFill(CPU *c) {
 }
 static void dev_GetBackBuffer(CPU *c) {
     uint32_t self = GTA4_ARG(c, 0), sc = GTA4_ARG(c, 1), bb = GTA4_ARG(c, 2), type = GTA4_ARG(c, 3), out = GTA4_ARG(c, 4);
+    if (gta4_fixes_on_d3d9_reset_sync) {
+        gta4_fixes_on_d3d9_reset_sync(0x024DBC14u, 0);
+    }
     const gta4_d3d9_backend_ops_t *be = gta4_be_active_fast();
     if (be) {
         uint32_t surf_va = 0;

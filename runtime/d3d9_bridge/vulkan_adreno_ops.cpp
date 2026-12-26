@@ -18,6 +18,7 @@
 #include "vulkan_adreno_backend.h"
 #include "dxvk_backend.h"
 #include "rp6_glyphs.h"
+#include "../core/gta4_symbols.h"
 #include "../core/mem.h"
 
 #include <algorithm>
@@ -63,6 +64,7 @@ __attribute__((weak)) uint32_t gta4_android_get_surface_generation(void);
 __attribute__((weak)) int      gta4_android_wait_for_surface(uint32_t timeout_ms);
 __attribute__((weak)) uint32_t gta4_android_get_target_refresh_hz(void);
 __attribute__((weak)) int      gta4_fixes_is_loading_active(void);
+__attribute__((weak)) uint64_t gta4_fixes_get_touch_context_word(void);
 __attribute__((weak)) void     gta4_user32_get_display_size(uint32_t *out_w, uint32_t *out_h);
 __attribute__((weak)) int      gta4_sched_pin_vk_enc_thread(void);
 __attribute__((weak)) void     gta4_sched_clear_vk_enc_thread(void);
@@ -440,6 +442,8 @@ struct VkTexObj : public VkObjBase {
     /* Per (layer * levels + mip) attachment view, persistent subresource VA, and layout caches */
     std::vector<VkImageView>   sub_views;
     std::vector<VkImageView>   sub_views_srgb;
+    std::vector<VkImageView>   prefix_views;      /* [mip_limit]: mips 0..mip_limit-1, all layers */
+    std::vector<VkImageView>   prefix_views_srgb; /* sRGB counterpart */
     std::vector<uint32_t>      sub_surf_vas;
     std::vector<VkImageLayout> sub_layouts;
     std::mutex                 sub_mtx;
@@ -632,6 +636,11 @@ struct PendingImgUpload {
     uint32_t              w = 1u, h = 1u, d = 1u;
     uint32_t              pitch = 0u, rows = 0u, row_bytes = 0u, slice_pitch = 0u;
     bool                  is_x1r5 = false;
+    VkDeviceSize          staging_off = 0ull;
+    uint8_t              *staging_ptr = nullptr;
+    uint64_t              staging_seq_start = 0ull;
+    uint64_t              staging_seq_end = 0ull;
+    bool                  has_staging_slice = false;
     RawByteBuf            bytes;
 };
 
@@ -755,10 +764,19 @@ struct DmaPendingAcquire {
     uint64_t           sig_val   = 0ull;
 };
 
+static constexpr size_t               kImgUploadRingMaxSlice = 4u * 1024u * 1024u;
 static std::mutex                     g_upload_mtx;
 static std::vector<PendingImgUpload>  g_pending_img_uploads;
 static std::vector<PendingBufUpload>  g_pending_buf_uploads;
 static std::atomic<uint32_t>          g_has_pending_uploads{0u};
+
+static VkLinearRing                   g_img_upload_ring;
+static std::mutex                     g_img_ring_mtx;
+static uint64_t                       g_img_ring_head = 0ull;
+static uint64_t                       g_img_ring_tail = 0ull;
+static uint64_t                       g_img_ring_flushed_max = 0ull;
+static std::vector<uint64_t>          g_img_ring_active_starts;
+static uint64_t                       g_frame_img_ring_end[kFrameSlots]{};
 
 /* Deferred COM Release() destroy queue (MPSC-safe; drained exclusively on GTA4_VkEnc) */
 static std::mutex                                 g_deferred_destroy_mtx;
@@ -863,6 +881,16 @@ static std::mutex                                         g_samp_mtx;
 static std::unordered_map<SamplerKey, VkSampler, SamplerKeyHash> g_samp_cache;
 static std::unordered_map<uint32_t, uint32_t>             g_fvf_decl_cache;
 static uint32_t                                           g_samp_dirty_mask = 0xFFFFFu;
+static uint32_t                                           g_tex_samp_dirty_mask = 0xFFFFFu;
+static bool                                               g_set1_force_rebind = true;
+static Set1Key                                            g_cached_set1_key{};
+static VkDescriptorSet                                    g_cached_set1_ds = VK_NULL_HANDLE;
+static uint32_t                                           g_cached_set1_dref_mask = 0u;
+static uint32_t                                           g_cached_set1_proj_mask = 0u;
+static const VkAdrenoShader                              *g_cached_set1_ps_var = nullptr;
+static const VkAdrenoShader                              *g_cached_set1_vs_var = nullptr;
+static uint32_t                                           g_cached_set1_lr_mask = 0u;
+static uint32_t                                           g_cached_set1_hw_pcf_mask = 0u;
 static VkSampler                                          g_stage_samp[20]{};
 static bool                                               g_stage_samp_lin[20]{};
 static bool                                               g_stage_samp_dref[20]{};
@@ -923,6 +951,7 @@ struct CmdStateShadow {
         valid_pipe = valid_vp = valid_sc = valid_cull = valid_ff = false;
         valid_zt = valid_zw = valid_zf = valid_st_en = valid_st_masks = valid_st_op = false;
         valid_bias = valid_bcol = valid_set0 = valid_set1 = valid_set2 = valid_pc = valid_ib = false;
+        g_set1_force_rebind = true;
     }
 };
 static CmdStateShadow g_cmd_shadow;
@@ -971,6 +1000,7 @@ static VkImageView                                        g_rp_ds_view = VK_NULL
 static VkFormat                                           g_rp_ds_fmt = VK_FORMAT_UNDEFINED;
 static VkImageLayout                                      g_rp_ds_layout = VK_IMAGE_LAYOUT_UNDEFINED;
 static uint32_t                                           g_rp_w = 0u, g_rp_h = 0u;
+static uint32_t                                           g_rp_ra_w = 0u, g_rp_ra_h = 0u;
 
 /* Active device & target state */
 static uint32_t  g_dev_va = 0u;
@@ -980,8 +1010,37 @@ static uint32_t  g_bb_va  = 0u;
 static uint32_t  g_ds_va  = 0u;
 static uint32_t  g_bb_3d_va = 0u;
 static uint32_t  g_ds_3d_va = 0u;
-static uint32_t  g_guest_w = 1520u, g_guest_h = 952u;
+static uint32_t  g_guest_w = 2128u, g_guest_h = 1332u;
+static uint32_t  g_alloc_w = 3040u, g_alloc_h = 1904u;
 static uint32_t  g_native_w = 3040u, g_native_h = 1904u;
+
+struct VkVisualKnobsState {
+    bool  active        = false;
+    int   filter_taps   = 4;
+    float softness      = 1.5f;
+    float bias          = 0.0f;
+    float blend_range   = 1.0f;
+    float tree_alpha    = 1.0f;
+    int   auto_exposure = 1;
+    int   rain_fix      = 1;
+    float corona_refl   = 1.0f;
+};
+
+static std::atomic<uint32_t> g_display_rate_dirty{0u};
+static std::atomic<int>      g_drs_tier{0}; /* 0=Sweet-Spot 63%-70% [DEFAULT], 1=Modern High 75%, 2=Native 3K 100% */
+static std::atomic<int>      g_vk_thermal_stage{0}; /* 0=Cool, 1=Warm, 2=HotGuard */
+static std::atomic<uint32_t> g_vk_pub_drs_pct{70u};
+static std::atomic<int>      g_refl_cap_dim{512};
+static std::atomic<int>      g_prod_render_phase{0};
+static int                   g_active_render_phase = 0;
+static int                   g_enc_drs_tier = 0;
+static uint32_t              g_drs_pct = 70u;
+static double                g_drs_gpu_ema_ns = 0.0;
+static double                g_drs_frame_ema_ns = 0.0;
+static uint64_t              g_drs_prev_frame_ns = 0ull;
+static uint32_t              g_drs_cooldown_frames = 0u;
+static bool                  g_refl_has_valid_frame = false;
+static VkVisualKnobsState    g_vis_knobs{};
 static uint32_t  g_last_pp[14]{};
 static bool      g_enable_auto_ds = true;
 static uint32_t  g_guest_hwnd = 0u;
@@ -990,6 +1049,8 @@ static int       g_hud_native_res = 1;
 static bool      g_ui_phase = false;
 static bool      g_bb_3d_drawn = false;
 static bool      g_bb_3d_touched = false;
+static bool      g_frame_3d_drs_active = false;
+static bool      g_bb_3d_has_drs_subrect = false;
 static bool      g_saw_offscreen_rt = false;
 static uint32_t  g_diag_frame = 0u;
 static uint32_t  g_diag_draws_in = 0u, g_diag_draws_ok = 0u, g_diag_rhw = 0u, g_diag_clears = 0u;
@@ -1169,7 +1230,15 @@ struct SpscCamSnap {
     float    cpos[3]{};
     float    v_f[16]{};
     float    p_f[16]{};
+    uint8_t  from_guest_hook = 0u;
+    uint8_t  pad[3]{};
 };
+
+struct GuestCamOverride {
+    bool        active = false;
+    SpscCamSnap snap{};
+};
+static GuestCamOverride g_guest_cam_override;
 
 static bool snap_scene_camera_raw(uint32_t intz_tex_va, SpscCamSnap *out) {
     if (!out) return false;
@@ -1196,8 +1265,16 @@ static bool snap_scene_camera_raw(uint32_t intz_tex_va, SpscCamSnap *out) {
     return true;
 }
 
-static void latch_scene_camera_from_snap(const SpscCamSnap &snap) {
+static void latch_scene_camera_from_snap(const SpscCamSnap &raw_snap) {
     if (g_cur_cam.valid || g_upscaler_mode != GTA4_UPSCALER_SGSR2) return;
+    if (g_active_render_phase == GTA4_RP_SHADOW_CASCADE ||
+        g_active_render_phase == GTA4_RP_REFLECTION ||
+        g_active_render_phase == GTA4_RP_WATER ||
+        g_active_render_phase == GTA4_RP_HUD) {
+        return;
+    }
+    SpscCamSnap snap = raw_snap;
+    /* Keep exact main 3D viewport captured at 4-MRT G-Buffer draw; only use hook override as fallback. */
     static const float kHalton2[8] = {0.5f, 0.25f, 0.75f, 0.125f, 0.625f, 0.375f, 0.875f, 0.0625f};
     static const float kHalton3[8] = {1.0f/3.0f, 2.0f/3.0f, 1.0f/9.0f, 4.0f/9.0f, 7.0f/9.0f, 2.0f/9.0f, 5.0f/9.0f, 8.0f/9.0f};
     const uint32_t hi = g_sgsr2_jitter_idx & 7u;
@@ -1261,6 +1338,18 @@ static void latch_scene_camera_from_snap(const SpscCamSnap &snap) {
 
 static void latch_scene_camera_for_sgsr2(uint32_t intz_tex_va) {
     if (g_cur_cam.valid || g_upscaler_mode != GTA4_UPSCALER_SGSR2) return;
+    if (g_active_render_phase == GTA4_RP_SHADOW_CASCADE ||
+        g_active_render_phase == GTA4_RP_REFLECTION ||
+        g_active_render_phase == GTA4_RP_WATER ||
+        g_active_render_phase == GTA4_RP_HUD) {
+        return;
+    }
+    if (g_guest_cam_override.active) {
+        SpscCamSnap snap = g_guest_cam_override.snap;
+        snap.intz_tex_va = intz_tex_va;
+        latch_scene_camera_from_snap(snap);
+        return;
+    }
     SpscCamSnap snap{};
     if (snap_scene_camera_raw(intz_tex_va, &snap)) {
         latch_scene_camera_from_snap(snap);
@@ -1600,9 +1689,19 @@ static uint32_t bind_new_obj(VkObjBase *obj, uint32_t w = 0u, uint32_t h = 0u, u
     return va;
 }
 
+/* When a resource is retired outside an active recording frame (!g_frame_recording),
+ * vk_present has already advanced g_ctx.cur_frame_idx to the slot that the NEXT
+ * begin_frame() will flush immediately. Retire into the previous slot instead so
+ * in-flight GPU draws (e.g. dynamic UI text VBs) are never destroyed 1 frame early. */
+static inline uint32_t active_retire_slot(void) {
+    return g_frame_recording
+        ? g_ctx.cur_frame_idx
+        : ((g_ctx.cur_frame_idx + kFrameSlots - 1u) % kFrameSlots);
+}
+
 static void retire_image(VkImage img, const VkSubAlloc &sa, VkImageView view, uint64_t dma_sig) {
     std::lock_guard<std::mutex> lk(g_retire_mtx);
-    auto &r = g_retired[g_ctx.cur_frame_idx];
+    auto &r = g_retired[active_retire_slot()];
     if (view) r.views.push_back(view);
     if (img)  r.images.push_back(img);
     if (sa.memory) r.suballocs.push_back(sa);
@@ -1611,7 +1710,7 @@ static void retire_image(VkImage img, const VkSubAlloc &sa, VkImageView view, ui
 static void retire_view(VkImageView view) {
     if (!view) return;
     std::lock_guard<std::mutex> lk(g_retire_mtx);
-    g_retired[g_ctx.cur_frame_idx].views.push_back(view);
+    g_retired[active_retire_slot()].views.push_back(view);
 }
 static inline VkDeviceSize suballoc_buf_off(const VkSubAlloc &sa) {
     return (!sa.owns_buf && sa.shared_buf != VK_NULL_HANDLE) ? sa.offset : 0ull;
@@ -1640,7 +1739,7 @@ static inline VkImageView ensure_tex_srgb_view(VkTexObj *t) {
 
 static void retire_buffer(VkBuffer buf, const VkSubAlloc &sa, uint64_t dma_sig = 0ull) {
     std::lock_guard<std::mutex> lk(g_retire_mtx);
-    auto &r = g_retired[g_ctx.cur_frame_idx];
+    auto &r = g_retired[active_retire_slot()];
     const bool is_shared_slab_buf = (sa.memory != VK_NULL_HANDLE && !sa.owns_buf && sa.shared_buf != VK_NULL_HANDLE);
     if (buf && !is_shared_slab_buf) r.buffers.push_back(buf);
     if (sa.memory) r.suballocs.push_back(sa);
@@ -1649,7 +1748,7 @@ static void retire_buffer(VkBuffer buf, const VkSubAlloc &sa, uint64_t dma_sig =
 static void retire_shader(VkShaderModule mod) {
     if (!mod) return;
     std::lock_guard<std::mutex> lk(g_retire_mtx);
-    g_retired[g_ctx.cur_frame_idx].shaders.push_back(mod);
+    g_retired[active_retire_slot()].shaders.push_back(mod);
 }
 
 static void flush_retired_slot(uint32_t slot) {
@@ -1832,6 +1931,8 @@ static void destroy_root_obj(VkObjBase *obj) {
             auto *t = static_cast<VkTexObj *>(obj);
             for (auto &sv : t->sub_views) retire_view(sv);
             for (auto &sv : t->sub_views_srgb) retire_view(sv);
+            for (auto &pv : t->prefix_views) retire_view(pv);
+            for (auto &pv : t->prefix_views_srgb) retire_view(pv);
             retire_view(t->srv_view_srgb);
             retire_view(t->input_view);
             retire_image(t->image, t->suballoc, t->srv_view, t->last_dma_sig.load(std::memory_order_acquire));
@@ -1954,6 +2055,8 @@ static void init_default_render_states() {
     g_rs[RS_CLIPPLANEENABLE]  = 0u;
     for (int st = 0; st < 16; ++st) g_vb_freq[st] = 1u;
     g_samp_dirty_mask = 0xFFFFFu;
+    g_tex_samp_dirty_mask = 0xFFFFFu;
+    g_set1_force_rebind = true;
     g_vs_f_hi = 1u; g_ps_f_hi = 1u;
     g_vs_i_used = false; g_ps_i_used = false;
 }
@@ -2264,6 +2367,20 @@ static bool ensure_ctx_init() {
         VKO_LOGE("create_dummy_resources failed!");
         g_ctx.shutdown();
         return false;
+    }
+    if (!g_ctx.create_linear_ring(kImgUploadRingSz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                  g_ctx.caps.mem_type_wc_upload, &g_img_upload_ring)) {
+        VKO_LOGW("Failed to create %llu MiB WC image staging ring; using RawByteBuf fallback",
+                 static_cast<unsigned long long>(kImgUploadRingSz >> 20));
+        g_img_upload_ring = VkLinearRing{};
+    }
+    {
+        std::lock_guard<std::mutex> rlk(g_img_ring_mtx);
+        g_img_ring_head = 0ull;
+        g_img_ring_tail = 0ull;
+        g_img_ring_flushed_max = 0ull;
+        g_img_ring_active_starts.clear();
+        std::memset(g_frame_img_ring_end, 0, sizeof(g_frame_img_ring_end));
     }
     init_default_render_states();
     g_ctx_ready = true;
@@ -3007,19 +3124,30 @@ static bool begin_fused_gbuf_pass(VkSurfObj *gbr_surfs[4], VkSurfObj *hdr_surf, 
     mark_rt_tex_dirty(hdr_surf);
     mark_rt_tex_dirty(ds_surf);
 
-    const bool want_fdm = (g_fdm_view != VK_NULL_HANDLE &&
+    /* Disable 2x2 peripheral FDM in fused G-Buffer + Deferred Lighting + HDR tile pass to prevent peripheral shadow/lighting artifacts */
+    static int s_fused_fdm_env = -1;
+    if (__builtin_expect(s_fused_fdm_env < 0, 0)) {
+        const char *fe = std::getenv("GTA4_VK_FUSED_FDM");
+        s_fused_fdm_env = (fe && fe[0] == '1') ? 1 : 0;
+    }
+    const bool want_fdm = (s_fused_fdm_env == 1 &&
+                           g_fdm_view != VK_NULL_HANDLE &&
                            g_fdm_layout == VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT &&
-                           !g_ui_phase &&
+                           !g_ui_phase && g_enc_drs_tier < 2 &&
+                           g_active_render_phase != GTA4_RP_DEFERRED_LIGHTING &&
                            w == g_fdm_target_w && h == g_fdm_target_h);
     VkRenderingFragmentDensityMapAttachmentInfoEXT fdm_ai{};
     fdm_ai.sType = VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_DENSITY_MAP_ATTACHMENT_INFO_EXT;
     fdm_ai.imageView = g_fdm_view;
     fdm_ai.imageLayout = VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT;
 
+    g_frame_3d_drs_active = true;
+    const uint32_t ra_w = (w == g_alloc_w && h == g_alloc_h && g_guest_w > 0u) ? std::min(w, g_guest_w) : w;
+    const uint32_t ra_h = (w == g_alloc_w && h == g_alloc_h && g_guest_h > 0u) ? std::min(h, g_guest_h) : h;
     VkRenderingInfo ri{};
     ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
     ri.pNext = want_fdm ? static_cast<const void *>(&fdm_ai) : nullptr;
-    ri.renderArea = {{0, 0}, {w, h}};
+    ri.renderArea = {{0, 0}, {ra_w, ra_h}};
     ri.layerCount = 1u;
     ri.colorAttachmentCount = 6u;
     ri.pColorAttachments = color_atts;
@@ -3032,6 +3160,7 @@ static bool begin_fused_gbuf_pass(VkSurfObj *gbr_surfs[4], VkSurfObj *hdr_surf, 
     g_in_render_pass = true;
     g_in_fused_tile_pass = true;
     g_rp_has_fdm = want_fdm;
+    g_rp_ra_w = ra_w; g_rp_ra_h = ra_h;
     g_fused_gbr1_copied = false;
     g_fused_ds_dirty_since_barrier = false;
     g_fused_set2 = ds2;
@@ -3185,7 +3314,12 @@ static void end_render_pass() {
                     VkImageCopy ic{};
                     ic.srcSubresource = {asp, s_src->mip, s_src->layer, 1u};
                     ic.dstSubresource = {asp, s_dst->mip, s_dst->layer, 1u};
-                    ic.extent = {s_src->width, s_src->height, 1u};
+                    const bool crop_drs = (!g_ui_phase && g_frame_3d_drs_active &&
+                                           s_src->width == g_alloc_w && s_src->height == g_alloc_h &&
+                                           g_guest_w > 0u && g_guest_h > 0u);
+                    const uint32_t cp_w = crop_drs ? std::min(s_src->width, g_guest_w) : s_src->width;
+                    const uint32_t cp_h = crop_drs ? std::min(s_src->height, g_guest_h) : s_src->height;
+                    ic.extent = {cp_w, cp_h, 1u};
                     g_ctx.vk.CmdCopyImage(f.cmd_buf, img_s, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                           img_d, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &ic);
                     img_barrier(f.cmd_buf, img_s, asp, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -3716,6 +3850,14 @@ static void ensure_frame_recording() {
             return;
         }
         f.submitted = false;
+        {
+            const uint64_t done_seq = g_frame_img_ring_end[g_ctx.cur_frame_idx];
+            if (done_seq > 0ull) {
+                std::lock_guard<std::mutex> rlk(g_img_ring_mtx);
+                if (done_seq > g_img_ring_tail) g_img_ring_tail = done_seq;
+                g_frame_img_ring_end[g_ctx.cur_frame_idx] = 0ull;
+            }
+        }
         harvest_slot_occ_queries(g_ctx.cur_frame_idx);
         if (f.ts_pool && g_ctx.caps.timestamp_valid_bits > 0u && g_ctx.vk.GetQueryPoolResults) {
             const uint64_t mask = (g_ctx.caps.timestamp_valid_bits >= 64u)
@@ -3760,6 +3902,8 @@ static void ensure_frame_recording() {
         std::memset(g_flat_set1[sidx], 0, sizeof(g_flat_set1[sidx]));
         g_set1_slot_count[sidx] = 0u;
         g_set1_slot_epoch[sidx] = cur_ep;
+        g_cached_set1_ds = VK_NULL_HANDLE;
+        g_set1_force_rebind = true;
     }
     f.frame_ring.reset();
     f.const_ring.reset();
@@ -3850,6 +3994,123 @@ static bool alloc_oneshot_staging(size_t bytes, const void *src, bool is_x1r5,
 static VkImage get_surf_image(VkSurfObj *s, VkImageLayout **out_layout);
 static inline VkImageLayout *get_tex_sub_layout_ptr(VkTexObj *t, uint32_t layer, uint32_t mip);
 
+static inline void copy_to_wc_maybe_x1r5(uint8_t *dst, const uint8_t *src, size_t bytes, bool is_x1r5) {
+    if (!is_x1r5) {
+        std::memcpy(dst, src, bytes);
+        return;
+    }
+    size_t i = 0u;
+    if ((reinterpret_cast<uintptr_t>(src) & 7u) == 0u && (reinterpret_cast<uintptr_t>(dst) & 7u) == 0u) {
+        const uint64_t *s64 = reinterpret_cast<const uint64_t *>(src);
+        uint64_t *d64 = reinterpret_cast<uint64_t *>(dst);
+        const size_t n64 = bytes >> 3;
+        for (size_t k = 0u; k < n64; ++k) {
+            d64[k] = s64[k] | 0x8000800080008000ULL;
+        }
+        i = n64 << 3;
+    }
+    for (; i + 1u < bytes; i += 2u) {
+        uint16_t v = 0u;
+        std::memcpy(&v, src + i, 2u);
+        v |= 0x8000u;
+        std::memcpy(dst + i, &v, 2u);
+    }
+    if (i < bytes) {
+        dst[i] = src[i];
+    }
+}
+
+static bool alloc_img_ring_slice(size_t bytes, PendingImgUpload *out) {
+    if (!out || bytes == 0u || bytes > kImgUploadRingMaxSlice ||
+        !g_img_upload_ring.buffer || !g_img_upload_ring.mapped ||
+        g_img_upload_ring.size == 0u) {
+        return false;
+    }
+    std::lock_guard<std::mutex> rlk(g_img_ring_mtx);
+    uint64_t h = (g_img_ring_head + 15ull) & ~15ull;
+    uint64_t phys_off = h % g_img_upload_ring.size;
+    if (phys_off + bytes > g_img_upload_ring.size) {
+        h += (g_img_upload_ring.size - phys_off);
+        phys_off = 0ull;
+    }
+    if (h + bytes - g_img_ring_tail > g_img_upload_ring.size) {
+        return false;
+    }
+    g_img_ring_head = h + bytes;
+    g_img_ring_active_starts.push_back(h);
+    out->staging_off       = static_cast<VkDeviceSize>(phys_off);
+    out->staging_ptr       = g_img_upload_ring.mapped + phys_off;
+    out->staging_seq_start = h;
+    out->staging_seq_end   = h + bytes;
+    out->has_staging_slice = true;
+    return true;
+}
+
+static void release_img_ring_active_start(uint64_t start_seq) {
+    std::lock_guard<std::mutex> rlk(g_img_ring_mtx);
+    for (size_t i = 0u; i < g_img_ring_active_starts.size(); ++i) {
+        if (g_img_ring_active_starts[i] == start_seq) {
+            g_img_ring_active_starts[i] = g_img_ring_active_starts.back();
+            g_img_ring_active_starts.pop_back();
+            break;
+        }
+    }
+}
+
+static void commit_img_ring_slice_and_push(PendingImgUpload &&up) {
+    const bool has_slice = up.has_staging_slice;
+    const uint64_t start_seq = up.staging_seq_start;
+    {
+        std::lock_guard<std::mutex> lk(g_upload_mtx);
+        g_pending_img_uploads.push_back(std::move(up));
+        g_has_pending_uploads.store(1u, std::memory_order_release);
+    }
+    if (has_slice) release_img_ring_active_start(start_seq);
+}
+
+static void commit_img_ring_batch_and_push(std::vector<PendingImgUpload> &batch) {
+    uint64_t starts[64];
+    size_t n_starts = 0u;
+    std::vector<uint64_t> extra_starts;
+    for (const auto &up : batch) {
+        if (up.has_staging_slice) {
+            if (n_starts < 64u) starts[n_starts++] = up.staging_seq_start;
+            else extra_starts.push_back(up.staging_seq_start);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_upload_mtx);
+        for (auto &up : batch) g_pending_img_uploads.push_back(std::move(up));
+        g_has_pending_uploads.store(1u, std::memory_order_release);
+    }
+    if (n_starts > 0u || !extra_starts.empty()) {
+        std::lock_guard<std::mutex> rlk(g_img_ring_mtx);
+        auto remove_start = [&](uint64_t s) {
+            for (size_t i = 0u; i < g_img_ring_active_starts.size(); ++i) {
+                if (g_img_ring_active_starts[i] == s) {
+                    g_img_ring_active_starts[i] = g_img_ring_active_starts.back();
+                    g_img_ring_active_starts.pop_back();
+                    break;
+                }
+            }
+        };
+        for (size_t k = 0u; k < n_starts; ++k) remove_start(starts[k]);
+        for (uint64_t s : extra_starts) remove_start(s);
+    }
+}
+
+static void pack_img_upload_staging(PendingImgUpload *up, const void *src, size_t bytes) {
+    if (!up || !src || bytes == 0u) return;
+    if (alloc_img_ring_slice(bytes, up)) {
+        copy_to_wc_maybe_x1r5(up->staging_ptr, static_cast<const uint8_t *>(src), bytes, up->is_x1r5);
+    } else {
+        up->bytes.resize(bytes);
+        if (up->bytes.data()) {
+            std::memcpy(up->bytes.data(), src, bytes);
+        }
+    }
+}
+
 static void flush_pending_uploads() {
     drain_dma_to_pre_cmd();
     if (g_in_fused_tile_pass) return; /* Keep queueSubmitBoundary=0 & active tile pass intact! */
@@ -3886,8 +4147,12 @@ static void flush_pending_uploads() {
     static std::vector<VkTexObj *> autogen_texs;
     autogen_texs.clear();
 
+    uint64_t batch_max_seq = 0ull;
     for (auto &up : imgs) {
-        if (!up.image || up.bytes.empty()) continue;
+        if (up.has_staging_slice && up.staging_seq_end > batch_max_seq) {
+            batch_max_seq = up.staging_seq_end;
+        }
+        if (!up.image || (!up.has_staging_slice && up.bytes.empty())) continue;
         VkImageLayout *lp = nullptr;
         VkTexObj *autogen_cand = nullptr;
         if (up.is_dummy) {
@@ -3934,24 +4199,25 @@ static void flush_pending_uploads() {
                 }
             }
         }
-        size_t copy_bytes = up.bytes.size();
-        VkBuffer src_buf = f.frame_ring.buffer;
-        VkDeviceSize off = 0;
-        uint8_t *dst = nullptr;
-        if (f.frame_ring.alloc(copy_bytes, 16u, &off, &dst)) {
-            std::memcpy(dst, up.bytes.data(), copy_bytes);
-            if (up.is_x1r5) {
-                uint16_t *px = reinterpret_cast<uint16_t *>(dst);
-                size_t cnt = copy_bytes / 2u;
-                for (size_t i = 0; i < cnt; ++i) px[i] |= 0x8000u;
-            }
+        VkBuffer src_buf = VK_NULL_HANDLE;
+        VkDeviceSize off = 0ull;
+        if (up.has_staging_slice) {
+            src_buf = g_img_upload_ring.buffer;
+            off = up.staging_off;
         } else {
-            VkBuffer tmp_buf = VK_NULL_HANDLE;
-            VkSubAlloc tmp_sa{};
-            if (!alloc_oneshot_staging(copy_bytes, up.bytes.data(), up.is_x1r5, &tmp_buf, &tmp_sa)) continue;
-            src_buf = tmp_buf;
-            off = suballoc_buf_off(tmp_sa);
-            retire_buffer(tmp_buf, tmp_sa);
+            size_t copy_bytes = up.bytes.size();
+            src_buf = f.frame_ring.buffer;
+            uint8_t *dst = nullptr;
+            if (f.frame_ring.alloc(copy_bytes, 16u, &off, &dst)) {
+                copy_to_wc_maybe_x1r5(dst, up.bytes.data(), copy_bytes, up.is_x1r5);
+            } else {
+                VkBuffer tmp_buf = VK_NULL_HANDLE;
+                VkSubAlloc tmp_sa{};
+                if (!alloc_oneshot_staging(copy_bytes, up.bytes.data(), up.is_x1r5, &tmp_buf, &tmp_sa)) continue;
+                src_buf = tmp_buf;
+                off = suballoc_buf_off(tmp_sa);
+                retire_buffer(tmp_buf, tmp_sa);
+            }
         }
         VkImageLayout old_l = lp ? *lp : VK_IMAGE_LAYOUT_UNDEFINED;
         img_barrier(cmd, up.image, up.aspect, old_l, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, up.mip, 1u, up.layer, 1u);
@@ -3978,6 +4244,19 @@ static void flush_pending_uploads() {
     }
     for (VkTexObj *at : autogen_texs) {
         record_tex_gen_mips_cmd(cmd, at);
+    }
+    if (batch_max_seq > 0ull) {
+        std::lock_guard<std::mutex> rlk(g_img_ring_mtx);
+        if (batch_max_seq > g_img_ring_flushed_max) {
+            g_img_ring_flushed_max = batch_max_seq;
+        }
+        uint64_t safe_seq = g_img_ring_flushed_max;
+        for (uint64_t active_s : g_img_ring_active_starts) {
+            if (active_s < safe_seq) safe_seq = active_s;
+        }
+        if (safe_seq > g_frame_img_ring_end[g_ctx.cur_frame_idx]) {
+            g_frame_img_ring_end[g_ctx.cur_frame_idx] = safe_seq;
+        }
     }
 
     for (auto &up : bufs) {
@@ -4282,6 +4561,61 @@ static bool tex_all_subs_in_layout(const VkTexObj *t, VkImageLayout want) {
     return true;
 }
 
+static bool tex_subs_in_layout_lt(const VkTexObj *t, uint32_t max_mip, VkImageLayout want) {
+    if (!t || max_mip == 0u) return true;
+    if (t->sub_layouts.empty()) return t->cur_layout == want;
+    const uint32_t lvs = std::max(1u, t->levels);
+    const uint32_t lim = std::min(max_mip, lvs);
+    for (uint32_t layer = 0u; layer < t->layers; ++layer) {
+        for (uint32_t lv = 0u; lv < lim; ++lv) {
+            uint32_t key = layer * lvs + lv;
+            if (key < t->sub_layouts.size() && t->sub_layouts[key] != want) return false;
+        }
+    }
+    return true;
+}
+
+static void transition_tex_mips_lt(VkCommandBuffer cmd, VkTexObj *t, uint32_t max_mip, VkImageLayout want) {
+    if (!t || !t->image || max_mip == 0u) return;
+    const uint32_t lvs = std::max(1u, t->levels);
+    const uint32_t lim = std::min(max_mip, lvs);
+    if (t->sub_layouts.empty()) {
+        img_barrier(cmd, t->image, t->fi.aspect, t->cur_layout, want, 0u, lim, 0u, t->layers);
+        return;
+    }
+    for (uint32_t layer = 0u; layer < t->layers; ++layer) {
+        for (uint32_t lv = 0u; lv < lim; ++lv) {
+            uint32_t key = layer * lvs + lv;
+            if (key < t->sub_layouts.size() && t->sub_layouts[key] != want) {
+                img_barrier(cmd, t->image, t->fi.aspect, t->sub_layouts[key], want, lv, 1u, layer, 1u);
+                t->sub_layouts[key] = want;
+            }
+        }
+    }
+}
+
+static VkImageView ensure_tex_prefix_view(VkTexObj *t, uint32_t mip_limit, bool want_srgb) {
+    if (!t || !t->image || mip_limit == 0u || mip_limit > t->levels || !g_ctx.device) return VK_NULL_HANDLE;
+    if (want_srgb && (t->fi.is_depth || t->fi.srgb_fmt == VK_FORMAT_UNDEFINED)) want_srgb = false;
+    std::lock_guard<std::mutex> slk(t->sub_mtx);
+    auto &vec = want_srgb ? t->prefix_views_srgb : t->prefix_views;
+    if (vec.size() <= t->levels) vec.resize(t->levels + 1u, VK_NULL_HANDLE);
+    if (vec[mip_limit] != VK_NULL_HANDLE) return vec[mip_limit];
+    VkImageViewCreateInfo iv{};
+    iv.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    iv.image = t->image;
+    iv.viewType = t->view_type;
+    iv.format = want_srgb ? t->fi.srgb_fmt : t->fi.vk_fmt;
+    iv.components = t->fi.swizzle;
+    iv.subresourceRange = {t->fi.is_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
+                           0u, mip_limit, 0u, t->layers};
+    VkImageView pv = VK_NULL_HANDLE;
+    if (g_ctx.vk.CreateImageView(g_ctx.device, &iv, nullptr, &pv) == VK_SUCCESS) {
+        vec[mip_limit] = pv;
+    }
+    return vec[mip_limit];
+}
+
 static void transition_tex_to_layout(VkCommandBuffer cmd, VkTexObj *t, VkImageLayout want) {
     if (!t || !t->image) return;
     if (t->sub_layouts.empty()) {
@@ -4420,7 +4754,12 @@ static void materialize_surf_clear(VkSurfObj *s) {
     VkCommandBuffer cmd = g_ctx.frames[g_ctx.cur_frame_idx].cmd_buf;
     VkRenderingInfo ri{};
     ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-    ri.renderArea = {{0, 0}, {s->width, s->height}};
+    const bool crop_drs = (!g_ui_phase && g_frame_3d_drs_active && !s->is_backbuf &&
+                           s->width == g_alloc_w && s->height == g_alloc_h &&
+                           g_guest_w > 0u && g_guest_h > 0u);
+    const uint32_t cl_w = crop_drs ? std::min(s->width, g_guest_w) : s->width;
+    const uint32_t cl_h = crop_drs ? std::min(s->height, g_guest_h) : s->height;
+    ri.renderArea = {{0, 0}, {cl_w, cl_h}};
     ri.layerCount = 1u;
     VkRenderingAttachmentInfo ca{};
     VkRenderingAttachmentInfo da{};
@@ -4647,17 +4986,37 @@ static bool begin_render_pass_for_current(bool clear_c = false, uint32_t clear_r
         return false;
     }
 
+    bool has_hdr_rt = false;
+    for (uint32_t i = 0; i < 4u; ++i) {
+        if (VkSurfObj *s = (i == 0u) ? resolve_effective_rt0() : lookup_as<VkSurfObj>(g_rt_va[i])) {
+            if (s->d3d_fmt == FMT_A16B16G16R16F) { has_hdr_rt = true; break; }
+        }
+    }
+    if (!g_ui_phase &&
+        (g_cur_cam.valid || has_hdr_rt || rt_count >= 2u ||
+         g_active_render_phase == GTA4_RP_DEFERRED_LIGHTING)) {
+        g_frame_3d_drs_active = true;
+    }
     const bool want_fdm = (g_fdm_view != VK_NULL_HANDLE &&
                            g_fdm_layout == VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT &&
-                           !g_ui_phase && rt_count > 0u && ds_view != VK_NULL_HANDLE &&
+                           !g_ui_phase && g_enc_drs_tier < 2 &&
+                           g_guest_w == g_alloc_w && g_guest_h == g_alloc_h &&
+                           g_active_render_phase != GTA4_RP_DEFERRED_LIGHTING && !has_hdr_rt &&
+                           rt_count > 0u && ds_view != VK_NULL_HANDLE &&
                            pass_w == g_fdm_target_w && pass_h == g_fdm_target_h);
+
+    const uint32_t ra_w = (!g_ui_phase && g_frame_3d_drs_active && pass_w == g_alloc_w && pass_h == g_alloc_h && g_guest_w > 0u)
+        ? std::min(pass_w, g_guest_w) : pass_w;
+    const uint32_t ra_h = (!g_ui_phase && g_frame_3d_drs_active && pass_w == g_alloc_w && pass_h == g_alloc_h && g_guest_h > 0u)
+        ? std::min(pass_h, g_guest_h) : pass_h;
 
     /* Reuse active dynamic rendering pass if attachments and DS layout match and no clear requested */
     if (!any_pend_clear && g_in_render_pass &&
         g_rp_has_fdm == want_fdm &&
         g_rp_rt_count == rt_count && g_rp_ds_view == ds_view &&
         g_rp_ds_layout == ds_target_layout &&
-        g_rp_w == pass_w && g_rp_h == pass_h) {
+        g_rp_w == pass_w && g_rp_h == pass_h &&
+        g_rp_ra_w == ra_w && g_rp_ra_h == ra_h) {
         bool same = true;
         for (uint32_t i = 0; i < rt_count; ++i) {
             if (g_rp_rt_views[i] != rt_views[i]) { same = false; break; }
@@ -4674,7 +5033,7 @@ static bool begin_render_pass_for_current(bool clear_c = false, uint32_t clear_r
     VkRenderingInfo ri{};
     ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
     ri.pNext = want_fdm ? static_cast<const void *>(&fdm_ai) : nullptr;
-    ri.renderArea = {{0, 0}, {pass_w, pass_h}};
+    ri.renderArea = {{0, 0}, {ra_w, ra_h}};
     ri.layerCount = 1u;
     ri.colorAttachmentCount = rt_count;
     ri.pColorAttachments = color_atts;
@@ -4692,6 +5051,7 @@ static bool begin_render_pass_for_current(bool clear_c = false, uint32_t clear_r
     }
     g_rp_ds_img = ds_img; g_rp_ds_view = ds_view; g_rp_ds_fmt = ds_fmt; g_rp_ds_layout = ds_target_layout;
     g_rp_w = pass_w; g_rp_h = pass_h;
+    g_rp_ra_w = ra_w; g_rp_ra_h = ra_h;
     g_diag_pass_4500_draws = 0u;
     g_diag_pass_4500_rt0_fmt = rt0_d3d_fmt;
     g_diag_pass_4500_ds_fmt = ds_d3d_fmt;
@@ -4839,6 +5199,7 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
         g_rp_rt_views[0] = att_view; g_rp_rt_fmts[0] = fmt;
         g_rp_ds_view = VK_NULL_HANDLE; g_rp_ds_fmt = VK_FORMAT_UNDEFINED; g_rp_ds_layout = VK_IMAGE_LAYOUT_UNDEFINED;
         g_rp_w = ext.width; g_rp_h = ext.height;
+        g_rp_ra_w = ext.width; g_rp_ra_h = ext.height;
     };
 
     auto setup_fs_dyn_state = [&](VkExtent2D ext) {
@@ -4910,18 +5271,26 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
     };
 
     const VkExtent2D sc_ext = g_ctx.sc.extent;
-    const VkExtent2D g_ext{g_guest_w, g_guest_h};
-    const bool is_upscale = (g_guest_w < sc_ext.width || g_guest_h < sc_ext.height);
+    const uint32_t alloc_w = std::max(1u, g_alloc_w);
+    const uint32_t alloc_h = std::max(1u, g_alloc_h);
+    const uint32_t b3_src_w = g_bb_3d_has_drs_subrect ? g_guest_w : alloc_w;
+    const uint32_t b3_src_h = g_bb_3d_has_drs_subrect ? g_guest_h : alloc_h;
+    const VkExtent2D g_ext{b3_src_w, b3_src_h};
+    const float drs_sx = static_cast<float>(b3_src_w) / static_cast<float>(alloc_w);
+    const float drs_sy = static_cast<float>(b3_src_h) / static_cast<float>(alloc_h);
+    const bool is_upscale = (b3_src_w < sc_ext.width || b3_src_h < sc_ext.height);
     bool upscaled_done = false;
     VkPipeline last_up_pipe = VK_NULL_HANDLE;
 
     if (g_bb_3d_touched) {
-        /* Try 2-Pass Fragment SGSR v2 Temporal Upscaler (Heap[0] targets, 0 B in Heap[2]) */
-        if (g_upscaler_mode == GTA4_UPSCALER_SGSR2 && is_upscale && g_cur_cam.valid && g_cur_cam.intz_tex_va) {
+        /* 2-Pass Fragment SGSR v2 Temporal Upscaler / 1x1 Native TAA (Heap[0] targets, 0 B in Heap[2]) */
+        if (g_upscaler_mode == GTA4_UPSCALER_SGSR2 &&
+            (g_bb_3d_has_drs_subrect || (g_cur_cam.valid && g_cur_cam.intz_tex_va)) &&
+            g_cur_cam.valid && g_cur_cam.intz_tex_va) {
             VkTexObj *intz_t = lookup_as<VkTexObj>(g_cur_cam.intz_tex_va);
             const VkFormat hfmt = probe_sgsr2_hist_format();
             if (intz_t && intz_t->srv_view &&
-                ensure_up_img(g_sgsr2_mv_img, g_ext.width, g_ext.height, VK_FORMAT_R16G16B16A16_SFLOAT) &&
+                ensure_up_img(g_sgsr2_mv_img, alloc_w, alloc_h, VK_FORMAT_R16G16B16A16_SFLOAT) &&
                 ensure_up_img(g_sgsr2_hist_img[0], sc_ext.width, sc_ext.height, hfmt) &&
                 ensure_up_img(g_sgsr2_hist_img[1], sc_ext.width, sc_ext.height, hfmt)) {
                 const uint32_t wr_i = g_sgsr2_ping & 1u;
@@ -4932,17 +5301,19 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
                                 g_sgsr2_hist_img[rd_i].layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                     g_sgsr2_hist_img[rd_i].layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                 }
-                /* Pass 1: Convert (guest_w x guest_h -> motion_depth_img, strict FP32) */
+                /* Pass 1: Convert (guest_w x guest_h viewport inside alloc_w x alloc_h -> motion_depth_img, strict FP32) */
                 begin_simple_1rt_pass(g_sgsr2_mv_img.image, g_sgsr2_mv_img.att_view,
                                       g_sgsr2_mv_img.format, g_ext,
                                       VK_ATTACHMENT_LOAD_OP_DONT_CARE, &g_sgsr2_mv_img.layout);
                 float ubo1[24]{};
-                ubo1[0] = 1.0f / static_cast<float>(g_guest_w);
-                ubo1[1] = 1.0f / static_cast<float>(g_guest_h);
+                ubo1[0] = 1.0f / static_cast<float>(b3_src_w);
+                ubo1[1] = 1.0f / static_cast<float>(b3_src_h);
                 ubo1[2] = g_cur_cam.cut ? 1.0f : 0.0f;
                 std::memcpy(&ubo1[4], g_cur_cam.reproj, 64u); /* c1..c4 = reproj cols */
                 ubo1[20] = g_cur_cam.jit_uv[0];
                 ubo1[21] = g_cur_cam.jit_uv[1];
+                ubo1[22] = drs_sx;
+                ubo1[23] = drs_sy;
                 Set1Key sk1{};
                 sk1.views[0] = intz_t->srv_view;
                 sk1.samps[0] = g_point_clamp_samp ? g_point_clamp_samp : g_sgsr_samp;
@@ -4990,13 +5361,15 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
                     g_rp_rt_imgs[1] = g_sgsr2_hist_img[wr_i].image; g_rp_rt_views[1] = cas[1].imageView; g_rp_rt_fmts[1] = hfmt;
                     g_rp_ds_view = VK_NULL_HANDLE; g_rp_ds_fmt = VK_FORMAT_UNDEFINED; g_rp_ds_layout = VK_IMAGE_LAYOUT_UNDEFINED;
                     g_rp_w = sc_ext.width; g_rp_h = sc_ext.height;
+                    g_rp_ra_w = sc_ext.width; g_rp_ra_h = sc_ext.height;
 
-                    float ubo2[12] = {
-                        1.0f / static_cast<float>(g_guest_w), 1.0f / static_cast<float>(g_guest_h),
-                        static_cast<float>(g_guest_w), static_cast<float>(g_guest_h),
+                    float ubo2[16] = {
+                        1.0f / static_cast<float>(b3_src_w), 1.0f / static_cast<float>(b3_src_h),
+                        static_cast<float>(b3_src_w), static_cast<float>(b3_src_h),
                         g_cur_cam.jit_uv[0], g_cur_cam.jit_uv[1], g_cur_cam.cut ? 1.0f : 0.0f, 0.35f,
                         1.0f / static_cast<float>(sc_ext.width), 1.0f / static_cast<float>(sc_ext.height),
-                        0.85f, 1.25f
+                        0.85f, 1.25f,
+                        drs_sx, drs_sy, 0.0f, 0.0f
                     };
                     Set1Key sk2{};
                     sk2.views[0] = b3->srv_view;                     sk2.samps[0] = g_sgsr_samp;
@@ -5031,8 +5404,8 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
             begin_simple_1rt_pass(g_fsr_easu_img.image, g_fsr_easu_img.att_view,
                                   g_fsr_easu_img.format, sc_ext,
                                   VK_ATTACHMENT_LOAD_OP_DONT_CARE, &g_fsr_easu_img.layout);
-            float eu[4] = {1.0f / static_cast<float>(g_guest_w), 1.0f / static_cast<float>(g_guest_h),
-                           static_cast<float>(g_guest_w), static_cast<float>(g_guest_h)};
+            float eu[4] = {1.0f / static_cast<float>(alloc_w), 1.0f / static_cast<float>(alloc_h),
+                           static_cast<float>(b3_src_w), static_cast<float>(b3_src_h)};
             Set1Key sk_e{}; sk_e.views[0] = b3->srv_view; sk_e.samps[0] = g_sgsr_samp;
             VkFormat ef = g_fsr_easu_img.format;
             VkPipeline pe = draw_fs_pass(0xB2000009u, g_ctx.mod_fs_fsr1_easu, 1u, &ef, eu, sizeof(eu), sk_e, sc_ext);
@@ -5060,16 +5433,23 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
         begin_simple_1rt_pass(g_ctx.sc.images[g_sc_img_idx], g_ctx.sc.views[g_sc_img_idx],
                               g_ctx.sc.format, sc_ext, lop, &g_sc_img_layout[g_sc_img_idx & 7u]);
         if (g_bb_3d_touched && !upscaled_done) {
-            const bool use_sgsr1 = (g_upscaler_mode == GTA4_UPSCALER_SGSR ||
+            const bool use_sgsr1 = is_upscale &&
+                                   (g_upscaler_mode == GTA4_UPSCALER_SGSR ||
                                     g_upscaler_mode == GTA4_UPSCALER_SGSR2 ||
                                     g_upscaler_mode == GTA4_UPSCALER_FSR1);
-            float p[4] = {1.0f / static_cast<float>(g_guest_w),
-                          1.0f / static_cast<float>(g_guest_h), 0.75f, 0.15f};
+            float p_sgsr1[8] = {1.0f / static_cast<float>(alloc_w),
+                                1.0f / static_cast<float>(alloc_h),
+                                0.75f, 0.15f,
+                                drs_sx, drs_sy, 0.0f, 0.0f};
+            float p_blit[4] = {drs_sx, drs_sy, 0.0f, 0.0f};
             Set1Key sk{}; sk.views[0] = b3->srv_view; sk.samps[0] = g_sgsr_samp;
             VkFormat scf = g_ctx.sc.format;
             last_up_pipe = draw_fs_pass(use_sgsr1 ? 0xB2000002u : 0xB2000001u,
                                         use_sgsr1 ? g_ctx.mod_fs_sgsr1 : g_ctx.mod_fs_blit,
-                                        1u, &scf, p, sizeof(p), sk, sc_ext);
+                                        1u, &scf,
+                                        use_sgsr1 ? p_sgsr1 : p_blit,
+                                        use_sgsr1 ? sizeof(p_sgsr1) : sizeof(p_blit),
+                                        sk, sc_ext);
         }
     }
     if (g_diag_frame < 6u || g_diag_frame == 300u || g_diag_frame == 4500u ||
@@ -5102,6 +5482,22 @@ static const VkAdrenoShader *get_shader_variant(VkShaderObj *sh, uint32_t ps_all
         }
         if (lr_opts->depth_sampler_mask != 0u) {
             vkey = hash64_mix(vkey, static_cast<uint64_t>(lr_opts->depth_sampler_mask) | (0x44455054ull << 32));
+        }
+        if (lr_opts->r32f_shadow_samp_mask != 0u || lr_opts->r32f_vogel_taps != 0u) {
+            uint32_t rq = static_cast<uint32_t>(std::lround(lr_opts->r32f_vogel_radius * 100.0f));
+            uint32_t bq = static_cast<uint32_t>(std::lround(lr_opts->r32f_shadow_bias * 10000.0f));
+            vkey = hash64_mix(vkey, static_cast<uint64_t>(lr_opts->r32f_shadow_samp_mask) |
+                                    (static_cast<uint64_t>(lr_opts->r32f_vogel_taps) << 32) |
+                                    (0x52333246ull << 40));
+            vkey = hash64_mix(vkey, (static_cast<uint64_t>(rq) << 32) | bq);
+        }
+        if (lr_opts->enable_schlick_fresnel != 0u || lr_opts->schlick_refl_samp_mask != 0u) {
+            vkey = hash64_mix(vkey, static_cast<uint64_t>(lr_opts->schlick_refl_samp_mask) |
+                                    (static_cast<uint64_t>(lr_opts->enable_schlick_fresnel) << 32) |
+                                    (0x5343484Cull << 40));
+        }
+        if (lr_opts->rt_uv_scale_samp_mask != 0u) {
+            vkey = hash64_mix(vkey, static_cast<uint64_t>(lr_opts->rt_uv_scale_samp_mask) | (0x55565343ull << 32));
         }
     } else if (!sh->is_ps && lr_opts) {
         vkey = hash64_mix(vkey, (static_cast<uint64_t>(lr_opts->enable_clip_distance) << 1) |
@@ -5182,24 +5578,59 @@ static bool check_sampler_1to1_local(const VkAdrenoShader *vs_var, const VkAdren
 }
 
 static bool is_fullscreen_rt_bound(uint32_t ps_mask16) {
-    uint32_t min_w = std::max(1u, g_guest_w / 2u);
-    uint32_t min_h = std::max(1u, g_guest_h / 2u);
+    uint32_t min_w = std::max(1u, g_alloc_w / 2u);
+    uint32_t min_h = std::max(1u, g_alloc_h / 2u);
     for (uint32_t s = 0u; s < 16u; ++s) {
         if (!((ps_mask16 >> s) & 1u) || !g_tex_va[s]) continue;
         if (auto *t = lookup_as<VkTexObj>(g_tex_va[s])) {
-            if (t->is_rt && t->width >= min_w && t->height >= min_h) return true;
+            if ((t->is_rt || t->is_ds) && t->width >= min_w && t->height >= min_h) return true;
+        }
+    }
+    return false;
+}
+
+static bool is_any_offscreen_rt_bound(uint32_t ps_mask16) {
+    for (uint32_t s = 0u; s < 16u; ++s) {
+        if (!((ps_mask16 >> s) & 1u) || !g_tex_va[s]) continue;
+        if (auto *t = lookup_as<VkTexObj>(g_tex_va[s])) {
+            if (t->is_rt || t->is_ds) return true;
         }
     }
     return false;
 }
 
 static bool matches_vk_hud_ortho() {
-    if (g_guest_w == 0u) return false;
-    float exp_c0x = 2.0f / static_cast<float>(g_guest_w);
+    const uint32_t ref_w = g_alloc_w ? g_alloc_w : g_guest_w;
+    if (ref_w == 0u) return false;
+    float exp_c0x = 2.0f / static_cast<float>(ref_w);
     return (std::fabs(g_vs_f[0][0] - exp_c0x) < 0.01f &&
             std::fabs(g_vs_f[0][1]) < 1e-4f &&
             std::fabs(g_vs_f[3][0] + 1.0f) < 0.05f &&
             std::fabs(g_vs_f[3][1] - 1.0f) < 0.05f);
+}
+
+static inline bool is_pause_menu_overlay_active() {
+#ifdef __ANDROID__
+    if (gta4_fixes_get_touch_context_word) {
+        return (gta4_fixes_get_touch_context_word() & 0xFull) == 7ull;
+    }
+#endif
+    return false;
+}
+
+static inline bool should_skip_reflection_frame() {
+    if (g_active_render_phase != GTA4_RP_REFLECTION || !g_refl_has_valid_frame) {
+        return false;
+    }
+    if (is_pause_menu_overlay_active()) {
+        return true;
+    }
+    if (g_enc_drs_tier == 0) {
+        const int therm = g_vk_thermal_stage.load(std::memory_order_relaxed);
+        const uint32_t mask = (therm >= 1) ? 3u : 1u;
+        return (g_diag_frame & mask) != 0u;
+    }
+    return false;
 }
 
 static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
@@ -5207,6 +5638,10 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
                       const void *up_vtx = nullptr, uint32_t up_vtx_stride = 0u, uint32_t up_vtx_cnt = 0u,
                       const void *up_idx = nullptr, uint32_t up_idx_fmt = 0u) {
     if (prim_count == 0u) return true;
+    /* Vehicle reflection cadence (never skip WATER phase!) */
+    if (should_skip_reflection_frame()) {
+        return true;
+    }
     ++g_diag_draws_in;
     flush_pending_uploads();
 
@@ -5231,8 +5666,10 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
     const VkAdrenoShader *ps_var = nullptr;
     uint32_t fp32_rt_mask = 0u;
     uint8_t  fp16_rt_clamp_mask = 0u;
+    bool     is_hdr_target = false;
     for (uint32_t i = 0; i < 4u; ++i) {
         if (VkSurfObj *s = (i == 0u) ? resolve_effective_rt0() : lookup_as<VkSurfObj>(g_rt_va[i])) {
+            if (s->d3d_fmt == FMT_A16B16G16R16F) is_hdr_target = true;
             if (is_fp16_float_d3d_fmt(s->d3d_fmt)) {
                 fp16_rt_clamp_mask |= static_cast<uint8_t>(1u << i);
                 fp32_rt_mask |= (1u << i); /* keep FP16 RT output/intermediates un-tainted, clamp ±65504 */
@@ -5252,38 +5689,88 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
         const char *e = std::getenv("GTA4_VK_HW_PCF");
         s_hw_pcf_env = (e && e[0] == '0') ? 0 : 1;
     }
+    static int s_schlick_env = -1;
+    if (__builtin_expect(s_schlick_env < 0, 0)) {
+        const char *se = std::getenv("GTA4_VK_SCHLICK");
+        s_schlick_env = (se && se[0] == '1') ? 1 : 0;
+    }
+    if (!g_ui_phase &&
+        (g_cur_cam.valid || is_hdr_target ||
+         g_active_render_phase == GTA4_RP_DEFERRED_LIGHTING)) {
+        g_frame_3d_drs_active = true;
+    }
     uint32_t eff_hw_pcf_mask = 0u;
     if (ps_obj) {
         ps_var = get_shader_variant(ps_obj, ps_mask, fp32_rt_mask, &base_ps_opts, &ps_vkey);
         if (!ps_var) { ++g_diag_skip_ps; return true; }
-        /* Variant-gated hardware compare-then-filter PCF for D24/D16 shadow maps
-         * and FP32 precision preservation for depth/INTZ/R32F sampled textures. */
+        /* Variant-gated HW PCF (D24S8/D16 ONLY), Daytime R32F Vogel Disk PCF (NO OpImageSampleDref!),
+         * opt-in Schlick Fresnel env reflection (GTA4_VK_SCHLICK=1), and DRS sub-rect UV scaling. */
         if (ps_var->sampler_mask != 0u) {
-            uint32_t sm_s = ps_var->sampler_mask & 0xFFFFu & ~(ps_var->cube_sampler_mask | ps_var->vol_sampler_mask);
+            uint32_t sm_s = ps_var->sampler_mask & 0xFFFFu & ~ps_var->vol_sampler_mask;
             uint32_t pcf_m = 0u;
             uint32_t depth_m = 0u;
+            uint32_t r32f_m = 0u;
+            uint32_t schlick_m = 0u;
+            uint32_t uv_scale_m = 0u;
+            const bool drs_subrect = g_frame_3d_drs_active && (g_guest_w < g_alloc_w || g_guest_h < g_alloc_h);
+            const bool allow_schlick = (s_schlick_env != 0 && !g_ui_phase && !is_rhw &&
+                                        g_active_render_phase != GTA4_RP_SHADOW_CASCADE &&
+                                        g_active_render_phase != GTA4_RP_REFLECTION &&
+                                        g_active_render_phase != GTA4_RP_WATER &&
+                                        g_active_render_phase != GTA4_RP_HUD &&
+                                        (g_active_render_phase == GTA4_RP_DEFERRED_LIGHTING || is_hdr_target ||
+                                         (g_rs[RS_ALPHABLENDENABLE] != 0u && g_rs[RS_ZENABLE] != 0u)));
             while (sm_s) {
                 int s = __builtin_ctz(sm_s);
                 sm_s &= sm_s - 1u;
                 if (g_tex_va[s]) {
                     if (auto *t = lookup_as<VkTexObj>(g_tex_va[s])) {
+                        const uint32_t bit = (1u << static_cast<uint32_t>(s));
                         if (t->view_type == VK_IMAGE_VIEW_TYPE_2D) {
                             if (t->fi.is_depth || is_fp32_d3d_fmt(t->d3d_fmt)) {
-                                depth_m |= (1u << static_cast<uint32_t>(s));
+                                depth_m |= bit;
                             }
                             if (s_hw_pcf_env != 0 &&
                                 (t->d3d_fmt == FMT_D24S8 || t->d3d_fmt == FMT_D24X8 ||
                                  t->d3d_fmt == FMT_D16 || t->d3d_fmt == FMT_D16_LOCKABLE)) {
-                                pcf_m |= (1u << static_cast<uint32_t>(s));
+                                pcf_m |= bit;
                             }
+                            /* Daytime FMT_R32F cascade: strictly forbid OpImageSampleDref (pcf_m bit stays 0!) */
+                            if (t->d3d_fmt == FMT_R32F && t->is_rt &&
+                                t->width >= 512u && t->height >= 256u &&
+                                (t->width != g_alloc_w || t->height != g_alloc_h) &&
+                                g_active_render_phase != GTA4_RP_SHADOW_CASCADE) {
+                                r32f_m |= bit;
+                            }
+                            if (drs_subrect && !g_ui_phase &&
+                                (t->is_rt || t->is_ds) && t->width == g_alloc_w && t->height == g_alloc_h) {
+                                uv_scale_m |= bit;
+                            }
+                        }
+                        if (allow_schlick &&
+                            (t->view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
+                             (t->is_rt && !t->fi.is_depth && t->width == t->height &&
+                              t->width >= 128u && t->width <= 1024u))) {
+                            schlick_m |= bit;
                         }
                     }
                 }
             }
-            if (pcf_m != 0u || depth_m != 0u) {
+            if (pcf_m != 0u || depth_m != 0u || r32f_m != 0u || schlick_m != 0u || uv_scale_m != 0u) {
                 gta4_vk_spv_options_t var_opts = base_ps_opts;
                 var_opts.hw_pcf_mask = pcf_m;
-                var_opts.depth_sampler_mask = depth_m;
+                var_opts.depth_sampler_mask = depth_m | r32f_m;
+                var_opts.r32f_shadow_samp_mask = r32f_m;
+                var_opts.r32f_vogel_taps = (r32f_m != 0u)
+                    ? static_cast<uint8_t>((g_vis_knobs.active && g_vis_knobs.filter_taps > 0)
+                        ? (g_vis_knobs.filter_taps >= 8 ? 8u : 4u)
+                        : ((g_enc_drs_tier >= 2) ? 8u : 4u))
+                    : 0u;
+                var_opts.r32f_vogel_radius = g_vis_knobs.active ? std::clamp(g_vis_knobs.softness, 0.25f, 6.0f) : 1.5f;
+                var_opts.r32f_shadow_bias  = g_vis_knobs.active ? g_vis_knobs.bias : 0.0f;
+                var_opts.enable_schlick_fresnel = (schlick_m != 0u) ? 1u : 0u;
+                var_opts.schlick_refl_samp_mask = schlick_m;
+                var_opts.rt_uv_scale_samp_mask  = uv_scale_m;
                 uint64_t var_vk = 0ull;
                 if (const VkAdrenoShader *var_ps = get_shader_variant(ps_obj, ps_mask, fp32_rt_mask, &var_opts, &var_vk)) {
                     base_ps_opts = var_opts;
@@ -5310,18 +5797,28 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
                 eff_ps_samp_mask |= (1u << s);
             }
         }
-        const bool is_full_vp = (g_vp.w >= (g_guest_w * 3u) / 4u && g_vp.h >= (g_guest_h * 3u) / 4u);
-        const bool fs_rt = is_full_vp && is_fullscreen_rt_bound(eff_ps_samp_mask);
+        const bool is_full_vp = (g_vp.w >= (g_alloc_w * 3u) / 4u && g_vp.h >= (g_alloc_h * 3u) / 4u);
+        const bool fs_rt = is_full_vp &&
+            (is_fullscreen_rt_bound(eff_ps_samp_mask) ||
+             (!is_rhw && g_active_render_phase != GTA4_RP_HUD &&
+              !g_ui_phase_requested && !g_hud_notified &&
+              !matches_vk_hud_ortho() && is_any_offscreen_rt_bound(eff_ps_samp_mask)));
         if (fs_rt) {
             g_seen_postfx = true;
         } else {
             const bool no_zwrite_2d = (g_rs[RS_ZENABLE] == 0u || g_rs[RS_ZWRITEENABLE] == 0u);
             const bool sub_vp_after_3d = (g_bb_3d_drawn && !is_full_vp);
-            if ((g_seen_postfx && (no_zwrite_2d || is_rhw || sub_vp_after_3d || matches_vk_hud_ortho() || g_hud_notified || g_ui_phase_requested)) ||
+            const bool frontend_native_2d = (!g_frame_3d_drs_active && !g_saw_offscreen_rt &&
+                                             !g_cur_cam.valid && !g_bb_3d_drawn);
+            if (frontend_native_2d ||
+                (g_active_render_phase == GTA4_RP_HUD) ||
+                (g_seen_postfx && (no_zwrite_2d || is_rhw || sub_vp_after_3d || matches_vk_hud_ortho() || g_hud_notified || g_ui_phase_requested)) ||
                 (g_bb_3d_drawn && (g_hud_notified || ((g_ui_phase_requested || matches_vk_hud_ortho()) && no_zwrite_2d) || sub_vp_after_3d)) ||
                 (!g_saw_offscreen_rt && no_zwrite_2d &&
                  (g_bb_3d_touched || g_hud_notified || g_ui_phase_requested || matches_vk_hud_ortho()))) {
-                transition_to_ui_phase(sub_vp_after_3d ? "draw_sub_vp_ui" :
+                transition_to_ui_phase(frontend_native_2d ? "draw_frontend_native" :
+                                       (g_active_render_phase == GTA4_RP_HUD) ? "draw_phase_hud" :
+                                       sub_vp_after_3d ? "draw_sub_vp_ui" :
                                        g_seen_postfx ? "draw_post_pfx" :
                                        g_hud_notified ? "draw_hud_notify" :
                                        g_ui_phase_requested ? "draw_ui_req" : "draw_hud_ortho");
@@ -5331,6 +5828,7 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
     if (g_rt_va[0] == g_bb_va && !g_ui_phase && g_bb_3d_va) {
         g_bb_3d_drawn = true;
         g_bb_3d_touched = true;
+        if (g_frame_3d_drs_active) g_bb_3d_has_drs_subrect = true;
     }
 
     bool stencil_write_en = false;
@@ -5371,8 +5869,8 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
                                active_rt_surfs[2]->d3d_fmt == FMT_A2R10G10B10 &&
                                active_rt_surfs[3]->d3d_fmt == FMT_R16F &&
                                active_ds_surf && active_ds_surf->d3d_fmt == FMT_INTZ &&
-                               active_rt_surfs[0]->width == g_guest_w &&
-                               active_rt_surfs[0]->height == g_guest_h);
+                               active_rt_surfs[0]->width == g_alloc_w &&
+                               active_rt_surfs[0]->height == g_alloc_h);
     if (is_4mrt_gbuf) {
         for (int i = 0; i < 4; ++i) {
             g_fused_gbr_surf_va[i] = active_rt_surfs[i]->guest_va;
@@ -5387,8 +5885,8 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
         active_rt_cnt == 1u && active_rt_surfs[0] &&
         active_rt_surfs[0]->d3d_fmt == FMT_A16B16G16R16F &&
         active_rt_surfs[0]->guest_va == g_fused_hdr_cand_va &&
-        active_rt_surfs[0]->width == g_guest_w &&
-        active_rt_surfs[0]->height == g_guest_h) {
+        active_rt_surfs[0]->width == g_alloc_w &&
+        active_rt_surfs[0]->height == g_alloc_h) {
         bool reads_g0 = false, reads_g1 = false;
         for (uint32_t s = 0u; s < 16u; ++s) {
             if (!((active_ps_mask >> s) & 1u) || !g_tex_va[s]) continue;
@@ -5457,7 +5955,7 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
     /* Open fused 6-RT tile pass at #12 (4-MRT G-Buffer write) */
     if (!g_in_fused_tile_pass && gbr_fusion_allowed && is_4mrt_gbuf) {
         VkSurfObj *hdr_s = lookup_as<VkSurfObj>(g_fused_hdr_surf_va);
-        if (hdr_s && hdr_s->width == g_guest_w && hdr_s->height == g_guest_h) {
+        if (hdr_s && hdr_s->width == g_alloc_w && hdr_s->height == g_alloc_h) {
             (void)begin_fused_gbuf_pass(active_rt_surfs, hdr_s, active_ds_surf);
         }
     }
@@ -5490,7 +5988,7 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
                 VkClearAttachment sca{};
                 sca.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
                 sca.clearValue.depthStencil.stencil = alt_sv;
-                VkClearRect scr{{{0, 0}, {g_rp_w, g_rp_h}}, 0u, 1u};
+                VkClearRect scr{{{0, 0}, {g_rp_ra_w ? g_rp_ra_w : g_rp_w, g_rp_ra_h ? g_rp_ra_h : g_rp_h}}, 0u, 1u};
                 g_ctx.vk.CmdClearAttachments(fcmd, 1u, &sca, 1u, &scr);
                 g_fused_ds_dirty_since_barrier = true;
             }
@@ -5556,12 +6054,12 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
                     auto *t = lookup_as<VkTexObj>(g_tex_va[s]);
                     if (!t || t->width != g_rp_w || t->height != g_rp_h ||
                         !check_sampler_1to1_local(vs_var, ps_var, s, g_rp_w, g_rp_h)) {
-                        if (t) t->disallow_tile_fusion = true;
                         if (g_tile_demote_logs < 8u) {
-                            VKO_LOGW("[VK_TILE_DEMOTE] non-1:1 GBR%u sample s=%u ps=%016llx -> demote",
+                            VKO_LOGW("[VK_TILE_DEMOTE] non-1:1 GBR%u sample s=%u ps=%016llx -> exit pass",
                                      gi, s, static_cast<unsigned long long>(ps_obj ? ps_obj->hash64 : 0ull));
                             ++g_tile_demote_logs;
                         }
+                        if (gi < 2u && t) t->disallow_tile_fusion = true;
                         exit_fused = true; exit_reason = "gbr_non1to1"; exit_i0 = gi; exit_i1 = s;
                         break;
                     }
@@ -5656,6 +6154,9 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
             if (lr_opts.local_read_mask != 0u && ps_obj) {
                 lr_opts.hw_pcf_mask = base_ps_opts.hw_pcf_mask & ~lr_opts.local_read_mask;
                 lr_opts.depth_sampler_mask = base_ps_opts.depth_sampler_mask | lr_opts.local_read_depth_mask;
+                lr_opts.r32f_shadow_samp_mask = base_ps_opts.r32f_shadow_samp_mask & ~lr_opts.local_read_mask;
+                lr_opts.schlick_refl_samp_mask = base_ps_opts.schlick_refl_samp_mask & ~lr_opts.local_read_mask;
+                lr_opts.rt_uv_scale_samp_mask = base_ps_opts.rt_uv_scale_samp_mask & ~lr_opts.local_read_mask;
                 uint64_t lr_vk = ps_vkey;
                 const VkAdrenoShader *lr_ps = get_shader_variant(ps_obj, ps_mask, fp32_rt_mask, &lr_opts, &lr_vk);
                 if (lr_ps) {
@@ -5779,6 +6280,7 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
     VkSurfObj *fb_src_surf[20]{};
     bool fb_src_is_rt[20]{};
     VkFeedbackScratch *fb_override[20]{};
+    uint32_t rt_prefix_mip_limit[20]{};
     bool use_dummy_slot[20]{};
     bool ds_also_sampled = false;
     bool need_tex_barrier = false;
@@ -5789,9 +6291,17 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
         if (auto *t = lookup_as<VkTexObj>(g_tex_va[s])) {
             if (!t->image) continue;
             bool rt_alias = false;
+            bool cross_mip_rt = false;
             for (uint32_t r = 0u; r < 4u; ++r) {
                 if (active_rt_imgs[r] && t->image == active_rt_imgs[r]) {
-                    fb_src_surf[s] = active_rt_surfs[r];
+                    VkSurfObj *asurf = active_rt_surfs[r];
+                    if (asurf && asurf->mip > 0u) {
+                        /* Cross-mip downsample: bypass VkFeedbackScratch and bind prefix [0..asurf->mip-1] read-only */
+                        rt_prefix_mip_limit[s] = asurf->mip;
+                        cross_mip_rt = true;
+                        break;
+                    }
+                    fb_src_surf[s] = asurf;
                     fb_src_is_rt[s] = true;
                     any_feedback_copy = true;
                     rt_alias = true;
@@ -5799,6 +6309,15 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
                 }
             }
             if (rt_alias) continue;
+            if (cross_mip_rt) {
+                VkImageLayout want_l = t->fi.is_depth
+                    ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                    : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                if (!tex_subs_in_layout_lt(t, rt_prefix_mip_limit[s], want_l)) {
+                    need_tex_barrier = true;
+                }
+                continue;
+            }
             if (active_ds_img && t->image == active_ds_img) {
                 VkFeedbackScratch *ds_fb = get_or_create_feedback_scratch(t);
                 if (ds_fb && ds_fb->image &&
@@ -5823,6 +6342,13 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
                         VKO_LOGW("[VK_FUSED_TEX_EXIT] s=%d va=0x%x clr=%d mips=%d want_l=%d (exiting fused pass instead of black dummy)",
                                  s, t->guest_va, tex_has_pending_clears(t) ? 1 : 0,
                                  t->autogen_mips_dirty ? 1 : 0, static_cast<int>(want_l));
+                    }
+                    if (!t->in_dirty_read_list) {
+                        std::lock_guard<std::mutex> dlk(g_dirty_rt_tex_mtx);
+                        if (!t->in_dirty_read_list) {
+                            t->in_dirty_read_list = true;
+                            g_dirty_rt_tex_vas.push_back(t->guest_va);
+                        }
                     }
                     need_tex_barrier = true;
                 }
@@ -5861,13 +6387,20 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
             if (auto *t = lookup_as<VkTexObj>(g_tex_va[s])) {
                 if (!t->image) continue;
                 if (active_ds_img && t->image == active_ds_img) continue;
+                VkImageLayout want_l = t->fi.is_depth
+                    ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                    : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                if (rt_prefix_mip_limit[s] > 0u) {
+                    /* Strictly transition mip < asurf->mip; NEVER transition active RT0 mip! */
+                    if (!tex_subs_in_layout_lt(t, rt_prefix_mip_limit[s], want_l)) {
+                        transition_tex_mips_lt(cmd, t, rt_prefix_mip_limit[s], want_l);
+                    }
+                    continue;
+                }
                 materialize_tex_clears(t);
                 if (t->autogen_mips_dirty && t->levels > 1u) {
                     record_tex_gen_mips_cmd(cmd, t);
                 }
-                VkImageLayout want_l = t->fi.is_depth
-                    ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
-                    : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                 if (!tex_all_subs_in_layout(t, want_l)) {
                     transition_tex_to_layout(cmd, t, want_l);
                 }
@@ -5907,19 +6440,24 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
                             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, asurf->mip, 1u, asurf->layer, 1u);
                 img_barrier(cmd, fb->image, t->fi.aspect, fb->layout,
                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0u, VK_REMAINING_MIP_LEVELS, 0u, VK_REMAINING_ARRAY_LAYERS);
+                const bool crop_fb = (!g_ui_phase && g_frame_3d_drs_active &&
+                                      asurf->width == g_alloc_w && asurf->height == g_alloc_h &&
+                                      g_guest_w > 0u && g_guest_h > 0u);
+                const uint32_t fb_w = crop_fb ? std::min(asurf->width, g_guest_w) : asurf->width;
+                const uint32_t fb_h = crop_fb ? std::min(asurf->height, g_guest_h) : asurf->height;
                 if (g_ctx.vk.CmdCopyImage) {
                     VkImageCopy cpy{};
                     cpy.srcSubresource = {asurf->fi.aspect, asurf->mip, asurf->layer, 1u};
                     cpy.dstSubresource = {t->fi.aspect, asurf->mip, asurf->layer, 1u};
-                    cpy.extent = {asurf->width, asurf->height, 1u};
+                    cpy.extent = {fb_w, fb_h, 1u};
                     g_ctx.vk.CmdCopyImage(cmd, simg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                           fb->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &cpy);
                 } else if (!t->fi.is_depth) {
                     VkImageBlit bl{};
                     bl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, asurf->mip, asurf->layer, 1u};
-                    bl.srcOffsets[1] = {static_cast<int32_t>(asurf->width), static_cast<int32_t>(asurf->height), 1};
+                    bl.srcOffsets[1] = {static_cast<int32_t>(fb_w), static_cast<int32_t>(fb_h), 1};
                     bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, asurf->mip, asurf->layer, 1u};
-                    bl.dstOffsets[1] = {static_cast<int32_t>(asurf->width), static_cast<int32_t>(asurf->height), 1};
+                    bl.dstOffsets[1] = {static_cast<int32_t>(fb_w), static_cast<int32_t>(fb_h), 1};
                     g_ctx.vk.CmdBlitImage(cmd, simg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                           fb->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &bl, VK_FILTER_NEAREST);
                 }
@@ -5955,6 +6493,7 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
         : hash64_mix(vs_obj->hash64, (static_cast<uint64_t>(vs_opts.enable_clip_distance) << 1) | vs_opts.emit_point_size);
     if (ps_var) {
         job.key.ps_hash = hash64_mix(ps_obj->hash64, (static_cast<uint64_t>(ps_mask) << 32) | fp32_rt_mask);
+        job.key.ps_hash = hash64_mix(job.key.ps_hash, ps_vkey);
         job.key.ps_hash = hash64_mix(job.key.ps_hash,
                                      (static_cast<uint64_t>(fp16_rt_clamp_mask) << 16) |
                                      (static_cast<uint64_t>(ps_point_sprite ? 1u : 0u) << 8) |
@@ -6132,7 +6671,7 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
     job.key.flags = (g_rs[RS_ALPHABLENDENABLE] ? 1u : 0u) |
                     (g_rs[RS_SEPARATEALPHABLENDEN] ? 2u : 0u) |
                     (g_rs[RS_FILLMODE] == 2u ? 4u : 0u) |
-                    (g_rp_has_fdm ? 8u : 0u) |
+                    ((g_rp_has_fdm && draw_fused_phase != 5u && g_active_render_phase != GTA4_RP_DEFERRED_LIGHTING) ? 8u : 0u) |
                     ((draw_fused_phase & 0xFu) << 4u) |
                     (draw_fused_depth_in ? (1u << 8u) : 0u);
 
@@ -6156,9 +6695,27 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
     }
 
     /* Negative viewport height keeps D3D9 +Y up NDC */
-    const bool scale_to_native_ui = (g_ui_phase && g_rt_va[0] == g_bb_va && g_guest_w > 0u && g_guest_h > 0u);
-    float sx = (scale_to_native_ui && g_rp_w != g_guest_w) ? static_cast<float>(g_rp_w) / g_guest_w : 1.0f;
-    float sy = (scale_to_native_ui && g_rp_h != g_guest_h) ? static_cast<float>(g_rp_h) / g_guest_h : 1.0f;
+    const bool scale_to_native_ui = (g_ui_phase && g_rt_va[0] == g_bb_va && g_alloc_w > 0u && g_alloc_h > 0u);
+    const bool apply_drs_vp = (!g_ui_phase && g_frame_3d_drs_active &&
+                               g_rp_w == g_alloc_w && g_rp_h == g_alloc_h &&
+                               (g_guest_w < g_alloc_w || g_guest_h < g_alloc_h));
+    float sx = scale_to_native_ui ? (static_cast<float>(g_rp_w) / static_cast<float>(g_alloc_w))
+             : apply_drs_vp       ? (static_cast<float>(g_guest_w) / static_cast<float>(g_alloc_w))
+             : 1.0f;
+    float sy = scale_to_native_ui ? (static_cast<float>(g_rp_h) / static_cast<float>(g_alloc_h))
+             : apply_drs_vp       ? (static_cast<float>(g_guest_h) / static_cast<float>(g_alloc_h))
+             : 1.0f;
+    if (g_active_render_phase == GTA4_RP_REFLECTION && g_rp_w > 0u && g_rp_h > 0u &&
+        !scale_to_native_ui && !apply_drs_vp) {
+        const float vp_ext_w = g_vp.x + g_vp.w;
+        const float vp_ext_h = g_vp.y + g_vp.h;
+        if (vp_ext_w > static_cast<float>(g_rp_w) * 1.05f) {
+            sx = static_cast<float>(g_rp_w) / vp_ext_w;
+        }
+        if (vp_ext_h > static_cast<float>(g_rp_h) * 1.05f) {
+            sy = static_cast<float>(g_rp_h) / vp_ext_h;
+        }
+    }
     float vpx = g_vp.x * sx, vpy = g_vp.y * sy;
     float vpw = std::max(1.0f, g_vp.w * sx), vph = std::max(1.0f, g_vp.h * sy);
     VkViewport vp{vpx, vpy + vph, vpw, -vph, g_vp.minz, g_vp.maxz};
@@ -6167,12 +6724,14 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
         g_cmd_shadow.vp = vp; g_cmd_shadow.valid_vp = true;
     }
 
-    VkRect2D sc{{0, 0}, {g_rp_w, g_rp_h}};
+    const uint32_t max_sc_w = apply_drs_vp ? g_guest_w : g_rp_w;
+    const uint32_t max_sc_h = apply_drs_vp ? g_guest_h : g_rp_h;
+    VkRect2D sc{{0, 0}, {max_sc_w, max_sc_h}};
     if (g_rs[RS_SCISSORTESTENABLE] && g_has_scissor) {
-        int32_t l = std::clamp(static_cast<int32_t>(g_scissor.l * sx), 0, static_cast<int32_t>(g_rp_w));
-        int32_t t = std::clamp(static_cast<int32_t>(g_scissor.t * sy), 0, static_cast<int32_t>(g_rp_h));
-        int32_t r = std::clamp(static_cast<int32_t>(g_scissor.r * sx), l, static_cast<int32_t>(g_rp_w));
-        int32_t b = std::clamp(static_cast<int32_t>(g_scissor.b * sy), t, static_cast<int32_t>(g_rp_h));
+        int32_t l = std::clamp(static_cast<int32_t>(g_scissor.l * sx), 0, static_cast<int32_t>(max_sc_w));
+        int32_t t = std::clamp(static_cast<int32_t>(g_scissor.t * sy), 0, static_cast<int32_t>(max_sc_h));
+        int32_t r = std::clamp(static_cast<int32_t>(g_scissor.r * sx), l, static_cast<int32_t>(max_sc_w));
+        int32_t b = std::clamp(static_cast<int32_t>(g_scissor.b * sy), t, static_cast<int32_t>(max_sc_h));
         sc = {{l, t}, {static_cast<uint32_t>(r - l), static_cast<uint32_t>(b - t)}};
     }
     if (!g_cmd_shadow.valid_sc || std::memcmp(&g_cmd_shadow.sc, &sc, sizeof(sc)) != 0) {
@@ -6337,7 +6896,7 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
         g_cmd_shadow.set0_off0 = dyn_offs[0]; g_cmd_shadow.set0_off1 = dyn_offs[1]; g_cmd_shadow.valid_set0 = true;
     }
 
-    /* Bind Set 1 combined image samplers (bitscan + zero-sampler fast path) */
+    /* Bind Set 1 combined image samplers (dirty-mask fast path + bitscan + zero-sampler fast path) */
     uint32_t dref_mask = 0u;
     uint32_t proj_mask = 0u;
     const uint32_t eff_set1_mask = active_samp_mask & ~(lr_opts.local_read_mask & 0xFFFFu);
@@ -6349,68 +6908,113 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
                 g_ctx.vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ctx.pipeline_layout,
                                                1u, 1u, &ds1, 0u, nullptr);
                 g_cmd_shadow.set1 = ds1; g_cmd_shadow.valid_set1 = true;
+                g_set1_force_rebind = true;
             }
         }
     } else {
-        Set1Key sk{};
-        sk.pop_mask = eff_set1_mask;
-        const uint32_t ps_cube_m = ps_var ? ps_var->cube_sampler_mask : 0u;
-        const uint32_t ps_vol_m  = ps_var ? ps_var->vol_sampler_mask  : 0u;
-        const uint32_t vs_cube_m = (!is_rhw && vs_var) ? vs_var->cube_sampler_mask : 0u;
-        const uint32_t vs_vol_m  = (!is_rhw && vs_var) ? vs_var->vol_sampler_mask  : 0u;
-        const uint32_t expect_cube_mask = (ps_cube_m & 0xFFFFu) | ((vs_cube_m & 0xFu) << 16);
-        const uint32_t expect_vol_mask  = (ps_vol_m & 0xFFFFu)  | ((vs_vol_m & 0xFu) << 16);
-        uint32_t sm_s = eff_set1_mask;
-        while (sm_s) {
-            int i = __builtin_ctz(sm_s);
-            sm_s &= sm_s - 1u;
-            const VkImageViewType exp_vt = ((expect_cube_mask >> i) & 1u) ? VK_IMAGE_VIEW_TYPE_CUBE
-                                         : ((expect_vol_mask >> i) & 1u)  ? VK_IMAGE_VIEW_TYPE_3D
-                                                                          : VK_IMAGE_VIEW_TYPE_2D;
-            const VkImageView dim_dummy = (exp_vt == VK_IMAGE_VIEW_TYPE_CUBE && g_dummy_view_cube) ? g_dummy_view_cube
-                                        : (exp_vt == VK_IMAGE_VIEW_TYPE_3D && g_dummy_view_3d)     ? g_dummy_view_3d
-                                                                                                   : g_dummy_view;
-            bool bound_ok = false;
-            if (g_tex_va[i] && !use_dummy_slot[i]) {
-                if (auto *t = lookup_as<VkTexObj>(g_tex_va[i])) {
-                    if (t->view_type == exp_vt) {
-                        const bool want_srgb_tex = (g_samp[i][SAMP_SRGBTEXTURE] != 0u);
-                        const bool lin_ok = format_supports_linear_filter(t->fi.vk_fmt);
-                        const bool is_hw_pcf_slot = (i < 16) && (((eff_hw_pcf_mask >> static_cast<uint32_t>(i)) & 1u) != 0u);
-                        if (fb_override[i]) {
-                            VkFeedbackScratch *fb = fb_override[i];
-                            sk.views[i] = (want_srgb_tex && fb->srv_view_srgb != VK_NULL_HANDLE) ? fb->srv_view_srgb : fb->srv_view;
-                            sk.samps[i] = get_or_create_sampler(static_cast<uint32_t>(i), false, lin_ok, is_hw_pcf_slot);
-                            if (t->fi.is_depth) sk.ro_ds_mask |= (1u << i);
-                            bound_ok = (sk.views[i] != VK_NULL_HANDLE);
-                        } else if (t->srv_view) {
-                            VkImageView srgb_v = want_srgb_tex ? ensure_tex_srgb_view(t) : VK_NULL_HANDLE;
-                            sk.views[i] = (srgb_v != VK_NULL_HANDLE) ? srgb_v : t->srv_view;
-                            sk.samps[i] = get_or_create_sampler(static_cast<uint32_t>(i), false, lin_ok, is_hw_pcf_slot);
-                            if (t->fi.is_depth) sk.ro_ds_mask |= (1u << i);
-                            bound_ok = true;
-                        }
-                        if (!is_hw_pcf_slot && i < 16 &&
-                            (t->d3d_fmt == FMT_D24S8 || t->d3d_fmt == FMT_D24X8 ||
-                             t->d3d_fmt == FMT_D16 || t->d3d_fmt == FMT_D16_LOCKABLE)) {
-                            dref_mask |= (1u << static_cast<uint32_t>(i));
-                        }
-                        if (i < 8 && (g_tss[i][24] & 0x100u)) {
-                            proj_mask |= (1u << static_cast<uint32_t>(i));
+        bool any_use_dummy_slot = false;
+        if ((g_tex_samp_dirty_mask & eff_set1_mask) == 0u &&
+            !g_set1_force_rebind && !any_feedback_copy && !need_tex_barrier &&
+            g_cmd_shadow.valid_set1 && g_cmd_shadow.set1 == g_cached_set1_ds &&
+            g_cached_set1_ds != VK_NULL_HANDLE &&
+            g_cached_set1_key.pop_mask == eff_set1_mask &&
+            g_cached_set1_ps_var == ps_var &&
+            g_cached_set1_vs_var == vs_var &&
+            g_cached_set1_lr_mask == lr_opts.local_read_mask &&
+            g_cached_set1_hw_pcf_mask == eff_hw_pcf_mask) {
+            uint32_t dm_chk = eff_set1_mask;
+            while (dm_chk) {
+                int i = __builtin_ctz(dm_chk);
+                dm_chk &= dm_chk - 1u;
+                if (use_dummy_slot[i]) { any_use_dummy_slot = true; break; }
+            }
+        } else {
+            any_use_dummy_slot = true; /* force slow path below */
+        }
+        if (!any_use_dummy_slot) {
+            dref_mask = g_cached_set1_dref_mask;
+            proj_mask = g_cached_set1_proj_mask;
+        } else {
+            Set1Key sk{};
+            sk.pop_mask = eff_set1_mask;
+            const uint32_t ps_cube_m = ps_var ? ps_var->cube_sampler_mask : 0u;
+            const uint32_t ps_vol_m  = ps_var ? ps_var->vol_sampler_mask  : 0u;
+            const uint32_t vs_cube_m = (!is_rhw && vs_var) ? vs_var->cube_sampler_mask : 0u;
+            const uint32_t vs_vol_m  = (!is_rhw && vs_var) ? vs_var->vol_sampler_mask  : 0u;
+            const uint32_t expect_cube_mask = (ps_cube_m & 0xFFFFu) | ((vs_cube_m & 0xFu) << 16);
+            const uint32_t expect_vol_mask  = (ps_vol_m & 0xFFFFu)  | ((vs_vol_m & 0xFu) << 16);
+            uint32_t sm_s = eff_set1_mask;
+            bool built_any_dummy = false;
+            while (sm_s) {
+                int i = __builtin_ctz(sm_s);
+                sm_s &= sm_s - 1u;
+                const VkImageViewType exp_vt = ((expect_cube_mask >> i) & 1u) ? VK_IMAGE_VIEW_TYPE_CUBE
+                                             : ((expect_vol_mask >> i) & 1u)  ? VK_IMAGE_VIEW_TYPE_3D
+                                                                              : VK_IMAGE_VIEW_TYPE_2D;
+                const VkImageView dim_dummy = (exp_vt == VK_IMAGE_VIEW_TYPE_CUBE && g_dummy_view_cube) ? g_dummy_view_cube
+                                            : (exp_vt == VK_IMAGE_VIEW_TYPE_3D && g_dummy_view_3d)     ? g_dummy_view_3d
+                                                                                                       : g_dummy_view;
+                bool bound_ok = false;
+                if (g_tex_va[i] && !use_dummy_slot[i]) {
+                    if (auto *t = lookup_as<VkTexObj>(g_tex_va[i])) {
+                        if (t->view_type == exp_vt) {
+                            const bool want_srgb_tex = (g_samp[i][SAMP_SRGBTEXTURE] != 0u);
+                            const bool lin_ok = format_supports_linear_filter(t->fi.vk_fmt);
+                            const bool is_hw_pcf_slot = (i < 16) && (((eff_hw_pcf_mask >> static_cast<uint32_t>(i)) & 1u) != 0u);
+                            if (fb_override[i]) {
+                                VkFeedbackScratch *fb = fb_override[i];
+                                sk.views[i] = (want_srgb_tex && fb->srv_view_srgb != VK_NULL_HANDLE) ? fb->srv_view_srgb : fb->srv_view;
+                                sk.samps[i] = get_or_create_sampler(static_cast<uint32_t>(i), false, lin_ok, is_hw_pcf_slot);
+                                if (t->fi.is_depth) sk.ro_ds_mask |= (1u << i);
+                                bound_ok = (sk.views[i] != VK_NULL_HANDLE);
+                            } else if (rt_prefix_mip_limit[i] > 0u) {
+                                VkImageView pv = ensure_tex_prefix_view(t, rt_prefix_mip_limit[i], want_srgb_tex);
+                                sk.views[i] = (pv != VK_NULL_HANDLE) ? pv : t->srv_view;
+                                sk.samps[i] = get_or_create_sampler(static_cast<uint32_t>(i), false, lin_ok, is_hw_pcf_slot);
+                                if (t->fi.is_depth) sk.ro_ds_mask |= (1u << i);
+                                bound_ok = (sk.views[i] != VK_NULL_HANDLE);
+                            } else if (t->srv_view) {
+                                VkImageView srgb_v = want_srgb_tex ? ensure_tex_srgb_view(t) : VK_NULL_HANDLE;
+                                sk.views[i] = (srgb_v != VK_NULL_HANDLE) ? srgb_v : t->srv_view;
+                                sk.samps[i] = get_or_create_sampler(static_cast<uint32_t>(i), false, lin_ok, is_hw_pcf_slot);
+                                if (t->fi.is_depth) sk.ro_ds_mask |= (1u << i);
+                                bound_ok = true;
+                            }
+                            if (!is_hw_pcf_slot && i < 16 &&
+                                (t->d3d_fmt == FMT_D24S8 || t->d3d_fmt == FMT_D24X8 ||
+                                 t->d3d_fmt == FMT_D16 || t->d3d_fmt == FMT_D16_LOCKABLE)) {
+                                dref_mask |= (1u << static_cast<uint32_t>(i));
+                            }
+                            if (i < 8 && (g_tss[i][24] & 0x100u)) {
+                                proj_mask |= (1u << static_cast<uint32_t>(i));
+                            }
                         }
                     }
                 }
+                if (!bound_ok) {
+                    sk.views[i] = dim_dummy;
+                    sk.samps[i] = g_sgsr_samp;
+                    if (use_dummy_slot[i]) built_any_dummy = true;
+                }
             }
-            if (!bound_ok) {
-                sk.views[i] = dim_dummy;
-                sk.samps[i] = g_sgsr_samp;
+            VkDescriptorSet ds1 = get_or_create_set1(sk, expect_cube_mask, expect_vol_mask);
+            if (ds1 && (!g_cmd_shadow.valid_set1 || g_cmd_shadow.set1 != ds1)) {
+                g_ctx.vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ctx.pipeline_layout,
+                                               1u, 1u, &ds1, 0u, nullptr);
+                g_cmd_shadow.set1 = ds1; g_cmd_shadow.valid_set1 = true;
             }
-        }
-        VkDescriptorSet ds1 = get_or_create_set1(sk, expect_cube_mask, expect_vol_mask);
-        if (ds1 && (!g_cmd_shadow.valid_set1 || g_cmd_shadow.set1 != ds1)) {
-            g_ctx.vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ctx.pipeline_layout,
-                                           1u, 1u, &ds1, 0u, nullptr);
-            g_cmd_shadow.set1 = ds1; g_cmd_shadow.valid_set1 = true;
+            if (ds1 && !any_feedback_copy && !built_any_dummy) {
+                g_cached_set1_key         = sk;
+                g_cached_set1_ds          = ds1;
+                g_cached_set1_dref_mask   = dref_mask;
+                g_cached_set1_proj_mask   = proj_mask;
+                g_cached_set1_ps_var      = ps_var;
+                g_cached_set1_vs_var      = vs_var;
+                g_cached_set1_lr_mask     = lr_opts.local_read_mask;
+                g_cached_set1_hw_pcf_mask = eff_hw_pcf_mask;
+                g_tex_samp_dirty_mask    &= ~eff_set1_mask;
+                g_set1_force_rebind       = false;
+            }
         }
     }
     if (g_in_fused_tile_pass && g_fused_set2 && !g_cmd_shadow.valid_set2) {
@@ -6421,30 +7025,42 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
 
     /* Push 64-byte constants */
     gta4_vk_push_constants_t pc{};
-    if (scale_to_native_ui && !is_rhw && (g_vp.w < g_guest_w || g_vp.h < g_guest_h)) {
-        const float vpw_native = std::max(1.0f, static_cast<float>(g_vp.w) * static_cast<float>(g_rp_w) / static_cast<float>(std::max(1u, g_guest_w)));
-        const float vph_native = std::max(1.0f, static_cast<float>(g_vp.h) * static_cast<float>(g_rp_h) / static_cast<float>(std::max(1u, g_guest_h)));
+    if (scale_to_native_ui && !is_rhw && (g_vp.w < g_alloc_w || g_vp.h < g_alloc_h)) {
+        const float vpw_native = std::max(1.0f, static_cast<float>(g_vp.w) * static_cast<float>(g_rp_w) / static_cast<float>(std::max(1u, g_alloc_w)));
+        const float vph_native = std::max(1.0f, static_cast<float>(g_vp.h) * static_cast<float>(g_rp_h) / static_cast<float>(std::max(1u, g_alloc_h)));
         pc.vs_inv_vp[0] = 1.0f / vpw_native;
         pc.vs_inv_vp[1] = 1.0f / vph_native;
+    } else if (apply_drs_vp && !is_rhw) {
+        pc.vs_inv_vp[0] = 1.0f / std::max(1.0f, vpw);
+        pc.vs_inv_vp[1] = 1.0f / std::max(1.0f, vph);
     } else {
-        pc.vs_inv_vp[0] = 1.0f / static_cast<float>(is_rhw ? (scale_to_native_ui ? g_guest_w : std::max(1u, g_vp.w)) : std::max(1u, g_vp.w));
-        pc.vs_inv_vp[1] = 1.0f / static_cast<float>(is_rhw ? (scale_to_native_ui ? g_guest_h : std::max(1u, g_vp.h)) : std::max(1u, g_vp.h));
+        pc.vs_inv_vp[0] = 1.0f / static_cast<float>(is_rhw ? (scale_to_native_ui ? g_alloc_w : std::max(1u, g_vp.w)) : std::max(1u, g_vp.w));
+        pc.vs_inv_vp[1] = 1.0f / static_cast<float>(is_rhw ? (scale_to_native_ui ? g_alloc_h : std::max(1u, g_vp.h)) : std::max(1u, g_vp.h));
     }
     for (int b = 0; b < 16; ++b) {
         if (g_vs_b[b]) pc.vs_bool_mask |= (1u << b);
         if (g_ps_b[b]) pc.ps_bool_mask |= (1u << b);
     }
     pc.vs_dec3n_attr_mask = dec3n_mask;
-    /* Jitter gate: only jitter opaque depth-writing 3D geometry (never transparents/particles/postFX/shadows/UI) */
+    /* Poster/Decal Anti-Flicker Jitter Gate: apply identical vs_jitter_ndc to all fused G-Buffer geometry
+     * & decals (phase in {1,4,7,8,9}, including alpha-blended decals) and forward 3D world meshes (phase == 0). */
+    const bool is_fused_geom = (draw_fused_phase == 1u || draw_fused_phase == 4u ||
+                                draw_fused_phase == 7u || draw_fused_phase == 8u || draw_fused_phase == 9u);
+    const bool is_fs_rt_quad = is_fullscreen_rt_bound(active_ps_mask);
+    const bool is_fwd_3d = (draw_fused_phase == 0u && !is_fs_rt_quad &&
+                            g_rs[RS_ZENABLE] != 0u && g_rs[RS_ZFUNC] != 8u &&
+                            !(g_rs[RS_COLORWRITEENABLE] == 0u && stencil_write_en));
+    const bool phase_allows_jit = (g_active_render_phase != GTA4_RP_SHADOW_CASCADE &&
+                                   g_active_render_phase != GTA4_RP_REFLECTION &&
+                                   g_active_render_phase != GTA4_RP_HUD);
     if (g_upscaler_mode == GTA4_UPSCALER_SGSR2 && !g_ui_phase && !is_rhw &&
-        g_rp_w == g_guest_w && g_rp_h == g_guest_h &&
-        g_rs[RS_ZENABLE] != 0u && g_rs[RS_ZWRITEENABLE] != 0u &&
-        g_rs[RS_ALPHABLENDENABLE] == 0u && g_cur_cam.valid) {
+        g_rp_w == g_alloc_w && g_rp_h == g_alloc_h && phase_allows_jit &&
+        (is_fused_geom || is_fwd_3d) && g_cur_cam.valid) {
         pc.vs_jitter_ndc[0] = g_cur_cam.jit_ndc[0];
         pc.vs_jitter_ndc[1] = g_cur_cam.jit_ndc[1];
     }
     pc.ps_alpha_ref = static_cast<float>(g_rs[RS_ALPHAREF] & 0xFFu) / 255.0f;
-    pc.ps_sampler_dref_mask = dref_mask;
+    pc.ps_sampler_dref_mask = (dref_mask & 0xFFFFu) | ((g_diag_frame & 0xFFu) << 24u);
     pc.ps_sampler_proj_mask = proj_mask;
     pc.ps_alpha_func = g_rs[RS_ALPHATESTENABLE] ? g_rs[RS_ALPHAFUNC] : GTA4_VK_ALPHA_DISABLED;
     pc.vs_clip_plane_mask = g_rs[RS_CLIPPLANEENABLE] & 0x3Fu;
@@ -6455,11 +7071,24 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
     pc.vs_point_size = std::clamp(g_rs[RS_POINTSIZE] ? bits_to_f32(g_rs[RS_POINTSIZE]) : 1.0f,
                                   std::min(pmin_rs, pc.vs_point_max), pc.vs_point_max);
     if (scale_to_native_ui && g_rp_w > 0u && g_rp_h > 0u) {
-        pc.ps_vpos_scale[0] = static_cast<float>(g_guest_w) / static_cast<float>(g_rp_w);
-        pc.ps_vpos_scale[1] = static_cast<float>(g_guest_h) / static_cast<float>(g_rp_h);
+        pc.ps_vpos_scale[0] = static_cast<float>(g_alloc_w) / static_cast<float>(g_rp_w);
+        pc.ps_vpos_scale[1] = static_cast<float>(g_alloc_h) / static_cast<float>(g_rp_h);
+    } else if (apply_drs_vp && g_guest_w > 0u && g_guest_h > 0u) {
+        pc.ps_vpos_scale[0] = static_cast<float>(g_alloc_w) / static_cast<float>(g_guest_w);
+        pc.ps_vpos_scale[1] = static_cast<float>(g_alloc_h) / static_cast<float>(g_guest_h);
     } else {
         pc.ps_vpos_scale[0] = 1.0f;
         pc.ps_vpos_scale[1] = 1.0f;
+    }
+    if (base_ps_opts.rt_uv_scale_samp_mask != 0u && g_alloc_w > 0u && g_alloc_h > 0u) {
+        pc.ps_rt_uv_scale[0] = static_cast<float>(g_guest_w) / static_cast<float>(g_alloc_w);
+        pc.ps_rt_uv_scale[1] = static_cast<float>(g_guest_h) / static_cast<float>(g_alloc_h);
+    } else {
+        pc.ps_rt_uv_scale[0] = 1.0f;
+        pc.ps_rt_uv_scale[1] = 1.0f;
+    }
+    if (g_active_render_phase == GTA4_RP_REFLECTION) {
+        g_refl_has_valid_frame = true;
     }
     if (g_diag_frame == 4499u || g_diag_frame == 5099u) {
         if (g_diag_pass_4500_draws == 0u) {
@@ -6653,6 +7282,8 @@ static void release_all_bound_priv_refs() {
     bind_priv_ref(g_decl_va, 0u);
     bind_priv_ref(g_vs_va, 0u);
     bind_priv_ref(g_ps_va, 0u);
+    g_tex_samp_dirty_mask = 0xFFFFFu;
+    g_set1_force_rebind = true;
 }
 
 static void vk_shutdown(void) {
@@ -6700,6 +7331,24 @@ static void vk_shutdown(void) {
         g_fmt_linear_cache.clear();
         std::memset(g_fmt_lin_lut, 0, sizeof(g_fmt_lin_lut));
         g_samp_dirty_mask = 0xFFFFFu;
+        g_tex_samp_dirty_mask = 0xFFFFFu;
+        g_set1_force_rebind = true;
+        g_cached_set1_ds = VK_NULL_HANDLE;
+        {
+            std::lock_guard<std::mutex> ulk(g_upload_mtx);
+            g_pending_img_uploads.clear();
+            g_pending_buf_uploads.clear();
+            g_has_pending_uploads.store(0u, std::memory_order_release);
+        }
+        {
+            std::lock_guard<std::mutex> rlk(g_img_ring_mtx);
+            g_img_ring_head = 0ull;
+            g_img_ring_tail = 0ull;
+            g_img_ring_flushed_max = 0ull;
+            g_img_ring_active_starts.clear();
+            std::memset(g_frame_img_ring_end, 0, sizeof(g_frame_img_ring_end));
+        }
+        g_ctx.destroy_linear_ring(&g_img_upload_ring);
         if (g_dummy_view_cube) { g_ctx.vk.DestroyImageView(g_ctx.device, g_dummy_view_cube, nullptr); g_dummy_view_cube = VK_NULL_HANDLE; }
         if (g_dummy_img_cube)  { g_ctx.vk.DestroyImage(g_ctx.device, g_dummy_img_cube, nullptr); g_dummy_img_cube = VK_NULL_HANDLE; }
         if (g_dummy_mem_cube)  { g_ctx.vk.FreeMemory(g_ctx.device, g_dummy_mem_cube, nullptr); g_dummy_mem_cube = VK_NULL_HANDLE; }
@@ -6848,25 +7497,144 @@ static uint32_t vk_get_adapter_identifier(uint32_t, uint32_t, uint32_t, uint32_t
 }
 static void resolve_3d_preset_extent(uint32_t nat_w, uint32_t nat_h, uint32_t *out_w, uint32_t *out_h) {
     if (nat_w < 1280u || nat_h < 720u) { nat_w = 3040u; nat_h = 1904u; }
-    const char *pe = std::getenv("GTA4_3D_SCALE_PRESET");
-    int preset = (pe && pe[0]) ? std::atoi(pe) : 0;
-    preset = std::clamp(preset, 0, 3);
-    uint32_t w = nat_w, h = nat_h;
-    if (preset == 0) {
-        if (nat_w == 3040u && nat_h == 1904u) { w = 1520u; h = 952u; }
-        else { w = (nat_w / 2u) & ~1u; h = (nat_h / 2u) & ~1u; }
-    } else if (preset == 1) {
-        if (nat_w == 3040u && nat_h == 1904u) { w = 1920u; h = 1200u; }
-        else if (nat_w >= 2560u) {
-            w = 1920u;
-            h = static_cast<uint32_t>((static_cast<uint64_t>(1920u) * nat_h / nat_w + 1u) & ~1u);
-        }
-    } else if (preset == 2) {
-        if (nat_w == 3040u && nat_h == 1904u) { w = 2280u; h = 1428u; }
-        else { w = ((nat_w * 3u) / 4u) & ~1u; h = ((nat_h * 3u) / 4u) & ~1u; }
+    int tier = std::clamp(g_drs_tier.load(std::memory_order_acquire), 0, 2);
+    if (const char *pe = std::getenv("GTA4_3D_SCALE_PRESET"); pe && pe[0]) {
+        int env_p = std::atoi(pe);
+        if (env_p >= 0 && env_p <= 2) tier = env_p;
+        else if (env_p >= 3) tier = 2;
     }
+    const uint32_t pct = (tier == 0) ? 70u : (tier == 1) ? 75u : 100u;
+    uint32_t w = (pct >= 100u) ? nat_w
+        : static_cast<uint32_t>((static_cast<uint64_t>(nat_w) * pct / 100u + 1u) & ~1u);
+    uint32_t h = (pct >= 100u) ? nat_h
+        : static_cast<uint32_t>((static_cast<uint64_t>(nat_h) * pct / 100u + 1u) & ~1u);
     if (out_w) *out_w = w;
     if (out_h) *out_h = h;
+}
+
+static std::mutex          g_vis_knobs_mtx;
+static VkVisualKnobsState  g_published_vis_knobs{};
+static std::atomic<uint32_t> g_vis_knobs_seq{0u};
+static uint32_t            g_enc_vis_knobs_seq = 0u;
+
+static void sync_visual_knobs_snapshot() {
+    const uint32_t seq = g_vis_knobs_seq.load(std::memory_order_acquire);
+    if (seq != g_enc_vis_knobs_seq) {
+        std::lock_guard<std::mutex> lk(g_vis_knobs_mtx);
+        g_vis_knobs = g_published_vis_knobs;
+        g_enc_vis_knobs_seq = seq;
+    }
+}
+
+static void update_drs_viewport_extent() {
+    sync_visual_knobs_snapshot();
+    if (g_alloc_w == 0u || g_alloc_h == 0u || g_native_w == 0u || g_native_h == 0u) return;
+    g_enc_drs_tier = std::clamp(g_drs_tier.load(std::memory_order_acquire), 0, 2);
+    const int tier = g_enc_drs_tier;
+    const int therm = std::clamp(g_vk_thermal_stage.load(std::memory_order_relaxed), 0, 2);
+    const bool paused_ui = is_pause_menu_overlay_active();
+    if (tier == 2) {
+        g_drs_pct = 100u;
+        g_vk_pub_drs_pct.store(100u, std::memory_order_relaxed);
+        g_guest_w = std::min(g_alloc_w, g_native_w);
+        g_guest_h = std::min(g_alloc_h, g_native_h);
+        return;
+    }
+    struct timespec mts{};
+    uint64_t now_mono_ns = 0ull;
+    if (clock_gettime(CLOCK_MONOTONIC, &mts) == 0) {
+        now_mono_ns = static_cast<uint64_t>(mts.tv_sec) * 1000000000ull + static_cast<uint64_t>(mts.tv_nsec);
+    }
+    if (!paused_ui) {
+        if (now_mono_ns > 0ull && g_drs_prev_frame_ns > 0ull && now_mono_ns > g_drs_prev_frame_ns) {
+            const uint64_t frame_dt_ns = now_mono_ns - g_drs_prev_frame_ns;
+            if (frame_dt_ns > 1000000ull && frame_dt_ns < 200000000ull) {
+                g_drs_frame_ema_ns = (g_drs_frame_ema_ns <= 0.0)
+                    ? static_cast<double>(frame_dt_ns)
+                    : (0.25 * static_cast<double>(frame_dt_ns) + 0.75 * g_drs_frame_ema_ns);
+            }
+        }
+        const uint64_t gpu_ns = g_last_vk_gpu_ns.load(std::memory_order_relaxed);
+        if (gpu_ns > 100000ull && gpu_ns < 100000000ull) {
+            g_drs_gpu_ema_ns = (g_drs_gpu_ema_ns <= 0.0)
+                ? static_cast<double>(gpu_ns)
+                : (0.25 * static_cast<double>(gpu_ns) + 0.75 * g_drs_gpu_ema_ns);
+        }
+    }
+    if (now_mono_ns > 0ull) g_drs_prev_frame_ns = now_mono_ns;
+
+    uint32_t cfg_fps = 60u;
+#ifdef __ANDROID__
+    if (gta4_android_get_target_refresh_hz) cfg_fps = gta4_android_get_target_refresh_hz();
+#endif
+    const double budget_ns = (cfg_fps >= 90u) ? 8333333.0 : 16666666.0;
+
+    if (tier == 1) {
+        if (g_drs_pct < 62u || g_drs_pct > 75u) g_drs_pct = 75u;
+        if (!paused_ui && therm >= 2 && (g_drs_gpu_ema_ns > 0.0 || g_drs_frame_ema_ns > 0.0)) {
+            const bool gpu_hot = (g_drs_gpu_ema_ns > budget_ns * 0.80);
+            const bool frame_hot = (g_drs_frame_ema_ns > budget_ns * 1.03);
+            const bool can_grow = (g_drs_gpu_ema_ns > 0.0 && g_drs_gpu_ema_ns < budget_ns * 0.62) &&
+                                  (g_drs_frame_ema_ns <= 0.0 || g_drs_frame_ema_ns < budget_ns * 0.98);
+            if (g_drs_cooldown_frames > 0u) {
+                --g_drs_cooldown_frames;
+            } else if ((frame_hot || gpu_hot) && g_drs_pct > 62u) {
+                g_drs_pct = (g_drs_pct > 64u) ? (g_drs_pct - 2u) : 62u;
+                g_drs_cooldown_frames = 4u;
+            } else if (can_grow && g_drs_pct < 75u) {
+                ++g_drs_pct;
+                g_drs_cooldown_frames = 30u;
+            }
+        } else if (therm < 2) {
+            g_drs_pct = 75u;
+        }
+        const uint32_t eff_pct = paused_ui ? 50u : g_drs_pct;
+        g_vk_pub_drs_pct.store(eff_pct, std::memory_order_relaxed);
+        const uint32_t nw = static_cast<uint32_t>((static_cast<uint64_t>(g_native_w) * eff_pct / 100u + 1u) & ~1u);
+        const uint32_t nh = static_cast<uint32_t>((static_cast<uint64_t>(g_native_h) * eff_pct / 100u + 1u) & ~1u);
+        g_guest_w = std::min(g_alloc_w, nw);
+        g_guest_h = std::min(g_alloc_h, nh);
+        return;
+    }
+
+    /* Tier 0 (Sweet-Spot): Thermal-aware Zero-copy Viewport DRS 46%..70% while UI stays native 3K */
+    uint32_t min_pct = 56u;
+    uint32_t max_pct = 70u;
+    if (therm >= 2) {
+        min_pct = 46u;
+        max_pct = 58u;
+    } else if (therm == 1) {
+        min_pct = 50u;
+        max_pct = 64u;
+    } else if (g_drs_gpu_ema_ns > budget_ns * 0.92) {
+        min_pct = 50u;
+    }
+    if (g_drs_pct > max_pct) g_drs_pct = max_pct;
+    if (g_drs_pct < min_pct) g_drs_pct = min_pct;
+    if (!paused_ui && (g_drs_gpu_ema_ns > 0.0 || g_drs_frame_ema_ns > 0.0)) {
+        const bool gpu_hot = (g_drs_gpu_ema_ns > budget_ns * 0.78);
+        const bool gpu_very_hot = (g_drs_gpu_ema_ns > budget_ns * 0.92);
+        const bool frame_hot = (g_drs_frame_ema_ns > budget_ns * 1.03);
+        const bool frame_very_hot = (g_drs_frame_ema_ns > budget_ns * 1.10);
+        const bool can_grow = (g_drs_gpu_ema_ns > 0.0 && g_drs_gpu_ema_ns < budget_ns * 0.62) &&
+                              (g_drs_frame_ema_ns <= 0.0 || g_drs_frame_ema_ns < budget_ns * 0.98);
+        if (g_drs_cooldown_frames > 0u) {
+            --g_drs_cooldown_frames;
+        } else if ((frame_very_hot || gpu_very_hot || frame_hot || gpu_hot) && g_drs_pct > min_pct) {
+            const uint32_t step = (frame_very_hot || gpu_very_hot) ? 3u : 2u;
+            g_drs_pct = (g_drs_pct > min_pct + step) ? (g_drs_pct - step) : min_pct;
+            g_drs_cooldown_frames = (frame_very_hot || gpu_very_hot) ? 2u : 4u;
+        } else if (can_grow && g_drs_pct < max_pct) {
+            ++g_drs_pct;
+            g_drs_cooldown_frames = 30u;
+        }
+    }
+    const uint32_t eff_pct = paused_ui ? 46u : g_drs_pct;
+    g_vk_pub_drs_pct.store(eff_pct, std::memory_order_relaxed);
+    const uint32_t nw = static_cast<uint32_t>((static_cast<uint64_t>(g_native_w) * eff_pct / 100u + 1u) & ~1u);
+    const uint32_t nh = static_cast<uint32_t>((static_cast<uint64_t>(g_native_h) * eff_pct / 100u + 1u) & ~1u);
+    g_guest_w = std::min(g_alloc_w, nw);
+    g_guest_h = std::min(g_alloc_h, nh);
 }
 static uint32_t vk_get_adapter_mode_count(uint32_t, uint32_t, uint32_t) { return 7u; }
 static uint32_t vk_enum_adapter_modes(uint32_t, uint32_t, uint32_t fmt, uint32_t idx, uint32_t pmode_va) {
@@ -6888,9 +7656,8 @@ static uint32_t vk_get_adapter_display_mode(uint32_t, uint32_t, uint32_t pmode_v
         gta4_user32_get_display_size(&nw, &nh);
     }
 #endif
-    uint32_t w = 1520u, h = 952u;
-    resolve_3d_preset_extent(nw, nh, &w, &h);
-    wr32(pmode_va + 0, w); wr32(pmode_va + 4, h); wr32(pmode_va + 8, 120u); wr32(pmode_va + 12, FMT_X8R8G8B8);
+    if (nw < 1280u || nh < 720u) { nw = 3040u; nh = 1904u; }
+    wr32(pmode_va + 0, nw); wr32(pmode_va + 4, nh); wr32(pmode_va + 8, 120u); wr32(pmode_va + 12, FMT_X8R8G8B8);
     return HR_OK;
 }
 static uint32_t vk_check_device_type(uint32_t, uint32_t, uint32_t, uint32_t disp_fmt, uint32_t bb_fmt, uint32_t) {
@@ -6902,6 +7669,7 @@ static uint32_t vk_check_device_type(uint32_t, uint32_t, uint32_t, uint32_t disp
 }
 static uint32_t vk_check_device_format(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t usage, uint32_t, uint32_t check_fmt) {
     if (check_fmt == FMT_RAWZ || check_fmt == FMT_DF16 || check_fmt == FMT_DF24) return HR_D3DERR_NOTAVAIL;
+    if (check_fmt == FMT_R16F && (usage & 0x00020000u /* D3DUSAGE_QUERY_FILTER */) != 0u) return HR_D3DERR_NOTAVAIL;
     if (check_fmt == FMT_NULL) return (usage & USAGE_DEPTHSTENCIL) ? HR_D3DERR_NOTAVAIL : HR_OK;
     if (!is_supported_d3d9_format(check_fmt)) return HR_D3DERR_NOTAVAIL;
     VkFormatInfo fi = map_d3d9_format(check_fmt);
@@ -7120,10 +7888,15 @@ static uint32_t vk_create_device(uint32_t d3d_va, uint32_t, uint32_t, uint32_t h
 #ifdef __ANDROID__
     if (gta4_user32_get_display_size) gta4_user32_get_display_size(&g_native_w, &g_native_h);
 #endif
-    g_guest_w = pp_va ? std::max(64u, rd32(pp_va + 0)) : 1520u;
-    g_guest_h = pp_va ? std::max(64u, rd32(pp_va + 4)) : 952u;
+    if (g_native_w < 1280u || g_native_h < 720u) { g_native_w = 3040u; g_native_h = 1904u; }
+    /* Allocate offscreen 3D RTs at native ceiling (3040x1904) so Tier 0 (63%-70%), Tier 1 (75%),
+     * and Tier 2 (100% + 1x1 TAA) switch live with zero reallocation & zero TBDR waste via renderArea! */
+    g_alloc_w = g_native_w;
+    g_alloc_h = g_native_h;
+    g_enc_drs_tier = std::clamp(g_drs_tier.load(std::memory_order_acquire), 0, 2);
     resolve_3d_preset_extent(g_native_w, g_native_h, &g_guest_w, &g_guest_h);
-    ensure_fdm_for_extent(g_guest_w, g_guest_h);
+    g_drs_pct = (g_enc_drs_tier == 0) ? 70u : (g_enc_drs_tier == 1) ? 75u : 100u;
+    ensure_fdm_for_extent(g_alloc_w, g_alloc_h);
     uint32_t bb_fmt = pp_va ? rd32(pp_va + 0x08u) : FMT_A8R8G8B8;
     if (bb_fmt == FMT_UNKNOWN) bb_fmt = FMT_A8R8G8B8;
     g_enable_auto_ds = pp_va ? (rd32(pp_va + 0x24u) != 0u) : true;
@@ -7131,8 +7904,8 @@ static uint32_t vk_create_device(uint32_t d3d_va, uint32_t, uint32_t, uint32_t h
     if (ds_fmt == FMT_UNKNOWN) ds_fmt = FMT_D24S8;
     if (pp_va) {
         std::memcpy(g_last_pp, GTA4_PTR(pp_va), sizeof(g_last_pp));
-        g_last_pp[0] = g_guest_w;
-        g_last_pp[1] = g_guest_h;
+        g_last_pp[0] = g_alloc_w;
+        g_last_pp[1] = g_alloc_h;
         g_last_pp[2] = bb_fmt;
         g_last_pp[9] = g_enable_auto_ds ? 1u : 0u;
         g_last_pp[10] = ds_fmt;
@@ -7156,18 +7929,18 @@ static uint32_t vk_create_device(uint32_t d3d_va, uint32_t, uint32_t, uint32_t h
 
     create_standalone_surf(g_native_w, g_native_h, bb_fmt, USAGE_RENDERTARGET, POOL_DEFAULT, true, &g_bb_va);
     create_standalone_surf(g_native_w, g_native_h, ds_fmt, USAGE_DEPTHSTENCIL, POOL_DEFAULT, false, &g_ds_va);
-    create_standalone_surf(g_guest_w, g_guest_h, bb_fmt, USAGE_RENDERTARGET, POOL_DEFAULT, false, &g_bb_3d_va);
-    create_standalone_surf(g_guest_w, g_guest_h, ds_fmt, USAGE_DEPTHSTENCIL, POOL_DEFAULT, false, &g_ds_3d_va);
-    if (g_bb_va) { wr32(g_bb_va + 0x0Cu, g_guest_w); wr32(g_bb_va + 0x10u, g_guest_h); }
-    if (g_ds_va) { wr32(g_ds_va + 0x0Cu, g_guest_w); wr32(g_ds_va + 0x10u, g_guest_h); }
+    create_standalone_surf(g_alloc_w, g_alloc_h, bb_fmt, USAGE_RENDERTARGET, POOL_DEFAULT, false, &g_bb_3d_va);
+    create_standalone_surf(g_alloc_w, g_alloc_h, ds_fmt, USAGE_DEPTHSTENCIL, POOL_DEFAULT, false, &g_ds_3d_va);
+    if (g_bb_va) { wr32(g_bb_va + 0x0Cu, g_alloc_w); wr32(g_bb_va + 0x10u, g_alloc_h); }
+    if (g_ds_va) { wr32(g_ds_va + 0x0Cu, g_alloc_w); wr32(g_ds_va + 0x10u, g_alloc_h); }
 
     bind_priv_ref(g_rt_va[0], g_bb_va);
     bind_priv_ref(g_cur_ds_va, g_enable_auto_ds ? g_ds_va : 0u);
-    g_vp = {0u, 0u, g_guest_w, g_guest_h, 0.0f, 1.0f};
-    g_scissor = {0, 0, static_cast<int32_t>(g_guest_w), static_cast<int32_t>(g_guest_h)};
+    g_vp = {0u, 0u, g_alloc_w, g_alloc_h, 0.0f, 1.0f};
+    g_scissor = {0, 0, static_cast<int32_t>(g_alloc_w), static_cast<int32_t>(g_alloc_h)};
     if (out_dev_va) *out_dev_va = g_dev_va;
-    VKO_LOGI("Device created: guest=%ux%u native=%ux%u bb_fmt=%u auto_ds=%d ds_fmt=%u",
-             g_guest_w, g_guest_h, g_native_w, g_native_h, bb_fmt, g_enable_auto_ds ? 1 : 0, ds_fmt);
+    VKO_LOGI("Device created: guest=%ux%u (alloc=%ux%u tier=%d) native=%ux%u bb_fmt=%u auto_ds=%d ds_fmt=%u",
+             g_guest_w, g_guest_h, g_alloc_w, g_alloc_h, g_enc_drs_tier, g_native_w, g_native_h, bb_fmt, g_enable_auto_ds ? 1 : 0, ds_fmt);
     return HR_OK;
 }
 static uint32_t vk_create_device_ex(uint32_t d, uint32_t a, uint32_t t, uint32_t h, uint32_t b, uint32_t pp, uint32_t, uint32_t *out) {
@@ -7208,6 +7981,7 @@ static uint32_t vk_dev_present_impl(uint32_t, uint32_t, uint32_t, uint32_t, uint
         f_off.submitted = true;
         g_frame_recording = false;
         g_ui_phase = false; g_bb_3d_drawn = false; g_bb_3d_touched = false;
+        g_frame_3d_drs_active = false; g_bb_3d_has_drs_subrect = false;
         g_saw_offscreen_rt = false; g_seen_postfx = false; g_hud_notified = false;
         g_ui_phase_requested = false;
         g_ctx.cur_frame_idx = (g_ctx.cur_frame_idx + 1u) % kFrameSlots;
@@ -7225,6 +7999,7 @@ static uint32_t vk_dev_present_impl(uint32_t, uint32_t, uint32_t, uint32_t, uint
         f_no.submitted = true;
         g_frame_recording = false;
         g_ui_phase = false; g_bb_3d_drawn = false; g_bb_3d_touched = false;
+        g_frame_3d_drs_active = false; g_bb_3d_has_drs_subrect = false;
         g_saw_offscreen_rt = false; g_seen_postfx = false; g_hud_notified = false;
         g_ui_phase_requested = false;
         g_ctx.cur_frame_idx = (g_ctx.cur_frame_idx + 1u) % kFrameSlots;
@@ -7261,6 +8036,7 @@ static uint32_t vk_dev_present_impl(uint32_t, uint32_t, uint32_t, uint32_t, uint
         g_frame_recording = false;
         g_sc_acquired = false;
         g_ui_phase = false; g_bb_3d_drawn = false; g_bb_3d_touched = false;
+        g_frame_3d_drs_active = false; g_bb_3d_has_drs_subrect = false;
         g_saw_offscreen_rt = false; g_seen_postfx = false; g_hud_notified = false;
         g_ui_phase_requested = false;
         g_ctx.cur_frame_idx = (g_ctx.cur_frame_idx + 1u) % kFrameSlots;
@@ -7274,9 +8050,10 @@ static uint32_t vk_dev_present_impl(uint32_t, uint32_t, uint32_t, uint32_t, uint
             g_dt_disable_env_checked = true;
         }
         std::lock_guard<std::mutex> slk(g_ctx.swapchain_mtx);
+        const bool rate_dirty = (g_display_rate_dirty.exchange(0u, std::memory_order_acq_rel) != 0u);
         if (g_sc_refresh_for_sc != reinterpret_cast<void *>(g_ctx.sc.swapchain)) {
             refresh_display_timing_cycle();
-        } else if ((g_diag_frame % 120u) == 0u &&
+        } else if ((rate_dirty || (g_diag_frame % 120u) == 0u) &&
                    g_ctx.caps.has_display_timing && g_ctx.vk.GetRefreshCycleDurationGOOGLE && g_ctx.sc.swapchain) {
             VkRefreshCycleDurationGOOGLE rcd{};
             if (g_ctx.vk.GetRefreshCycleDurationGOOGLE(g_ctx.device, g_ctx.sc.swapchain, &rcd) == VK_SUCCESS &&
@@ -7286,12 +8063,16 @@ static uint32_t vk_dev_present_impl(uint32_t, uint32_t, uint32_t, uint32_t, uint
                     : (g_sc_refresh_ns - rcd.refreshDuration);
                 g_sc_refresh_ns = rcd.refreshDuration;
                 g_published_sc_refresh_ns.store(g_sc_refresh_ns, std::memory_order_relaxed);
-                if (diff > 500000ull) {
+                if (rate_dirty || diff > 500000ull) {
                     g_last_actual_present_ns = 0ull;
                     g_next_target_vsync_ns = 0ull;
                     g_pace_reset_req.store(true, std::memory_order_release);
                 }
             }
+        } else if (rate_dirty) {
+            g_last_actual_present_ns = 0ull;
+            g_next_target_vsync_ns = 0ull;
+            g_pace_reset_req.store(true, std::memory_order_release);
         }
         bool use_dt = false;
         VkPresentTimeGOOGLE pt{};
@@ -7420,9 +8201,13 @@ static uint32_t vk_dev_present_impl(uint32_t, uint32_t, uint32_t, uint32_t, uint
 
     g_sc_acquired = false;
     g_ui_phase = false; g_bb_3d_drawn = false; g_bb_3d_touched = false;
+    g_frame_3d_drs_active = false; g_bb_3d_has_drs_subrect = false;
     g_saw_offscreen_rt = false; g_seen_postfx = false; g_hud_notified = false;
     g_ui_phase_requested = false;
     g_cur_cam.valid = false;
+    g_active_render_phase = GTA4_RP_UNKNOWN;
+    g_guest_cam_override.active = false;
+    update_drs_viewport_extent();
     drain_deferred_destroys();
     g_ctx.cur_frame_idx = (g_ctx.cur_frame_idx + 1u) % kFrameSlots;
 
@@ -7563,28 +8348,39 @@ static uint32_t vk_dev_reset(uint32_t dev_va, uint32_t pp_va) {
         destroy_upscaler_targets();
         destroy_tile_pool();
         for (uint32_t i = 0u; i < kFrameSlots; ++i) g_frame_issued_occ[i].clear();
+        {
+            std::lock_guard<std::mutex> rlk(g_img_ring_mtx);
+            uint64_t max_end = g_img_ring_tail;
+            for (uint32_t i = 0u; i < kFrameSlots; ++i) {
+                if (g_frame_img_ring_end[i] > max_end) max_end = g_frame_img_ring_end[i];
+                g_frame_img_ring_end[i] = 0ull;
+            }
+            g_img_ring_tail = max_end;
+        }
     }
     g_fused_hdr_cand_va = 0u;
     g_fused_hdr_surf_va = 0u;
     std::memset(g_fused_gbr_tex_va, 0, sizeof(g_fused_gbr_tex_va));
     std::memset(g_fused_gbr_surf_va, 0, sizeof(g_fused_gbr_surf_va));
     if (pp_va) {
-        uint32_t new_w = std::max(64u, rd32(pp_va + 0x00u));
-        uint32_t new_h = std::max(64u, rd32(pp_va + 0x04u));
-        resolve_3d_preset_extent(g_native_w, g_native_h, &new_w, &new_h);
+        uint32_t new_w = g_native_w ? g_native_w : std::max(64u, rd32(pp_va + 0x00u));
+        uint32_t new_h = g_native_h ? g_native_h : std::max(64u, rd32(pp_va + 0x04u));
         uint32_t bb_fmt = rd32(pp_va + 0x08u);
         if (bb_fmt == FMT_UNKNOWN) bb_fmt = FMT_A8R8G8B8;
         g_enable_auto_ds = (rd32(pp_va + 0x24u) != 0u);
         uint32_t ds_fmt = rd32(pp_va + 0x28u);
         if (ds_fmt == FMT_UNKNOWN) ds_fmt = FMT_D24S8;
 
-        const bool size_changed = (new_w != g_guest_w || new_h != g_guest_h);
-        g_guest_w = new_w;
-        g_guest_h = new_h;
-        ensure_fdm_for_extent(g_guest_w, g_guest_h);
+        const bool size_changed = (new_w != g_alloc_w || new_h != g_alloc_h);
+        g_enc_drs_tier = std::clamp(g_drs_tier.load(std::memory_order_acquire), 0, 2);
+        g_alloc_w = new_w;
+        g_alloc_h = new_h;
+        resolve_3d_preset_extent(g_native_w, g_native_h, &g_guest_w, &g_guest_h);
+        g_drs_pct = (g_enc_drs_tier == 0) ? 70u : (g_enc_drs_tier == 1) ? 75u : 100u;
+        ensure_fdm_for_extent(g_alloc_w, g_alloc_h);
         std::memcpy(g_last_pp, GTA4_PTR(pp_va), sizeof(g_last_pp));
-        g_last_pp[0] = g_guest_w;
-        g_last_pp[1] = g_guest_h;
+        g_last_pp[0] = g_alloc_w;
+        g_last_pp[1] = g_alloc_h;
         g_last_pp[2] = bb_fmt;
         g_last_pp[9] = g_enable_auto_ds ? 1u : 0u;
         g_last_pp[10] = ds_fmt;
@@ -7593,11 +8389,21 @@ static uint32_t vk_dev_reset(uint32_t dev_va, uint32_t pp_va) {
         if (size_changed) {
             if (g_bb_3d_va) { vk_release(g_bb_3d_va); g_bb_3d_va = 0u; }
             if (g_ds_3d_va) { vk_release(g_ds_3d_va); g_ds_3d_va = 0u; }
-            create_standalone_surf(g_guest_w, g_guest_h, bb_fmt, USAGE_RENDERTARGET, POOL_DEFAULT, false, &g_bb_3d_va);
-            create_standalone_surf(g_guest_w, g_guest_h, ds_fmt, USAGE_DEPTHSTENCIL, POOL_DEFAULT, false, &g_ds_3d_va);
+            create_standalone_surf(g_alloc_w, g_alloc_h, bb_fmt, USAGE_RENDERTARGET, POOL_DEFAULT, false, &g_bb_3d_va);
+            create_standalone_surf(g_alloc_w, g_alloc_h, ds_fmt, USAGE_DEPTHSTENCIL, POOL_DEFAULT, false, &g_ds_3d_va);
         }
-        if (g_bb_va) { wr32(g_bb_va + 0x0Cu, g_guest_w); wr32(g_bb_va + 0x10u, g_guest_h); }
-        if (g_ds_va) { wr32(g_ds_va + 0x0Cu, g_guest_w); wr32(g_ds_va + 0x10u, g_guest_h); }
+        if (g_bb_va) { wr32(g_bb_va + 0x0Cu, g_alloc_w); wr32(g_bb_va + 0x10u, g_alloc_h); }
+        if (g_ds_va) { wr32(g_ds_va + 0x0Cu, g_alloc_w); wr32(g_ds_va + 0x10u, g_alloc_h); }
+        if (g_alloc_w >= 320u && g_alloc_h >= 200u) {
+            (void)gta4_safe_wr32(GTA4_VA_GRC_SCREEN_W_RT, g_alloc_w);
+            (void)gta4_safe_wr32(GTA4_VA_GRC_SCREEN_H_RT, g_alloc_h);
+            (void)gta4_safe_wr32(GTA4_VA_GRC_SCREEN_W_MT, g_alloc_w);
+            (void)gta4_safe_wr32(GTA4_VA_GRC_SCREEN_H_MT, g_alloc_h);
+            (void)gta4_safe_wr32(GTA4_VA_SCREEN_W_I32, g_alloc_w);
+            (void)gta4_safe_wr32(GTA4_VA_SCREEN_H_I32, g_alloc_h);
+            (void)gta4_safe_wrf32(GTA4_VA_INV_SCREEN_W, 1.0f / static_cast<float>(g_alloc_w));
+            (void)gta4_safe_wrf32(GTA4_VA_INV_SCREEN_H, 1.0f / static_cast<float>(g_alloc_h));
+        }
     }
     init_default_render_states();
     release_all_bound_priv_refs();
@@ -7608,10 +8414,11 @@ static uint32_t vk_dev_reset(uint32_t dev_va, uint32_t pp_va) {
     bind_priv_ref(g_rt_va[0], g_bb_va);
     bind_priv_ref(g_cur_ds_va, g_enable_auto_ds ? g_ds_va : 0u);
     g_ui_phase = false; g_bb_3d_drawn = false; g_bb_3d_touched = false;
+    g_frame_3d_drs_active = false; g_bb_3d_has_drs_subrect = false;
     g_saw_offscreen_rt = false; g_seen_postfx = false; g_hud_notified = false;
     g_ui_phase_requested = false;
-    g_vp = {0u, 0u, g_guest_w, g_guest_h, 0.0f, 1.0f};
-    g_scissor = {0, 0, static_cast<int32_t>(g_guest_w), static_cast<int32_t>(g_guest_h)};
+    g_vp = {0u, 0u, g_alloc_w, g_alloc_h, 0.0f, 1.0f};
+    g_scissor = {0, 0, static_cast<int32_t>(g_alloc_w), static_cast<int32_t>(g_alloc_h)};
     g_has_scissor = false;
     return vk_hot_recreate_swapchain(dev_va, nullptr);
 }
@@ -7624,7 +8431,15 @@ static uint32_t create_tex_common(gta4_d3d9_obj_kind_t kind, uint32_t w, uint32_
                                   uint32_t levels, uint32_t usage, uint32_t fmt, uint32_t pool, uint32_t *out_va) {
     auto *t = new VkTexObj();
     t->kind = kind;
-    t->width = std::max(1u, w); t->height = std::max(1u, h); t->depth = std::max(1u, d);
+    uint32_t rw = std::max(1u, w), rh = std::max(1u, h);
+    if ((usage & USAGE_RENDERTARGET) != 0u && fmt != FMT_R32F && fmt != FMT_R16F &&
+        fmt != FMT_G32R32F && !map_d3d9_format(fmt).is_depth && rw == rh) {
+        const uint32_t rcap = static_cast<uint32_t>(std::clamp(g_refl_cap_dim.load(std::memory_order_acquire), 64, 2048));
+        if (rw > rcap && rw <= 2048u) {
+            rw = rcap; rh = rcap;
+        }
+    }
+    t->width = rw; t->height = rh; t->depth = std::max(1u, d);
     t->layers = (kind == GTA4_D3D9_KIND_CUBETEXTURE) ? 6u : 1u;
     uint32_t max_dim = std::max({t->width, t->height, t->depth});
     uint32_t max_mips = 1u; while ((max_dim >> max_mips) > 0u) ++max_mips;
@@ -7907,8 +8722,7 @@ static uint32_t vk_update_surf(uint32_t dev_va, uint32_t src_va, uint32_t src_re
                 up.ox = 0; up.oy = 0;
                 up.w = ss->width; up.h = ss->height; up.d = 1u;
                 up.pitch = pitch; up.rows = rows; up.row_bytes = row_bytes;
-                up.bytes.resize(static_cast<size_t>(pitch) * rows);
-                std::memcpy(up.bytes.data(), base, up.bytes.size());
+                pack_img_upload_staging(&up, base, static_cast<size_t>(pitch) * rows);
                 have_cpu = true;
             } else if (!ss->fi.is_bc) {
                 uint32_t bpp = std::max(1u, ss->fi.block_bytes);
@@ -7916,12 +8730,22 @@ static uint32_t vk_update_surf(uint32_t dev_va, uint32_t src_va, uint32_t src_re
                 up.ox = dx; up.oy = dy;
                 up.w = cw; up.h = ch; up.d = 1u;
                 up.pitch = dst_rb; up.rows = ch; up.row_bytes = dst_rb;
-                up.bytes.resize(static_cast<size_t>(dst_rb) * ch);
-                for (uint32_t y = 0u; y < ch; ++y) {
-                    std::memcpy(up.bytes.data() + static_cast<size_t>(y) * dst_rb,
-                                base + static_cast<size_t>(sr.t + static_cast<int32_t>(y)) * pitch +
-                                static_cast<size_t>(sr.l) * bpp,
-                                dst_rb);
+                const size_t total_sz = static_cast<size_t>(dst_rb) * ch;
+                uint8_t *dst_base = nullptr;
+                if (alloc_img_ring_slice(total_sz, &up)) {
+                    dst_base = up.staging_ptr;
+                } else {
+                    up.bytes.resize(total_sz);
+                    dst_base = up.bytes.data();
+                }
+                if (dst_base) {
+                    const bool expand_x1r5 = up.has_staging_slice && up.is_x1r5;
+                    for (uint32_t y = 0u; y < ch; ++y) {
+                        copy_to_wc_maybe_x1r5(dst_base + static_cast<size_t>(y) * dst_rb,
+                                              base + static_cast<size_t>(sr.t + static_cast<int32_t>(y)) * pitch +
+                                              static_cast<size_t>(sr.l) * bpp,
+                                              dst_rb, expand_x1r5);
+                    }
                 }
                 have_cpu = true;
             }
@@ -7939,9 +8763,7 @@ static uint32_t vk_update_surf(uint32_t dev_va, uint32_t src_va, uint32_t src_re
         }
         if (have_cpu) {
             if (ds->owner) ds->owner->pending_uploads.fetch_add(1u, std::memory_order_release);
-            std::lock_guard<std::mutex> lk(g_upload_mtx);
-            g_pending_img_uploads.push_back(std::move(up));
-            g_has_pending_uploads.store(1u, std::memory_order_release);
+            commit_img_ring_slice_and_push(std::move(up));
             return HR_OK;
         }
     }
@@ -8024,8 +8846,7 @@ static uint32_t vk_update_tex(uint32_t, uint32_t src_va, uint32_t dst_va) {
                     up.row_bytes = lb.row_bytes;
                     up.slice_pitch = lb.slice_pitch;
                     up.is_x1r5 = is_x1r5;
-                    up.bytes.resize(sz);
-                    std::memcpy(up.bytes.data(), GTA4_PTR(lb.va), sz);
+                    pack_img_upload_staging(&up, GTA4_PTR(lb.va), sz);
                     batch.push_back(std::move(up));
                 }
             }
@@ -8033,9 +8854,7 @@ static uint32_t vk_update_tex(uint32_t, uint32_t src_va, uint32_t dst_va) {
     }
     if (!batch.empty()) {
         dt->pending_uploads.fetch_add(static_cast<uint32_t>(batch.size()), std::memory_order_release);
-        std::lock_guard<std::mutex> lk(g_upload_mtx);
-        for (auto &up : batch) g_pending_img_uploads.push_back(std::move(up));
-        g_has_pending_uploads.store(1u, std::memory_order_release);
+        commit_img_ring_batch_and_push(batch);
         return HR_OK;
     }
     if (did_any_dma) return HR_OK;
@@ -8471,6 +9290,23 @@ static uint32_t vk_stretch_rect(uint32_t, uint32_t src_va, uint32_t src_rect_va,
     dr.t = std::clamp(dr.t, 0, static_cast<int32_t>(dh));
     dr.r = std::clamp(dr.r, dr.l, static_cast<int32_t>(dw));
     dr.b = std::clamp(dr.b, dr.t, static_cast<int32_t>(dh));
+    if (!g_ui_phase && g_frame_3d_drs_active && g_alloc_w > 0u && g_alloc_h > 0u &&
+        (g_guest_w < g_alloc_w || g_guest_h < g_alloc_h)) {
+        if (sw == g_alloc_w && sh == g_alloc_h &&
+            (!ss->is_backbuf || ss->guest_va == g_bb_3d_va || ss->guest_va == g_bb_va)) {
+            sr.l = std::clamp(static_cast<int32_t>((static_cast<int64_t>(sr.l) * g_guest_w) / g_alloc_w), 0, static_cast<int32_t>(g_guest_w));
+            sr.t = std::clamp(static_cast<int32_t>((static_cast<int64_t>(sr.t) * g_guest_h) / g_alloc_h), 0, static_cast<int32_t>(g_guest_h));
+            sr.r = std::clamp(static_cast<int32_t>((static_cast<int64_t>(sr.r) * g_guest_w + g_alloc_w - 1) / g_alloc_w), sr.l, static_cast<int32_t>(g_guest_w));
+            sr.b = std::clamp(static_cast<int32_t>((static_cast<int64_t>(sr.b) * g_guest_h + g_alloc_h - 1) / g_alloc_h), sr.t, static_cast<int32_t>(g_guest_h));
+        }
+        if (dw == g_alloc_w && dh == g_alloc_h &&
+            (!ds->is_backbuf || ds->guest_va == g_bb_3d_va || ds->guest_va == g_bb_va)) {
+            dr.l = std::clamp(static_cast<int32_t>((static_cast<int64_t>(dr.l) * g_guest_w) / g_alloc_w), 0, static_cast<int32_t>(g_guest_w));
+            dr.t = std::clamp(static_cast<int32_t>((static_cast<int64_t>(dr.t) * g_guest_h) / g_alloc_h), 0, static_cast<int32_t>(g_guest_h));
+            dr.r = std::clamp(static_cast<int32_t>((static_cast<int64_t>(dr.r) * g_guest_w + g_alloc_w - 1) / g_alloc_w), dr.l, static_cast<int32_t>(g_guest_w));
+            dr.b = std::clamp(static_cast<int32_t>((static_cast<int64_t>(dr.b) * g_guest_h + g_alloc_h - 1) / g_alloc_h), dr.t, static_cast<int32_t>(g_guest_h));
+        }
+    }
     if (sr.r <= sr.l || sr.b <= sr.t || dr.r <= dr.l || dr.b <= dr.t) return HR_OK;
 
     if (ss->fi.is_depth || ds->fi.is_depth) {
@@ -8531,18 +9367,21 @@ static uint32_t vk_stretch_rect(uint32_t, uint32_t src_va, uint32_t src_rect_va,
 }
 static uint32_t vk_set_rt(uint32_t, uint32_t idx, uint32_t s_va) {
     if (idx >= 4u) return HR_E_INVALIDARG;
-    bind_priv_ref(g_rt_va[idx], s_va);
+    if (g_rt_va[idx] != s_va) {
+        bind_priv_ref(g_rt_va[idx], s_va);
+        g_set1_force_rebind = true;
+    }
     if (idx == 0u) {
         if (s_va != 0u && s_va != g_bb_va) {
             g_saw_offscreen_rt = true;
             if (auto *s = resolve_effective_rt0()) {
-                if (s->d3d_fmt == FMT_A16B16G16R16F && s->width == g_guest_w && s->height == g_guest_h) {
+                if (s->d3d_fmt == FMT_A16B16G16R16F && s->width == g_alloc_w && s->height == g_alloc_h) {
                     g_fused_hdr_cand_va = s->guest_va;
                 }
                 g_vp = {0u, 0u, s->width, s->height, 0.0f, 1.0f};
             }
         } else if (s_va == g_bb_va) {
-            g_vp = {0u, 0u, g_guest_w, g_guest_h, 0.0f, 1.0f};
+            g_vp = {0u, 0u, g_alloc_w, g_alloc_h, 0.0f, 1.0f};
         }
         g_scissor = {0, 0, static_cast<int32_t>(g_vp.w), static_cast<int32_t>(g_vp.h)};
     }
@@ -8554,7 +9393,13 @@ static uint32_t vk_get_rt(uint32_t, uint32_t idx, uint32_t *out) {
     if (out) *out = g_rt_va[idx];
     return g_rt_va[idx] ? HR_OK : HR_D3DERR_NOTFOUND;
 }
-static uint32_t vk_set_ds(uint32_t, uint32_t s_va) { bind_priv_ref(g_cur_ds_va, s_va); return HR_OK; }
+static uint32_t vk_set_ds(uint32_t, uint32_t s_va) {
+    if (g_cur_ds_va != s_va) {
+        bind_priv_ref(g_cur_ds_va, s_va);
+        g_set1_force_rebind = true;
+    }
+    return HR_OK;
+}
 static uint32_t vk_get_ds(uint32_t, uint32_t *out) {
     if (g_cur_ds_va) vk_addref(g_cur_ds_va);
     if (out) *out = g_cur_ds_va;
@@ -8566,6 +9411,10 @@ static uint32_t vk_clear(uint32_t, uint32_t count, uint32_t rects_va, uint32_t f
     const uint32_t clear_mask = D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL;
     if ((flags & clear_mask) == 0u) return HR_OK;
     if (count == 0u && rects_va != 0u) return HR_OK;
+    /* Vehicle reflection cadence: keep prior reflection RT intact on skipped frames */
+    if (should_skip_reflection_frame()) {
+        return HR_OK;
+    }
     ++g_diag_clears;
     const bool clear_c = (flags & D3DCLEAR_TARGET) != 0u;
     const bool clear_z = (flags & D3DCLEAR_ZBUFFER) != 0u;
@@ -8594,9 +9443,21 @@ static uint32_t vk_clear(uint32_t, uint32_t count, uint32_t rects_va, uint32_t f
         return HR_OK;
     }
 
-    const bool scale_ui = (g_ui_phase && g_rt_va[0] == g_bb_va && g_guest_w > 0u && g_guest_h > 0u);
-    const float sx = (scale_ui && tw != g_guest_w) ? static_cast<float>(tw) / static_cast<float>(g_guest_w) : 1.0f;
-    const float sy = (scale_ui && th != g_guest_h) ? static_cast<float>(th) / static_cast<float>(g_guest_h) : 1.0f;
+    const bool scale_ui = (g_ui_phase && g_rt_va[0] == g_bb_va && g_alloc_w > 0u && g_alloc_h > 0u);
+    const bool apply_drs_clr = (!g_ui_phase && g_frame_3d_drs_active &&
+                                tw == g_alloc_w && th == g_alloc_h &&
+                                g_alloc_w > 0u && g_alloc_h > 0u &&
+                                (g_guest_w < g_alloc_w || g_guest_h < g_alloc_h));
+    if (apply_drs_clr) {
+        tw = std::min(tw, g_guest_w);
+        th = std::min(th, g_guest_h);
+    }
+    const float sx = scale_ui      ? ((tw != g_alloc_w) ? static_cast<float>(tw) / static_cast<float>(g_alloc_w) : 1.0f)
+                   : apply_drs_clr ? (static_cast<float>(tw) / static_cast<float>(g_alloc_w))
+                   : 1.0f;
+    const float sy = scale_ui      ? ((th != g_alloc_h) ? static_cast<float>(th) / static_cast<float>(g_alloc_h) : 1.0f)
+                   : apply_drs_clr ? (static_cast<float>(th) / static_cast<float>(g_alloc_h))
+                   : 1.0f;
 
     int32_t cl = std::clamp(static_cast<int32_t>(std::lround(g_vp.x * sx)), 0, static_cast<int32_t>(tw));
     int32_t ct = std::clamp(static_cast<int32_t>(std::lround(g_vp.y * sy)), 0, static_cast<int32_t>(th));
@@ -8780,6 +9641,18 @@ static uint32_t vk_clear(uint32_t, uint32_t count, uint32_t rects_va, uint32_t f
         g_ctx.vk.CmdClearAttachments(g_ctx.frames[g_ctx.cur_frame_idx].cmd_buf,
                                      att_cnt, atts,
                                      static_cast<uint32_t>(vk_rects.size()), vk_rects.data());
+        if (clear_c) {
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                if (VkSurfObj *s = (i == 0u) ? resolve_effective_rt0() : lookup_as<VkSurfObj>(g_rt_va[i])) {
+                    if (!s->is_null_rt && !s->fi.is_depth) mark_rt_tex_dirty(s);
+                }
+            }
+        }
+        if (clear_z || clear_s) {
+            if (VkSurfObj *ds = resolve_effective_ds(clear_z || clear_s); ds && !ds->is_null_rt && ds->fi.is_depth) {
+                mark_rt_tex_dirty(ds);
+            }
+        }
     }
     return HR_OK;
 }
@@ -8791,8 +9664,8 @@ static uint32_t vk_get_xform(uint32_t d, uint32_t st, uint32_t va) { return va ?
 static bool validate_vp_against_target(const GViewport &vp, uint32_t rt0_va, uint32_t ds_va, const char *who) {
     uint32_t tw = 0u, th = 0u;
     if (rt0_va == g_bb_va) {
-        tw = g_guest_w;
-        th = g_guest_h;
+        tw = g_alloc_w ? g_alloc_w : g_guest_w;
+        th = g_alloc_h ? g_alloc_h : g_guest_h;
     } else if (rt0_va != 0u) {
         if (auto *s = lookup_as<VkSurfObj>(rt0_va); s && !s->is_null_rt) {
             tw = s->width;
@@ -8865,7 +9738,11 @@ static uint32_t vk_set_rs(uint32_t, uint32_t s, uint32_t v) {
                 VkImageCopy cpy{};
                 cpy.srcSubresource = {ds->fi.aspect, ds->mip, ds->layer, 1u};
                 cpy.dstSubresource = {dst->fi.aspect, 0u, 0u, 1u};
-                cpy.extent = {ds->width, ds->height, 1u};
+                const bool crop_drs = (!g_ui_phase && g_frame_3d_drs_active &&
+                                       ds->width == g_alloc_w && ds->height == g_alloc_h &&
+                                       g_guest_w > 0u && g_guest_h > 0u);
+                cpy.extent = {crop_drs ? std::min(ds->width, g_guest_w) : ds->width,
+                              crop_drs ? std::min(ds->height, g_guest_h) : ds->height, 1u};
                 g_ctx.vk.CmdCopyImage(cmd, si, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                       di, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &cpy);
                 if (slp) {
@@ -8905,10 +9782,13 @@ static uint32_t vk_get_tex(uint32_t, uint32_t st, uint32_t *out) {
 }
 static uint32_t vk_set_tex(uint32_t, uint32_t st, uint32_t t_va) {
     uint32_t slot = (st >= 257u && st <= 260u) ? (16u + (st - 257u)) : st;
-    if (slot < 20u) bind_priv_ref(g_tex_va[slot], t_va);
+    if (slot < 20u && g_tex_va[slot] != t_va) {
+        bind_priv_ref(g_tex_va[slot], t_va);
+        g_tex_samp_dirty_mask |= (1u << slot);
+    }
     if (slot < 16u && t_va != 0u && !g_ui_phase && g_hud_native_res && g_bb_3d_va && g_rt_va[0] == g_bb_va) {
         if (auto *t = lookup_as<VkTexObj>(t_va)) {
-            if (t->is_rt && t->width >= std::max(1u, g_guest_w / 2u) && t->height >= std::max(1u, g_guest_h / 2u)) {
+            if ((t->is_rt || t->is_ds) && t->width >= std::max(1u, g_alloc_w / 2u) && t->height >= std::max(1u, g_alloc_h / 2u)) {
                 g_seen_postfx = true;
             }
         }
@@ -8921,7 +9801,10 @@ static uint32_t vk_get_tss(uint32_t, uint32_t st, uint32_t t, uint32_t out_va) {
 static uint32_t vk_set_tss(uint32_t, uint32_t st, uint32_t t, uint32_t v) {
     if (st < 8u && t < 32u) {
         if (g_recording_sb) { g_rec_sb.tss[st][t] = v; g_rec_sb.tss_set[st][t] = true; }
-        else { g_tss[st][t] = v; }
+        else if (g_tss[st][t] != v) {
+            g_tss[st][t] = v;
+            if (t == 24u) g_tex_samp_dirty_mask |= (1u << st);
+        }
     }
     return HR_OK;
 }
@@ -8937,6 +9820,7 @@ static uint32_t vk_set_samp(uint32_t, uint32_t st, uint32_t t, uint32_t v) {
         } else if (g_samp[slot][t] != v) {
             g_samp[slot][t] = v;
             g_samp_dirty_mask |= (1u << slot);
+            g_tex_samp_dirty_mask |= (1u << slot);
         }
     }
     return HR_OK;
@@ -9109,8 +9993,8 @@ static void fill_surf_desc(uint32_t va, uint32_t fmt, uint32_t type, uint32_t us
 static uint32_t vk_surf_get_desc(uint32_t va, uint32_t desc_va) {
     auto *s = lookup_as<VkSurfObj>(va); if (!s) return HR_E_INVALIDARG;
     uint32_t w = s->width, h = s->height;
-    if ((va == g_bb_va || va == g_ds_va) && g_guest_w > 0u && g_guest_h > 0u) {
-        w = g_guest_w; h = g_guest_h;
+    if ((va == g_bb_va || va == g_ds_va) && g_alloc_w > 0u && g_alloc_h > 0u) {
+        w = g_alloc_w; h = g_alloc_h;
     }
     fill_surf_desc(desc_va, s->d3d_fmt, RTYPE_SURFACE, s->usage, s->pool, w, h);
     return HR_OK;
@@ -9165,11 +10049,8 @@ static uint32_t vk_surf_unlock_rect(uint32_t va) {
         up.mip = s->mip; up.layer = s->layer; up.w = s->width; up.h = s->height; up.d = 1u;
         up.pitch = s->lock_pitch; up.rows = s->lock_rows; up.row_bytes = s->lock_row_bytes;
         up.is_x1r5 = (s->d3d_fmt == FMT_X1R5G5B5);
-        up.bytes.resize(static_cast<size_t>(s->lock_pitch) * s->lock_rows);
-        std::memcpy(up.bytes.data(), GTA4_PTR(s->lock_va), up.bytes.size());
-        std::lock_guard<std::mutex> lk(g_upload_mtx);
-        g_pending_img_uploads.push_back(std::move(up));
-        g_has_pending_uploads.store(1u, std::memory_order_release);
+        pack_img_upload_staging(&up, GTA4_PTR(s->lock_va), static_cast<size_t>(s->lock_pitch) * s->lock_rows);
+        commit_img_ring_slice_and_push(std::move(up));
     }
     return HR_OK;
 }
@@ -9338,8 +10219,7 @@ static uint32_t unlock_tex_sub(uint32_t va, uint32_t layer, uint32_t lv) {
                 up.w = w; up.h = h; up.d = d;
                 up.pitch = lb.pitch; up.rows = lb.rows; up.row_bytes = lb.row_bytes;
                 up.is_x1r5 = is_x1r5;
-                up.bytes.resize(sz);
-                std::memcpy(up.bytes.data(), GTA4_PTR(lb.va), sz);
+                pack_img_upload_staging(&up, GTA4_PTR(lb.va), sz);
                 need_up = true;
             }
             /* Reclaim temporary guest heap staging for immutable POOL_DEFAULT textures (keep SYSTEMMEM/MANAGED!) */
@@ -9353,9 +10233,7 @@ static uint32_t unlock_tex_sub(uint32_t va, uint32_t layer, uint32_t lv) {
     }
     if (need_up) {
         t->pending_uploads.fetch_add(1u, std::memory_order_release);
-        std::lock_guard<std::mutex> lk(g_upload_mtx);
-        g_pending_img_uploads.push_back(std::move(up));
-        g_has_pending_uploads.store(1u, std::memory_order_release);
+        commit_img_ring_slice_and_push(std::move(up));
     }
     return HR_OK;
 }
@@ -9391,15 +10269,21 @@ static uint32_t upload_bgra_common(uint32_t va, const uint8_t *src, uint32_t w, 
         PendingImgUpload up{};
         up.image = t->image; up.fi = t->fi; up.obj_va = va; up.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
         up.w = cw; up.h = ch; up.d = 1u; up.pitch = rb; up.rows = ch; up.row_bytes = rb;
-        up.bytes.resize(total);
-        for (uint32_t y = 0; y < ch; ++y) {
-            uint32_t sy = flip ? (ch - 1u - y) : y;
-            std::memcpy(up.bytes.data() + static_cast<size_t>(y) * rb, src + static_cast<size_t>(sy) * stride, rb);
+        uint8_t *dst_base = nullptr;
+        if (alloc_img_ring_slice(total, &up)) {
+            dst_base = up.staging_ptr;
+        } else {
+            up.bytes.resize(total);
+            dst_base = up.bytes.data();
+        }
+        if (dst_base) {
+            for (uint32_t y = 0; y < ch; ++y) {
+                uint32_t sy = flip ? (ch - 1u - y) : y;
+                std::memcpy(dst_base + static_cast<size_t>(y) * rb, src + static_cast<size_t>(sy) * stride, rb);
+            }
         }
         t->pending_uploads.fetch_add(1u, std::memory_order_release);
-        std::lock_guard<std::mutex> lk(g_upload_mtx);
-        g_pending_img_uploads.push_back(std::move(up));
-        g_has_pending_uploads.store(1u, std::memory_order_release);
+        commit_img_ring_slice_and_push(std::move(up));
     }
     return HR_OK;
 }
@@ -9499,23 +10383,31 @@ static uint32_t vk_voltex_unlock(uint32_t va, uint32_t lv) {
                     up.ox = lb.box_x; up.oy = lb.box_y; up.oz = lb.box_z;
                     up.w = uw; up.h = uh; up.d = ud;
                     up.pitch = dst_rb; up.rows = urows; up.row_bytes = dst_rb; up.slice_pitch = dst_sp;
-                    up.bytes.resize(sz);
-                    const uint8_t *base = static_cast<const uint8_t *>(GTA4_PTR(lb.va));
-                    for (uint32_t z = 0u; z < lb.box_d; ++z) {
-                        for (uint32_t y = 0u; y < lb.box_h; ++y) {
-                            const uint8_t *src_r = base + static_cast<size_t>(lb.box_z + z) * lb.slice_pitch +
-                                                   static_cast<size_t>(lb.box_y + y) * lb.pitch +
-                                                   static_cast<size_t>(lb.box_x) * bpp;
-                            uint8_t *dst_r = up.bytes.data() + static_cast<size_t>(z) * dst_sp +
-                                             static_cast<size_t>(y) * dst_rb;
-                            std::memcpy(dst_r, src_r, dst_rb);
+                    uint8_t *dst_base = nullptr;
+                    if (alloc_img_ring_slice(sz, &up)) {
+                        dst_base = up.staging_ptr;
+                    } else {
+                        up.bytes.resize(sz);
+                        dst_base = up.bytes.data();
+                    }
+                    if (dst_base) {
+                        const uint8_t *base = static_cast<const uint8_t *>(GTA4_PTR(lb.va));
+                        const bool expand_x1r5 = up.has_staging_slice && up.is_x1r5;
+                        for (uint32_t z = 0u; z < lb.box_d; ++z) {
+                            for (uint32_t y = 0u; y < lb.box_h; ++y) {
+                                const uint8_t *src_r = base + static_cast<size_t>(lb.box_z + z) * lb.slice_pitch +
+                                                       static_cast<size_t>(lb.box_y + y) * lb.pitch +
+                                                       static_cast<size_t>(lb.box_x) * bpp;
+                                uint8_t *dst_r = dst_base + static_cast<size_t>(z) * dst_sp +
+                                                 static_cast<size_t>(y) * dst_rb;
+                                copy_to_wc_maybe_x1r5(dst_r, src_r, dst_rb, expand_x1r5);
+                            }
                         }
                     }
                 } else {
                     up.w = uw; up.h = uh; up.d = ud;
                     up.pitch = lb.pitch; up.rows = lb.rows; up.row_bytes = lb.row_bytes; up.slice_pitch = lb.slice_pitch;
-                    up.bytes.resize(sz);
-                    std::memcpy(up.bytes.data(), GTA4_PTR(lb.va), sz);
+                    pack_img_upload_staging(&up, GTA4_PTR(lb.va), sz);
                 }
                 need_up = true;
             }
@@ -9529,9 +10421,7 @@ static uint32_t vk_voltex_unlock(uint32_t va, uint32_t lv) {
     }
     if (need_up) {
         t->pending_uploads.fetch_add(1u, std::memory_order_release);
-        std::lock_guard<std::mutex> lk(g_upload_mtx);
-        g_pending_img_uploads.push_back(std::move(up));
-        g_has_pending_uploads.store(1u, std::memory_order_release);
+        commit_img_ring_slice_and_push(std::move(up));
     }
     return HR_OK;
 }
@@ -9657,10 +10547,18 @@ static uint32_t vk_sb_apply(uint32_t va) {
             if (sb->snap.samp_set[s][t] && g_samp[s][t] != sb->snap.samp[s][t]) {
                 g_samp[s][t] = sb->snap.samp[s][t];
                 g_samp_dirty_mask |= (1u << s);
+                g_tex_samp_dirty_mask |= (1u << s);
             }
         }
     }
-    for (int s = 0; s < 8;  ++s) for (int t = 0; t < 32; ++t) if (sb->snap.tss_set[s][t]) g_tss[s][t] = sb->snap.tss[s][t];
+    for (int s = 0; s < 8;  ++s) {
+        for (int t = 0; t < 32; ++t) {
+            if (sb->snap.tss_set[s][t] && g_tss[s][t] != sb->snap.tss[s][t]) {
+                g_tss[s][t] = sb->snap.tss[s][t];
+                if (t == 24) g_tex_samp_dirty_mask |= (1u << s);
+            }
+        }
+    }
     return HR_OK;
 }
 static inline uint32_t lookup_slot_tag(uint32_t va);
@@ -10027,8 +10925,9 @@ static void vk_set_upscale(int mode, int hud_nat, uint32_t out_w, uint32_t out_h
     if (out_w >= 640u && out_h >= 480u) { g_native_w = out_w; g_native_h = out_h; }
 }
 static void vk_sync_hud_ortho(const float *vs_c0_to_3) {
-    if (!is_vk_render_thread() || !vs_c0_to_3 || g_guest_w == 0u) return;
-    float exp_c0x = 2.0f / static_cast<float>(g_guest_w);
+    const uint32_t ref_w = g_alloc_w ? g_alloc_w : g_guest_w;
+    if (!is_vk_render_thread() || !vs_c0_to_3 || ref_w == 0u) return;
+    float exp_c0x = 2.0f / static_cast<float>(ref_w);
     if (std::fabs(vs_c0_to_3[0] - exp_c0x) < 0.01f &&
         std::fabs(vs_c0_to_3[1]) < 1e-4f &&
         std::fabs(vs_c0_to_3[12] + 1.0f) < 0.05f &&
@@ -10092,6 +10991,8 @@ enum VkSpscOp : uint16_t {
     VKS_SYNC_HUD_ORTHO,
     VKS_BEGIN_UI_PHASE,
     VKS_SNAP_CAMERA,
+    VKS_SET_RENDER_PHASE,
+    VKS_SET_GUEST_CAM,
     VKS_UPDATE_DYN_BUF,
     VKS_DESTROY_OBJ,
     VKS_BARRIER_DRAIN,
@@ -10677,10 +11578,18 @@ static void spsc_exec_packet(const VkSpscHdr &hdr, const uint8_t *p) {
                     if (snap.samp_set[s][t] && g_samp[s][t] != snap.samp[s][t]) {
                         g_samp[s][t] = snap.samp[s][t];
                         g_samp_dirty_mask |= (1u << s);
+                        g_tex_samp_dirty_mask |= (1u << s);
                     }
                 }
             }
-            for (int s = 0; s < 8; ++s) for (int t = 0; t < 32; ++t) if (snap.tss_set[s][t]) g_tss[s][t] = snap.tss[s][t];
+            for (int s = 0; s < 8; ++s) {
+                for (int t = 0; t < 32; ++t) {
+                    if (snap.tss_set[s][t] && g_tss[s][t] != snap.tss[s][t]) {
+                        g_tss[s][t] = snap.tss[s][t];
+                        if (t == 24) g_tex_samp_dirty_mask |= (1u << s);
+                    }
+                }
+            }
             break;
         }
         case VKS_CLEAR: {
@@ -10780,8 +11689,9 @@ static void spsc_exec_packet(const VkSpscHdr &hdr, const uint8_t *p) {
         }
         case VKS_SYNC_HUD_ORTHO: {
             float m[16]{}; std::memcpy(m, p, 64u);
-            if (g_guest_w > 0u) {
-                float exp_c0x = 2.0f / static_cast<float>(g_guest_w);
+            const uint32_t ref_w = g_alloc_w ? g_alloc_w : g_guest_w;
+            if (ref_w > 0u) {
+                float exp_c0x = 2.0f / static_cast<float>(ref_w);
                 if (std::fabs(m[0] - exp_c0x) < 0.01f &&
                     std::fabs(m[1]) < 1e-4f &&
                     std::fabs(m[12] + 1.0f) < 0.05f &&
@@ -10798,6 +11708,18 @@ static void spsc_exec_packet(const VkSpscHdr &hdr, const uint8_t *p) {
         case VKS_SNAP_CAMERA: {
             SpscCamSnap snap{}; std::memcpy(&snap, p, sizeof(snap));
             latch_scene_camera_from_snap(snap);
+            break;
+        }
+        case VKS_SET_RENDER_PHASE: {
+            int ph = 0; std::memcpy(&ph, p, sizeof(ph));
+            g_active_render_phase = std::clamp(ph, 0, 5);
+            if (g_active_render_phase == GTA4_RP_HUD) g_ui_phase_requested = true;
+            break;
+        }
+        case VKS_SET_GUEST_CAM: {
+            SpscCamSnap snap{}; std::memcpy(&snap, p, sizeof(snap));
+            g_guest_cam_override.snap = snap;
+            g_guest_cam_override.active = true;
             break;
         }
         case VKS_UPDATE_DYN_BUF: {
@@ -11153,7 +12075,7 @@ static uint32_t spsc_vk_set_rt(uint32_t d, uint32_t idx, uint32_t s_va) {
                     g_prod.vp = {0u, 0u, s->width, s->height, 0.0f, 1.0f};
                 }
             } else if (s_va == g_bb_va) {
-                g_prod.vp = {0u, 0u, g_guest_w, g_guest_h, 0.0f, 1.0f};
+                g_prod.vp = {0u, 0u, g_alloc_w, g_alloc_h, 0.0f, 1.0f};
             }
             g_prod.scissor = {0, 0, static_cast<int32_t>(g_prod.vp.w), static_cast<int32_t>(g_prod.vp.h)};
         }
@@ -11940,6 +12862,107 @@ extern "C" uint64_t gta4_vk_adreno_get_last_enc_cpu_ns(void) {
 
 extern "C" int gta4_vk_adreno_is_display_timing_active(void) {
     return g_vk_disp_timing_active.load(std::memory_order_relaxed);
+}
+
+extern "C" void gta4_vulkan_notify_display_rate_changed(void) {
+    g_display_rate_dirty.store(1u, std::memory_order_release);
+}
+
+extern "C" void gta4_vulkan_flush_caches_on_pause(void) {
+    if (g_ctx_ready && g_ctx.device != VK_NULL_HANDLE) {
+        g_ctx.save_pipeline_cache(true, true);
+    }
+}
+
+extern "C" void gta4_vulkan_set_drs_tier(int tier) {
+    const int t = std::clamp(tier, 0, 2);
+    g_drs_tier.store(t, std::memory_order_release);
+    if (!g_vk_spsc.active.load(std::memory_order_acquire) && is_vk_render_thread()) {
+        g_enc_drs_tier = t;
+        update_drs_viewport_extent();
+    }
+}
+
+extern "C" int gta4_vulkan_get_drs_tier(void) {
+    return g_drs_tier.load(std::memory_order_acquire);
+}
+
+extern "C" void gta4_vulkan_set_thermal_stage(int stage) {
+    g_vk_thermal_stage.store(std::clamp(stage, 0, 2), std::memory_order_release);
+}
+
+extern "C" uint32_t gta4_vulkan_get_drs_pct(void) {
+    return g_vk_pub_drs_pct.load(std::memory_order_relaxed);
+}
+
+extern "C" void gta4_vulkan_set_render_phase(int phase) {
+    const int ph = std::clamp(phase, 0, 5);
+    g_prod_render_phase.store(ph, std::memory_order_release);
+    SpscProdGuard g;
+    if (!g.active) {
+        if (is_vk_render_thread() || !g_vk_spsc.active.load(std::memory_order_acquire)) {
+            g_active_render_phase = ph;
+            if (ph == GTA4_RP_HUD) g_ui_phase_requested = true;
+        }
+        return;
+    }
+    spsc_push_pod(VKS_SET_RENDER_PHASE, 0u, &ph, sizeof(ph));
+}
+
+extern "C" void gta4_vulkan_set_guest_camera(const float view16[16], const float proj16[16],
+                                             const float cam_pos3[3], float fov_rad) {
+    if (!view16 || !proj16 || !cam_pos3) return;
+    const int prod_ph = g_prod_render_phase.load(std::memory_order_relaxed);
+    if (prod_ph == GTA4_RP_SHADOW_CASCADE || prod_ph == GTA4_RP_REFLECTION ||
+        prod_ph == GTA4_RP_WATER || prod_ph == GTA4_RP_HUD) {
+        return;
+    }
+    for (int i = 0; i < 16; ++i) {
+        if (!std::isfinite(view16[i]) || !std::isfinite(proj16[i])) return;
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (!std::isfinite(cam_pos3[i])) return;
+    }
+    SpscCamSnap snap{};
+    std::memcpy(snap.v_f, view16, 64u);
+    std::memcpy(snap.p_f, proj16, 64u);
+    std::memcpy(snap.cpos, cam_pos3, 12u);
+    snap.fov = (fov_rad > 0.0f && fov_rad < 6.5f) ? (fov_rad * 57.2957795f) : fov_rad;
+    snap.from_guest_hook = 1u;
+    SpscProdGuard g;
+    if (!g.active) {
+        if (is_vk_render_thread() || !g_vk_spsc.active.load(std::memory_order_acquire)) {
+            g_guest_cam_override.snap = snap;
+            g_guest_cam_override.active = true;
+        }
+        return;
+    }
+    spsc_push_pod(VKS_SET_GUEST_CAM, 0u, &snap, sizeof(snap));
+}
+
+extern "C" void gta4_vulkan_set_visual_knobs(int filter_taps, float softness, float bias,
+                                             float blend_range, float tree_alpha,
+                                             int auto_exposure, int rain_fix, float corona_refl) {
+    {
+        std::lock_guard<std::mutex> lk(g_vis_knobs_mtx);
+        g_published_vis_knobs.active        = true;
+        g_published_vis_knobs.filter_taps   = filter_taps;
+        g_published_vis_knobs.softness      = softness;
+        g_published_vis_knobs.bias          = bias;
+        g_published_vis_knobs.blend_range   = blend_range;
+        g_published_vis_knobs.tree_alpha    = tree_alpha;
+        g_published_vis_knobs.auto_exposure = auto_exposure;
+        g_published_vis_knobs.rain_fix      = rain_fix;
+        g_published_vis_knobs.corona_refl   = corona_refl;
+        g_vis_knobs_seq.fetch_add(1u, std::memory_order_release);
+    }
+    if (!g_vk_spsc.active.load(std::memory_order_acquire) && is_vk_render_thread()) {
+        sync_visual_knobs_snapshot();
+    }
+}
+
+extern "C" void gta4_vulkan_set_reflection_cap(int max_dim) {
+    g_refl_cap_dim.store(std::clamp(max_dim, 64, 2048), std::memory_order_release);
 }
 
 #endif /* GTA4_ENABLE_VULKAN_BACKEND */

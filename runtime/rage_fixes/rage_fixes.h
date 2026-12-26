@@ -130,9 +130,15 @@ float gta4_fixes_get_last_frame_dt(void);
 
 uint64_t gta4_fixes_get_touch_context_word(void);
 
-/* Direct-touch guest cursor bridge for Pause Map & Tw@ browser
- * action: 0=hover/down, 1=LMB drag, 2=LMB tap click, 3=RMB waypoint 3-frame click, 4=release */
+/* Direct-touch guest cursor bridge for Pause Map, RAGE menus & Tw@ browser
+ * action: 0=hover/anchor, 1=drag/pan, 2=tap click, 3=double-tap waypoint toggle,
+ *         4=release/wheel, 5=Pause Map persistent zoom (wheel_delta=+1 in / -1 out),
+ *         6=Pause Menu tab prev/next (clears submenu focus 0x022751CD) */
 void gta4_fixes_on_direct_touch_cursor(float norm_x, float norm_y, int action, float wheel_delta);
+void gta4_fixes_on_d3d9_reset_sync(uint32_t pp_va, int map_drs_from_req);
+void gta4_fixes_on_main_thread_input_tick(void *cpu_ctx);
+void gta4_fixes_set_physical_kbm_active(int active);
+int  gta4_fixes_get_physical_kbm_active(void);
 
 /* 60 FPS CTimer normalization helpers */
 float gta4_fixes_motorcycle_grip_scale(float dt);

@@ -15,6 +15,7 @@
 #endif
 
 #include "sdl_rp6_input.h"
+#include "../core/gta4_symbols.h"
 #include "../vcomp/sched_rp6.h"
 
 #define SDL_MAIN_HANDLED
@@ -2728,6 +2729,33 @@ static int16_t clamp_add_s16(int32_t a, int32_t b) {
     return (int16_t)s;
 }
 
+static int raw_phys_pad_has_active_input(int16_t lx, int16_t ly,
+                                          int16_t rx, int16_t ry,
+                                          int16_t lt, int16_t rt,
+                                          uint32_t pov, const uint8_t btns[32]) {
+    for (int i = 0; i < 32; ++i) {
+        if (btns[i] != 0u) return 1;
+    }
+    if (pov != 0xFFFFFFFFu) return 1;
+    /* XInput trigger threshold > 30 on 0..255 scale (lt > 3855 on 0..32767) */
+    const int32_t xlt = (lt <= 0) ? 0 : ((lt >= 32767) ? 255 : (((int32_t)lt * 255) / 32767));
+    const int32_t xrt = (rt <= 0) ? 0 : ((rt >= 32767) ? 255 : (((int32_t)rt * 255) / 32767));
+    if (xlt > 30 || xrt > 30) return 1;
+    /* Stick axis |val| > 8000 deadzone */
+    if (lx < -8000 || lx > 8000 || ly < -8000 || ly > 8000 ||
+        rx < -8000 || rx > 8000 || ry < -8000 || ry > 8000) {
+        return 1;
+    }
+    return 0;
+}
+
+static inline void clear_kbm_mode_on_phys_pad(void) {
+    (void)gta4_set_input_mode_kbm(0);
+    if (gta4_va_writable(GTA4_VA_MENU_HOVER_ACTIVE, 1u)) {
+        (void)gta4_safe_wr8(GTA4_VA_MENU_HOVER_ACTIVE, 0u);
+    }
+}
+
 /* ---- Unified DirectInput & XInput Shaped Readback (Lane A + Lane B Merge) ---- */
 void gta4_sdl_get_gamepad_state(int pad_idx, const int32_t axis_min[6], const int32_t axis_max[6],
                                 uint8_t *dst, uint32_t cb_data) {
@@ -2739,6 +2767,9 @@ void gta4_sdl_get_gamepad_state(int pad_idx, const int32_t axis_min[6], const in
     uint8_t btns[32];
     int conn = 0;
     read_raw_pad_inputs(pad_idx, &lx, &ly, &rx, &ry, &lt, &rt, &pov, btns, &conn);
+    if (conn && raw_phys_pad_has_active_input(lx, ly, rx, ry, lt, rt, pov, btns)) {
+        clear_kbm_mode_on_phys_pad();
+    }
     lt = apply_trigger_deadzone_s16(lt);
     rt = apply_trigger_deadzone_s16(rt);
 
@@ -2816,6 +2847,9 @@ int gta4_sdl_get_xinput_state(int pad_idx, gta4_xinput_state_t *out_state) {
     uint8_t btns[32];
     int conn = 0;
     read_raw_pad_inputs(pad_idx, &lx, &ly, &rx, &ry, &lt, &rt, &pov, btns, &conn);
+    if (conn && raw_phys_pad_has_active_input(lx, ly, rx, ry, lt, rt, pov, btns)) {
+        clear_kbm_mode_on_phys_pad();
+    }
     lt = apply_trigger_deadzone_s16(lt);
     rt = apply_trigger_deadzone_s16(rt);
 

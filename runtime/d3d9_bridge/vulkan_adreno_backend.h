@@ -42,6 +42,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 /* ============================================================================
@@ -135,13 +136,14 @@ typedef struct VkPhysicalDeviceMaintenance5FeaturesKHR {
 
 namespace gta4::vk {
 
-static constexpr uint32_t kFrameSlots       = 3u;
-static constexpr uint32_t kOccQueryPoolCap  = 4096u;
-static constexpr VkDeviceSize kFrameRingSz  = 64ull * 1024ull * 1024ull;
-static constexpr VkDeviceSize kConstRingSz  = 32ull * 1024ull * 1024ull;
-static constexpr VkDeviceSize kDmaRingSz    = 64ull * 1024ull * 1024ull;
-static constexpr uint32_t kDmaCmdSlots      = 8u;
-static constexpr uint32_t kPsoWorkerThreads = 3u;
+static constexpr uint32_t kFrameSlots          = 3u;
+static constexpr uint32_t kOccQueryPoolCap     = 4096u;
+static constexpr VkDeviceSize kFrameRingSz     = 64ull * 1024ull * 1024ull;
+static constexpr VkDeviceSize kConstRingSz     = 32ull * 1024ull * 1024ull;
+static constexpr VkDeviceSize kDmaRingSz       = 64ull * 1024ull * 1024ull;
+static constexpr VkDeviceSize kImgUploadRingSz = 48ull * 1024ull * 1024ull;
+static constexpr uint32_t kDmaCmdSlots         = 8u;
+static constexpr uint32_t kPsoWorkerThreads    = 3u;
 
 /* Dynamic Vulkan entrypoint table (zero hard symbol dependencies) */
 struct VkAdrenoDispatch {
@@ -624,11 +626,15 @@ public:
 
     /* Clean-room device-local SPIR-V & G4VK PSO recipe caches (zero Rockstar assets in repo!) */
     std::string                                                     spv_cache_path;
+    std::string                                                     spv_wal_path;
     std::string                                                     pso_recipes_path;
     std::mutex                                                      spv_cache_mtx;
     std::unordered_map<G4SpvKey, VkAdrenoShader, G4SpvKeyHash>      global_spv_cache;
     std::unordered_map<G4SpvKey, G4SpvDiskEntry, G4SpvKeyHash>      spv_disk_map;
+    std::unordered_set<G4SpvKey, G4SpvKeyHash>                      spv_appended_keys;
+    std::vector<G4SpvKey>                                           spv_pending_wal_keys;
     std::atomic<bool>                                               spv_dirty{false};
+    std::atomic<bool>                                               spv_wal_dirty{false};
     std::atomic<uint32_t>                                           spv_dirty_count{0};
     std::atomic<uint64_t>                                           spv_last_save_ms{0};
     std::atomic<bool>                                               spv_scan_done{false};
@@ -714,6 +720,26 @@ private:
 };
 
 } /* namespace gta4::vk */
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+void gta4_vulkan_notify_display_rate_changed(void);
+void gta4_vulkan_flush_caches_on_pause(void);
+void gta4_vulkan_set_drs_tier(int tier);
+int  gta4_vulkan_get_drs_tier(void);
+void gta4_vulkan_set_render_phase(int phase);
+void gta4_vulkan_set_guest_camera(const float view16[16], const float proj16[16],
+                                  const float cam_pos3[3], float fov_rad);
+void gta4_vulkan_set_visual_knobs(int filter_taps, float softness, float bias,
+                                  float blend_range, float tree_alpha,
+                                  int auto_exposure, int rain_fix, float corona_refl);
+void gta4_vulkan_set_reflection_cap(int max_dim);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* GTA4_ENABLE_VULKAN_BACKEND */
 #endif /* GTA4_VULKAN_ADRENO_BACKEND_H */

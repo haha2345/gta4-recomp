@@ -25,20 +25,26 @@ GTA4_USE_TURNIP="${GTA4_USE_TURNIP:-0}"
 DO_DEPLOY=0
 DEPLOY_ARGS=()
 
-for arg in "$@"; do
-    case "$arg" in
-        --deploy)    DO_DEPLOY=1 ;;
-        --debug)     BUILD_TYPE="debug" ;;
-        --release)   BUILD_TYPE="release" ;;
-        --turnip)    GTA4_USE_TURNIP=1 ;;
-        --no-turnip) GTA4_USE_TURNIP=0 ;;
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --deploy)    DO_DEPLOY=1; shift ;;
+        --debug)     BUILD_TYPE="debug"; shift ;;
+        --release)   BUILD_TYPE="release"; shift ;;
+        --turnip)    GTA4_USE_TURNIP=1; shift ;;
+        --no-turnip) GTA4_USE_TURNIP=0; shift ;;
+        --serial|-s)
+            if [[ $# -lt 2 ]]; then
+                echo "[ERR] $1 requires a device serial argument" >&2
+                exit 2
+            fi
+            DEPLOY_ARGS+=("$1" "$2"); shift 2 ;;
         --push-byog|--skip-launch|--no-tail|--tail)
-            DEPLOY_ARGS+=("$arg") ;;
+            DEPLOY_ARGS+=("$1"); shift ;;
         -h|--help)
-            echo "Usage: $0 [--deploy] [--debug|--release] [--turnip|--no-turnip] [--push-byog] [--skip-launch] [--no-tail]"
+            echo "Usage: $0 [--deploy] [--serial <id>] [--debug|--release] [--turnip|--no-turnip] [--push-byog] [--skip-launch] [--no-tail]"
             exit 0 ;;
         *)
-            echo "[ERR] Unknown argument: $arg" >&2
+            echo "[ERR] Unknown argument: $1" >&2
             exit 2 ;;
     esac
 done
@@ -111,8 +117,14 @@ CUR_STAMP=""
 if [[ -f "$LIFTED_STAMP" ]]; then
     CUR_STAMP="$(cat "$LIFTED_STAMP")"
 fi
-if [[ ! -f "$LIFTED_ARCHIVE" || "$CUR_STAMP" != "$WANT_STAMP" ]]; then
-    echo "[INFO] Rebuilding libgta4_lifted_arm64.a (stamp changed: '${CUR_STAMP:-none}' -> '$WANT_STAMP')..."
+LIFTED_STALE=0
+if [[ -f "$LIFTED_ARCHIVE" ]]; then
+    if [[ -n "$(find "$REPO_ROOT/generated/chunks" "$REPO_ROOT/runtime/core" -maxdepth 1 \( -name 'gta4_*.c' -o -name '*.h' \) -newer "$LIFTED_ARCHIVE" -print -quit 2>/dev/null)" ]]; then
+        LIFTED_STALE=1
+    fi
+fi
+if [[ ! -f "$LIFTED_ARCHIVE" || "$CUR_STAMP" != "$WANT_STAMP" || "$LIFTED_STALE" -eq 1 ]]; then
+    echo "[INFO] Rebuilding libgta4_lifted_arm64.a (stamp='${CUR_STAMP:-none}' -> '$WANT_STAMP', stale=$LIFTED_STALE)..."
     bash "$SCRIPT_DIR/build_android_arm64.sh"
     printf '%s\n' "$WANT_STAMP" > "$LIFTED_STAMP"
 fi
@@ -145,6 +157,11 @@ done
 echo "[1/6] Building libgta4recomp.so (ThinLTO=$ENABLE_THINLTO, type=$CMAKE_BUILD_TYPE, turnip=$GTA4_USE_TURNIP)..."
 mkdir -p "$WORK_ROOT"
 
+CMAKE_ENABLE_BOLT="ON"
+if [[ "${GTA4_ENABLE_BOLT:-1}" == "0" || "${GTA4_ENABLE_BOLT:-1}" == "OFF" ]]; then
+    CMAKE_ENABLE_BOLT="OFF"
+fi
+
 CMAKE_ARGS=(
     -G Ninja
     -S "$REPO_ROOT/android/app/src/main/cpp"
@@ -165,6 +182,7 @@ CMAKE_ARGS=(
     -DGTA4_ARM64_ISA_FLAGS="${GTA4_ARM64_ISA_FLAGS:--march=armv9.2-a+crypto+fp16+dotprod+rcpc3+i8mm+bf16+nosve -mtune=cortex-x4}"
     -DGTA4_PGO_MODE="${GTA4_PGO_MODE:-}"
     -DGTA4_PGO_PROFDATA="${GTA4_PGO_PROFDATA:-}"
+    -DGTA4_ENABLE_BOLT="$CMAKE_ENABLE_BOLT"
 )
 if [[ "$GTA4_USE_TURNIP" == "1" ]]; then
     CMAKE_ARGS+=(-DGTA4_ENABLE_ADRENOTOOLS=ON)
@@ -279,7 +297,7 @@ if [[ "$BUILD_TYPE" == "release" && -x "$STRIP_BIN" ]]; then
         fi
     fi
 
-    if [[ "${GTA4_PGO_MODE:-}" == "use" && "${GTA4_ENABLE_BOLT:-1}" == "1" && -x "$NDK_BIN/llvm-bolt" && -f "${GTA4_PGO_PROFDATA:-}" ]]; then
+    if [[ "${GTA4_PGO_MODE:-}" == "use" && "$CMAKE_ENABLE_BOLT" == "ON" && -x "$NDK_BIN/llvm-bolt" && -f "${GTA4_PGO_PROFDATA:-}" ]]; then
         FDATA_PATH="$WORK_ROOT/gta4_y700.fdata"
         BOLT_OUT="$WORK_ROOT/libgta4recomp.so.bolt"
         echo "    [BOLT] Generating .fdata from PGO profdata..."
@@ -299,6 +317,7 @@ if [[ "$BUILD_TYPE" == "release" && -x "$STRIP_BIN" ]]; then
                 $1=="LOAD" {
                     align=$NF;
                     if (align != "0x4000" && align != "0x10000" && align != "0x200000") bad=1;
+                    if ($0 ~ /W/ && $0 ~ /E/) bad=1;
                 }
                 /RWE/ { bad=1 }
                 END { print (bad ? "BAD" : "OK") }
@@ -377,7 +396,7 @@ if [[ "$BUILD_TYPE" == "release" && -x "$STRIP_BIN" ]]; then
     echo "    Stripping unneeded symbols from arm64-v8a .so libs..."
     "$STRIP_BIN" --strip-unneeded "$ABI_DIR"/*.so
 
-    if [[ "${GTA4_PGO_MODE:-}" == "use" && "${GTA4_ENABLE_BOLT:-1}" == "1" && "${BOLT_OK:-0}" -eq 1 ]]; then
+    if [[ "${GTA4_PGO_MODE:-}" == "use" && "$CMAKE_ENABLE_BOLT" == "ON" && "${BOLT_OK:-0}" -eq 1 ]]; then
         echo "    [BOLT] Re-validating post-strip libgta4recomp.so..."
         if validate_bolt_so "$ABI_DIR/libgta4recomp.so"; then
             echo "    [BOLT] Post-strip validation PASS!"

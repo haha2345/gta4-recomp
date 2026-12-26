@@ -8,7 +8,10 @@
  */
 #include "sdl_rp6_input.h"
 #include "../core/dispatch.h"
+#include "../core/gta4_symbols.h"
 #include "../core/mem.h"
+
+__attribute__((weak)) void gta4_fixes_on_main_thread_input_tick(void *cpu_ctx);
 
 #include <pthread.h>
 #include <stdio.h>
@@ -498,11 +501,17 @@ static void didev_GetDeviceState(CPU *c) {
 
         if (have && snap.kind == GTA4_DI_DEV_KEYBOARD && cb == 256u) {
             gta4_sdl_get_keyboard_state((uint8_t *)GTA4_PTR(dst));
-        } else if (have && snap.kind == GTA4_DI_DEV_MOUSE && gta4_sdl_is_mouse_enabled() &&
-                   (cb == 16u || cb == 20u)) {
-            uint8_t ms2[20];
-            gta4_sdl_get_mouse_state2(ms2);
-            memcpy(GTA4_PTR(dst), ms2, cb);
+        } else if (have && snap.kind == GTA4_DI_DEV_MOUSE) {
+            if (gta4_fixes_on_main_thread_input_tick) {
+                gta4_fixes_on_main_thread_input_tick(c);
+            }
+            if (gta4_sdl_is_mouse_enabled() && (cb == 16u || cb == 20u)) {
+                uint8_t ms2[20];
+                gta4_sdl_get_mouse_state2(ms2);
+                memcpy(GTA4_PTR(dst), ms2, cb);
+            } else {
+                memset(GTA4_PTR(dst), 0, cb);
+            }
         } else if (have && snap.kind == GTA4_DI_DEV_GAMEPAD && cb >= 64u) {
             gta4_sdl_get_gamepad_state(snap.pad_idx, snap.axis_min, snap.axis_max,
                                        (uint8_t *)GTA4_PTR(dst), cb);
@@ -568,6 +577,18 @@ static void didev_GetDeviceData(CPU *c) {
             gta4_di_dev_t *dw = find_di_dev_locked(self);
             if (dw) dw->seq += got;
             pthread_mutex_unlock(&g_di_lock);
+        }
+        if (kind == GTA4_DI_DEV_GAMEPAD && got > 0u) {
+            for (uint32_t i = 0u; i < got; ++i) {
+                if ((evs[i].ofs >= 0x30u && (evs[i].data & 0x80u) != 0u) ||
+                    (evs[i].ofs == 0x20u && evs[i].data != 0xFFFFFFFFu)) {
+                    (void)gta4_set_input_mode_kbm(0);
+                    if (gta4_va_writable(GTA4_VA_MENU_HOVER_ACTIVE, 1u)) {
+                        (void)gta4_safe_wr8(GTA4_VA_MENU_HOVER_ACTIVE, 0u);
+                    }
+                    break;
+                }
+            }
         }
     }
     wr32(pdw_in, got);

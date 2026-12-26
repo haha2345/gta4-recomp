@@ -24,6 +24,8 @@
  *   20. 0x00FD6E50  gta4_native_cr_anim_sibling_eval_b
  */
 #include "native_overrides.h"
+#include "../core/dispatch.h"
+#include "../core/gta4_symbols.h"
 #include "../core/mem.h"
 #include "../win32/win32_common.h"
 
@@ -88,32 +90,86 @@ extern "C" void L_00FCB8B0_orig(CPU *c);
 extern "C" void L_01228280_orig(CPU *c);
 #pragma weak L_00FD6E50_orig
 extern "C" void L_00FD6E50_orig(CPU *c);
-#pragma weak __real_L_00FCAA40
-extern "C" void __real_L_00FCAA40(CPU *c);
-#pragma weak __real_L_01213BD0
-extern "C" void __real_L_01213BD0(CPU *c);
-#pragma weak __real_L_010BFF30
-extern "C" void __real_L_010BFF30(CPU *c);
-#pragma weak __real_L_012096C0
-extern "C" void __real_L_012096C0(CPU *c);
-#pragma weak __real_L_0147E600
-extern "C" void __real_L_0147E600(CPU *c);
-#pragma weak __real_L_012E3A90
-extern "C" void __real_L_012E3A90(CPU *c);
-#pragma weak __real_L_012E2080
-extern "C" void __real_L_012E2080(CPU *c);
-#pragma weak __real_L_01028950
-extern "C" void __real_L_01028950(CPU *c);
-#pragma weak __real_L_010C2B60
-extern "C" void __real_L_010C2B60(CPU *c);
-#pragma weak __real_L_01227440
-extern "C" void __real_L_01227440(CPU *c);
-#pragma weak __real_L_01352710
-extern "C" void __real_L_01352710(CPU *c);
+#pragma weak L_00FCAA40_orig
+extern "C" void L_00FCAA40_orig(CPU *c);
+#pragma weak L_01213BD0_orig
+extern "C" void L_01213BD0_orig(CPU *c);
+#pragma weak L_010BFF30_orig
+extern "C" void L_010BFF30_orig(CPU *c);
+#pragma weak L_012096C0_orig
+extern "C" void L_012096C0_orig(CPU *c);
+#pragma weak L_0147E600_orig
+extern "C" void L_0147E600_orig(CPU *c);
+#pragma weak L_012E3A90_orig
+extern "C" void L_012E3A90_orig(CPU *c);
+#pragma weak L_012E2080_orig
+extern "C" void L_012E2080_orig(CPU *c);
+#pragma weak L_01028950_orig
+extern "C" void L_01028950_orig(CPU *c);
+#pragma weak L_010C2B60_orig
+extern "C" void L_010C2B60_orig(CPU *c);
+#pragma weak L_01227440_orig
+extern "C" void L_01227440_orig(CPU *c);
+#pragma weak L_01352710_orig
+extern "C" void L_01352710_orig(CPU *c);
 #pragma weak L_0139D720
 extern "C" void L_0139D720(CPU *c);
 
-static inline void call_real_lifted(void (*fn)(CPU *), CPU *c) {
+/* Milestone 1 RAGE CRenderPhase, grcViewport, Shadow & Reflection hooks */
+#pragma weak L_00DC0BF0_orig
+extern "C" void L_00DC0BF0_orig(CPU *c);
+#pragma weak L_012B5290_orig
+extern "C" void L_012B5290_orig(CPU *c);
+#pragma weak L_012B8AC0_orig
+extern "C" void L_012B8AC0_orig(CPU *c);
+#pragma weak L_012BBB50_orig
+extern "C" void L_012BBB50_orig(CPU *c);
+#pragma weak L_012BD2D0_orig
+extern "C" void L_012BD2D0_orig(CPU *c);
+#pragma weak L_012BE2A0_orig
+extern "C" void L_012BE2A0_orig(CPU *c);
+#pragma weak L_014E9420_orig
+extern "C" void L_014E9420_orig(CPU *c);
+#pragma weak L_014E9690_orig
+extern "C" void L_014E9690_orig(CPU *c);
+#pragma weak L_016E18D0_orig
+extern "C" void L_016E18D0_orig(CPU *c);
+#pragma weak L_016F8730_orig
+extern "C" void L_016F8730_orig(CPU *c);
+#pragma weak L_016F8BC0_orig
+extern "C" void L_016F8BC0_orig(CPU *c);
+#pragma weak L_01706C10_orig
+extern "C" void L_01706C10_orig(CPU *c);
+#pragma weak L_01707130_orig
+extern "C" void L_01707130_orig(CPU *c);
+
+/* Milestone 2 PC Cursor Suppression hooks */
+#pragma weak L_00F3DB20_orig
+extern "C" void L_00F3DB20_orig(CPU *c);
+#pragma weak L_01744F00
+extern "C" void L_01744F00(CPU *c);
+
+#if !defined(_WIN32)
+extern "C" {
+#pragma weak gta4_d3d9_set_drs_tier
+void gta4_d3d9_set_drs_tier(int tier);
+#pragma weak gta4_d3d9_get_drs_tier
+int  gta4_d3d9_get_drs_tier(void);
+#pragma weak gta4_d3d9_set_render_phase
+void gta4_d3d9_set_render_phase(int phase);
+#pragma weak gta4_d3d9_set_guest_camera
+void gta4_d3d9_set_guest_camera(const float view16[16], const float proj16[16],
+                                const float cam_pos3[3], float fov_rad);
+#pragma weak gta4_d3d9_set_reflection_cap
+void gta4_d3d9_set_reflection_cap(int max_dim);
+#pragma weak gta4_fixes_get_rp6_preset_mode
+int  gta4_fixes_get_rp6_preset_mode(void);
+#pragma weak gta4_fixes_clamp_cascade_ranges_now
+void gta4_fixes_clamp_cascade_ranges_now(void);
+}
+#endif
+
+static inline void gta4_call_lifted_x28(void (*fn)(CPU *), CPU *c) {
     if (!fn) return;
 #if defined(__aarch64__)
     register uint64_t _r_fn __asm__("x16") = (uint64_t)(uintptr_t)fn;
@@ -142,6 +198,7 @@ namespace {
 
 /* Bit 0: GTA4_NO_NEON_CULL, Bit 1: GTA4_NO_NEON_ALL */
 static std::atomic<int> g_neon_env_state{-1};
+static std::atomic<int> g_clip_capture_env{-1};
 
 static int neon_env_truthy(const char *name) {
     const char *v = std::getenv(name);
@@ -156,6 +213,7 @@ extern "C" void gta4_rage_hotspots_neon_refresh_env(void) {
     if (neon_env_truthy("GTA4_NO_NEON_CULL")) state |= 1;
     if (neon_env_truthy("GTA4_NO_NEON_ALL"))  state |= 2;
     g_neon_env_state.store(state, std::memory_order_relaxed);
+    g_clip_capture_env.store(-1, std::memory_order_release);
 }
 
 namespace {
@@ -584,8 +642,9 @@ static inline int32_t aud_combine_opt_s16(int32_t cur, int32_t add) {
  * 1. 0x01241F50: RAGE Audio 8-tap FIR / comb-allpass delay-line mixer (ret 8)
  * ============================================================================ */
 extern "C" void gta4_native_aud_fir8_delay_mix(CPU *c) {
-    if (__builtin_expect(neon_all_disabled(), 0) && L_01241F50_orig) {
-        L_01241F50_orig(c);
+    if ((__builtin_expect(!gta4_override_allowed_by_bisect(0x01241F50u), 0) ||
+         __builtin_expect(neon_all_disabled(), 0)) && L_01241F50_orig) {
+        gta4_call_lifted_x28(L_01241F50_orig, c);
         return;
     }
     const uint32_t this_va     = c->ecx;
@@ -813,8 +872,9 @@ extern "C" void gta4_native_aud_fir8_delay_mix(CPU *c) {
  * 2. 0x00FC7870: crAnim blend mode dispatcher (ret 0x14)
  * ============================================================================ */
 extern "C" void gta4_native_cr_anim_blend_dispatch(CPU *c) {
-    if (__builtin_expect(neon_all_disabled(), 0) && L_00FC7870_orig) {
-        L_00FC7870_orig(c);
+    if ((__builtin_expect(!gta4_override_allowed_by_bisect(0x00FC7870u), 0) ||
+         __builtin_expect(neon_all_disabled(), 0)) && L_00FC7870_orig) {
+        gta4_call_lifted_x28(L_00FC7870_orig, c);
         return;
     }
     cr_anim_blend_dispatch_impl(
@@ -832,8 +892,9 @@ extern "C" void gta4_native_cr_anim_blend_dispatch(CPU *c) {
  * 3. 0x01212AC0: 4-channel cascaded SIMD biquad / SVF IIR filter bank (cdecl)
  * ============================================================================ */
 extern "C" void gta4_native_aud_biquad4_svf(CPU *c) {
-    if (__builtin_expect(neon_all_disabled(), 0) && L_01212AC0_orig) {
-        L_01212AC0_orig(c);
+    if ((__builtin_expect(!gta4_override_allowed_by_bisect(0x01212AC0u), 0) ||
+         __builtin_expect(neon_all_disabled(), 0)) && L_01212AC0_orig) {
+        gta4_call_lifted_x28(L_01212AC0_orig, c);
         return;
     }
     const uint32_t sample_count = rd32(c->esp + 4u);
@@ -953,8 +1014,9 @@ extern "C" void gta4_native_aud_biquad4_svf(CPU *c) {
  * 4. 0x00FCAFD0: crAnim keyframe vec4 eval + blend (custom LTCG xmm[3].f32[0]=t)
  * ============================================================================ */
 extern "C" void gta4_native_cr_anim_eval_vec4(CPU *c) {
-    if (__builtin_expect(neon_all_disabled(), 0) && L_00FCAFD0_orig) {
-        L_00FCAFD0_orig(c);
+    if ((__builtin_expect(!gta4_override_allowed_by_bisect(0x00FCAFD0u), 0) ||
+         __builtin_expect(neon_all_disabled(), 0)) && L_00FCAFD0_orig) {
+        gta4_call_lifted_x28(L_00FCAFD0_orig, c);
         return;
     }
     const float    t           = c->xmm[3].f32[0];
@@ -978,8 +1040,9 @@ extern "C" void gta4_native_cr_anim_eval_vec4(CPU *c) {
  * 5. 0x01184450: Bullet 16-bit SAP broadphase sweep/overlap insert (ret 0x14)
  * ============================================================================ */
 extern "C" void gta4_native_bt_sap_sweep_insert(CPU *c) {
-    if (__builtin_expect(neon_all_disabled(), 0) && L_01184450_orig) {
-        L_01184450_orig(c);
+    if ((__builtin_expect(!gta4_override_allowed_by_bisect(0x01184450u), 0) ||
+         __builtin_expect(neon_all_disabled(), 0)) && L_01184450_orig) {
+        gta4_call_lifted_x28(L_01184450_orig, c);
         return;
     }
     const uint32_t this_va      = c->ecx;
@@ -1117,8 +1180,9 @@ extern "C" void gta4_native_bt_sap_sweep_insert(CPU *c) {
  * 6. 0x014E58E0: Physics/cloth solver bucket weight normalizer (ret 0x10)
  * ============================================================================ */
 extern "C" void gta4_native_ph_bucket_weight_norm(CPU *c) {
-    if (__builtin_expect(neon_all_disabled(), 0) && L_014E58E0_orig) {
-        L_014E58E0_orig(c);
+    if ((__builtin_expect(!gta4_override_allowed_by_bisect(0x014E58E0u), 0) ||
+         __builtin_expect(neon_all_disabled(), 0)) && L_014E58E0_orig) {
+        gta4_call_lifted_x28(L_014E58E0_orig, c);
         return;
     }
     const uint32_t this_va    = c->ecx;
@@ -1186,8 +1250,9 @@ extern "C" void gta4_native_ph_bucket_weight_norm(CPU *c) {
  * 7. 0x01236EB0: 5-ch audio directional attenuation/occlusion solver (ret 0x10)
  * ============================================================================ */
 extern "C" void gta4_native_aud_dir_atten_5ch(CPU *c) {
-    if (__builtin_expect(neon_all_disabled(), 0) && L_01236EB0_orig) {
-        L_01236EB0_orig(c);
+    if ((__builtin_expect(!gta4_override_allowed_by_bisect(0x01236EB0u), 0) ||
+         __builtin_expect(neon_all_disabled(), 0)) && L_01236EB0_orig) {
+        gta4_call_lifted_x28(L_01236EB0_orig, c);
         return;
     }
     const uint32_t this_va     = c->ecx;
@@ -1329,8 +1394,9 @@ extern "C" void gta4_native_aud_dir_atten_5ch(CPU *c) {
  * 8. 0x00DD4C50: Frustum/portal visibility culling & draw-bucket emitter (ret 0xc)
  * ============================================================================ */
 extern "C" void gta4_native_grc_portal_frustum_cull(CPU *c) {
-    if (__builtin_expect(neon_cull_disabled(), 0) && L_00DD4C50_orig) {
-        L_00DD4C50_orig(c);
+    if ((__builtin_expect(!gta4_override_allowed_by_bisect(0x00DD4C50u), 0) ||
+         __builtin_expect(neon_cull_disabled(), 0)) && L_00DD4C50_orig) {
+        gta4_call_lifted_x28(L_00DD4C50_orig, c);
         return;
     }
     const uint32_t this_va = c->ecx;
@@ -1343,7 +1409,7 @@ extern "C" void gta4_native_grc_portal_frustum_cull(CPU *c) {
     uint32_t cull_mode = 2u;
 
     if (bounds_va != 0u && rd8(0x021859B9u) != 0u) {
-        cull_mode = grc_frustum_cull_sphere_xform(rd32(0x0218583Cu), bounds_va);
+        cull_mode = grc_frustum_cull_sphere_xform(rd32(GTA4_VA_CUR_GRC_VIEWPORT_PTR), bounds_va);
         if (cull_mode == 0u) {
             c->esp += 16u;
             return;
@@ -1355,7 +1421,7 @@ extern "C" void gta4_native_grc_portal_frustum_cull(CPU *c) {
 
     uint8_t partial_vis = 0u;
     if (cull_mode != 2u) {
-        partial_vis = (grc_frustum_cull_sphere_xform(rd32(0x0218583Cu), bounds_va + 0x10u) == 0u) ? 1u : 0u;
+        partial_vis = (grc_frustum_cull_sphere_xform(rd32(GTA4_VA_CUR_GRC_VIEWPORT_PTR), bounds_va + 0x10u) == 0u) ? 1u : 0u;
     }
 
     uint32_t override_node = rd32(0x021859D4u);
@@ -1375,7 +1441,7 @@ extern "C" void gta4_native_grc_portal_frustum_cull(CPU *c) {
         const uint8_t skip_flag = al_val;
         if (cull_mode != 2u && (i + 1) < count) {
             const uint32_t sph_va = bounds_va + 0x20u + static_cast<uint32_t>(i) * 0x10u;
-            partial_vis = (grc_frustum_cull_sphere_xform(rd32(0x0218583Cu), sph_va) == 0u) ? 1u : 0u;
+            partial_vis = (grc_frustum_cull_sphere_xform(rd32(GTA4_VA_CUR_GRC_VIEWPORT_PTR), sph_va) == 0u) ? 1u : 0u;
         }
 
         if (skip_flag == 0u) {
@@ -1399,7 +1465,7 @@ extern "C" void gta4_native_grc_portal_frustum_cull(CPU *c) {
                         push32(c, this_va);
                         push32(c, node);
                         push32(c, 0x00DD4EABu);
-                        L_00DEDF60(c);
+                        gta4_call_lifted_x28(L_00DEDF60, c);
                         c->ecx = saved_ecx;
                         c->esp = saved_esp;
                     }
@@ -1424,7 +1490,7 @@ extern "C" void gta4_native_grc_portal_frustum_cull(CPU *c) {
                         push32(c, static_cast<uint32_t>(i));
                         push32(c, this_va);
                         push32(c, 0x00DD4F1Au);
-                        L_00DBEBE0(c);
+                        gta4_call_lifted_x28(L_00DBEBE0, c);
                         c->ecx = saved_ecx;
                         c->esp = saved_esp;
                     }
@@ -1442,8 +1508,9 @@ extern "C" void gta4_native_grc_portal_frustum_cull(CPU *c) {
  * 9. 0x01483640: BVH/sector AABB leaf collector (cdecl, ret)
  * ============================================================================ */
 extern "C" void gta4_native_bvh_collect_aabb_leaves(CPU *c) {
-    if (__builtin_expect(neon_cull_disabled(), 0) && L_01483640_orig) {
-        L_01483640_orig(c);
+    if ((__builtin_expect(!gta4_override_allowed_by_bisect(0x01483640u), 0) ||
+         __builtin_expect(neon_cull_disabled(), 0)) && L_01483640_orig) {
+        gta4_call_lifted_x28(L_01483640_orig, c);
         return;
     }
     const uint32_t query_pos_va = rd32(c->esp + 4u);
@@ -1522,8 +1589,9 @@ extern "C" void gta4_native_bvh_collect_aabb_leaves(CPU *c) {
  * 10. 0x00FD5180: crAnim skeletal bone pose eval (ret 8)
  * ============================================================================ */
 extern "C" void gta4_native_cr_anim_eval_bone_pose(CPU *c) {
-    if (__builtin_expect(neon_all_disabled(), 0) && L_00FD5180_orig) {
-        L_00FD5180_orig(c);
+    if ((__builtin_expect(!gta4_override_allowed_by_bisect(0x00FD5180u), 0) ||
+         __builtin_expect(neon_all_disabled(), 0)) && L_00FD5180_orig) {
+        gta4_call_lifted_x28(L_00FD5180_orig, c);
         return;
     }
     const uint32_t this_va       = c->ecx;
@@ -1621,8 +1689,9 @@ extern "C" void gta4_native_cr_anim_eval_bone_pose(CPU *c) {
  * 12. 0x012402B0: Audio 5.1/4ch spatial speaker panning & attenuation (ret 8)
  * ============================================================================ */
 extern "C" void gta4_native_aud_spatial_doppler_gain(CPU *c) {
-    if (__builtin_expect(neon_all_disabled(), 0) && L_012402B0_orig) {
-        L_012402B0_orig(c);
+    if ((__builtin_expect(!gta4_override_allowed_by_bisect(0x012402B0u), 0) ||
+         __builtin_expect(neon_all_disabled(), 0)) && L_012402B0_orig) {
+        gta4_call_lifted_x28(L_012402B0_orig, c);
         return;
     }
     const uint32_t this_va  = c->ecx;
@@ -1787,8 +1856,9 @@ extern "C" void gta4_native_aud_spatial_doppler_gain(CPU *c) {
  * 13. 0x01492D30: Visibility OBB vs convex hull culler (ret 0x18, al=bool)
  * ============================================================================ */
 extern "C" void gta4_native_vis_obb_hull_cull(CPU *c) {
-    if (__builtin_expect(neon_cull_disabled(), 0) && L_01492D30_orig) {
-        L_01492D30_orig(c);
+    if ((__builtin_expect(!gta4_override_allowed_by_bisect(0x01492D30u), 0) ||
+         __builtin_expect(neon_cull_disabled(), 0)) && L_01492D30_orig) {
+        gta4_call_lifted_x28(L_01492D30_orig, c);
         return;
     }
     const uint32_t this_va = c->ecx;
@@ -1884,8 +1954,9 @@ extern "C" void gta4_native_vis_obb_hull_cull(CPU *c) {
  * 14. 0x00F95C10: Matrix34::Rotate(axis, angle) (ret 8)
  * ============================================================================ */
 extern "C" void gta4_native_Matrix34_RotateAxis(CPU *c) {
-    if (__builtin_expect(neon_all_disabled(), 0) && L_00F95C10_orig) {
-        L_00F95C10_orig(c);
+    if ((__builtin_expect(!gta4_override_allowed_by_bisect(0x00F95C10u), 0) ||
+         __builtin_expect(neon_all_disabled(), 0)) && L_00F95C10_orig) {
+        gta4_call_lifted_x28(L_00F95C10_orig, c);
         return;
     }
     const uint32_t mat_va  = c->ecx;
@@ -1904,8 +1975,9 @@ extern "C" void gta4_native_Matrix34_RotateAxis(CPU *c) {
  * 15. 0x01241830: Audio biquad bank with denormal/subnormal FTZ flush (ret 8)
  * ============================================================================ */
 extern "C" void gta4_native_aud_biquad_bank_ftz(CPU *c) {
-    if (__builtin_expect(neon_all_disabled(), 0) && L_01241830_orig) {
-        L_01241830_orig(c);
+    if ((__builtin_expect(!gta4_override_allowed_by_bisect(0x01241830u), 0) ||
+         __builtin_expect(neon_all_disabled(), 0)) && L_01241830_orig) {
+        gta4_call_lifted_x28(L_01241830_orig, c);
         return;
     }
     const uint32_t this_va     = c->ecx;
@@ -1999,8 +2071,9 @@ extern "C" void gta4_native_aud_biquad_bank_ftz(CPU *c) {
  * 16. 0x0121FC40: Audio voice parameter combiner (ret)
  * ============================================================================ */
 extern "C" void gta4_native_aud_voice_combine_params(CPU *c) {
-    if (__builtin_expect(neon_all_disabled(), 0) && L_0121FC40_orig) {
-        L_0121FC40_orig(c);
+    if ((__builtin_expect(!gta4_override_allowed_by_bisect(0x0121FC40u), 0) ||
+         __builtin_expect(neon_all_disabled(), 0)) && L_0121FC40_orig) {
+        gta4_call_lifted_x28(L_0121FC40_orig, c);
         return;
     }
     const uint32_t this_va = c->ecx;
@@ -2111,8 +2184,9 @@ extern "C" void gta4_native_aud_voice_combine_params(CPU *c) {
  * 17. 0x00DF6BE0: crSkeleton hierarchical local-to-world Matrix34 chain (ret 8)
  * ============================================================================ */
 extern "C" void gta4_native_cr_skel_update_world_mats(CPU *c) {
-    if (__builtin_expect(neon_cull_disabled(), 0) && L_00DF6BE0_orig) {
-        L_00DF6BE0_orig(c);
+    if ((__builtin_expect(!gta4_override_allowed_by_bisect(0x00DF6BE0u), 0) ||
+         __builtin_expect(neon_cull_disabled(), 0)) && L_00DF6BE0_orig) {
+        gta4_call_lifted_x28(L_00DF6BE0_orig, c);
         return;
     }
     const uint32_t this_va        = c->ecx;
@@ -2156,8 +2230,9 @@ extern "C" void gta4_native_cr_skel_update_world_mats(CPU *c) {
  * 18. 0x00FCB8B0: crAnim sibling track eval (count=[ecx+0x108], ret 0x10)
  * ============================================================================ */
 extern "C" void gta4_native_cr_anim_sibling_eval_a(CPU *c) {
-    if (__builtin_expect(neon_all_disabled(), 0) && L_00FCB8B0_orig) {
-        L_00FCB8B0_orig(c);
+    if ((__builtin_expect(!gta4_override_allowed_by_bisect(0x00FCB8B0u), 0) ||
+         __builtin_expect(neon_all_disabled(), 0)) && L_00FCB8B0_orig) {
+        gta4_call_lifted_x28(L_00FCB8B0_orig, c);
         return;
     }
     cr_anim_sibling_eval_common(c, 0x104u, 0x108u, 4u);
@@ -2269,8 +2344,9 @@ static void aud_category_tree_walk_node(uint32_t node_va, uint8_t *G, const uint
 }
 
 extern "C" void gta4_native_aud_category_tree_walk(CPU *c) {
-    if (__builtin_expect(neon_all_disabled(), 0) && L_01228280_orig) {
-        L_01228280_orig(c);
+    if ((__builtin_expect(!gta4_override_allowed_by_bisect(0x01228280u), 0) ||
+         __builtin_expect(neon_all_disabled(), 0)) && L_01228280_orig) {
+        gta4_call_lifted_x28(L_01228280_orig, c);
         return;
     }
     uint8_t *G = static_cast<uint8_t *>(GTA4_PTR(rd32(0x01AEF814u)));
@@ -2283,8 +2359,9 @@ extern "C" void gta4_native_aud_category_tree_walk(CPU *c) {
  * 20. 0x00FD6E50: crAnim sibling track eval (count=[ecx+0x130], ret 0x10)
  * ============================================================================ */
 extern "C" void gta4_native_cr_anim_sibling_eval_b(CPU *c) {
-    if (__builtin_expect(neon_all_disabled(), 0) && L_00FD6E50_orig) {
-        L_00FD6E50_orig(c);
+    if ((__builtin_expect(!gta4_override_allowed_by_bisect(0x00FD6E50u), 0) ||
+         __builtin_expect(neon_all_disabled(), 0)) && L_00FD6E50_orig) {
+        gta4_call_lifted_x28(L_00FD6E50_orig, c);
         return;
     }
     cr_anim_sibling_eval_common(c, 0x12Cu, 0x130u, 5u);
@@ -2364,8 +2441,9 @@ static void skel_slerp_from_quat_fma(uint32_t packed, const float *in_q, float u
 
 #pragma STDC FP_CONTRACT OFF
 extern "C" void gta4_native_skel_bone_slerp_xform(CPU *c) {
-    if (__builtin_expect(neon_all_disabled(), 0) && L_01583280_orig) {
-        L_01583280_orig(c);
+    if ((__builtin_expect(!gta4_override_allowed_by_bisect(0x01583280u), 0) ||
+         __builtin_expect(neon_all_disabled(), 0)) && L_01583280_orig) {
+        gta4_call_lifted_x28(L_01583280_orig, c);
         return;
     }
     const uint32_t this_va    = c->ecx;
@@ -2408,8 +2486,9 @@ extern "C" void gta4_native_skel_bone_slerp_xform(CPU *c) {
 
 /* 21. 0x00FCAA40: vec4 bitwise select (ECX=mask_va, [esp+4]=dst, [esp+8]=a, [esp+12]=b) ret 0xc */
 extern "C" void gta4_native_vec4_bitwise_select(CPU *c) {
-    if (__builtin_expect(neon_all_disabled(), 0) && __real_L_00FCAA40) {
-        call_real_lifted(__real_L_00FCAA40, c);
+    if ((__builtin_expect(!gta4_override_allowed_by_bisect(0x00FCAA40u), 0) ||
+         __builtin_expect(neon_all_disabled(), 0)) && L_00FCAA40_orig) {
+        gta4_call_lifted_x28(L_00FCAA40_orig, c);
         return;
     }
     const uint32_t mask_va = c->ecx;
@@ -2437,14 +2516,11 @@ extern "C" void gta4_native_vec4_bitwise_select(CPU *c) {
     c->esp += 16u; /* ret 0xc */
 }
 
-extern "C" void __wrap_L_00FCAA40(CPU *c) {
-    gta4_native_vec4_bitwise_select(c);
-}
-
 /* 22. 0x01213BD0: Audio PCM int16 -> float32 ([esp+4]=dst, [esp+8]=src, [esp+12]=count) ret 0xc */
 extern "C" void gta4_native_aud_pcm16_to_f32(CPU *c) {
-    if (__builtin_expect(neon_all_disabled(), 0) && __real_L_01213BD0) {
-        call_real_lifted(__real_L_01213BD0, c);
+    if ((__builtin_expect(!gta4_override_allowed_by_bisect(0x01213BD0u), 0) ||
+         __builtin_expect(neon_all_disabled(), 0)) && L_01213BD0_orig) {
+        gta4_call_lifted_x28(L_01213BD0_orig, c);
         return;
     }
     const uint32_t dst_va = rd32(c->esp + 4u);
@@ -2485,14 +2561,11 @@ extern "C" void gta4_native_aud_pcm16_to_f32(CPU *c) {
     c->esp += 16u; /* ret 0xc */
 }
 
-extern "C" void __wrap_L_01213BD0(CPU *c) {
-    gta4_native_aud_pcm16_to_f32(c);
-}
-
 /* 23. 0x010BFF30: Quantized int16x3 vertex position dequantizer (thiscall, ret 8) */
 extern "C" void gta4_native_dequant_s16x3_vertex(CPU *c) {
-    if (__builtin_expect(neon_all_disabled(), 0) && __real_L_010BFF30) {
-        call_real_lifted(__real_L_010BFF30, c);
+    if ((__builtin_expect(!gta4_override_allowed_by_bisect(0x010BFF30u), 0) ||
+         __builtin_expect(neon_all_disabled(), 0)) && L_010BFF30_orig) {
+        gta4_call_lifted_x28(L_010BFF30_orig, c);
         return;
     }
     const uint32_t this_va = c->ecx;
@@ -2517,14 +2590,11 @@ extern "C" void gta4_native_dequant_s16x3_vertex(CPU *c) {
     c->esp += 12u; /* ret 8 */
 }
 
-extern "C" void __wrap_L_010BFF30(CPU *c) {
-    gta4_native_dequant_s16x3_vertex(c);
-}
-
 /* 24. 0x012096C0: Ring-slot advance & mark item flags |= 0x10 (skips dead x86 prefetcht0 loops, ret 4) */
 extern "C" void gta4_native_ring_slot_advance_or10(CPU *c) {
-    if (__builtin_expect(neon_all_disabled(), 0) && __real_L_012096C0) {
-        call_real_lifted(__real_L_012096C0, c);
+    if ((__builtin_expect(!gta4_override_allowed_by_bisect(0x012096C0u), 0) ||
+         __builtin_expect(neon_all_disabled(), 0)) && L_012096C0_orig) {
+        gta4_call_lifted_x28(L_012096C0_orig, c);
         return;
     }
     const uint32_t esi = c->ecx;
@@ -2548,16 +2618,12 @@ extern "C" void gta4_native_ring_slot_advance_or10(CPU *c) {
             return;
         }
     }
-    if (__real_L_012096C0) {
-        call_real_lifted(__real_L_012096C0, c);
+    if (L_012096C0_orig) {
+        gta4_call_lifted_x28(L_012096C0_orig, c);
         return;
     }
     c->eax = 0u;
     c->esp += 8u;
-}
-
-extern "C" void __wrap_L_012096C0(CPU *c) {
-    gta4_native_ring_slot_advance_or10(c);
 }
 
 /* 25. 0x0147E600: CTimeCycle::CalcModifierAlphaAtPoint (eliminates 225-dword rep_stos & scan, cdecl ret) */
@@ -2617,8 +2683,9 @@ static inline float tc_leaf_time_weight(uint32_t leaf_va) {
 }
 
 extern "C" void gta4_native_timecycle_calc_alpha(CPU *c) {
-    if (__builtin_expect(neon_all_disabled(), 0) && __real_L_0147E600) {
-        call_real_lifted(__real_L_0147E600, c);
+    if ((__builtin_expect(!gta4_override_allowed_by_bisect(0x0147E600u), 0) ||
+         __builtin_expect(neon_all_disabled(), 0)) && L_0147E600_orig) {
+        gta4_call_lifted_x28(L_0147E600_orig, c);
         return;
     }
     const uint32_t pos_va    = rd32(c->esp + 4u);
@@ -2695,7 +2762,7 @@ extern "C" void gta4_native_timecycle_calc_alpha(CPU *c) {
         wr32(c->esp + 4u,  pos_va);
         wr32(c->esp + 8u,  static_cast<uint32_t>(portal_id));
         wr32(c->esp + 12u, room_idx);
-        call_real_lifted(L_0139D720, c);
+        gta4_call_lifted_x28(L_0139D720, c);
         const float p_alpha = static_cast<float>(*fst(c, 0));
         fpop(c);
         c->esp = saved_esp;
@@ -2706,12 +2773,7 @@ extern "C" void gta4_native_timecycle_calc_alpha(CPU *c) {
     c->esp += 4u;
 }
 
-extern "C" void __wrap_L_0147E600(CPU *c) {
-    gta4_native_timecycle_calc_alpha(c);
-}
-
-/* CReplay chokepoint wrappers (--wrap only on Android ld.lld; never registered on macOS) */
-static std::atomic<int> g_clip_capture_env{-1};
+/* CReplay clean hooks (same-TU & cross-TU calls wired via wire_native_overrides.py) */
 static std::atomic<int> g_creplay_disabled_logged{0};
 
 static inline bool clip_capture_enabled() {
@@ -2728,40 +2790,67 @@ static inline bool clip_capture_enabled() {
     return v != 0;
 }
 
-extern "C" void __wrap_L_012E3A90(CPU *c) {
-    if (!clip_capture_enabled() && g_gta4_mem_base) {
-        wr32(GVA(0x01AF0EB8u), 0u);
-        wr8(GVA(0x01B86953u), 0u);
+extern "C" void gta4_hook_creplay_init(CPU *c) {
+    if (__builtin_expect(!gta4_override_allowed_by_bisect(0x012E3A90u), 0)) {
+        if (L_012E3A90_orig) {
+            gta4_call_lifted_x28(L_012E3A90_orig, c);
+        } else {
+            c->esp += 4u;
+        }
+        return;
     }
-    if (__real_L_012E3A90) {
-        call_real_lifted(__real_L_012E3A90, c);
+    if (!clip_capture_enabled() && g_gta4_mem_base) {
+        (void)gta4_safe_wr32(GTA4_VA_CREPLAY_CLIP_CAPTURE, 0u);
+        (void)gta4_safe_wr8(GTA4_VA_CREPLAY_ACTIVE_BYTE, 0u);
+    }
+    if (L_012E3A90_orig) {
+        gta4_call_lifted_x28(L_012E3A90_orig, c);
     } else {
         c->esp += 4u;
+    }
+    if (!clip_capture_enabled() && g_gta4_mem_base) {
+        (void)gta4_safe_wr32(GTA4_VA_CREPLAY_CLIP_CAPTURE, 0u);
+        (void)gta4_safe_wr8(GTA4_VA_CREPLAY_ACTIVE_BYTE, 0u);
     }
 }
 
-extern "C" void __wrap_L_012E2080(CPU *c) {
+extern "C" void gta4_hook_creplay_set_enabled(CPU *c) {
+    if (__builtin_expect(!gta4_override_allowed_by_bisect(0x012E2080u), 0)) {
+        if (L_012E2080_orig) {
+            gta4_call_lifted_x28(L_012E2080_orig, c);
+        } else {
+            SET8L(c->eax, 0u);
+            c->esp += 4u;
+        }
+        return;
+    }
     if (!clip_capture_enabled() && g_gta4_mem_base) {
-        wr32(GVA(0x01AF0EB8u), 0u);
+        (void)gta4_safe_wr32(GTA4_VA_CREPLAY_CLIP_CAPTURE, 0u);
+        (void)gta4_safe_wr8(GTA4_VA_CREPLAY_ACTIVE_BYTE, 0u);
         wr8(c->esp + 4u, 0u); /* bEnable = 0 */
         if (g_creplay_disabled_logged.exchange(1, std::memory_order_relaxed) == 0) {
             std::fprintf(stderr,
-                         "[native_overrides] CReplay background recording disabled (0x01AF0EB8=0, 0x01B86FA8=0)\n");
+                         "[native_overrides] CReplay background recording disabled (0x01AF0EB8=0, 0x01B86953=0)\n");
             std::fflush(stderr);
         }
     }
-    if (__real_L_012E2080) {
-        call_real_lifted(__real_L_012E2080, c);
+    if (L_012E2080_orig) {
+        gta4_call_lifted_x28(L_012E2080_orig, c);
     } else {
         SET8L(c->eax, 0u);
         c->esp += 4u;
+    }
+    if (!clip_capture_enabled() && g_gta4_mem_base) {
+        (void)gta4_safe_wr32(GTA4_VA_CREPLAY_CLIP_CAPTURE, 0u);
+        (void)gta4_safe_wr8(GTA4_VA_CREPLAY_ACTIVE_BYTE, 0u);
     }
 }
 
 /* 26. 0x01028950: Packed bitfield reader (thiscall, ret 4) */
 extern "C" void gta4_native_bitpack_read_field(CPU *c) {
-    if (__builtin_expect(neon_all_disabled(), 0) && __real_L_01028950) {
-        call_real_lifted(__real_L_01028950, c);
+    if ((__builtin_expect(!gta4_override_allowed_by_bisect(0x01028950u), 0) ||
+         __builtin_expect(neon_all_disabled(), 0)) && L_01028950_orig) {
+        gta4_call_lifted_x28(L_01028950_orig, c);
         return;
     }
     const uint32_t this_va = c->ecx;
@@ -2791,14 +2880,11 @@ extern "C" void gta4_native_bitpack_read_field(CPU *c) {
     c->esp += 8u; /* ret 4 */
 }
 
-extern "C" void __wrap_L_01028950(CPU *c) {
-    gta4_native_bitpack_read_field(c);
-}
-
 /* 27. 0x010C2B60: 64-slot lookup/insert table (thiscall, ret 8) */
 extern "C" void gta4_native_slot_table64_lookup_or_insert(CPU *c) {
-    if (__builtin_expect(neon_all_disabled(), 0) && __real_L_010C2B60) {
-        call_real_lifted(__real_L_010C2B60, c);
+    if ((__builtin_expect(!gta4_override_allowed_by_bisect(0x010C2B60u), 0) ||
+         __builtin_expect(neon_all_disabled(), 0)) && L_010C2B60_orig) {
+        gta4_call_lifted_x28(L_010C2B60_orig, c);
         return;
     }
     const uint32_t this_va = c->ecx;
@@ -2852,14 +2938,11 @@ extern "C" void gta4_native_slot_table64_lookup_or_insert(CPU *c) {
     c->esp += 12u; /* ret 8 */
 }
 
-extern "C" void __wrap_L_010C2B60(CPU *c) {
-    gta4_native_slot_table64_lookup_or_insert(c);
-}
-
 /* 28. 0x01227440: IMA ADPCM 4-bit audio block decoder (thiscall, ret 0x10) */
 extern "C" void gta4_native_aud_ima_adpcm_decode(CPU *c) {
-    if (__builtin_expect(neon_all_disabled(), 0) && __real_L_01227440) {
-        call_real_lifted(__real_L_01227440, c);
+    if ((__builtin_expect(!gta4_override_allowed_by_bisect(0x01227440u), 0) ||
+         __builtin_expect(neon_all_disabled(), 0)) && L_01227440_orig) {
+        gta4_call_lifted_x28(L_01227440_orig, c);
         return;
     }
     const uint32_t state_va = c->ecx;
@@ -2871,8 +2954,8 @@ extern "C" void gta4_native_aud_ima_adpcm_decode(CPU *c) {
     const uint32_t end_va = dst_va + count_dw * 4u;
     uint32_t cur_dst = dst_va;
     if (cur_dst < end_va) {
-        if (__builtin_expect(state_va + 3u > dst_va && state_va < end_va, 0) && __real_L_01227440) {
-            call_real_lifted(__real_L_01227440, c);
+        if (__builtin_expect(state_va + 3u > dst_va && state_va < end_va, 0) && L_01227440_orig) {
+            gta4_call_lifted_x28(L_01227440_orig, c);
             return;
         }
         int32_t pred = static_cast<int32_t>(static_cast<int16_t>(rd16(state_va)));
@@ -2910,14 +2993,11 @@ extern "C" void gta4_native_aud_ima_adpcm_decode(CPU *c) {
     c->esp += 20u; /* ret 0x10 */
 }
 
-extern "C" void __wrap_L_01227440(CPU *c) {
-    gta4_native_aud_ima_adpcm_decode(c);
-}
-
 /* 29. 0x01352710: RAGE CPool linear lookup by [elem + 8] == key (cdecl, ret) */
 extern "C" void gta4_native_pool_find_by_key8(CPU *c) {
-    if (__builtin_expect(neon_all_disabled(), 0) && __real_L_01352710) {
-        call_real_lifted(__real_L_01352710, c);
+    if ((__builtin_expect(!gta4_override_allowed_by_bisect(0x01352710u), 0) ||
+         __builtin_expect(neon_all_disabled(), 0)) && L_01352710_orig) {
+        gta4_call_lifted_x28(L_01352710_orig, c);
         return;
     }
     const uint32_t pool_va = rd32(GVA(0x0206D5D0u));
@@ -2949,8 +3029,414 @@ extern "C" void gta4_native_pool_find_by_key8(CPU *c) {
     c->esp += 4u; /* ret */
 }
 
-extern "C" void __wrap_L_01352710(CPU *c) {
-    gta4_native_pool_find_by_key8(c);
+/* ============================================================================
+ * Milestone 1 RAGE CRenderPhase, grcViewport, Shadow & Reflection Hooks
+ * ============================================================================ */
+namespace {
+
+static std::atomic<int> g_m1_render_phase{0};
+
+static inline int m1_active_tier(void) {
+#if !defined(_WIN32)
+    if (gta4_d3d9_get_drs_tier) {
+        int t = gta4_d3d9_get_drs_tier();
+        if (t >= 0 && t <= 2) return t;
+    }
+    if (gta4_fixes_get_rp6_preset_mode) {
+        int p = gta4_fixes_get_rp6_preset_mode();
+        if (p >= 0) return (p >= 2) ? 2 : p;
+    }
+#endif
+    return 0;
+}
+
+static inline int m1_push_render_phase(int phase) {
+    int prev = g_m1_render_phase.exchange(phase, std::memory_order_acq_rel);
+#if !defined(_WIN32)
+    if (gta4_d3d9_set_render_phase) {
+        gta4_d3d9_set_render_phase(phase);
+    }
+#endif
+    return prev;
+}
+
+static inline void m1_pop_render_phase(int prev) {
+    g_m1_render_phase.store(prev, std::memory_order_release);
+#if !defined(_WIN32)
+    if (gta4_d3d9_set_render_phase) {
+        gta4_d3d9_set_render_phase(prev);
+    }
+#endif
+}
+
+static inline void m1_clamp_active_cascade_splits_fallback(int tier) {
+    static const float kTier0Max[5] = { 2.0f, 10.0f, 28.0f, 64.0f, 120.0f };
+    static const float kTier1Max[5] = { 2.0f, 12.0f, 36.0f, 84.0f, 160.0f };
+    static const float kTier2Max[5] = { 2.0f, 16.0f, 48.0f, 112.0f, 220.0f };
+    const float *caps = (tier >= 2) ? kTier2Max : ((tier == 1) ? kTier1Max : kTier0Max);
+    float prev = 0.0f;
+    for (uint32_t col = 0u; col < 5u; ++col) {
+        const uint32_t va = 0x019C693Cu + col * 4u;
+        float v = 0.0f;
+        if (!gta4_safe_rdf32(va, &v)) return;
+        if (!std::isfinite(v) || v < 0.0f) continue;
+        float clamped = v;
+        if (clamped > caps[col]) clamped = caps[col];
+        if (col > 0u && clamped > 0.0f && clamped < prev) clamped = prev;
+        if (clamped != v) {
+            (void)gta4_safe_wrf32(va, clamped);
+        }
+        prev = clamped;
+    }
+}
+
+} /* namespace */
+
+/* 0x00DC0BF0: grcViewport::SetCurrent (cdecl, ret) */
+extern "C" void gta4_hook_grc_viewport_set_current(CPU *c) {
+    if (L_00DC0BF0_orig) {
+        gta4_call_lifted_x28(L_00DC0BF0_orig, c);
+    } else {
+        c->esp += 4u;
+    }
+    if (__builtin_expect(!gta4_override_allowed_by_bisect(GTA4_GRC_VIEWPORT_SET_CURRENT_FN), 0)) {
+        return;
+    }
+    if (g_m1_render_phase.load(std::memory_order_acquire) != 0) {
+        return;
+    }
+    uint32_t vp = 0u, ortho_vp = 0u;
+    if (!gta4_safe_rd32(GTA4_VA_CUR_GRC_VIEWPORT_PTR, &vp) || vp < 0x00400000u) {
+        return;
+    }
+    (void)gta4_safe_rd32(GTA4_VA_PRIMARY_ORTHO_VIEWPORT, &ortho_vp);
+    if (vp == ortho_vp || !gta4_va_readable(vp, 0x2F4u)) {
+        return;
+    }
+    /* Reject sub-viewports (3D tilted driving CRadar minimap, phone viewport, spotlight shadow maps) */
+    int32_t vp_w = 0, vp_h = 0;
+    uint32_t scr_w = 0u, scr_h = 0u;
+    std::memcpy(&vp_w, GTA4_PTR(vp + 0x2C0u), 4u);
+    std::memcpy(&vp_h, GTA4_PTR(vp + 0x2C4u), 4u);
+    if (gta4_safe_rd32(GTA4_VA_SCREEN_W_I32, &scr_w) &&
+        gta4_safe_rd32(GTA4_VA_SCREEN_H_I32, &scr_h) &&
+        scr_w >= 320u && scr_h >= 200u) {
+        if (vp_w < static_cast<int32_t>((scr_w * 3u) / 4u) ||
+            vp_h < static_cast<int32_t>((scr_h * 3u) / 4u)) {
+            return;
+        }
+    }
+    float view16[16], proj16[16], cam_pos3[3], fov_raw = 0.0f;
+    std::memcpy(cam_pos3, GTA4_PTR(vp + GTA4_GRC_VP_OFF_CAM_POS), sizeof(cam_pos3));
+    std::memcpy(view16, GTA4_PTR(vp + GTA4_GRC_VP_OFF_VIEW_MAT), sizeof(view16));
+    std::memcpy(proj16, GTA4_PTR(vp + GTA4_GRC_VP_OFF_PROJ_MAT), sizeof(proj16));
+    std::memcpy(&fov_raw, GTA4_PTR(vp + GTA4_GRC_VP_OFF_FOV), sizeof(fov_raw));
+    /* Only forward genuine perspective 3D scene cameras (proj[15] == 0) with valid orthonormal basis */
+    if (std::fabs(proj16[15]) > 0.01f || !std::isfinite(fov_raw) || fov_raw <= 0.01f) {
+        return;
+    }
+    for (int i = 0; i < 16; ++i) {
+        if (!std::isfinite(view16[i]) || !std::isfinite(proj16[i])) return;
+    }
+    const float r0_sq = view16[0] * view16[0] + view16[1] * view16[1] + view16[2] * view16[2];
+    const float r1_sq = view16[4] * view16[4] + view16[5] * view16[5] + view16[6] * view16[6];
+    const float r2_sq = view16[8] * view16[8] + view16[9] * view16[9] + view16[10] * view16[10];
+    if (r0_sq < 0.25f || r0_sq > 4.0f || r1_sq < 0.25f || r1_sq > 4.0f || r2_sq < 0.25f || r2_sq > 4.0f) {
+        return;
+    }
+    const float cx = view16[1] * view16[6] - view16[2] * view16[5];
+    const float cy = view16[2] * view16[4] - view16[0] * view16[6];
+    const float cz = view16[0] * view16[5] - view16[1] * view16[4];
+    if ((cx * cx + cy * cy + cz * cz) < 0.10f) {
+        return;
+    }
+    const float fov_rad = (fov_raw > 3.2f) ? (fov_raw * 0.017453292519943295f) : fov_raw;
+#if !defined(_WIN32)
+    if (gta4_d3d9_set_guest_camera) {
+        gta4_d3d9_set_guest_camera(view16, proj16, cam_pos3, fov_rad);
+    }
+#else
+    (void)view16; (void)cam_pos3; (void)fov_rad;
+#endif
+}
+
+/* 0x012B8AC0: CRenderPhaseCascadeShadows Build (cdecl, ret) */
+extern "C" void gta4_hook_rp_cascade_build(CPU *c) {
+    if (__builtin_expect(!gta4_override_allowed_by_bisect(GTA4_VA_RP_CASCADE_SHADOWS_BUILD), 0)) {
+        if (L_012B8AC0_orig) gta4_call_lifted_x28(L_012B8AC0_orig, c);
+        else c->esp += 4u;
+        return;
+    }
+    const int prev = m1_push_render_phase(1);
+    if (L_012B8AC0_orig) gta4_call_lifted_x28(L_012B8AC0_orig, c);
+    else c->esp += 4u;
+    m1_pop_render_phase(prev);
+}
+
+/* 0x012BE2A0: CRenderPhaseCascadeShadows Render (thiscall, ret 4) */
+extern "C" void gta4_hook_rp_cascade_render(CPU *c) {
+    if (__builtin_expect(!gta4_override_allowed_by_bisect(GTA4_VA_RP_CASCADE_SHADOWS_RENDER), 0)) {
+        if (L_012BE2A0_orig) gta4_call_lifted_x28(L_012BE2A0_orig, c);
+        else c->esp += 8u;
+        return;
+    }
+    const int prev = m1_push_render_phase(1);
+    if (L_012BE2A0_orig) gta4_call_lifted_x28(L_012BE2A0_orig, c);
+    else c->esp += 8u;
+    m1_pop_render_phase(prev);
+}
+
+/* 0x016E18D0: CRenderPhaseReflection (cdecl, ret) */
+extern "C" void gta4_hook_rp_reflection(CPU *c) {
+    if (__builtin_expect(!gta4_override_allowed_by_bisect(GTA4_VA_RP_REFLECTION), 0)) {
+        if (L_016E18D0_orig) gta4_call_lifted_x28(L_016E18D0_orig, c);
+        else c->esp += 4u;
+        return;
+    }
+    static std::atomic<uint32_t> s_refl_frame{0u};
+    const uint32_t frame_idx = s_refl_frame.fetch_add(1u, std::memory_order_relaxed);
+    if (m1_active_tier() == 0 && frame_idx >= 4u && (frame_idx & 1u) != 0u) {
+        c->esp += 4u;
+        return;
+    }
+    const int prev = m1_push_render_phase(2);
+    if (L_016E18D0_orig) gta4_call_lifted_x28(L_016E18D0_orig, c);
+    else c->esp += 4u;
+    m1_pop_render_phase(prev);
+}
+
+/* 0x01706C10: CRenderPhaseWaterReflection (cdecl, ret) — strictly phase 3 (WATER) */
+extern "C" void gta4_hook_rp_water_refl(CPU *c) {
+    if (__builtin_expect(!gta4_override_allowed_by_bisect(GTA4_VA_RP_WATER_REFLECTION), 0)) {
+        if (L_01706C10_orig) gta4_call_lifted_x28(L_01706C10_orig, c);
+        else c->esp += 4u;
+        return;
+    }
+    const int prev = m1_push_render_phase(3);
+    if (L_01706C10_orig) gta4_call_lifted_x28(L_01706C10_orig, c);
+    else c->esp += 4u;
+    m1_pop_render_phase(prev);
+}
+
+/* 0x01707130: CRenderPhaseWaterSurface (cdecl, ret) — strictly phase 3 (WATER) */
+extern "C" void gta4_hook_rp_water_surf(CPU *c) {
+    if (__builtin_expect(!gta4_override_allowed_by_bisect(GTA4_VA_RP_WATER_SURFACE), 0)) {
+        if (L_01707130_orig) gta4_call_lifted_x28(L_01707130_orig, c);
+        else c->esp += 4u;
+        return;
+    }
+    const int prev = m1_push_render_phase(3);
+    if (L_01707130_orig) gta4_call_lifted_x28(L_01707130_orig, c);
+    else c->esp += 4u;
+    m1_pop_render_phase(prev);
+}
+
+/* 0x016F8730: CRenderPhaseDeferredLighting_LightsToScreen (cdecl, ret) */
+extern "C" void gta4_hook_rp_deferred_lights(CPU *c) {
+    if (__builtin_expect(!gta4_override_allowed_by_bisect(GTA4_VA_RP_DEFERRED_LIGHTS_TO_SCREEN), 0)) {
+        if (L_016F8730_orig) gta4_call_lifted_x28(L_016F8730_orig, c);
+        else c->esp += 4u;
+        return;
+    }
+    const int prev = m1_push_render_phase(4);
+    if (L_016F8730_orig) gta4_call_lifted_x28(L_016F8730_orig, c);
+    else c->esp += 4u;
+    m1_pop_render_phase(prev);
+}
+
+/* 0x016F8BC0: CRenderPhaseDeferredLighting tail (jumps to L_01417DF0: thiscall, ret 4) */
+extern "C" void gta4_hook_rp_deferred_tail(CPU *c) {
+    if (__builtin_expect(!gta4_override_allowed_by_bisect(GTA4_VA_RP_DEFERRED_LIGHTS_TAIL), 0)) {
+        if (L_016F8BC0_orig) gta4_call_lifted_x28(L_016F8BC0_orig, c);
+        else c->esp += 8u;
+        return;
+    }
+    const int prev = m1_push_render_phase(4);
+    if (L_016F8BC0_orig) gta4_call_lifted_x28(L_016F8BC0_orig, c);
+    else c->esp += 8u;
+    m1_pop_render_phase(prev);
+}
+
+/* 0x012B5290: Night Shadows menu/VRAM gate (cdecl, ret) */
+extern "C" void gta4_hook_shadow_night_gate(CPU *c) {
+    if (__builtin_expect(!gta4_override_allowed_by_bisect(GTA4_VA_SHADOW_NIGHT_GATE_FN), 0)) {
+        if (L_012B5290_orig) gta4_call_lifted_x28(L_012B5290_orig, c);
+        else { SET8L(c->eax, 0u); c->esp += 4u; }
+        return;
+    }
+    int allow_night = (m1_active_tier() >= 1) ? 1 : 0;
+    const char *ns_env = std::getenv("GTA4_NIGHT_SHADOWS");
+    if (ns_env && ns_env[0]) {
+        allow_night = (std::atoi(ns_env) > 0) ? 1 : 0;
+    }
+    SET8L(c->eax, allow_night ? 1u : 0u);
+    c->esp += 4u;
+}
+
+/* 0x012BBB50: Cascade shadow bounds & culling setup (enclosing 0x012BBD7D, cdecl, ret) */
+extern "C" void gta4_hook_shadow_cascade_bounds(CPU *c) {
+    if (__builtin_expect(!gta4_override_allowed_by_bisect(GTA4_VA_SHADOW_CASCADE_BOUNDS_FN), 0)) {
+        if (L_012BBB50_orig) gta4_call_lifted_x28(L_012BBB50_orig, c);
+        else c->esp += 4u;
+        return;
+    }
+    const int tier = m1_active_tier();
+#if !defined(_WIN32)
+    if (gta4_fixes_clamp_cascade_ranges_now) {
+        gta4_fixes_clamp_cascade_ranges_now();
+    } else
+#endif
+    {
+        m1_clamp_active_cascade_splits_fallback(tier);
+    }
+    if (L_012BBB50_orig) {
+        gta4_call_lifted_x28(L_012BBB50_orig, c);
+    } else {
+        c->esp += 4u;
+    }
+    m1_clamp_active_cascade_splits_fallback(tier);
+}
+
+/* 0x012BD2D0: Shadow cascade RT resolution (cdecl, ret) */
+extern "C" void gta4_hook_shadow_cascade_res(CPU *c) {
+    if (__builtin_expect(!gta4_override_allowed_by_bisect(GTA4_VA_SHADOW_CASCADE_RES_FN), 0)) {
+        if (L_012BD2D0_orig) gta4_call_lifted_x28(L_012BD2D0_orig, c);
+        else { c->eax = 1024u; c->esp += 4u; }
+        return;
+    }
+    uint32_t sq = 0u;
+    (void)gta4_safe_rd32(0x01AF0EACu, &sq);
+    if (static_cast<int32_t>(sq) <= 0) {
+        c->eax = 0u;
+        c->esp += 4u;
+        return;
+    }
+    const int tier = m1_active_tier();
+    const char *hrs_env = std::getenv("GTA4_HIGH_RES_SHADOWS");
+    const bool force_hi = (hrs_env && hrs_env[0] == '1');
+    c->eax = (tier >= 2) ? 2048u : ((tier == 1 || force_hi) ? 1024u : 512u);
+    c->esp += 4u;
+}
+
+/* 0x014E9690 (0x014E9718): Reflection RT init A (cdecl, ret) — cap RT dim at 512 */
+extern "C" void gta4_hook_refl_rt_dim_a(CPU *c) {
+    if (__builtin_expect(!gta4_override_allowed_by_bisect(0x014E9690u), 0)) {
+        if (L_014E9690_orig) gta4_call_lifted_x28(L_014E9690_orig, c);
+        else c->esp += 4u;
+        return;
+    }
+#if !defined(_WIN32)
+    if (gta4_d3d9_set_reflection_cap) {
+        gta4_d3d9_set_reflection_cap(512);
+    }
+#endif
+    uint32_t saved_refl = 0u;
+    const bool clamped = gta4_safe_rd32(GTA4_VA_GFX_REFLECTION_RES, &saved_refl) && saved_refl > 2u;
+    if (clamped) {
+        (void)gta4_safe_wr32(GTA4_VA_GFX_REFLECTION_RES, 2u); /* 128 << 2 = 512 */
+    }
+    if (L_014E9690_orig) gta4_call_lifted_x28(L_014E9690_orig, c);
+    else c->esp += 4u;
+    (void)clamped;
+}
+
+/* 0x014E9420 (0x014E9525): Reflection RT reset B (cdecl, ret) — cap RT dim at 512 */
+extern "C" void gta4_hook_refl_rt_dim_b(CPU *c) {
+    if (__builtin_expect(!gta4_override_allowed_by_bisect(0x014E9420u), 0)) {
+        if (L_014E9420_orig) gta4_call_lifted_x28(L_014E9420_orig, c);
+        else c->esp += 4u;
+        return;
+    }
+#if !defined(_WIN32)
+    if (gta4_d3d9_set_reflection_cap) {
+        gta4_d3d9_set_reflection_cap(512);
+    }
+#endif
+    uint32_t saved_refl = 0u;
+    const bool clamped = gta4_safe_rd32(GTA4_VA_GFX_REFLECTION_RES, &saved_refl) && saved_refl > 2u;
+    if (clamped) {
+        (void)gta4_safe_wr32(GTA4_VA_GFX_REFLECTION_RES, 2u); /* 128 << 2 = 512 */
+    }
+    if (L_014E9420_orig) gta4_call_lifted_x28(L_014E9420_orig, c);
+    else c->esp += 4u;
+    (void)clamped;
+}
+
+/* 0x00F3DB20: Suppress PC cursor sprite (0x01AF1818/1C/20) outside Tw@ browser (cdecl, ret) */
+extern "C" void gta4_hook_suppress_pc_cursor(CPU *c) {
+    if (__builtin_expect(!gta4_override_allowed_by_bisect(GTA4_VA_PC_CURSOR_DRAW_FN), 0)) {
+        if (L_00F3DB20_orig) {
+            gta4_call_lifted_x28(L_00F3DB20_orig, c);
+        } else {
+            c->esp += 4u;
+        }
+        return;
+    }
+    uint8_t whm_active = 0u;
+    (void)gta4_safe_rd8(GTA4_VA_WHM_BROWSER_ACTIVE, &whm_active);
+    if (whm_active == 0u) {
+        c->esp += 4u;
+        return;
+    }
+    if (L_00F3DB20_orig) {
+        gta4_call_lifted_x28(L_00F3DB20_orig, c);
+    } else {
+        c->esp += 4u;
+    }
+}
+
+/* 0x01744F00: UIMouseCursor::Draw (thiscall, ret) — suppress PC pointer outside Tw@ browser */
+extern "C" void gta4_hook_suppress_ui_mouse_cursor(CPU *c) {
+    if (__builtin_expect(!gta4_override_allowed_by_bisect(GTA4_VA_UI_MOUSE_CURSOR_DRAW_FN), 0)) {
+        if (L_01744F00) gta4_call_lifted_x28(L_01744F00, c);
+        else c->esp += 4u;
+        return;
+    }
+    uint8_t whm_active = 0u;
+    (void)gta4_safe_rd8(GTA4_VA_WHM_BROWSER_ACTIVE, &whm_active);
+    if (whm_active == 0u) {
+        c->esp += 4u;
+        return;
+    }
+    if (L_01744F00) {
+        gta4_call_lifted_x28(L_01744F00, c);
+    } else {
+        c->esp += 4u;
+    }
+}
+
+extern "C" void gta4_register_m2_hooks(void) {
+    if (gta4_override_allowed_by_bisect(GTA4_VA_PC_CURSOR_DRAW_FN)) {
+        gta4_dispatch_register_override(GTA4_VA_PC_CURSOR_DRAW_FN, gta4_hook_suppress_pc_cursor);
+    }
+    if (gta4_override_allowed_by_bisect(GTA4_VA_UI_MOUSE_CURSOR_DRAW_FN)) {
+        gta4_dispatch_register_override(GTA4_VA_UI_MOUSE_CURSOR_DRAW_FN, gta4_hook_suppress_ui_mouse_cursor);
+    }
+}
+
+extern "C" void gta4_register_m1_rage_hooks(void) {
+    struct HookEntry { uint32_t va; gta4_lifted_fn fn; };
+    static const HookEntry kM1Hooks[] = {
+        { GTA4_GRC_VIEWPORT_SET_CURRENT_FN,     gta4_hook_grc_viewport_set_current },
+        { GTA4_VA_SHADOW_NIGHT_GATE_FN,         gta4_hook_shadow_night_gate },
+        { GTA4_VA_RP_CASCADE_SHADOWS_BUILD,     gta4_hook_rp_cascade_build },
+        { GTA4_VA_SHADOW_CASCADE_BOUNDS_FN,     gta4_hook_shadow_cascade_bounds },
+        { GTA4_VA_SHADOW_CASCADE_RES_FN,        gta4_hook_shadow_cascade_res },
+        { GTA4_VA_RP_CASCADE_SHADOWS_RENDER,    gta4_hook_rp_cascade_render },
+        { 0x014E9420u,                          gta4_hook_refl_rt_dim_b },
+        { 0x014E9690u,                          gta4_hook_refl_rt_dim_a },
+        { GTA4_VA_RP_REFLECTION,                gta4_hook_rp_reflection },
+        { GTA4_VA_RP_DEFERRED_LIGHTS_TO_SCREEN, gta4_hook_rp_deferred_lights },
+        { GTA4_VA_RP_DEFERRED_LIGHTS_TAIL,      gta4_hook_rp_deferred_tail },
+        { GTA4_VA_RP_WATER_REFLECTION,          gta4_hook_rp_water_refl },
+        { GTA4_VA_RP_WATER_SURFACE,             gta4_hook_rp_water_surf },
+    };
+    for (const HookEntry &e : kM1Hooks) {
+        if (gta4_override_allowed_by_bisect(e.va)) {
+            gta4_dispatch_register_override(e.va, e.fn);
+        }
+    }
+    gta4_register_m2_hooks();
 }
 
 /* Strong link anchor for crt_overrides.c */

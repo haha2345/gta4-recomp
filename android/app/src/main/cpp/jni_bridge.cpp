@@ -91,6 +91,7 @@ __attribute__((weak)) int  gta4_qa_is_outdoor_steady(void);
 namespace {
 
 std::atomic<int> g_max_run_secs{0};
+std::atomic<int> g_physical_mouse_attached{0};
 std::mutex g_pgo_mtx;
 std::string g_pgo_final_path;
 std::string g_pgo_tmp_path;
@@ -124,7 +125,8 @@ std::atomic<bool> g_surface_alive{false};
 std::atomic<bool> g_app_paused{false};
 std::atomic<uint32_t> g_surface_generation{1};
 std::atomic<bool> g_game_running{false};
-std::atomic<int> g_preset_mode{0};         // 0=1080p60 Console+ High, 1=1080p60 Endurance, 2=Custom
+std::atomic<int> g_preset_mode{0};         // 0=Sweet-Spot (Default), 1=Modern High, 2=Native 3K Ultra
+std::atomic<int> g_quality_tier{0};        // 0=Sweet-Spot (63%-70% DRS), 1=Modern High (75%), 2=Native 3K (100%)
 std::atomic<int> g_gpu_power_mode{0};      // 0=Auto ADPF, 1=Balanced, 2=Max Turbo
 std::atomic<int> g_ui_scale_mode{1};       // 0=1.0x, 1=1.25x (Default), 2=1.40x
 std::atomic<int> g_glyph_mode{0};          // 0=Auto(FW), 1=Retro, 2=Xbox, 3=Original
@@ -184,6 +186,7 @@ using PfnAdpfCreateSession = APerformanceHintSession *(*)(
 using PfnAdpfUpdateTarget = int (*)(APerformanceHintSession *, int64_t);
 using PfnAdpfReportActual = int (*)(APerformanceHintSession *, int64_t);
 using PfnAdpfSetThreads = int (*)(APerformanceHintSession *, const int32_t *, size_t);
+using PfnAdpfSetPowerEff = int (*)(APerformanceHintSession *, bool);
 using PfnAdpfCloseSession = void (*)(APerformanceHintSession *);
 using PfnAdpfGetPrefRate = int64_t (*)(APerformanceHintManager *);
 using PfnThermalAcquire = AThermalManager *(*)(void);
@@ -197,6 +200,7 @@ struct AdpfRuntime {
     PfnAdpfUpdateTarget update_target = nullptr;
     PfnAdpfReportActual report_actual = nullptr;
     PfnAdpfSetThreads set_threads = nullptr;
+    PfnAdpfSetPowerEff set_prefer_power_efficiency = nullptr;
     PfnAdpfCloseSession close_session = nullptr;
     PfnAdpfGetPrefRate get_preferred_rate = nullptr;
     PfnSetFrameRate set_frame_rate = nullptr;
@@ -290,6 +294,8 @@ void InitAndroidPerfSymbolsOnce() {
             dlsym(lib, "APerformanceHint_reportActualWorkDuration"));
         g_adpf.set_threads = reinterpret_cast<PfnAdpfSetThreads>(
             dlsym(lib, "APerformanceHint_setThreads"));
+        g_adpf.set_prefer_power_efficiency = reinterpret_cast<PfnAdpfSetPowerEff>(
+            dlsym(lib, "APerformanceHint_setPreferPowerEfficiency"));
         g_adpf.close_session = reinterpret_cast<PfnAdpfCloseSession>(
             dlsym(lib, "APerformanceHint_closeSession"));
         g_adpf.get_preferred_rate = reinterpret_cast<PfnAdpfGetPrefRate>(
@@ -307,7 +313,7 @@ int64_t ComputeAdpfTargetNs(int effective_fps, int power_mode) {
     const int eff = (effective_fps > 0) ? effective_fps : 60;
     if (eff <= 62) {
         if (power_mode == 2) return 10500000LL; /* Bypass / Turbo */
-        if (power_mode == 1) return 11500000LL; /* Balanced */
+        if (power_mode == 1) return 12800000LL; /* Sweet-Spot / Balanced (12.8 ms) */
         return 14660000LL;                      /* Eco Battery */
     }
     const int64_t period_ns = 1000000000LL / std::max(30, eff);
@@ -324,16 +330,22 @@ void ApplyNativeWindowFrameRate(ANativeWindow *win) {
     if (!win) return;
     InitAndroidPerfSymbolsOnce();
     const int tfps = g_target_fps.load(std::memory_order_acquire);
-    const float hz = (tfps > 0) ? static_cast<float>(tfps) : 0.0f;
+    const int power_mode = g_gpu_power_mode.load(std::memory_order_acquire);
+    const bool eco_60 = (power_mode == 0);
+    // Keep 120Hz panel scanout in Balanced/Performance when targeting 60 FPS for 2:1 phase-locked pacing & lower touch latency.
+    const float hz = (tfps == 60 && !eco_60) ? 120.0f : ((tfps > 0) ? static_cast<float>(tfps) : 0.0f);
     // ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE = 1
-    // Keep 120Hz panel (modeId=1) for 60 FPS using ONLY_IF_SEAMLESS (0) so VK_GOOGLE_display_timing runs 2:1!
+    // ANATIVEWINDOW_CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS = 0, ALWAYS = 1
     const int8_t compat = (hz > 0.0f) ? 1 : 0;
-    const int8_t strategy = (tfps == 60) ? 0 : ((hz > 0.0f) ? 1 : 0);
+    const int8_t strategy = (hz > 0.0f && eco_60) ? 1 : 0;
     if (g_adpf.set_frame_rate_with_strategy) {
         (void)g_adpf.set_frame_rate_with_strategy(win, hz, compat, strategy);
     } else if (g_adpf.set_frame_rate) {
         (void)g_adpf.set_frame_rate(win, hz, compat);
     }
+#ifdef GTA4_LINK_RUNTIME
+    gta4_d3d9_notify_display_rate_changed();
+#endif
 }
 
 void RunAppSandboxDay1ProbeOnce() {
@@ -395,6 +407,9 @@ void *AdpfHookCreateSession(const int32_t *tids, int count, int64_t target_ns) {
         if (sess) count = 8;
     }
     if (sess) {
+        if (g_adpf.set_prefer_power_efficiency && g_quality_tier.load(std::memory_order_acquire) == 0) {
+            (void)g_adpf.set_prefer_power_efficiency(static_cast<APerformanceHintSession *>(sess), true);
+        }
         GTA4_JNI_LOGI("ADPF PerformanceHintSession created (threads=%d, target=%.2f ms)",
                       count, static_cast<double>(target_ns) / 1e6);
     }
@@ -697,7 +712,7 @@ std::string BuildDxvkConfigString(int preset,
         {"d3d9.floatEmulation", "True"},
         {"dxvk.numAsyncThreads", "2"},
         {"dxvk.useRawSsbo", "True"},
-        {"d3d9.samplerAnisotropy", (preset == 0) ? "4" : ((preset == 1) ? "1" : "16")},
+        {"d3d9.samplerAnisotropy", (preset == 2) ? "16" : "8"},
     };
 
     size_t start = 0;
@@ -1216,7 +1231,7 @@ int ReadCpu7FreqMhz() {
     return ReadCpuFreqMhz(&g_node_cpu7_freq);
 }
 
-void ApplyPresetToFixes(int preset_mode, int aa_mode, int shadow_filter) {
+void ApplyPresetToFixes(int preset_mode, int aa_mode, int shadow_filter, bool apply_guest_tables = false) {
     g_preset_aa_mode.store(aa_mode, std::memory_order_relaxed);
     g_preset_shadow_filter.store(shadow_filter, std::memory_order_relaxed);
 #ifdef GTA4_LINK_RUNTIME
@@ -1232,9 +1247,10 @@ void ApplyPresetToFixes(int preset_mode, int aa_mode, int shadow_filter) {
     cfg.dynamic_shadow_for_trees = 0;
     const char *hrs_env = std::getenv("GTA4_HIGH_RES_SHADOWS");
     const char *ns_env = std::getenv("GTA4_NIGHT_SHADOWS");
-    const int default_hi = (preset_mode == 2) ? 1 : 0;
+    const int default_hi = (preset_mode >= 2) ? 1 : 0;
+    const int default_ns = 1;
     const int allow_hi_sh = (hrs_env && hrs_env[0]) ? (hrs_env[0] == '1' ? 1 : 0) : default_hi;
-    const int allow_ns = (ns_env && ns_env[0]) ? (atoi(ns_env) > 0 ? 1 : 0) : default_hi;
+    const int allow_ns = (ns_env && ns_env[0]) ? (atoi(ns_env) > 0 ? 1 : 0) : default_ns;
     cfg.high_resolution_shadows = allow_hi_sh;
     cfg.high_resolution_night_shadows = allow_ns;
     cfg.vehicle_night_shadows = allow_ns;
@@ -1242,28 +1258,27 @@ void ApplyPresetToFixes(int preset_mode, int aa_mode, int shadow_filter) {
     cfg.tree_alpha_console = 4.0f;
 
     if (preset_mode == 1) {
-        // Y700 Cool Endurance (<4.8W @ 60Hz): real 256 refl, water, 4-tap shadows, 4x AF
-        cfg.force_shadow_filter = (shadow_filter == GTA4_SHADOW_FILTER_OFF) ? GTA4_SHADOW_FILTER_OFF : GTA4_SHADOW_FILTER_4TAP;
-        cfg.shadow_softness = 1.5f;
-        cfg.shadow_bias = 5.0f;
-        cfg.sun_shafts = 1;
-        cfg.aa_mode = GTA4_AA_FXAA;
-        cfg.anisotropic_filter = 4;
-        gta4_d3d9_set_max_anisotropy_cap(4u);
-    } else if (preset_mode == 2) {
-        // Y700 Bypass / Turbo High-Quality 60FPS: 256 refl, med-high water, ShadowQuality=2 & NightShadows=1 by default
-        // (overridable via GTA4_HIGH_RES_SHADOWS=0/1 and GTA4_NIGHT_SHADOWS=0/1; 16x AF opt-in via GTA4_ULTRA_AF16=1)
-        const char *af16_env = std::getenv("GTA4_ULTRA_AF16");
-        const int af_cap = (af16_env && af16_env[0] == '1') ? 16 : 8;
+        // Tier 1 Modern High: 75% 3D + Night Shadows + 8x AF
         cfg.force_shadow_filter = shadow_filter;
         cfg.shadow_softness = (shadow_filter == GTA4_SHADOW_FILTER_16TAP) ? 3.0f : 1.5f;
         cfg.shadow_bias = (shadow_filter == GTA4_SHADOW_FILTER_16TAP) ? 8.0f : 5.0f;
         cfg.sun_shafts = 1;
         cfg.aa_mode = aa_mode;
+        cfg.anisotropic_filter = 8;
+        gta4_d3d9_set_max_anisotropy_cap(8u);
+    } else if (preset_mode == 2) {
+        // Tier 2 Native 3K Ultra: 100% 3D + High-Res & Night Shadows + 16x AF
+        const char *af16_env = std::getenv("GTA4_ULTRA_AF16");
+        const int af_cap = (af16_env && af16_env[0] == '0') ? 8 : 16;
+        cfg.force_shadow_filter = shadow_filter;
+        cfg.shadow_softness = (shadow_filter == GTA4_SHADOW_FILTER_16TAP) ? 3.0f : 2.5f;
+        cfg.shadow_bias = (shadow_filter == GTA4_SHADOW_FILTER_16TAP) ? 8.0f : 6.0f;
+        cfg.sun_shafts = 1;
+        cfg.aa_mode = aa_mode;
         cfg.anisotropic_filter = af_cap;
         gta4_d3d9_set_max_anisotropy_cap(static_cast<uint32_t>(af_cap));
     } else {
-        // Y700 Flagship Balanced [Default]: 256 refl, med water, 4-tap PCF shadows, FXAA, 8x AF
+        // Tier 0 Sweet-Spot [Default]: 63%-70% DRS + 4-tap PCF shadows + 8x AF
         cfg.force_shadow_filter = shadow_filter;
         cfg.shadow_softness = (shadow_filter == GTA4_SHADOW_FILTER_16TAP) ? 3.0f : 1.5f;
         cfg.shadow_bias = (shadow_filter == GTA4_SHADOW_FILTER_16TAP) ? 8.0f : 5.0f;
@@ -1272,10 +1287,12 @@ void ApplyPresetToFixes(int preset_mode, int aa_mode, int shadow_filter) {
         cfg.anisotropic_filter = 8;
         gta4_d3d9_set_max_anisotropy_cap(8u);
     }
-    gta4_fixes_set_rp6_preset_mode((preset_mode >= 0 && preset_mode <= 2) ? preset_mode : 0);
+    if (apply_guest_tables) {
+        gta4_fixes_set_rp6_preset_mode((preset_mode >= 0 && preset_mode <= 2) ? preset_mode : 0);
+    }
     gta4_fixes_set_config(&cfg);
 #else
-    (void)preset_mode; (void)aa_mode; (void)shadow_filter;
+    (void)preset_mode; (void)aa_mode; (void)shadow_filter; (void)apply_guest_tables;
 #endif
 }
 
@@ -1286,6 +1303,9 @@ void StopTelemetryThread() {
     if (g_telemetry_thread.joinable()) {
         g_telemetry_thread.join();
     }
+#ifdef GTA4_LINK_RUNTIME
+    gta4_d3d9_set_thermal_stage(0);
+#endif
 }
 
 void StartTelemetryThread() {
@@ -1294,6 +1314,9 @@ void StartTelemetryThread() {
     g_telem_stop.store(false, std::memory_order_release);
     g_telem_has_sample.store(false, std::memory_order_release);
     g_thermal_stage.store(0, std::memory_order_release);
+#ifdef GTA4_LINK_RUNTIME
+    gta4_d3d9_set_thermal_stage(0);
+#endif
     g_telemetry_thread = std::thread([]() {
         (void)pthread_setname_np(pthread_self(), "GTA4_Telemetry");
 #ifdef GTA4_LINK_RUNTIME
@@ -1313,6 +1336,8 @@ void StartTelemetryThread() {
         bool pgo_3d_reset_done = false;
         bool frame_window_3d_reset_done = false;
         int pgo_3d_ticks = 0;
+        uint32_t prev_telem_frame = 0u;
+        int stuck_frame_secs = 0;
         const int64_t run_start_ns = MonotonicNowNs();
         InitAndroidPerfSymbolsOnce();
         AThermalManager *thermal_mgr = g_adpf.thermal_acquire ? g_adpf.thermal_acquire() : nullptr;
@@ -1424,10 +1449,15 @@ void StartTelemetryThread() {
                 }
             }
             g_thermal_stage.store(therm_stage, std::memory_order_release);
+            const int cur_tier = g_quality_tier.load(std::memory_order_acquire);
 #ifdef GTA4_LINK_RUNTIME
+            gta4_d3d9_set_thermal_stage(therm_stage);
             {
-                const int want_pe = (therm_stage >= 2) ? 1 : 0;
+                const int want_pe = (cur_tier == 0 || power_mode == 0 || therm_stage >= 1) ? 1 : 0;
                 gta4_sched_set_prefer_power_efficiency(want_pe);
+            }
+            if (cur_tier == 0) {
+                gta4_d3d9_set_reflection_cap(therm_stage >= 1 ? 256 : 512);
             }
 #endif
 
@@ -1469,17 +1499,19 @@ void StartTelemetryThread() {
             } else {
                 if (stage2_af_clamped || shadow_forced_off) {
                     ApplyPresetToFixes(
-                        g_preset_mode.load(std::memory_order_acquire),
+                        cur_tier,
                         g_preset_aa_mode.load(std::memory_order_relaxed),
-                        g_preset_shadow_filter.load(std::memory_order_relaxed));
+                        g_preset_shadow_filter.load(std::memory_order_relaxed),
+                        false);
                     stage2_af_clamped = false;
                     shadow_forced_off = false;
                 }
                 if (therm_stage == 1) {
                     gta4_sched_set_adpf_target_override(std::max<int64_t>(5500000LL, (period_ns * 88LL) / 100LL));
                 } else {
+                    const int pmode_for_adpf = (power_mode == 2 || cur_tier >= 2) ? 2 : 1;
                     gta4_sched_set_adpf_target_override(
-                        ComputeAdpfTargetNs(adpf_eff_hz, (power_mode == 2) ? 2 : 1));
+                        ComputeAdpfTargetNs(adpf_eff_hz, pmode_for_adpf));
                 }
             }
 
@@ -1521,16 +1553,41 @@ void StartTelemetryThread() {
             }
 #endif
             GTA4_JNI_LOGI(
-                "[RP6_TELEM] frame=%u fps=%.2f p99_ms=%.2f watts=%.3f bypass=%d therm_stage=%d fps_cap=%d "
+                "[RP6_TELEM] frame=%u fps=%.2f p99_ms=%.2f watts=%.3f bypass=%d therm_stage=%d fps_cap=%d drs=%u%% "
                 "usb_w=%.3f batt_w=%.3f soc_c=%.1f skin_c=%.1f cpu7_mhz=%d cpu6_mhz=%d cpu0_mhz=%d headroom=%.2f kgsl_mhz=%d kgsl_busy=%d "
                 "gpu_ms=%.2f gbuf_ms=%.2f p6_max=%d p6_min=%d adpf_rc=%d adpf_rate_us=%lld "
                 "cpu5_mhz=%d cpu4_mhz=%d p0_max=%d p0_min=%d oryon_mode=%d render_cpu_ms=%.2f",
                 frame_num, fps, p99_ms, pwr.board_w, pwr.estimated_bypass ? 1 : 0, therm_stage, eff_cap,
+#ifdef GTA4_LINK_RUNTIME
+                gta4_d3d9_get_drs_pct(),
+#else
+                0u,
+#endif
                 pwr.usb_w, pwr.batt_w, soc_c, skin_c, cpu7_mhz, cpu6_mhz, cpu0_mhz, last_headroom, kgsl_mhz, kgsl_busy,
                 gpu_ms, gbuf_ms, p6_max_mhz, p6_min_mhz, adpf_rc,
                 static_cast<long long>(g_adpf_pref_rate_ns.load(std::memory_order_relaxed) / 1000LL),
                 cpu5_mhz, cpu4_mhz, p0_max_mhz, p0_min_mhz, oryon_mode,
                 live_tel.avg_cpu_frame_ms);
+
+#ifdef GTA4_LINK_RUNTIME
+            {
+                const bool loading_now = (gta4_fixes_is_loading_active && gta4_fixes_is_loading_active() != 0);
+                const bool paused_now = (gta4_fixes_is_paused && gta4_fixes_is_paused() != 0) ||
+                                        g_app_paused.load(std::memory_order_acquire);
+                if (frame_num > 0u && frame_num == prev_telem_frame && !loading_now && !paused_now) {
+                    ++stuck_frame_secs;
+                    if (stuck_frame_secs == 3 || stuck_frame_secs == 10 ||
+                        (stuck_frame_secs > 10 && (stuck_frame_secs % 15) == 0)) {
+                        GTA4_JNI_LOGW("[FREEZE_DIAG] Frame stalled at frame=%u for %ds (soc_c=%.1f cpu7=%d cpu0=%d)",
+                                      frame_num, stuck_frame_secs, soc_c, cpu7_mhz, cpu0_mhz);
+                        gta4_win32_dump_thread_waits(frame_num, static_cast<uint32_t>(stuck_frame_secs));
+                    }
+                } else {
+                    stuck_frame_secs = 0;
+                    prev_telem_frame = frame_num;
+                }
+            }
+#endif
 
 #ifdef GTA4_LINK_RUNTIME
             if (__llvm_profile_write_file != nullptr) {
@@ -1898,7 +1955,8 @@ void ApplyAllowListedDxvkEnvLocked(const std::string &env_spec) {
                 (k == "GTA4_PGO_SCENE_TAG") ||
                 (k == "GTA4_UI_NO_AUTODS") ||
                 (k == "GTA4_HIGH_RES_SHADOWS") ||
-                (k == "GTA4_NIGHT_SHADOWS");
+                (k == "GTA4_NIGHT_SHADOWS") ||
+                (k == "GTA4_OVERRIDE_MAX_VA");
             if (allowed && !k.empty() && !v.empty()) {
                 setenv(k.c_str(), v.c_str(), 1);
                 g_dxvk_env_applied_keys.push_back(k);
@@ -1920,6 +1978,9 @@ Java_com_gta4recomp_MainActivity_nativeSetDxvkEnv(
         g_dxvk_env_override = env_str;
         ApplyAllowListedDxvkEnvLocked(g_dxvk_env_override);
     }
+#ifdef GTA4_LINK_RUNTIME
+    gta4_native_overrides_refresh_env();
+#endif
     GTA4_JNI_LOGI("nativeSetDxvkEnv -> '%s'", env_str.c_str());
 }
 
@@ -2013,14 +2074,15 @@ Java_com_gta4recomp_MainActivity_nativeUpdateUiConfig(
 
     const int clamped_scale = std::clamp(static_cast<int>(uiScaleMode), 0, 2);
     const int clamped_glyph = std::clamp(static_cast<int>(glyphMode), 0, 3);
-    const int clamped_preset = std::clamp(static_cast<int>(presetMode), 0, 2);
     const int clamped_hud = std::clamp(static_cast<int>(microHudMode), 0, 2);
+    (void)presetMode;
 
     g_ui_scale_mode.store(clamped_scale, std::memory_order_release);
     g_glyph_mode.store(clamped_glyph, std::memory_order_release);
-    g_preset_mode.store(clamped_preset, std::memory_order_release);
     g_micro_hud_mode.store(clamped_hud, std::memory_order_release);
     g_touch_shortcuts.store(touchShortcuts == JNI_TRUE, std::memory_order_release);
+    g_preset_aa_mode.store(static_cast<int>(aaMode), std::memory_order_relaxed);
+    g_preset_shadow_filter.store(static_cast<int>(shadowFilter), std::memory_order_relaxed);
 
 #ifdef GTA4_LINK_RUNTIME
     gta4_win32_set_ui_scale(static_cast<gta4_ui_scale_mode_t>(clamped_scale));
@@ -2030,8 +2092,11 @@ Java_com_gta4recomp_MainActivity_nativeUpdateUiConfig(
     gta4_fixes_get_config(&cfg);
     cfg.ui_scale_mode = clamped_scale;
     cfg.pill_backdrop = (pillBackdrop == JNI_TRUE) ? 1 : 0;
+    cfg.aa_mode = static_cast<int>(aaMode);
+    cfg.force_shadow_filter = static_cast<int>(shadowFilter);
+    cfg.shadow_softness = (shadowFilter == GTA4_SHADOW_FILTER_16TAP) ? 3.0f : 1.5f;
+    cfg.shadow_bias = (shadowFilter == GTA4_SHADOW_FILTER_16TAP) ? 8.0f : 5.0f;
     gta4_fixes_set_config(&cfg);
-    ApplyPresetToFixes(clamped_preset, static_cast<int>(aaMode), static_cast<int>(shadowFilter));
 
     gta4_rp6_set_hw_retro_swap(hwRetroMode == JNI_TRUE ? 1 : 0);
     gta4_rp6_set_user_swap(userSwap == JNI_TRUE ? 1 : 0);
@@ -2202,6 +2267,18 @@ Java_com_gta4recomp_MainActivity_nativePause(
         gta4_input_release_held_controls();
     }
 #endif
+    if (paused) {
+        {
+            std::unique_lock<std::mutex> surf_lk(g_surface_mutex);
+            g_surface_cv.notify_all();
+            g_surface_waiting.fetch_add(1u, std::memory_order_seq_cst);
+            (void)g_surface_cv.wait_for(
+                surf_lk, std::chrono::milliseconds(500),
+                [] { return g_active_presents.load(std::memory_order_seq_cst) == 0u; });
+            g_surface_waiting.fetch_sub(1u, std::memory_order_seq_cst);
+        }
+        gta4_d3d9_flush_caches_on_pause();
+    }
 #endif
 
     if (!paused) {
@@ -2430,10 +2507,12 @@ Java_com_gta4recomp_MainActivity_nativeStartGame(
     int preset = std::clamp(static_cast<int>(jPresetMode), 0, 2);
     const bool bypass_active_init = (ReadBatteryStatusCode() == 4 ||
                                      g_telem_last_bypass.load(std::memory_order_relaxed) == 1);
-    if (preset == 0 && bypass_active_init && !std::getenv("GTA4_NO_AUTO_BYPASS_PRESET")) {
+    const char *auto_bypass_env = std::getenv("GTA4_AUTO_BYPASS_PRESET");
+    if (preset == 0 && bypass_active_init && auto_bypass_env && auto_bypass_env[0] == '1') {
         preset = 2;
-        GTA4_JNI_LOGI("[Y700_BYPASS] Bypass charging detected -> auto-enabling Y700 Bypass High-Quality preset (mode=2)");
+        GTA4_JNI_LOGI("[Y700_BYPASS] GTA4_AUTO_BYPASS_PRESET=1 -> enabling Y700 Bypass High-Quality preset (mode=2)");
     }
+    g_quality_tier.store(preset, std::memory_order_release);
     const bool benchmark_mode = (jBenchmarkMode == JNI_TRUE);
     const int max_fps_override = static_cast<int>(jMaxFpsOverride);
     const int cfg_fps = g_target_fps.load(std::memory_order_acquire);
@@ -2535,7 +2614,7 @@ Java_com_gta4recomp_MainActivity_nativeStartGame(
     setenv("DXVK_CONFIG", dxvk_cfg.c_str(), 1);
     GTA4_JNI_LOGI("DXVK_CONFIG (tu_debug='%s'): %s", active_tu_debug.c_str(), dxvk_cfg.c_str());
     setenv("GTA4_16X_AF", "1", 1);
-    setenv("GTA4_MAX_AF", (preset == 0) ? "8" : ((preset == 1) ? "4" : "16"), 1);
+    setenv("GTA4_MAX_AF", (preset == 2) ? "16" : "8", 1);
     char scale_buf[8];
     char ui_w_buf[16];
     char ui_h_buf[16];
@@ -2627,6 +2706,9 @@ Java_com_gta4recomp_MainActivity_nativeStartGame(
     g_initial_dxvk_fps.store(effective_fps, std::memory_order_release);
     g_effective_fps_cap.store(effective_fps, std::memory_order_release);
 #ifdef GTA4_LINK_RUNTIME
+    const int init_tier = g_quality_tier.load(std::memory_order_acquire);
+    gta4_d3d9_set_drs_tier(init_tier);
+    gta4_sched_set_prefer_power_efficiency(init_tier == 0 ? 1 : 0);
     const char *be_env_p = std::getenv("GTA4_BACKEND");
     const bool use_dxvk_p = (be_env_p && strcasecmp(be_env_p, "dxvk") == 0);
     gta4_d3d9_set_frame_pacer(use_dxvk_p ? 1 : 0);
@@ -2697,21 +2779,21 @@ Java_com_gta4recomp_MainActivity_nativeStartGame(
         char cmdline[1024];
         const char *hrs_env = std::getenv("GTA4_HIGH_RES_SHADOWS");
         if (preset == 0) {
-            const unsigned sh_q = (hrs_env && hrs_env[0]) ? ((hrs_env[0] == '1') ? 2u : 1u) : 1u;
+            const unsigned sh_q = (hrs_env && hrs_env[0]) ? ((hrs_env[0] == '1') ? 3u : 2u) : 1u;
             std::snprintf(cmdline, sizeof(cmdline),
                           "\"C:\\GTAIV\\GTAIV.exe\" -nomemrestrict -norestrictions -percentvidmem 100 -availablevidmem 2048 "
                           "-width %u -height %u%s "
                           "-texturequality 2 -renderquality 2 -shadowquality %u -reflectionquality 1 -waterquality 1 "
                           "-viewdistance 12 -detailquality 10 -noswapdelay -novblank -windowed %s%s",
-                          guest_w, guest_h, refresh_arg, sh_q, ep_arg, bench_arg);
+                          disp_w, disp_h, refresh_arg, sh_q, ep_arg, bench_arg);
         } else if (preset == 1) {
-            const unsigned sh_q = (hrs_env && hrs_env[0]) ? ((hrs_env[0] == '1') ? 2u : 1u) : 1u;
+            const unsigned sh_q = (hrs_env && hrs_env[0]) ? ((hrs_env[0] == '1') ? 3u : 2u) : 2u;
             std::snprintf(cmdline, sizeof(cmdline),
                           "\"C:\\GTAIV\\GTAIV.exe\" -nomemrestrict -norestrictions -percentvidmem 100 -availablevidmem 2048 "
                           "-width %u -height %u%s "
-                          "-texturequality 2 -renderquality 1 -shadowquality %u -reflectionquality 1 -waterquality 1 "
-                          "-viewdistance 10 -detailquality 8 -noswapdelay -novblank -windowed %s%s",
-                          guest_w, guest_h, refresh_arg, sh_q, ep_arg, bench_arg);
+                          "-texturequality 2 -renderquality 2 -shadowquality %u -reflectionquality 1 -waterquality 1 "
+                          "-viewdistance 15 -detailquality 12 -noswapdelay -novblank -windowed %s%s",
+                          disp_w, disp_h, refresh_arg, sh_q, ep_arg, bench_arg);
         } else {
             const unsigned sh_q = (hrs_env && hrs_env[0]) ? ((hrs_env[0] == '1') ? 2u : 1u) : 2u;
             const char *hrr_env = std::getenv("GTA4_HIGH_RES_REFL");
@@ -2721,7 +2803,7 @@ Java_com_gta4recomp_MainActivity_nativeStartGame(
                           "-width %u -height %u%s "
                           "-texturequality 2 -renderquality 2 -shadowquality %u -reflectionquality %u -waterquality 2 "
                           "-viewdistance 12 -detailquality 10 -noswapdelay -novblank -windowed %s%s",
-                          guest_w, guest_h, refresh_arg, sh_q, refl_q, ep_arg, bench_arg);
+                          disp_w, disp_h, refresh_arg, sh_q, refl_q, ep_arg, bench_arg);
         }
         gta4_win32_set_command_line(cmdline);
         GTA4_JNI_LOGI(
@@ -2764,7 +2846,8 @@ Java_com_gta4recomp_MainActivity_nativeStartGame(
         ApplyPresetToFixes(
             preset,
             g_preset_aa_mode.load(std::memory_order_relaxed),
-            g_preset_shadow_filter.load(std::memory_order_relaxed));
+            g_preset_shadow_filter.load(std::memory_order_relaxed),
+            true);
         if (gta4_fixes_set_live_target_fps) {
             const int actual_hz = g_actual_display_hz.load(std::memory_order_acquire);
             const bool exact_mult = (effective_fps > 0 && actual_hz > 0 &&
@@ -2784,9 +2867,16 @@ Java_com_gta4recomp_MainActivity_nativeStartGame(
         gta4_register_all_shims();
         gta4_wire_subsystem_hooks();
         WireAndroidPlatformHooks();
-        const int64_t adpf_target_ns =
-            ComputeAdpfTargetNs(effective_fps, g_gpu_power_mode.load(std::memory_order_acquire));
+        const int cur_power_mode = g_gpu_power_mode.load(std::memory_order_acquire);
+        const int cur_tier = g_quality_tier.load(std::memory_order_acquire);
+        const int pmode_for_adpf = (cur_power_mode == 0)
+            ? ((cur_tier == 0) ? 1 : 2)
+            : ((cur_power_mode == 2 || cur_tier >= 2) ? 2 : 1);
+        const int64_t adpf_target_ns = ComputeAdpfTargetNs(effective_fps, pmode_for_adpf);
         gta4_sched_attach_adpf_threads(nullptr, 0, adpf_target_ns);
+        gta4_sched_set_prefer_power_efficiency((cur_power_mode == 0 || cur_tier == 0) ? 1 : 0);
+        gta4_d3d9_set_thermal_stage(0);
+        gta4_fixes_set_physical_kbm_active(g_physical_mouse_attached.load(std::memory_order_acquire));
         gta4_rp6_set_glyph_mode(g_glyph_mode.load(std::memory_order_acquire));
         gta4_rumble_start_worker(AndroidRumbleWorkerHandler, nullptr);
         gta4::android::MarkVulkanInUseByDxvk();
@@ -2816,21 +2906,36 @@ Java_com_gta4recomp_MainActivity_nativeStartGame(
         const uint32_t stack_top = gta4_stack_alloc(GTA4_MAIN_STACK_SIZE, &stack_bottom);
         const uint32_t tib_va = gta4_tib_alloc(1, stack_top, stack_bottom);
 
-        CPU cpu{};
-        cpu.esp = stack_top - 0x40u;
-        cpu.ebp = cpu.esp;
-        cpu.fs_base = tib_va;
-        cpu.eip = pe_info.entry_point_va;
-        push32(&cpu, 0x0EFFFFFEu);
+        CPU *cpu = nullptr;
+        if (posix_memalign(reinterpret_cast<void **>(&cpu), 64, sizeof(CPU)) != 0 || !cpu) {
+            GTA4_JNI_LOGE("Failed to heap-allocate CPU struct (%zu bytes)", sizeof(CPU));
+            SetStatus("ERROR: Failed to allocate CPU state");
+            StopTelemetryThread();
+            gta4_rumble_stop_worker();
+            gta4_dispatch_shutdown();
+            gta4_tls_shutdown();
+            gta4_mem_shutdown();
+            gta4_sched_shutdown();
+            gta4::android::SetGpuTurboEnabled(false);
+            g_game_running.store(false, std::memory_order_release);
+            g_stop_cv.notify_all();
+            return;
+        }
+        std::memset(cpu, 0, sizeof(CPU));
+        cpu->esp = stack_top - 0x40u;
+        cpu->ebp = cpu->esp;
+        cpu->fs_base = tib_va;
+        cpu->eip = pe_info.entry_point_va;
+        push32(cpu, 0x0EFFFFFEu);
 
-        gta4_tls_set_current_cpu(&cpu);
-        gta4_tls_run_callbacks(&cpu, GTA4_DLL_PROCESS_ATTACH);
+        gta4_tls_set_current_cpu(cpu);
+        gta4_tls_run_callbacks(cpu, GTA4_DLL_PROCESS_ATTACH);
 
         SetStatus("Running: executing lifted ARM64 GTAIV.exe...");
         jmp_buf exit_jb;
         gta4_win32_set_main_exit_jmpbuf(&exit_jb, 1);
         if (setjmp(exit_jb) == 0) {
-            dispatch(&cpu, pe_info.entry_point_va);
+            dispatch(cpu, pe_info.entry_point_va);
         } else {
             GTA4_JNI_LOGI("Game thread returned gracefully via ExitProcess longjmp");
         }
@@ -2857,7 +2962,10 @@ Java_com_gta4recomp_MainActivity_nativeStartGame(
         gta4_rumble_stop_worker();
         gta4_sched_shutdown();
         gta4_dispatch_shutdown();
+        gta4_tls_set_current_cpu(nullptr);
         gta4_tls_shutdown();
+        std::free(cpu);
+        cpu = nullptr;
         gta4_mem_shutdown();
         SetStatus("Stopped cleanly");
 #else
@@ -3038,8 +3146,57 @@ JNIEXPORT void JNICALL
 Java_com_gta4recomp_MainActivity_nativeSetActualDisplayHz(
     JNIEnv * /*env*/, jobject /*thiz*/, jint hz) {
     if (hz > 0) {
-        g_actual_display_hz.store(std::clamp(static_cast<int>(hz), 30, 240), std::memory_order_release);
+        const int clamped = std::clamp(static_cast<int>(hz), 30, 240);
+        const int prev = g_actual_display_hz.exchange(clamped, std::memory_order_acq_rel);
+        if (prev != clamped) {
+#ifdef GTA4_LINK_RUNTIME
+            gta4_d3d9_notify_display_rate_changed();
+#endif
+        }
     }
+}
+
+JNIEXPORT void JNICALL
+Java_com_gta4recomp_MainActivity_nativeSetQualityTier(
+    JNIEnv * /*env*/, jobject /*thiz*/, jint tier) {
+    const int clamped_tier = std::clamp(static_cast<int>(tier), 0, 2);
+    g_quality_tier.store(clamped_tier, std::memory_order_release);
+    g_preset_mode.store(clamped_tier, std::memory_order_release);
+
+#ifdef GTA4_LINK_RUNTIME
+    setenv("GTA4_MAX_AF", (clamped_tier >= 2) ? "16" : "8", 1);
+    gta4_d3d9_set_drs_tier(clamped_tier);
+    ApplyPresetToFixes(
+        clamped_tier,
+        g_preset_aa_mode.load(std::memory_order_relaxed),
+        g_preset_shadow_filter.load(std::memory_order_relaxed),
+        true);
+    const int power_mode = g_gpu_power_mode.load(std::memory_order_acquire);
+    gta4_sched_set_prefer_power_efficiency((power_mode == 0) ? 1 : 0);
+
+    const int eff_cap = g_effective_fps_cap.load(std::memory_order_acquire);
+    const int cfg_fps = g_target_fps.load(std::memory_order_acquire);
+    const int adpf_eff_hz = (eff_cap > 0) ? eff_cap : ((cfg_fps > 0) ? cfg_fps : 60);
+    const int pmode_for_adpf = (power_mode == 2 || clamped_tier >= 2) ? 2 : 1;
+    gta4_sched_set_adpf_target_override(ComputeAdpfTargetNs(adpf_eff_hz, pmode_for_adpf));
+
+    ANativeWindow *win_ref = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        if (g_native_window) {
+            win_ref = g_native_window;
+            ANativeWindow_acquire(win_ref);
+        }
+    }
+    if (win_ref) {
+        ApplyNativeWindowFrameRate(win_ref);
+        ANativeWindow_release(win_ref);
+    } else {
+        gta4_d3d9_notify_display_rate_changed();
+    }
+#endif
+    GTA4_JNI_LOGI("nativeSetQualityTier -> tier=%d (preferPowerEfficiency=%d)",
+                  clamped_tier, (clamped_tier == 0) ? 1 : 0);
 }
 
 JNIEXPORT jint JNICALL
@@ -3197,6 +3354,16 @@ Java_com_gta4recomp_MainActivity_nativeSetMouseEnabled(
     gta4_sdl_set_mouse_enabled(enabled == JNI_TRUE ? 1 : 0);
 #else
     (void)enabled;
+#endif
+}
+
+JNIEXPORT void JNICALL
+Java_com_gta4recomp_MainActivity_nativeSetPhysicalMouseAttached(
+    JNIEnv * /*env*/, jobject /*thiz*/, jboolean attached) {
+    const int en = (attached == JNI_TRUE) ? 1 : 0;
+    g_physical_mouse_attached.store(en, std::memory_order_release);
+#ifdef GTA4_LINK_RUNTIME
+    gta4_fixes_set_physical_kbm_active(en);
 #endif
 }
 

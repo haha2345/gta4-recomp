@@ -126,9 +126,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         )
 
         private val PRESET_LABELS = arrayOf(
-            "均衡高画质（推荐）",
-            "省电长续航（<4.8W）",
-            "自定义高画质"
+            "甜点能效档（63%–70% DRS → 3K + 夜间阴影 + 原生 3K UI）【默认】",
+            "现代高画质档（75% → 3K + 夜间阴影 + 逐帧 512² 车反光，5.8W–6.9W）",
+            "原生 3K 满血档（100% 3040×1904 + 1×1 TAA + 2048² 软阴影）"
+        )
+        private val TIER_SHORT_LABELS = arrayOf(
+            "0 · 甜点能效 (默认)",
+            "1 · 现代高画质",
+            "2 · 原生 3K 满血"
         )
         private val TARGET_FPS_LABELS = arrayOf(
             "60 FPS 稳帧（推荐）",
@@ -146,10 +151,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         )
         // Order strictly matches native gta4_d3d9_upscaler_mode_t (runtime/d3d9_bridge/d3d9_backend.h)
         private val UPSCALER_LABELS = arrayOf(
-            "关闭 / 双线性缩放",
-            "SGSR v1 空间超分",
-            "AMD FSR 1.0 超分",
-            "SGSR v2 时域超分（推荐）"
+            "关闭（双线性直出 · 零延迟）",
+            "SGSR v1 空间超分（零延迟 · 甜点推荐）",
+            "AMD FSR 1.0 空间超分（高锐度 · 零延迟）",
+            "SGSR v2 时域超分（TAAU 抗锯齿）"
         )
         private val UI_SCALE_LABELS = arrayOf(
             "标准 1.0x（推荐）",
@@ -262,6 +267,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
     private external fun nativeOnImuGyro(pitchRateRadS: Float, yawRateRadS: Float, rollRateRadS: Float, timestampNs: Long)
 
     private external fun nativeSetDisplayConfig(width: Int, height: Int, targetFps: Int, scalePreset: Int, upscalerMode: Int)
+    private external fun nativeSetQualityTier(tier: Int)
     private external fun nativeGetTouchContextState(): Long
     private external fun nativeGetActiveSaveDir(): String
     private external fun nativeSetTouchActive(active: Boolean)
@@ -269,6 +275,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
     private external fun nativeOnMouseDelta(dx: Float, dy: Float, buttonsMask: Int, wheelDelta: Float)
     private external fun nativeOnDirectTouchCursor(normX: Float, normY: Float, action: Int, wheelDelta: Float)
     private external fun nativeSetMouseEnabled(enabled: Boolean)
+    private external fun nativeSetPhysicalMouseAttached(attached: Boolean)
     private external fun nativeSetMouseTune(sens: Float, invertY: Boolean)
     private external fun nativeSetInputTune(
         lsDz: Float, rsDz: Float, trigDz: Float, stickCurve: Int, rumbleScale: Float,
@@ -294,6 +301,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
     private lateinit var padStatusText: TextView
 
     private val episodeCards = arrayOfNulls<LinearLayout>(3)
+    private lateinit var pauseQuickTierCard: LinearLayout
+    private val tierQuickButtons = arrayOfNulls<Button>(3)
+    private var suppressTierCascadeSync = false
+    private var lastSelectedPresetTier = -1
     private lateinit var presetSpinner: Spinner
     private lateinit var targetFpsSpinner: Spinner
     private lateinit var scalePresetSpinner: Spinner
@@ -465,6 +476,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         pollStickyBatteryBroadcast(triggerEmergencySave = false)
 
         refreshConnectedPads()
+        nativeSetQualityTier(presetSpinner.selectedItemPosition.coerceIn(0, 2))
         pushLiveUiConfig()
         syncInputProfileToNative()
         nativeSetRumbleEnabled(rumbleCheck.isChecked)
@@ -676,6 +688,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
 
         nativeSetPadConnected(0, new0 != -1)
         nativeSetPadConnected(1, new1 != -1)
+        nativeSetPhysicalMouseAttached(hasMouse)
         if (::touchOverlayView.isInitialized) {
             touchOverlayView.physicalMouseAttached = hasMouse
             touchOverlayView.onPhysicalPadInventoryChanged(new0 != -1)
@@ -746,6 +759,31 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         }
     }
 
+    private fun pulseMenuBackForContext(ctxState: Int) {
+        if (ctxState == TouchConstants.CTX_WHM_BROWSER) {
+            if (::touchOverlayView.isInitialized && touchOverlayView.isTouchEmitting()) {
+                touchOverlayView.pulseMenuEsc(85L)
+            } else {
+                nativeOnKey(TouchConstants.DIK_ESCAPE, true)
+                mainHandler.postDelayed({ nativeOnKey(TouchConstants.DIK_ESCAPE, false) }, 85L)
+            }
+            return
+        }
+        if (::touchOverlayView.isInitialized && touchOverlayView.isTouchEmitting()) {
+            touchOverlayView.pulseMenuBack(90L)
+            return
+        }
+        if (ctxState == TouchConstants.CTX_PHONE_OR_CAMERA || padStates[0].deviceId != -1) {
+            val swap = ::swapAbxyCheck.isInitialized && swapAbxyCheck.isChecked
+            val bBtnIdx = if (swap) 0 else 1
+            nativeOnPadButton(0, bBtnIdx, true)
+            mainHandler.postDelayed({ nativeOnPadButton(0, bBtnIdx, false) }, 90L)
+        } else {
+            nativeOnKey(TouchConstants.DIK_ESCAPE, true)
+            mainHandler.postDelayed({ nativeOnKey(TouchConstants.DIK_ESCAPE, false) }, 85L)
+        }
+    }
+
     private fun handleBackNavigationAction() {
         if (gameRunning && launcherOverlayVisible) {
             launcherOverlayVisible = false
@@ -753,6 +791,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             return
         }
         if (gameRunning && !launcherOverlayVisible) {
+            val ctxState = (nativeGetTouchContextState() and 0xFL).toInt()
+            if (ctxState == TouchConstants.CTX_FRONTEND_MENU ||
+                ctxState == TouchConstants.CTX_PAUSE_MENU_MAP ||
+                ctxState == TouchConstants.CTX_WHM_BROWSER ||
+                ctxState == TouchConstants.CTX_PHONE_OR_CAMERA) {
+                lastBackPressMs = 0L
+                pulseMenuBackForContext(ctxState)
+                return
+            }
             val now = SystemClock.uptimeMillis()
             if (now - lastBackPressMs <= 600L) {
                 lastBackPressMs = 0L
@@ -1249,6 +1296,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             if (::runBenchmarkButton.isInitialized) {
                 runBenchmarkButton.visibility = if (gameRunning) View.GONE else View.VISIBLE
             }
+            if (::pauseQuickTierCard.isInitialized) {
+                pauseQuickTierCard.visibility = if (gameRunning) View.VISIBLE else View.GONE
+                if (gameRunning) {
+                    refreshTierQuickButtons(presetSpinner.selectedItemPosition.coerceIn(0, 2))
+                }
+            }
             stopButton.visibility = if (gameRunning) View.VISIBLE else View.GONE
             launchButton.text = if (gameRunning) "继续游戏" else "开始游戏"
             rootLayout.requestApplyInsets()
@@ -1469,6 +1522,49 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
         ))
 
+        // In-game pause quick-settings 3-tier selector (visible when paused during active session)
+        pauseQuickTierCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#141E2E"))
+                cornerRadius = dp(10).toFloat()
+                setStroke(dp(1), Color.parseColor("#294260"))
+            }
+            addView(TextView(this@MainActivity).apply {
+                text = "暂停快捷设置 · 画质档位实时切换"
+                setTextColor(Color.parseColor("#4FC3F7"))
+                textSize = 11f
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(0, 0, 0, dp(6))
+            })
+            val row = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            for (tIdx in 0..2) {
+                val btn = Button(this@MainActivity).apply {
+                    text = TIER_SHORT_LABELS[tIdx]
+                    setTextColor(Color.WHITE)
+                    textSize = 10f
+                    isAllCaps = false
+                    isFocusable = true
+                    setPadding(dp(4), dp(6), dp(4), dp(6))
+                    setOnClickListener {
+                        selectQualityTier(tIdx, fromUser = true)
+                    }
+                }
+                tierQuickButtons[tIdx] = btn
+                row.addView(btn, LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                ).apply { if (tIdx < 2) marginEnd = dp(4) })
+            }
+            addView(row)
+        }
+        heroPane.addView(pauseQuickTierCard, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(8) })
+
         launchButton = Button(this).apply {
             id = launchId
             text = "开始游戏"
@@ -1546,8 +1642,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         presetSpinner = makeSpinner(PRESET_LABELS).apply {
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
-                    customPresetBox.visibility = if (pos == 2) View.VISIBLE else View.GONE
-                    pushLiveUiConfig()
+                    customPresetBox.visibility = View.GONE
+                    val tier = pos.coerceIn(0, 2)
+                    refreshTierQuickButtons(tier)
+                    if (!suppressTierCascadeSync && tier != lastSelectedPresetTier) {
+                        syncTierRelatedControls(tier)
+                        nativeSetQualityTier(tier)
+                        pushLiveUiConfig()
+                        if (gameRunning) persistPrefs()
+                    }
+                    lastSelectedPresetTier = tier
                 }
                 override fun onNothingSelected(p: AdapterView<*>?) {}
             }
@@ -1731,7 +1835,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             }
         }
         backendSpinner = makeSpinner(BACKEND_LABELS)
-        gpuPowerSpinner = makeSpinner(GPU_POWER_LABELS)
+        gpuPowerSpinner = makeSpinner(GPU_POWER_LABELS).apply {
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                    pushDisplayAndUpscalerConfig()
+                }
+                override fun onNothingSelected(p: AdapterView<*>?) {}
+            }
+        }
         skipIntroCheck = makeCheckBox("跳过开场动画（默认开启）", true)
         testSceneSpinner = makeSpinner(TEST_SCENE_LABELS).apply {
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
@@ -1991,10 +2102,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                     (m.physicalWidth == nativeH && m.physicalHeight == nativeW)
             }.ifEmpty { modes.toList() }
 
-            val bestMode = if (targetFps == 60) {
-                // Keep 120 Hz panel (modeId=1, 8.33ms VSync) for 2:1 phase-locked 60 FPS via VK_GOOGLE_display_timing
-                nativeModes.firstOrNull { kotlin.math.abs(it.refreshRate - 120f) <= 2.0f }
+            val eco60Hz = (::gpuPowerSpinner.isInitialized && gpuPowerSpinner.selectedItemPosition == 0)
+            val bestMode = if (targetFps == 60 && !eco60Hz) {
+                nativeModes.minByOrNull { kotlin.math.abs(it.refreshRate - 120f) }
                     ?: nativeModes.minByOrNull { kotlin.math.abs(it.refreshRate - 60f) }
+            } else if (targetFps == 60) {
+                nativeModes.minByOrNull { kotlin.math.abs(it.refreshRate - 60f) }
             } else if (targetFps > 0) {
                 val want = targetFps.toFloat()
                 nativeModes.minByOrNull { kotlin.math.abs(it.refreshRate - want) }
@@ -2014,12 +2127,19 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         if (::surfaceView.isInitialized) {
             val surf = surfaceView.holder.surface
             if (surf != null && surf.isValid) {
-                val rateHz = if (targetFps > 0) targetFps.toFloat() else 0f
+                val eco60Hz = (::gpuPowerSpinner.isInitialized && gpuPowerSpinner.selectedItemPosition == 0)
+                val rateHz = if (targetFps == 60 && !eco60Hz) {
+                    120f
+                } else if (targetFps > 0) {
+                    targetFps.toFloat()
+                } else {
+                    0f
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    val strategy = if (targetFps == 60) {
-                        Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS
-                    } else {
+                    val strategy = if (eco60Hz) {
                         Surface.CHANGE_FRAME_RATE_ALWAYS
+                    } else {
+                        Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS
                     }
                     surf.setFrameRate(
                         rateHz,
@@ -2030,6 +2150,57 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                     surf.setFrameRate(rateHz, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
                 }
             }
+        }
+    }
+
+    private fun refreshTierQuickButtons(activeTier: Int) {
+        for (i in 0..2) {
+            val btn = tierQuickButtons[i] ?: continue
+            val selected = (i == activeTier)
+            btn.background = GradientDrawable().apply {
+                setColor(Color.parseColor(if (selected) "#1E88E5" else "#162030"))
+                cornerRadius = dp(6).toFloat()
+                setStroke(dp(1), Color.parseColor(if (selected) "#81D4FA" else "#2B3D56"))
+            }
+            btn.setTextColor(if (selected) Color.WHITE else Color.parseColor("#B0BEC5"))
+        }
+    }
+
+    private fun syncTierRelatedControls(tier: Int) {
+        if (!::scalePresetSpinner.isInitialized || !::upscalerSpinner.isInitialized) return
+        if (launchScalePresetOverride < 0) {
+            val targetScale = when (tier) {
+                1 -> 2 // 75% (2280x1428)
+                2 -> 3 // 100% (3040x1904)
+                else -> 1 // Sweet-Spot 63%-70% DRS base
+            }
+            if (scalePresetSpinner.selectedItemPosition != targetScale) {
+                scalePresetSpinner.setSelection(targetScale)
+            }
+        }
+        val targetUpscaler = if (tier == 0) 1 else 3 // Tier 0: zero-lag SGSR v1; Tier 1/2: SGSR v2
+        if (launchUpscalerOverride < 0 && upscalerSpinner.selectedItemPosition != targetUpscaler) {
+            upscalerSpinner.setSelection(targetUpscaler)
+        }
+        if (launchMaxFpsOverride < 0 && ::targetFpsSpinner.isInitialized && targetFpsSpinner.selectedItemPosition != 0) {
+            targetFpsSpinner.setSelection(0) // 60 FPS lock
+        }
+    }
+
+    private fun selectQualityTier(tier: Int, fromUser: Boolean) {
+        val clamped = tier.coerceIn(0, 2)
+        suppressTierCascadeSync = true
+        lastSelectedPresetTier = clamped
+        if (::presetSpinner.isInitialized && presetSpinner.selectedItemPosition != clamped) {
+            presetSpinner.setSelection(clamped)
+        }
+        syncTierRelatedControls(clamped)
+        suppressTierCascadeSync = false
+        refreshTierQuickButtons(clamped)
+        nativeSetQualityTier(clamped)
+        pushLiveUiConfig()
+        if (fromUser) {
+            persistPrefs()
         }
     }
 
@@ -2257,6 +2428,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         }
         val effectiveDxvkEnv = effectiveEnvParts.joinToString(";")
 
+        nativeSetQualityTier(presetSpinner.selectedItemPosition.coerceIn(0, 2))
         pushLiveUiConfig()
         syncInputProfileToNative()
         launcherOverlayVisible = false
@@ -2731,7 +2903,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             selectEpisode(ep)
         }
         if (launchIntent.hasExtra("preset")) {
-            presetSpinner.setSelection(launchIntent.getIntExtra("preset", 0).coerceIn(0, 2))
+            val reqTier = launchIntent.getIntExtra("preset", 0).coerceIn(0, 2)
+            suppressTierCascadeSync = true
+            presetSpinner.setSelection(reqTier)
+            refreshTierQuickButtons(reqTier)
+            syncTierRelatedControls(reqTier)
+            suppressTierCascadeSync = false
+            nativeSetQualityTier(reqTier)
         }
         launchBackendOverride = when {
             launchIntent.hasExtra("backend") -> {
@@ -2852,32 +3030,46 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         }
         gameDirText.text = currentGameDir
         val y700Capable = isHighRefreshY700OrCapable()
-        val savedPreset = p.getInt("preset", 0)
-        val defFpsIdx = if (!y700Capable || savedPreset == 1) 0 else 1
         val defPowerIdx = if (y700Capable) 1 else 0
-        presetSpinner.setSelection(savedPreset)
-        if (!p.getBoolean("migrated_y700_60hz_v2", false)) {
-            targetFpsSpinner.setSelection(0) // Default locked 60 Hz on 120 Hz 2:1 cadence
+        suppressTierCascadeSync = true
+        if (!p.getBoolean("migrated_m1_tier0_sweetspot_v1", false)) {
+            presetSpinner.setSelection(0) // Default Tier 0: Sweet-Spot
+            refreshTierQuickButtons(0)
+            targetFpsSpinner.setSelection(0) // Default locked 60 Hz
+            scalePresetSpinner.setSelection(1) // Sweet-Spot 63%-70% DRS base
+            upscalerSpinner.setSelection(1) // Default zero-lag SGSR v1 in Tier 0
             p.edit()
+                .putInt("preset", 0)
                 .putInt("targetFpsIdx", 0)
+                .putInt("scalePreset", 1)
+                .putInt("upscaler", 1)
                 .putInt("gpuPowerMode", defPowerIdx)
                 .putBoolean("migrated_y700_60hz_v2", true)
+                .putBoolean("migrated_y700_vk_scale0", true)
+                .putBoolean("migrated_upscaler_enum_v2", true)
+                .putBoolean("migrated_m1_tier0_sweetspot_v1", true)
+                .putBoolean("migrated_tier0_sgsr1_120hz_v1", true)
                 .commit()
         } else {
+            val savedPreset = p.getInt("preset", 0).coerceIn(0, 2)
+            presetSpinner.setSelection(savedPreset)
+            refreshTierQuickButtons(savedPreset)
             targetFpsSpinner.setSelection(p.getInt("targetFpsIdx", 0).coerceIn(0, TARGET_FPS_LABELS.lastIndex))
+            scalePresetSpinner.setSelection(p.getInt("scalePreset", 1).coerceIn(0, SCALE_PRESET_LABELS.lastIndex))
+            var savedUpscaler = p.getInt("upscaler", if (savedPreset == 0) 1 else 3).coerceIn(0, UPSCALER_LABELS.lastIndex)
+            if (!p.getBoolean("migrated_tier0_sgsr1_120hz_v1", false)) {
+                if (savedPreset == 0 && savedUpscaler == 3) {
+                    savedUpscaler = 1 // Upgrade Tier 0 default from temporal SGSR v2 to zero-lag SGSR v1
+                }
+                p.edit()
+                    .putInt("upscaler", savedUpscaler)
+                    .putBoolean("migrated_tier0_sgsr1_120hz_v1", true)
+                    .commit()
+            }
+            upscalerSpinner.setSelection(savedUpscaler)
         }
-        if (!p.getBoolean("migrated_y700_vk_scale0", false)) {
-            scalePresetSpinner.setSelection(0) // Default 1520x952 -> 3K SGSR + Native 3K HUD
-            p.edit().putInt("scalePreset", 0).putBoolean("migrated_y700_vk_scale0", true).commit()
-        } else {
-            scalePresetSpinner.setSelection(p.getInt("scalePreset", 0).coerceIn(0, SCALE_PRESET_LABELS.lastIndex))
-        }
-        if (!p.getBoolean("migrated_upscaler_enum_v2", false)) {
-            upscalerSpinner.setSelection(3) // Default SGSR v2 (matches GTA4_UPSCALER_SGSR2 = 3)
-            p.edit().putInt("upscaler", 3).putBoolean("migrated_upscaler_enum_v2", true).commit()
-        } else {
-            upscalerSpinner.setSelection(p.getInt("upscaler", 3).coerceIn(0, UPSCALER_LABELS.lastIndex))
-        }
+        lastSelectedPresetTier = presetSpinner.selectedItemPosition.coerceIn(0, 2)
+        suppressTierCascadeSync = false
         aaSpinner.setSelection(p.getInt("aaMode", 1))
         shadowSpinner.setSelection(p.getInt("shadowFilter", 1))
         uiScaleSpinner.setSelection(p.getInt("uiScale", 0).coerceIn(0, UI_SCALE_LABELS.lastIndex)) // Default 1.0x for 8.8" tablet

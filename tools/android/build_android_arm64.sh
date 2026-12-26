@@ -35,6 +35,14 @@ else
     # Verified SIGILL-free on Y700 Gen5 (TB323FU / SM8850P): rcpc3 OK, CSSC/MOPS SIGILL; +nosve keeps binary clean NEON
     ARCH_FLAGS="-march=armv9.2-a+crypto+fp16+dotprod+rcpc3+i8mm+bf16+nosve -mtune=cortex-x4 -fomit-frame-pointer -ffixed-x28 -DGTA4_LIFTED_FIXED_X28=1"
 fi
+case " $ARCH_FLAGS " in
+    *" -ffixed-x28 "*) ;;
+    *) ARCH_FLAGS="$ARCH_FLAGS -ffixed-x28" ;;
+esac
+case " $ARCH_FLAGS " in
+    *" -DGTA4_LIFTED_FIXED_X28=1 "*) ;;
+    *) ARCH_FLAGS="$ARCH_FLAGS -DGTA4_LIFTED_FIXED_X28=1" ;;
+esac
 ENABLE_THINLTO="${GTA4_ENABLE_THINLTO:-1}"
 LTO_FLAGS=""
 if [[ "$ENABLE_THINLTO" == "1" || "$ENABLE_THINLTO" == "ON" ]]; then
@@ -116,6 +124,10 @@ WARN_LINES="$(cat "$LOG_DIR"/*.stderr 2>/dev/null | grep -c . || true)"
 echo "[1/3] Compiled $OBJ_COUNT/$SRC_COUNT objects in ${COMPILE_MS} ms (stderr lines: $WARN_LINES)"
 if [[ "$WARN_LINES" -gt 0 ]]; then
     head -n 40 "$LOG_DIR"/*.stderr
+fi
+if [[ "$OBJ_COUNT" -ne "$SRC_COUNT" ]]; then
+    echo "[ERR] Compiled object count mismatch: $OBJ_COUNT != $SRC_COUNT" >&2
+    exit 1
 fi
 
 echo "[2/3] Archiving $ARCHIVE_PATH via $AR_BIN..."

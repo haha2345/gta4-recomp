@@ -21,6 +21,7 @@
 #include "rage_fixes.h"
 #include "../core/cpu.h"
 #include "../core/dispatch.h"
+#include "../core/gta4_symbols.h"
 #include "../core/mem.h"
 #include "../win32/win32_common.h"
 #include "../d3d9_bridge/d3d9_backend.h"
@@ -43,6 +44,9 @@
 #include <errno.h>
 #if defined(__APPLE__)
 #include <mach/mach_time.h>
+#endif
+#if defined(__ANDROID__)
+#include <android/log.h>
 #endif
 #endif
 
@@ -71,6 +75,26 @@ static atomic_int g_last_dt_bits(0); /* IEEE-754 float bits */
 extern "C" int gta4_d3d9_get_frame_pacer(void) __attribute__((weak));
 extern "C" void gta4_input_push_mouse_delta(float dx, float dy, uint8_t buttons_mask, float wheel_delta) __attribute__((weak));
 extern "C" void gta4_user32_get_display_size(uint32_t *out_w, uint32_t *out_h) __attribute__((weak));
+extern "C" {
+#pragma weak gta4_d3d9_set_drs_tier
+void gta4_d3d9_set_drs_tier(int tier);
+#pragma weak gta4_d3d9_get_drs_tier
+int  gta4_d3d9_get_drs_tier(void);
+#pragma weak gta4_d3d9_set_visual_knobs
+void gta4_d3d9_set_visual_knobs(int filter_taps, float softness, float bias,
+                                float blend_range, float tree_alpha,
+                                int auto_exposure, int rain_fix, float corona_refl);
+#pragma weak gta4_d3d9_set_reflection_cap
+void gta4_d3d9_set_reflection_cap(int max_dim);
+#pragma weak gta4_register_m1_rage_hooks
+void gta4_register_m1_rage_hooks(void);
+#pragma weak gta4_register_m2_hooks
+void gta4_register_m2_hooks(void);
+#pragma weak gta4_sdl_set_mouse_enabled
+void gta4_sdl_set_mouse_enabled(int enabled);
+#pragma weak gta4_sdl_is_mouse_enabled
+int  gta4_sdl_is_mouse_enabled(void);
+}
 #endif
 static atomic_uint64_t g_touch_context_word(0x0000000000F00000ULL | (uint64_t)GTA4_CTX_FRONTEND_MENU); /* frontend + slot=0xF unknown until guest mapped */
 static atomic_uint64_t g_last_snapshot_ns(0);
@@ -78,7 +102,7 @@ static atomic_int g_last_logged_touch_state(-1);
 #if defined(__cplusplus)
 static std::mutex g_snapshot_mutex;
 #endif
-static atomic_int g_rp6_preset_mode(-1); /* -1=unmanaged, 0=1080p60 RP6 Console+, 1=1080p60 Endurance <5W, 2=macOS Ultra, 3=M4 Retina Ultra */
+static atomic_int g_rp6_preset_mode(0); /* 0=Sweet-Spot (default), 1=Modern High, 2=Native 3K */
 #if defined(__APPLE__)
 static atomic_int g_upscaler_mode(1); /* 0=off, 1=metalfx, 2=rcas */
 static atomic_int g_hud_native_res(1);
@@ -236,19 +260,17 @@ static void sanitize_config(gta4_rage_fixes_config_t *cfg)
 
 static void write_guest_settings_table(uint32_t base_va, int mode)
 {
-    /* Y700 Gen5 (SM8850P / Adreno 840) flagship guest quality table (locked 60.0 FPS):
-     *   mode 0 = Flagship Balanced Default (8x AF, 256 refl, med water, 256 4-tap PCF, 12 car)
-     *   mode 1 = Cool Endurance (<4.5W, 4x AF, 256 refl, med water, 256 4-tap PCF, 10 car)
-     *   mode 2/3 = Bypass High-Quality 60FPS (8x AF default / 16x opt-in, 256 refl, high water, 256 4-tap PCF, 13 car)
-     * Verified in lifted .text:
-     *   - L_014E9718: reflection RT size = 128 << max(1, refl_res) -> 1=256x256 (4x console), 2=512x512 (16x console)
-     *   - L_012B5290: shadow_quality >= 2 enables extra heavy daytime shadow pass; 1 keeps 4-tap PCF soft shadows fast
+    /* 3-Tier Quality Table (Spec §3.2 / §3.3 / §3.4):
+     *   tier 0 = Sweet-Spot (default): 60FPS, 512x512 refl (0x01AF0EB0=3u), night shadows off, 1024^2 R32F 4-tap Vogel
+     *   tier 1 = Modern High: 75%->3K, night shadows on, every-frame 512x512 refl, 1024^2 shadows
+     *   tier 2 = Native 3K Ultra: 100% 3040x1904 + 1x1 TAA, night shadows on, 2048^2 8-tap Vogel, 512x512 refl
      * NOTE: NEVER write base_va + 0x38 (0x01AF0EB8 CReplay toggle, 0x01AF12C4 menu field, 0x02246DF4 float)
      *       or integer values into 0x019CFFB0 (parked car multiplier float). */
-    const uint32_t render_quality = (mode >= 2) ? 2u  : ((mode == 0) ? 2u : 1u);
-    const uint32_t view_dist      = (mode >= 2) ? 12u : ((mode == 0) ? 12u : 10u);
-    const uint32_t detail_dist    = (mode >= 2) ? 10u : ((mode == 0) ? 10u : 8u);
-    uint32_t car_density          = (mode >= 2) ? 13u : ((mode == 0) ? 12u : 10u);
+    const int tier = (mode >= 2) ? 2 : ((mode == 1) ? 1 : 0);
+    const uint32_t render_quality = 2u;
+    const uint32_t view_dist      = (tier >= 2) ? 16u : ((tier == 1) ? 14u : 12u);
+    const uint32_t detail_dist    = (tier >= 2) ? 12u : 10u;
+    uint32_t car_density          = (tier >= 2) ? 14u : ((tier == 1) ? 13u : 12u);
     const char *qa_car_dens = getenv("GTA4_QA_CAR_DENSITY");
     if (qa_car_dens && qa_car_dens[0]) {
         unsigned long v = strtoul(qa_car_dens, NULL, 10);
@@ -257,12 +279,13 @@ static void write_guest_settings_table(uint32_t base_va, int mode)
         }
     }
     const char *ns_env = getenv("GTA4_NIGHT_SHADOWS");
-    const uint32_t night_shadows  = (ns_env && ns_env[0]) ? ((atoi(ns_env) > 0) ? 1u : 0u) : ((mode >= 2) ? 1u : 0u);
+    const uint32_t night_shadows  = (ns_env && ns_env[0]) ? ((atoi(ns_env) > 0) ? 1u : 0u) : ((tier >= 1) ? 1u : 0u);
     const char *hrs_env = getenv("GTA4_HIGH_RES_SHADOWS");
-    const uint32_t shadow_quality = (hrs_env && hrs_env[0]) ? ((hrs_env[0] == '1') ? 2u : 1u) : ((mode >= 2) ? 2u : 1u);
-    const char *hrr_env = getenv("GTA4_HIGH_RES_REFL");
-    const uint32_t refl_res       = (mode >= 2 && hrr_env && hrr_env[0] == '1') ? 2u : 1u;
-    const uint32_t water_quality  = (mode >= 2) ? 2u : 1u;
+    const uint32_t shadow_quality = (hrs_env && hrs_env[0])
+        ? ((hrs_env[0] == '1') ? 3u : 2u)
+        : ((tier >= 2) ? 3u : ((tier == 1) ? 2u : 1u));
+    const uint32_t refl_res       = 3u; /* 0x01AF0EB0 = 3u -> 512x512 via L_01490B60, capped at 512 in L_014E9690/L_014E9420 */
+    const uint32_t water_quality  = (tier >= 1) ? 2u : 1u;
 
     /* Preserve +0x00 (VideoModeIdx), +0x04 (Windowed), +0x08 (AspectRatio) */
     wr32(GVA(base_va + 0x0Cu), 2u);             /* TextureQuality = High */
@@ -272,10 +295,97 @@ static void write_guest_settings_table(uint32_t base_va, int mode)
     wr32(GVA(base_va + 0x1Cu), car_density);    /* CarDensity */
     wr32(GVA(base_va + 0x20u), 1u);             /* Definition = On */
     wr32(GVA(base_va + 0x24u), 0u);             /* VSync = Off (host frame pacer owns pacing) */
-    wr32(GVA(base_va + 0x28u), night_shadows);  /* NightShadows (0=Off..3=Very High) */
-    wr32(GVA(base_va + 0x2Cu), shadow_quality); /* ShadowQuality (0=Off..4=Very High) */
-    wr32(GVA(base_va + 0x30u), refl_res);       /* ReflectionRes (0=Off..4=Very High: 128<<(v-1)) */
-    wr32(GVA(base_va + 0x34u), water_quality);  /* WaterQuality (0=Low..3=Very High) */
+    wr32(GVA(base_va + 0x28u), night_shadows);  /* NightShadows (0=Off in Tier 0, 1=On in Tier 1/2) */
+    wr32(GVA(base_va + 0x2Cu), shadow_quality); /* ShadowQuality */
+    wr32(GVA(base_va + 0x30u), refl_res);       /* ReflectionRes = 3u (512x512) */
+    wr32(GVA(base_va + 0x34u), water_quality);  /* WaterQuality */
+}
+
+static void sync_console_plus_visual_knobs(void)
+{
+    ensure_initialized();
+    int filter_taps = 4;
+    float softness = 1.5f;
+    float bias = 5.0f;
+    float blend_range = 0.3f;
+    gta4_fixes_get_shadow_params(&filter_taps, &softness, &bias, &blend_range);
+    const int tier = g_rp6_preset_mode.load(std::memory_order_acquire);
+    if (tier >= 2 && filter_taps > 0) {
+        filter_taps = 8; /* Spec §3.3.3 / §3.4: 8-tap Vogel disk in Native 3K */
+    } else if (filter_taps > 4) {
+        filter_taps = 4;
+    }
+#if !defined(_WIN32)
+    if (gta4_d3d9_set_visual_knobs) {
+        gta4_d3d9_set_visual_knobs(
+            filter_taps,
+            softness,
+            bias,
+            blend_range,
+            g_cfg.tree_alpha_console,
+            g_cfg.fix_auto_exposure ? 1 : 0,
+            g_cfg.fix_rain_drops ? 1 : 0,
+            g_cfg.corona_reflection_intensity);
+    }
+    if (gta4_d3d9_set_reflection_cap) {
+        gta4_d3d9_set_reflection_cap(512);
+    }
+#endif
+}
+
+static void clamp_cascade_split_row(uint32_t row_va, const float max_splits[5])
+{
+    float prev = 0.0f;
+    for (uint32_t col = 0u; col < 5u; ++col) {
+        const uint32_t va = row_va + col * 4u;
+        float v = 0.0f;
+        if (!gta4_safe_rdf32(va, &v)) return;
+        if (!isfinite(v) || v < 0.0f) continue;
+        float clamped = v;
+        if (clamped > max_splits[col]) clamped = max_splits[col];
+        if (col > 0u && clamped > 0.0f && clamped < prev) clamped = prev;
+        if (clamped != v) {
+            (void)gta4_safe_wrf32(va, clamped);
+        }
+        prev = clamped;
+    }
+}
+
+static void clamp_guest_cascade_tables(int tier)
+{
+    if (!g_cfg.override_cascade_ranges || !g_gta4_mem_base) return;
+    uint32_t sentinel = 0u;
+    if (!gta4_safe_rd32(GTA4_VA_EXE_SENTINEL, &sentinel) || sentinel != GTA4_EXE_SENTINEL_EXPECTED) {
+        return;
+    }
+    static const float kTier0Max[5] = { 2.0f, 10.0f, 28.0f, 64.0f, 120.0f };
+    static const float kTier1Max[5] = { 2.0f, 12.0f, 36.0f, 84.0f, 160.0f };
+    static const float kTier2Max[5] = { 2.0f, 16.0f, 48.0f, 112.0f, 220.0f };
+    const float *caps = (tier >= 2) ? kTier2Max : ((tier == 1) ? kTier1Max : kTier0Max);
+
+    /* Active 5-float split array (0x019C693C..0x019C694C) */
+    clamp_cascade_split_row(0x019C693Cu, caps);
+    /* Day cascade split table (0x019C6950..0x019C69B3, 5 rows x 5 floats; preserves 0x019C69B4) */
+    for (uint32_t row = 0u; row < 5u; ++row) {
+        clamp_cascade_split_row(0x019C6950u + row * 20u, caps);
+    }
+    /* Night cascade split table (0x019C69B8..0x019C6A1B, 5 rows x 5 floats) */
+    for (uint32_t row = 0u; row < 5u; ++row) {
+        clamp_cascade_split_row(0x019C69B8u + row * 20u, caps);
+    }
+    /* Clamp extreme cascade bias values across 0x019C6A1C..0x019C6A80+ tables if needed */
+    for (uint32_t va = 0x019C6A1Cu; va <= 0x019C6ACCu; va += 4u) {
+        float b = 0.0f;
+        if (gta4_safe_rdf32(va, &b) && isfinite(b) && b > 32.0f) {
+            (void)gta4_safe_wrf32(va, 32.0f);
+        }
+    }
+}
+
+extern "C" void gta4_fixes_clamp_cascade_ranges_now(void)
+{
+    ensure_initialized();
+    clamp_guest_cascade_tables(g_rp6_preset_mode.load(std::memory_order_acquire));
 }
 
 /* ============================================================================
@@ -401,7 +511,12 @@ static gta4_lifted_fn s_orig_get_analogue_sticks = NULL;
 static gta4_lifted_fn s_orig_draw_sprite = NULL;
 static gta4_lifted_fn s_orig_draw_sprite_uv = NULL;
 static gta4_lifted_fn s_orig_phone_reset_window = NULL;
+static gta4_lifted_fn s_orig_render_menu_main = NULL;
+static gta4_lifted_fn s_orig_render_menu_overlay = NULL;
+static gta4_lifted_fn s_orig_render_helper_queued = NULL;
+static gta4_lifted_fn s_orig_draw_helper_text = NULL;
 
+static atomic_int g_physical_kbm_active(0);
 static atomic_int g_whm_prev_flag(0);
 static atomic_int g_whm_home_pending(0);
 static atomic_int g_whm_move_pending(0);
@@ -410,11 +525,193 @@ static atomic_int g_whm_pending_dy(0);
 static atomic_int g_whm_cur_x(0);
 static atomic_int g_whm_cur_y(0);
 static atomic_int g_whm_click_phase(0); /* 0=idle, 1=frame N move(btn=0), 2..3=LMB hold(0,0), 4=release */
-static atomic_int g_pause_rmb_hold_frames(0);
-static atomic_int g_pause_lmb_hold_frames(0);
-static atomic_int g_pause_prev_valid(0);
-static atomic_int g_pause_prev_gx(0);
-static atomic_int g_pause_prev_gy(0);
+static atomic_int g_whm_pending_wheel_bits(0);
+
+/* Pure-Gamepad Pause Map & lock-free Main-Thread input bridge (zero JNI guest writes) */
+static atomic_int g_map_prev_valid(0);
+static atomic_int g_map_prev_nx_bits(0);
+static atomic_int g_map_prev_ny_bits(0);
+static atomic_int g_map_pan_dx_bits(0);
+static atomic_int g_map_pan_dy_bits(0);
+static atomic_int g_map_zoom_delta_bits(0);
+static atomic_int g_map_zoom_pinch_accum_bits(0);
+static atomic_int g_map_waypoint_req(0);
+static atomic_int g_map_waypoint_nx_bits(0);
+static atomic_int g_map_waypoint_ny_bits(0);
+static atomic_int g_pause_clear_subfocus_req(0);
+
+static atomic_int g_menu_click_phase(0); /* 0=idle, 1=Frame N hover(btn=0), 2=Frame N+1 LMB down(0x01), 3=Frame N+2 LMB up(0x00) */
+static atomic_int g_menu_lmb_held(0);
+static atomic_int g_menu_hover_req(0);
+static atomic_int g_menu_wheel_bits(0);
+static atomic_int g_menu_target_nx_bits(0);
+static atomic_int g_menu_target_ny_bits(0);
+static atomic_int g_initial_guest_preset_applied(0);
+
+static inline void rf_atomic_add_f32(atomic_int *target, float delta)
+{
+    if (delta == 0.0f || !isfinite(delta)) return;
+    int expected = target->load(std::memory_order_relaxed);
+    for (;;) {
+        float cur = bits_to_float(expected);
+        float next = isfinite(cur) ? (cur + delta) : delta;
+        int desired = float_to_bits(next);
+        if (target->compare_exchange_weak(expected, desired,
+                                            std::memory_order_acq_rel,
+                                            std::memory_order_relaxed)) {
+            return;
+        }
+    }
+}
+
+static inline float rf_atomic_exchange_f32(atomic_int *target, float val)
+{
+    return bits_to_float(target->exchange(float_to_bits(val), std::memory_order_acq_rel));
+}
+
+static inline int rf_is_synthetic_menu_touch_active(void)
+{
+    return (g_menu_click_phase.load(std::memory_order_relaxed) > 0 ||
+            g_menu_lmb_held.load(std::memory_order_relaxed) != 0) ? 1 : 0;
+}
+
+static int rf_query_native_ui_size(uint32_t *out_w, uint32_t *out_h)
+{
+    const char *uw = getenv("GTA4_NATIVE_UI_W");
+    const char *uh = getenv("GTA4_NATIVE_UI_H");
+    uint32_t dw = (uw && uw[0]) ? (uint32_t)strtoul(uw, NULL, 10) : 0u;
+    uint32_t dh = (uh && uh[0]) ? (uint32_t)strtoul(uh, NULL, 10) : 0u;
+#if !defined(_WIN32)
+    if ((dw < 320u || dh < 200u) && gta4_user32_get_display_size) {
+        gta4_user32_get_display_size(&dw, &dh);
+    }
+#endif
+    if (dw >= 320u && dw <= 8192u && dh >= 200u && dh <= 8192u) {
+        if (out_w) *out_w = dw;
+        if (out_h) *out_h = dh;
+        return 1;
+    }
+    return 0;
+}
+
+static void rf_norm_to_guest_cursor(float norm_x, float norm_y,
+                                    int32_t *out_gx, int32_t *out_gy,
+                                    float *out_fx, float *out_fy)
+{
+    if (norm_x < 0.0f) norm_x = 0.0f;
+    if (norm_x > 1.0f) norm_x = 1.0f;
+    if (norm_y < 0.0f) norm_y = 0.0f;
+    if (norm_y > 1.0f) norm_y = 1.0f;
+
+    int32_t gw = 1280;
+    int32_t gh = 720;
+    if (rf_range_ok(GTA4_VA_SCREEN_W_I32, 4u, 0) && rf_range_ok(GTA4_VA_SCREEN_H_I32, 4u, 0)) {
+        int32_t rw = (int32_t)rd32(GTA4_VA_SCREEN_W_I32);
+        int32_t rh = (int32_t)rd32(GTA4_VA_SCREEN_H_I32);
+        if (rw >= 320 && rw <= 8192) gw = rw;
+        if (rh >= 200 && rh <= 8192) gh = rh;
+    }
+    int32_t gx = (int32_t)lroundf(norm_x * (float)gw);
+    int32_t gy = (int32_t)lroundf(norm_y * (float)gh);
+    if (gx < 0) gx = 0;
+    if (gx >= gw) gx = gw - 1;
+    if (gy < 0) gy = 0;
+    if (gy >= gh) gy = gh - 1;
+
+    float fx = norm_x;
+    float fy = norm_y;
+    if (rf_range_ok(GTA4_VA_INV_SCREEN_W, 4u, 0) && rf_range_ok(GTA4_VA_INV_SCREEN_H, 4u, 0)) {
+        const float inv_w = rf_rd_f32(GTA4_VA_INV_SCREEN_W);
+        const float inv_h = rf_rd_f32(GTA4_VA_INV_SCREEN_H);
+        fx = (isfinite(inv_w) && inv_w > 0.0f && inv_w < 0.05f) ? ((float)gx * inv_w) : ((float)gx / (float)gw);
+        fy = (isfinite(inv_h) && inv_h > 0.0f && inv_h < 0.05f) ? ((float)gy * inv_h) : ((float)gy / (float)gh);
+    } else {
+        fx = (float)gx / (float)gw;
+        fy = (float)gy / (float)gh;
+    }
+    if (fx < 0.0f) fx = 0.0f;
+    if (fx > 1.0f) fx = 1.0f;
+    if (fy < 0.0f) fy = 0.0f;
+    if (fy > 1.0f) fy = 1.0f;
+
+    if (out_gx) *out_gx = gx;
+    if (out_gy) *out_gy = gy;
+    if (out_fx) *out_fx = fx;
+    if (out_fy) *out_fy = fy;
+}
+
+static inline void rf_call_menu_render_with_touch_prompts(CPU *c, gta4_lifted_fn orig_fn)
+{
+    const int phys_kbm = g_physical_kbm_active.load(std::memory_order_acquire);
+    const int is_whm = (rf_range_ok(GTA4_VA_WHM_BROWSER_ACTIVE, 1u, 0) &&
+                        rd8(GTA4_VA_WHM_BROWSER_ACTIVE) != 0u) ? 1 : 0;
+    int saved_kbm = 0;
+    int temporarily_cleared = 0;
+    if (!phys_kbm && !is_whm) {
+        saved_kbm = gta4_get_input_mode_kbm();
+        if (saved_kbm != 0) {
+            (void)gta4_set_input_mode_kbm(0);
+            temporarily_cleared = 1;
+        }
+    }
+    gta4_call_lifted_orig(orig_fn, c);
+    if (temporarily_cleared && rf_is_synthetic_menu_touch_active()) {
+        (void)gta4_set_input_mode_kbm(1);
+    }
+}
+
+static void override_CMenuManager_RenderMenuMain(CPU *c)
+{
+    rf_call_menu_render_with_touch_prompts(c, s_orig_render_menu_main);
+}
+
+static void override_CMenuManager_RenderMenuOverlay(CPU *c)
+{
+    rf_call_menu_render_with_touch_prompts(c, s_orig_render_menu_overlay);
+}
+
+static void override_CMenuManager_RenderHelperQueued(CPU *c)
+{
+    rf_call_menu_render_with_touch_prompts(c, s_orig_render_helper_queued);
+}
+
+static void override_CMenuManager_DrawHelperText(CPU *c)
+{
+    rf_call_menu_render_with_touch_prompts(c, s_orig_draw_helper_text);
+}
+
+static inline void rf_menu_apply_cursor_to_guest(int32_t gx, int32_t gy, float fx, float fy)
+{
+    (void)gta4_safe_wr32(GTA4_VA_MOUSE_X_PX, (uint32_t)gx);
+    (void)gta4_safe_wr32(GTA4_VA_MOUSE_Y_PX, (uint32_t)gy);
+    (void)gta4_safe_wrf32(GTA4_VA_FRONTEND_CURSOR_X, fx);
+    (void)gta4_safe_wrf32(GTA4_VA_FRONTEND_CURSOR_Y, fy);
+    (void)gta4_set_input_mode_kbm(1);
+    (void)gta4_safe_wr8(GTA4_VA_MENU_HOVER_ACTIVE, 1u);
+}
+
+static inline void rf_menu_push_mouse_buttons_and_wheel(uint8_t btn_mask, float wheel_delta, int force_sync_guest)
+{
+#if !defined(_WIN32)
+    if (gta4_sdl_set_mouse_enabled) {
+        gta4_sdl_set_mouse_enabled(1);
+    }
+    if (gta4_input_push_mouse_delta) {
+        gta4_input_push_mouse_delta(0.0f, 0.0f, btn_mask, wheel_delta);
+    }
+#else
+    (void)wheel_delta;
+#endif
+    (void)gta4_safe_wr32(0x02247A74u, (uint32_t)btn_mask);
+    uint32_t di_mouse_dev = 0u;
+    const int has_di_mouse = (gta4_safe_rd32(0x0254393Cu, &di_mouse_dev) && di_mouse_dev != 0u) ? 1 : 0;
+    if (!has_di_mouse || force_sync_guest) {
+        uint32_t old_cur = 0u;
+        (void)gta4_safe_rd32(GTA4_VA_MOUSE_BTNS_CUR, &old_cur);
+        (void)gta4_safe_wr32(GTA4_VA_MOUSE_BTNS_PREV, old_cur);
+        (void)gta4_safe_wr32(GTA4_VA_MOUSE_BTNS_CUR, (uint32_t)btn_mask);
+    }
+}
 
 static inline void rf_push32(CPU *c, uint32_t v)
 {
@@ -580,14 +877,76 @@ static void override_CCamScripted_Process(CPU *c)
 
 static void override_CCamFinal_ProcessVirtual(CPU *c)
 {
+    static float s_last_good_cam_mat[16] = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f
+    };
+    static float s_last_good_cam_fov = 45.0f;
+    static int   s_has_good_cam = 0;
+    static uint32_t s_cam_corrupt_logs = 0u;
+
     const uint32_t cam_va = c->ecx;
     gta4_call_lifted_orig(s_orig_cam_final_process, c);
-    /* Clamp final m_fFOV at +0x60 ONLY; never touch +0x70 (m_fFarDOF). */
-    if (cam_va >= 0x00400000u && rf_range_ok(cam_va + 0x60u, 4u, 1)) {
+    /* Clamp final m_fFOV at +0x60 and validate Matrix34 at +0x10..+0x4C; never touch +0x70 (m_fFarDOF). */
+    if (cam_va >= 0x00400000u && rf_range_ok(cam_va + 0x10u, 0x54u, 1)) {
+        float m[16]{};
+        std::memcpy(m, GTA4_PTR(cam_va + 0x10u), sizeof(m));
         const float post_fov = rf_rd_f32(cam_va + 0x60u);
         const float clamped = gta4_fixes_clamp_cutscene_fov(post_fov);
-        if (clamped != post_fov) {
+        if (clamped != post_fov && isfinite(clamped)) {
             rf_wr_f32(cam_va + 0x60u, clamped);
+        }
+
+        const bool mat_finite =
+            isfinite(m[0]) && isfinite(m[1]) && isfinite(m[2]) &&
+            isfinite(m[4]) && isfinite(m[5]) && isfinite(m[6]) &&
+            isfinite(m[8]) && isfinite(m[9]) && isfinite(m[10]) &&
+            isfinite(m[12]) && isfinite(m[13]) && isfinite(m[14]) &&
+            isfinite(post_fov);
+        const float r_sq = m[0] * m[0] + m[1] * m[1] + m[2] * m[2];
+        const float f_sq = m[4] * m[4] + m[5] * m[5] + m[6] * m[6];
+        const float u_sq = m[8] * m[8] + m[9] * m[9] + m[10] * m[10];
+        const float cx = m[1] * m[6] - m[2] * m[5];
+        const float cy = m[2] * m[4] - m[0] * m[6];
+        const float cz = m[0] * m[5] - m[1] * m[4];
+        const float cross_sq = cx * cx + cy * cy + cz * cz;
+        const bool pos_ok = isfinite(m[12]) && isfinite(m[13]) && isfinite(m[14]) &&
+                            fabsf(m[12]) < 50000.0f && fabsf(m[13]) < 50000.0f && fabsf(m[14]) < 50000.0f;
+        const bool basis_ok = (r_sq >= 0.25f && r_sq <= 4.0f) &&
+                              (f_sq >= 0.25f && f_sq <= 4.0f) &&
+                              (u_sq >= 0.25f && u_sq <= 4.0f) &&
+                              (cross_sq > 0.10f);
+
+        if (mat_finite && pos_ok && basis_ok) {
+            std::memcpy(s_last_good_cam_mat, m, sizeof(m));
+            s_last_good_cam_fov = isfinite(clamped) ? clamped : 45.0f;
+            s_has_good_cam = 1;
+        } else {
+            if (s_cam_corrupt_logs < 32u || (s_cam_corrupt_logs % 60u) == 0u) {
+#if defined(__ANDROID__)
+                __android_log_print(ANDROID_LOG_ERROR, "GTA4_CAM",
+                                    "[CAM_CORRUPT] #%u cam=0x%x r=(%.3f,%.3f,%.3f) f=(%.3f,%.3f,%.3f) u=(%.3f,%.3f,%.3f) p=(%.3f,%.3f,%.3f) fov=%.3f r2=%.3f f2=%.3f u2=%.3f cr2=%.3f",
+                                    s_cam_corrupt_logs, cam_va,
+                                    m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10],
+                                    m[12], m[13], m[14], post_fov, r_sq, f_sq, u_sq, cross_sq);
+#endif
+                fprintf(stderr,
+                        "[CAM_CORRUPT] #%u cam=0x%x r=(%.3f,%.3f,%.3f) f=(%.3f,%.3f,%.3f) u=(%.3f,%.3f,%.3f) p=(%.3f,%.3f,%.3f) fov=%.3f r2=%.3f f2=%.3f u2=%.3f cr2=%.3f\n",
+                        s_cam_corrupt_logs, cam_va,
+                        m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10],
+                        m[12], m[13], m[14], post_fov, r_sq, f_sq, u_sq, cross_sq);
+                fflush(stderr);
+            }
+            ++s_cam_corrupt_logs;
+            if (s_has_good_cam) {
+                std::memcpy(GTA4_PTR(cam_va + 0x10u), s_last_good_cam_mat, 12u * sizeof(float));
+                if (!pos_ok) {
+                    std::memcpy(GTA4_PTR(cam_va + 0x40u), &s_last_good_cam_mat[12], 3u * sizeof(float));
+                }
+                rf_wr_f32(cam_va + 0x60u, s_last_good_cam_fov);
+            }
         }
     }
 }
@@ -894,7 +1253,8 @@ static void override_CViewportMobilePhone_ResetWindow(CPU *c)
 
     gta4_lifted_fn set_win = gta4_dispatch_lookup(0x00DC1110u);
     if (set_win && rf_range_ok(c->esp - 32u, 32u, 1)) {
-        const CPU saved_cpu = *c;
+        alignas(CPU) uint8_t saved_cpu_buf[offsetof(CPU, ic)];
+        std::memcpy(saved_cpu_buf, c, offsetof(CPU, ic));
         c->ecx = vp + 0x10u;
         rf_push32(c, 0x3F800000u);      /* maxZ = 1.0f */
         rf_push32(c, 0x00000000u);      /* minZ = 0.0f */
@@ -904,7 +1264,7 @@ static void override_CViewportMobilePhone_ResetWindow(CPU *c)
         rf_push32(c, (uint32_t)x_new);  /* x */
         rf_push32(c, 0x00F64C2Bu);      /* return addr */
         gta4_call_lifted_orig(set_win, c);
-        *c = saved_cpu;
+        std::memcpy(c, saved_cpu_buf, offsetof(CPU, ic));
     }
 }
 
@@ -969,10 +1329,26 @@ void gta4_register_rage_fixes(void)
     hooked += register_fix_hook(0x01563D20u, &s_orig_draw_sprite,            override_DRAW_SPRITE);
     hooked += register_fix_hook(0x01563D80u, &s_orig_draw_sprite_uv,         override_DRAW_SPRITE_WITH_UV);
     hooked += register_fix_hook(0x00F64B80u, &s_orig_phone_reset_window,     override_CViewportMobilePhone_ResetWindow);
+    hooked += register_fix_hook(0x00F390A0u, &s_orig_render_menu_main,       override_CMenuManager_RenderMenuMain);
+    hooked += register_fix_hook(0x00F3A7D0u, &s_orig_render_menu_overlay,    override_CMenuManager_RenderMenuOverlay);
+    hooked += register_fix_hook(0x00F3EF20u, &s_orig_render_helper_queued,   override_CMenuManager_RenderHelperQueued);
+    hooked += register_fix_hook(0x00F405E0u, &s_orig_draw_helper_text,       override_CMenuManager_DrawHelperText);
     if (hooked > 0) {
-        fprintf(stderr, "[rage_fixes] Registered %d/14 60+ FPS physics/QTE/camera/cursor/16:10 hooks\n", hooked);
+        fprintf(stderr, "[rage_fixes] Registered %d/18 60+ FPS physics/QTE/camera/cursor/16:10/prompt hooks\n", hooked);
         fflush(stderr);
     }
+#if !defined(_WIN32)
+    if (gta4_register_m1_rage_hooks) {
+        gta4_register_m1_rage_hooks();
+    }
+    if (gta4_register_m2_hooks) {
+        gta4_register_m2_hooks();
+    }
+    if (gta4_d3d9_set_drs_tier) {
+        gta4_d3d9_set_drs_tier(g_rp6_preset_mode.load(std::memory_order_acquire));
+    }
+#endif
+    sync_console_plus_visual_knobs();
 }
 
 void gta4_fixes_init_defaults(gta4_rage_fixes_config_t *cfg)
@@ -989,6 +1365,7 @@ void gta4_fixes_set_config(const gta4_rage_fixes_config_t *cfg)
     sanitize_config(&copy);
     g_cfg = copy;
     g_live_target_fps.store(copy.target_fps, std::memory_order_release);
+    sync_console_plus_visual_knobs();
 }
 
 void gta4_fixes_get_config(gta4_rage_fixes_config_t *out_cfg)
@@ -1037,31 +1414,39 @@ int gta4_fixes_get_skip_intro(void)
 void gta4_fixes_set_rp6_preset_mode(int preset_mode)
 {
     ensure_initialized();
-    const int norm = (preset_mode >= 0 && preset_mode <= 3) ? preset_mode : -1;
-    g_rp6_preset_mode.store(norm);
-    if (norm >= 0 && norm <= 3) {
+    const int norm = (preset_mode >= 0 && preset_mode <= 3) ? ((preset_mode >= 2) ? 2 : preset_mode) : 0;
+    g_rp6_preset_mode.store(norm, std::memory_order_release);
+
 #if defined(__APPLE__)
-        const int hi_sh = (norm >= 2) ? 1 : 0;
-        const int ns_en = (norm >= 2) ? 1 : 0;
+    const int hi_sh = (norm >= 2) ? 1 : 0;
+    const int ns_en = (norm >= 1) ? 1 : 0;
 #else
-        const char *hrs_env = getenv("GTA4_HIGH_RES_SHADOWS");
-        const int hi_sh = (hrs_env && hrs_env[0]) ? ((hrs_env[0] == '1') ? 1 : 0) : ((norm >= 2) ? 1 : 0);
-        const char *ns_env = getenv("GTA4_NIGHT_SHADOWS");
-        const int ns_en = (ns_env && ns_env[0]) ? ((atoi(ns_env) > 0) ? 1 : 0) : ((norm >= 2) ? 1 : 0);
+    const char *hrs_env = getenv("GTA4_HIGH_RES_SHADOWS");
+    const int hi_sh = (hrs_env && hrs_env[0]) ? ((hrs_env[0] == '1') ? 1 : 0) : ((norm >= 2) ? 1 : 0);
+    const char *ns_env = getenv("GTA4_NIGHT_SHADOWS");
+    const int ns_en = (ns_env && ns_env[0]) ? ((atoi(ns_env) > 0) ? 1 : 0) : ((norm >= 1) ? 1 : 0);
 #endif
-        g_cfg.force_shadow_filter           = GTA4_SHADOW_FILTER_4TAP;
-        g_cfg.shadow_softness               = 1.5f;
-        g_cfg.shadow_bias                   = 5.0f;
-        g_cfg.extra_dynamic_shadows         = 0;
-        g_cfg.dynamic_shadow_for_trees      = 0;
-        g_cfg.high_resolution_shadows       = hi_sh;
-        g_cfg.high_resolution_night_shadows = ns_en;
-        g_cfg.vehicle_night_shadows         = ns_en;
-        const char *af16_env = getenv("GTA4_ULTRA_AF16");
-        const int allow_af16 = (af16_env && af16_env[0] == '1') ? 1 : 0;
-        g_cfg.anisotropic_filter            = (norm == 1) ? 4 : ((norm >= 2 && allow_af16) ? 16 : 8);
-        g_cfg.aa_mode                       = GTA4_AA_FXAA;
+    g_cfg.force_shadow_filter           = GTA4_SHADOW_FILTER_4TAP;
+    g_cfg.shadow_softness               = (norm >= 2) ? 2.5f : 1.5f;
+    g_cfg.shadow_bias                   = (norm >= 2) ? 6.0f : 5.0f;
+    g_cfg.extra_dynamic_shadows         = 0;
+    g_cfg.dynamic_shadow_for_trees      = 0;
+    g_cfg.high_resolution_shadows       = hi_sh;
+    g_cfg.high_resolution_night_shadows = ns_en;
+    g_cfg.vehicle_night_shadows         = ns_en;
+    const char *af16_env = getenv("GTA4_ULTRA_AF16");
+    const int allow_af16 = (af16_env && af16_env[0] == '1') ? 1 : 0;
+    g_cfg.anisotropic_filter            = (norm >= 2 && (allow_af16 || norm == 2)) ? 16 : 8;
+    g_cfg.aa_mode                       = GTA4_AA_FXAA;
+
+#if !defined(_WIN32)
+    if (gta4_d3d9_set_drs_tier) {
+        gta4_d3d9_set_drs_tier(norm);
     }
+#endif
+    sync_console_plus_visual_knobs();
+    g_initial_guest_preset_applied.store(1, std::memory_order_release);
+    gta4_fixes_apply_guest_engine_preset();
 }
 
 int gta4_fixes_get_rp6_preset_mode(void)
@@ -1146,6 +1531,9 @@ void gta4_fixes_apply_guest_engine_preset(void)
         (prot & GTA4_PROT_WRITE) != 0) {
         wr8(GVA(0x01B328F0u), 1u);
     }
+
+    clamp_guest_cascade_tables(mode);
+    sync_console_plus_visual_knobs();
 
     /* Disable CMenuManager::m_PrefsClipCapture (CReplay background recording) by default
      * to avoid 90s ring-buffer scan decay during gameplay. Opt back in via GTA4_ENABLE_CLIP_CAPTURE=1
@@ -1954,36 +2342,26 @@ void gta4_fixes_on_frame_present(void)
 {
     ensure_initialized();
 
-    /* Apply preset + settings table right after engine init / settings load (all presets 0..3) */
+    /* Apply initial tier defaults ONCE at startup; never overwrite native Graphics/Audio/Display/Controls edits
+     * across >900 frames or loading transitions (changed only when explicitly switched from Android UI). */
     static uint32_t s_present_count = 0u;
     static int      s_prev_fps_limit = -1;
-    static int      s_onfoot_preset_applied = 0;
-    static int      s_prev_loading = 0;
-    static uint32_t s_post_load_countdown = 0u;
     s_present_count++;
     maybe_skip_startup_intro_screens(s_present_count);
     maybe_advance_direct_save_autoload(s_present_count);
-    const int cur_loading = (g_loading_active.load(std::memory_order_acquire) ||
-                             g_guest_loading_active.load(std::memory_order_acquire) ||
-                             g_autoload_transition_loading.load(std::memory_order_acquire)) ? 1 : 0;
     const int pmode = g_rp6_preset_mode.load();
-    if ((pmode >= 0 && pmode <= 3) &&
-        (s_present_count == 1u || s_present_count == 30u ||
-         s_present_count == 120u || s_present_count == 300u ||
-         s_present_count == 600u || s_present_count == 900u)) {
-        gta4_fixes_apply_guest_engine_preset();
-    }
-    if (cur_loading == 0 && s_prev_loading == 1) {
-        if (pmode >= 0 && pmode <= 3) {
-            gta4_fixes_apply_guest_engine_preset();
-        }
-        s_post_load_countdown = 60u;
-    } else if (s_post_load_countdown > 0u && --s_post_load_countdown == 0u) {
-        if (pmode >= 0 && pmode <= 3) {
-            gta4_fixes_apply_guest_engine_preset();
+    if (!g_initial_guest_preset_applied.load(std::memory_order_acquire) &&
+        (pmode >= 0 && pmode <= 3) &&
+        g_gta4_mem_base) {
+        uint32_t sentinel = 0u;
+        if (gta4_safe_rd32(GTA4_VA_EXE_SENTINEL, &sentinel) &&
+            sentinel == GTA4_EXE_SENTINEL_EXPECTED &&
+            gta4_va_writable(GTA4_VA_GFX_SETTINGS_MAIN, 4u)) {
+            if (g_initial_guest_preset_applied.exchange(1, std::memory_order_acq_rel) == 0) {
+                gta4_fixes_apply_guest_engine_preset();
+            }
         }
     }
-    s_prev_loading = cur_loading;
 
     /* Suppress modal SG_AUTO_SL_OVR prompt (bPromptBeforeAutosaveOverwrite at 0x019C1BA7)
      * and keep CMenuManager::m_PrefsClipCapture (0x01AF0EB8) disabled, throttled every 30 frames. */
@@ -2012,55 +2390,26 @@ void gta4_fixes_on_frame_present(void)
         }
     }
 
+    /* Fast check: keep UI/ortho/mouse-unprojection globals locked to native 3K display size */
+    if (g_gta4_mem_base) {
+        uint32_t nat_w = 0u, nat_h = 0u;
+        if (rf_query_native_ui_size(&nat_w, &nat_h)) {
+            uint32_t cur_mt_w = 0u, cur_mt_h = 0u, cur_sw = 0u, cur_sh = 0u;
+            const int ok_mt = gta4_safe_rd32(GTA4_VA_GRC_SCREEN_W_MT, &cur_mt_w) &&
+                              gta4_safe_rd32(GTA4_VA_GRC_SCREEN_H_MT, &cur_mt_h);
+            const int ok_sw = gta4_safe_rd32(GTA4_VA_SCREEN_W_I32, &cur_sw) &&
+                              gta4_safe_rd32(GTA4_VA_SCREEN_H_I32, &cur_sh);
+            if ((ok_mt && (cur_mt_w != nat_w || cur_mt_h != nat_h)) ||
+                (ok_sw && (cur_sw != nat_w || cur_sh != nat_h))) {
+                gta4_fixes_on_d3d9_reset_sync(GTA4_VA_D3D9_PRESENT_PARAMS, 0);
+            }
+        }
+    }
+
     update_touch_context_snapshot();
 
-    /* Step queued multi-frame direct-touch mouse click sequences (Pause Map LMB/RMB & Tw@ LMB tap) */
-#if !defined(_WIN32)
-    if (gta4_input_push_mouse_delta) {
-        int lmb_left = g_pause_lmb_hold_frames.load(std::memory_order_relaxed);
-        if (lmb_left > 0) {
-            if (lmb_left == 1) {
-                g_pause_lmb_hold_frames.store(0, std::memory_order_relaxed);
-                gta4_input_push_mouse_delta(0.0f, 0.0f, 0x00u, 0.0f);
-            } else {
-                g_pause_lmb_hold_frames.store(lmb_left - 1, std::memory_order_relaxed);
-                gta4_input_push_mouse_delta(0.0f, 0.0f, 0x01u, 0.0f);
-            }
-        }
-        int rmb_left = g_pause_rmb_hold_frames.load(std::memory_order_relaxed);
-        if (rmb_left > 0) {
-            if (rmb_left == 1) {
-                g_pause_rmb_hold_frames.store(0, std::memory_order_relaxed);
-                gta4_input_push_mouse_delta(0.0f, 0.0f, 0x00u, 0.0f);
-            } else {
-                g_pause_rmb_hold_frames.store(rmb_left - 1, std::memory_order_relaxed);
-                gta4_input_push_mouse_delta(0.0f, 0.0f, 0x02u, 0.0f);
-            }
-        }
-        int wp = g_whm_click_phase.load(std::memory_order_acquire);
-        if (wp > 0) {
-            if (wp == 1) {
-                /* Frame N: cursor delta already armed with btn=0 */
-                gta4_input_push_mouse_delta(0.0f, 0.0f, 0x00u, 0.0f);
-                g_whm_click_phase.store(2, std::memory_order_release);
-            } else if (wp == 2 || wp == 3) {
-                /* Frame N+1..N+2: hold LMB with zero delta */
-                gta4_input_push_mouse_delta(0.0f, 0.0f, 0x01u, 0.0f);
-                g_whm_click_phase.store(wp + 1, std::memory_order_release);
-            } else {
-                /* Frame N+3: release */
-                gta4_input_push_mouse_delta(0.0f, 0.0f, 0x00u, 0.0f);
-                g_whm_click_phase.store(0, std::memory_order_release);
-            }
-        }
-    }
-#endif
-    if (!s_onfoot_preset_applied && (pmode >= 0 && pmode <= 3) &&
-        (g_touch_context_word.load(std::memory_order_acquire) & 0xFull) == (uint64_t)GTA4_CTX_ON_FOOT) {
-        s_onfoot_preset_applied = 1;
-        gta4_fixes_apply_guest_engine_preset();
-    }
-
+    /* Step frame pacing below; all guest input/menu/map mutations run on Main Game Thread
+     * via gta4_fixes_on_main_thread_input_tick() inside shim_XInputGetState(0). */
     const int fps_limit = gta4_fixes_get_active_fps_limit();
     if (fps_limit != s_prev_fps_limit) {
         g_has_deadline = 0;
@@ -2294,6 +2643,378 @@ uint64_t gta4_fixes_get_touch_context_word(void)
     return g_touch_context_word.load(std::memory_order_acquire);
 }
 
+void gta4_fixes_on_d3d9_reset_sync(uint32_t pp_va, int map_drs_from_req)
+{
+    ensure_initialized();
+    if (!g_gta4_mem_base) return;
+
+    uint32_t nat_w = 0u, nat_h = 0u;
+    if (!rf_query_native_ui_size(&nat_w, &nat_h)) return;
+
+    if (map_drs_from_req && pp_va != 0u && gta4_va_readable(pp_va, 8u)) {
+        uint32_t req_w = 0u, req_h = 0u;
+        if (gta4_safe_rd32(pp_va + 0x00u, &req_w) &&
+            gta4_safe_rd32(pp_va + 0x04u, &req_h) &&
+            req_w >= 320u && req_w <= 8192u) {
+            uint8_t pause_flag = 0u, legal_done = 0u;
+            uint32_t pause_mode = 0u, pause_screen = 0u;
+            (void)gta4_safe_rd8(GTA4_VA_PAUSE_FLAG, &pause_flag);
+            (void)gta4_safe_rd32(GTA4_VA_PAUSE_MODE, &pause_mode);
+            (void)gta4_safe_rd32(GTA4_VA_PAUSE_SCREEN, &pause_screen);
+            (void)gta4_safe_rd8(GTA4_VA_LEGAL_DONE, &legal_done);
+            const int in_gfx_tab = (pause_flag != 0u && pause_mode != 2u && pause_mode != 6u &&
+                                    (pause_screen == 8u || pause_screen == 0x31u));
+            if (in_gfx_tab || (legal_done != 0u && req_w < nat_w)) {
+                const float ratio = (float)req_w / (float)nat_w;
+                const int tier = (ratio >= 0.90f) ? 2 : ((ratio >= 0.72f) ? 1 : 0);
+                g_rp6_preset_mode.store(tier, std::memory_order_release);
+#if !defined(_WIN32)
+                if (gta4_d3d9_set_drs_tier) {
+                    gta4_d3d9_set_drs_tier(tier);
+                }
+#endif
+                fprintf(stderr,
+                        "[rage_fixes] Mapped Graphics resolution %ux%u (ratio=%.2f) -> DRS tier %d; keeping UI locked at %ux%u\n",
+                        req_w, req_h, (double)ratio, tier, nat_w, nat_h);
+                fflush(stderr);
+            }
+        }
+    }
+
+    const float inv_w = 1.0f / (float)nat_w;
+    const float inv_h = 1.0f / (float)nat_h;
+    if (pp_va != 0u && gta4_va_writable(pp_va, 8u)) {
+        (void)gta4_safe_wr32(pp_va + 0x00u, nat_w);
+        (void)gta4_safe_wr32(pp_va + 0x04u, nat_h);
+    }
+    if (pp_va != GTA4_VA_D3D9_PRESENT_PARAMS && gta4_va_writable(GTA4_VA_D3D9_PRESENT_PARAMS, 8u)) {
+        (void)gta4_safe_wr32(GTA4_VA_D3D9_PRESENT_PARAMS + 0x00u, nat_w);
+        (void)gta4_safe_wr32(GTA4_VA_D3D9_PRESENT_PARAMS + 0x04u, nat_h);
+    }
+    (void)gta4_safe_wr32(GTA4_VA_GRC_SCREEN_W_MT, nat_w);
+    (void)gta4_safe_wr32(GTA4_VA_GRC_SCREEN_H_MT, nat_h);
+    (void)gta4_safe_wr32(GTA4_VA_GRC_SCREEN_W_RT, nat_w);
+    (void)gta4_safe_wr32(GTA4_VA_GRC_SCREEN_H_RT, nat_h);
+    (void)gta4_safe_wr32(GTA4_VA_SCREEN_W_I32, nat_w);
+    (void)gta4_safe_wr32(GTA4_VA_SCREEN_H_I32, nat_h);
+    (void)gta4_safe_wrf32(GTA4_VA_INV_SCREEN_W, inv_w);
+    (void)gta4_safe_wrf32(GTA4_VA_INV_SCREEN_H, inv_h);
+}
+
+static void rf_apply_map_zoom_delta(float zoom_delta)
+{
+    static const float kZoomTiers[6] = {
+        6540.0f, 5263.0f, 3986.0f, 2709.0f, 1175.0f, 650.0f
+    };
+    if (zoom_delta == 0.0f || !isfinite(zoom_delta)) return;
+    if (!gta4_va_writable(GTA4_VA_MAP_ZOOM_CUR, 16u)) return;
+
+    uint32_t cur_tier = 0u;
+    (void)gta4_safe_rd32(GTA4_VA_MAP_ZOOM_TIER_IDX, &cur_tier);
+    if (cur_tier > 5u) cur_tier = 0u;
+
+    int step = 0;
+    if (fabsf(zoom_delta) >= 0.90f) {
+        step = (zoom_delta > 0.0f) ? 1 : -1;
+        g_map_zoom_pinch_accum_bits.store(0, std::memory_order_relaxed);
+    } else {
+        float acc = bits_to_float(g_map_zoom_pinch_accum_bits.load(std::memory_order_relaxed)) + zoom_delta;
+        if (acc >= 0.45f) {
+            step = 1;
+            acc = 0.0f;
+        } else if (acc <= -0.45f) {
+            step = -1;
+            acc = 0.0f;
+        }
+        g_map_zoom_pinch_accum_bits.store(float_to_bits(acc), std::memory_order_relaxed);
+    }
+    if (step == 0) return;
+
+    int next_tier = (int)cur_tier + step;
+    if (next_tier < 0) next_tier = 0;
+    if (next_tier > 5) next_tier = 5;
+
+    const float target_zoom = kZoomTiers[next_tier];
+    (void)gta4_safe_wr32(GTA4_VA_MAP_ZOOM_TIER_IDX, (uint32_t)next_tier);
+    (void)gta4_safe_wrf32(GTA4_VA_MAP_ZOOM_TARGET, target_zoom);
+    (void)gta4_safe_wrf32(GTA4_VA_MAP_ZOOM_CUR, target_zoom);
+    (void)gta4_safe_wr8(GTA4_VA_MAP_ZOOM_LERP_DONE, 0u);
+}
+
+static int rf_map_norm_to_world_delta(CPU *cpu, float dx, float dy, float *out_wx, float *out_wy)
+{
+    if (!out_wx || !out_wy) return 0;
+    float zoom_cur = 6540.0f;
+    (void)gta4_safe_rdf32(GTA4_VA_MAP_ZOOM_CUR, &zoom_cur);
+    if (!isfinite(zoom_cur) || zoom_cur < 650.0f) zoom_cur = 650.0f;
+    if (zoom_cur > 6540.0f) zoom_cur = 6540.0f;
+
+    gta4_lifted_fn fn_map2w = cpu ? gta4_dispatch_lookup(0x012911E0u) : NULL;
+    if (fn_map2w && cpu && cpu->esp >= 0x00401000u && gta4_va_writable(cpu->esp - 64u, 64u)) {
+        const uint32_t saved_esp = cpu->esp;
+        const uint32_t scratch = saved_esp - 64u;
+        const uint32_t in0 = scratch + 0u;
+        const uint32_t in1 = scratch + 8u;
+        const uint32_t out0 = scratch + 16u;
+        const uint32_t out1 = scratch + 24u;
+        const uint32_t tmp_id = scratch + 32u;
+        (void)gta4_safe_wrf32(in0 + 0u, 0.5f);
+        (void)gta4_safe_wrf32(in0 + 4u, 0.5f);
+        (void)gta4_safe_wrf32(in1 + 0u, 0.5f + dx);
+        (void)gta4_safe_wrf32(in1 + 4u, 0.5f + dy);
+        (void)gta4_safe_wr32(tmp_id, 0xFFFFFFFFu);
+
+        CPU call_cpu = *cpu;
+        call_cpu.esp = scratch;
+        rf_push32(&call_cpu, tmp_id);
+        rf_push32(&call_cpu, out0);
+        rf_push32(&call_cpu, in0);
+        rf_push32(&call_cpu, 0u);
+        gta4_call_lifted_orig(fn_map2w, &call_cpu);
+
+        call_cpu = *cpu;
+        call_cpu.esp = scratch;
+        rf_push32(&call_cpu, tmp_id);
+        rf_push32(&call_cpu, out1);
+        rf_push32(&call_cpu, in1);
+        rf_push32(&call_cpu, 0u);
+        gta4_call_lifted_orig(fn_map2w, &call_cpu);
+
+        float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+        if (gta4_safe_rdf32(out0 + 0u, &x0) && gta4_safe_rdf32(out0 + 4u, &y0) &&
+            gta4_safe_rdf32(out1 + 0u, &x1) && gta4_safe_rdf32(out1 + 4u, &y1) &&
+            isfinite(x0) && isfinite(y0) && isfinite(x1) && isfinite(y1) &&
+            fabsf(x1 - x0) < 10000.0f && fabsf(y1 - y0) < 10000.0f) {
+            *out_wx = -(x1 - x0);
+            *out_wy = -(y1 - y0);
+            return 1;
+        }
+    }
+
+    float aspect = 16.0f / 10.0f;
+    uint32_t nw = 0u, nh = 0u;
+    if (rf_query_native_ui_size(&nw, &nh) && nh > 0u) {
+        aspect = (float)nw / (float)nh;
+    }
+    *out_wx = -dx * zoom_cur * aspect * 1.15f;
+    *out_wy =  dy * zoom_cur * 1.15f;
+    return 1;
+}
+
+static void rf_toggle_map_waypoint(CPU *cpu, float norm_x, float norm_y)
+{
+    uint32_t wp_handle = 0u;
+    (void)gta4_safe_rd32(GTA4_VA_PAUSE_WAYPOINT_HANDLE, &wp_handle);
+
+    gta4_lifted_fn fn_exists = cpu ? gta4_dispatch_lookup(0x01295790u) : NULL;
+    gta4_lifted_fn fn_clear  = cpu ? gta4_dispatch_lookup(0x0124F710u) : NULL;
+    gta4_lifted_fn fn_set    = cpu ? gta4_dispatch_lookup(0x0124F7A0u) : NULL;
+    if (!fn_exists || !fn_clear || !fn_set || !cpu || cpu->esp < 0x00401000u ||
+        !gta4_va_writable(cpu->esp - 64u, 64u)) {
+        return;
+    }
+
+    const uint32_t scratch = cpu->esp - 64u;
+    CPU call_cpu = *cpu;
+    call_cpu.esp = scratch;
+    rf_push32(&call_cpu, wp_handle);
+    rf_push32(&call_cpu, 0u);
+    gta4_call_lifted_orig(fn_exists, &call_cpu);
+    if ((call_cpu.eax & 0xFFu) != 0u) {
+        call_cpu = *cpu;
+        call_cpu.esp = scratch;
+        rf_push32(&call_cpu, 0u);
+        gta4_call_lifted_orig(fn_clear, &call_cpu);
+        return;
+    }
+
+    float wx = 0.0f, wy = 0.0f;
+    float dwx = 0.0f, dwy = 0.0f;
+    (void)gta4_safe_rdf32(GTA4_VA_MAP_POS_X, &wx);
+    (void)gta4_safe_rdf32(GTA4_VA_MAP_POS_Y, &wy);
+    if (rf_map_norm_to_world_delta(cpu, norm_x - 0.5f, norm_y - 0.5f, &dwx, &dwy)) {
+        wx -= dwx;
+        wy -= dwy;
+    }
+    const uint32_t out_vec = scratch + 32u;
+    call_cpu = *cpu;
+    call_cpu.esp = scratch;
+    rf_push32(&call_cpu, out_vec);
+    rf_push32(&call_cpu, 1u);
+    uint32_t wy_bits = 0u, wx_bits = 0u;
+    memcpy(&wy_bits, &wy, 4u);
+    memcpy(&wx_bits, &wx, 4u);
+    rf_push32(&call_cpu, wy_bits);
+    rf_push32(&call_cpu, wx_bits);
+    rf_push32(&call_cpu, 8u);
+    rf_push32(&call_cpu, 0u);
+    gta4_call_lifted_orig(fn_set, &call_cpu);
+}
+
+void gta4_fixes_on_main_thread_input_tick(void *cpu_ctx)
+{
+    ensure_initialized();
+    if (!g_gta4_mem_base) return;
+    CPU *cpu = (CPU *)cpu_ctx;
+    if (cpu && cpu->ebx == GVA(0x01B1D3B0u)) {
+        return; /* Skip duplicate merged-XInput call inside CPad::UpdatePads() */
+    }
+
+    /* 1. Fast native 3K UI/ortho/mouse-unprojection drift guard */
+    uint32_t nat_w = 0u, nat_h = 0u;
+    if (rf_query_native_ui_size(&nat_w, &nat_h)) {
+        uint32_t cur_mt_w = 0u, cur_mt_h = 0u, cur_sw = 0u, cur_sh = 0u;
+        const int ok_mt = gta4_safe_rd32(GTA4_VA_GRC_SCREEN_W_MT, &cur_mt_w) &&
+                          gta4_safe_rd32(GTA4_VA_GRC_SCREEN_H_MT, &cur_mt_h);
+        const int ok_sw = gta4_safe_rd32(GTA4_VA_SCREEN_W_I32, &cur_sw) &&
+                          gta4_safe_rd32(GTA4_VA_SCREEN_H_I32, &cur_sh);
+        if ((ok_mt && (cur_mt_w != nat_w || cur_mt_h != nat_h)) ||
+            (ok_sw && (cur_sw != nat_w || cur_sh != nat_h))) {
+            gta4_fixes_on_d3d9_reset_sync(GTA4_VA_D3D9_PRESENT_PARAMS, 0);
+        }
+    }
+
+    /* 2. Clear Pause Menu submenu focus when switching tabs via pills or top tab taps */
+    if (g_pause_clear_subfocus_req.exchange(0, std::memory_order_acq_rel) != 0) {
+        (void)gta4_safe_wr8(GTA4_VA_PAUSE_SUBMENU_FOCUS, 0u);
+    }
+
+    /* 3. Pure-Gamepad Pause Map Zoom (never touches CPad+0x328D) */
+    const float map_zd = rf_atomic_exchange_f32(&g_map_zoom_delta_bits, 0.0f);
+    if (map_zd != 0.0f) {
+        rf_apply_map_zoom_delta(map_zd);
+    }
+
+    /* 4. Pure-Gamepad Pause Map Pan / Fling (never touches CPad+0x328D) */
+    const float pan_dx = rf_atomic_exchange_f32(&g_map_pan_dx_bits, 0.0f);
+    const float pan_dy = rf_atomic_exchange_f32(&g_map_pan_dy_bits, 0.0f);
+    if ((pan_dx != 0.0f || pan_dy != 0.0f) &&
+        gta4_va_writable(GTA4_VA_MAP_POS_X, 8u) &&
+        gta4_va_writable(GTA4_VA_MAP_TARGET_X, 8u)) {
+        float wx = 0.0f, wy = 0.0f, dwx = 0.0f, dwy = 0.0f;
+        (void)gta4_safe_rdf32(GTA4_VA_MAP_POS_X, &wx);
+        (void)gta4_safe_rdf32(GTA4_VA_MAP_POS_Y, &wy);
+        if (rf_map_norm_to_world_delta(cpu, pan_dx, pan_dy, &dwx, &dwy)) {
+            wx += dwx;
+            wy += dwy;
+            if (!isfinite(wx)) wx = 0.0f;
+            if (!isfinite(wy)) wy = 0.0f;
+            if (wx < -2600.0f) wx = -2600.0f;
+            if (wx >  3200.0f) wx =  3200.0f;
+            if (wy < -2600.0f) wy = -2600.0f;
+            if (wy >  3200.0f) wy =  3200.0f;
+            (void)gta4_safe_wrf32(GTA4_VA_MAP_POS_X, wx);
+            (void)gta4_safe_wrf32(GTA4_VA_MAP_POS_Y, wy);
+            (void)gta4_safe_wrf32(GTA4_VA_MAP_TARGET_X, wx);
+            (void)gta4_safe_wrf32(GTA4_VA_MAP_TARGET_Y, wy);
+        }
+    }
+
+    /* 5. Pure-Gamepad Double-Tap Waypoint toggle */
+    if (g_map_waypoint_req.exchange(0, std::memory_order_acq_rel) != 0) {
+        const float wnx = bits_to_float(g_map_waypoint_nx_bits.load(std::memory_order_relaxed));
+        const float wny = bits_to_float(g_map_waypoint_ny_bits.load(std::memory_order_relaxed));
+        rf_toggle_map_waypoint(cpu, wnx, wny);
+    }
+
+    /* 6. Tw@ Browser click sequence & wheel */
+#if !defined(_WIN32)
+    if (gta4_input_push_mouse_delta) {
+        const float whm_wheel = rf_atomic_exchange_f32(&g_whm_pending_wheel_bits, 0.0f);
+        if (whm_wheel != 0.0f) {
+            gta4_input_push_mouse_delta(0.0f, 0.0f, 0x00u, whm_wheel);
+        }
+        const int wp = g_whm_click_phase.load(std::memory_order_acquire);
+        if (wp > 0) {
+            if (wp == 1) {
+                (void)gta4_safe_wr32(0x02247A74u, 0x00u);
+                gta4_input_push_mouse_delta(0.0f, 0.0f, 0x00u, 0.0f);
+                g_whm_click_phase.store(2, std::memory_order_release);
+            } else if (wp == 2 || wp == 3) {
+                (void)gta4_safe_wr32(0x02247A74u, 0x01u);
+                gta4_input_push_mouse_delta(0.0f, 0.0f, 0x01u, 0.0f);
+                g_whm_click_phase.store(wp + 1, std::memory_order_release);
+            } else {
+                (void)gta4_safe_wr32(0x02247A74u, 0x00u);
+                gta4_input_push_mouse_delta(0.0f, 0.0f, 0x00u, 0.0f);
+                g_whm_click_phase.store(0, std::memory_order_release);
+            }
+        }
+    }
+#endif
+
+    /* 7. 4-Frame RAGE Layer 4 menu click lifecycle (Hover -> LMB Down -> LMB Up/edge -> Case 4 fire -> Gamepad restore) */
+    int finished_menu_click = 0;
+    const float menu_wheel = rf_atomic_exchange_f32(&g_menu_wheel_bits, 0.0f);
+    const int mp = g_menu_click_phase.load(std::memory_order_acquire);
+    if (mp > 0) {
+        const float nx = bits_to_float(g_menu_target_nx_bits.load(std::memory_order_relaxed));
+        const float ny = bits_to_float(g_menu_target_ny_bits.load(std::memory_order_relaxed));
+        int32_t gx = 0, gy = 0;
+        float fx = 0.0f, fy = 0.0f;
+        rf_norm_to_guest_cursor(nx, ny, &gx, &gy, &fx, &fy);
+        rf_menu_apply_cursor_to_guest(gx, gy, fx, fy);
+        if (mp == 1) {
+            /* Invalidate prev cursor cache so CMenuManager refreshes hit-test even on repeated taps */
+            (void)gta4_safe_wrf32(0x019C2330u, -1.0f);
+            (void)gta4_safe_wrf32(0x019C2334u, -1.0f);
+            rf_menu_push_mouse_buttons_and_wheel(0x00u, 0.0f, 0);
+            g_menu_click_phase.store(2, std::memory_order_release);
+        } else if (mp == 2) {
+            rf_menu_push_mouse_buttons_and_wheel(0x01u, 0.0f, 0);
+            g_menu_click_phase.store(3, std::memory_order_release);
+        } else if (mp == 3) {
+            /* Falling edge (CUR ^ PREV) & PREV: keep KBM hover active so L_0176F150 sets edi+0x20d=1 */
+            rf_menu_push_mouse_buttons_and_wheel(0x00u, 0.0f, 0);
+            g_menu_click_phase.store(4, std::memory_order_release);
+        } else if (mp == 4) {
+            /* Keep KBM hover active one extra frame so L_0176F150 case 4 invokes callback [edi+0x218] */
+            rf_menu_push_mouse_buttons_and_wheel(0x00u, 0.0f, 0);
+            g_menu_click_phase.store(5, std::memory_order_release);
+        } else {
+            rf_menu_push_mouse_buttons_and_wheel(0x00u, 0.0f, 0);
+            g_menu_click_phase.store(0, std::memory_order_release);
+            finished_menu_click = 1;
+        }
+    } else if (g_menu_lmb_held.load(std::memory_order_acquire) != 0) {
+        const float nx = bits_to_float(g_menu_target_nx_bits.load(std::memory_order_relaxed));
+        const float ny = bits_to_float(g_menu_target_ny_bits.load(std::memory_order_relaxed));
+        int32_t gx = 0, gy = 0;
+        float fx = 0.0f, fy = 0.0f;
+        rf_norm_to_guest_cursor(nx, ny, &gx, &gy, &fx, &fy);
+        rf_menu_apply_cursor_to_guest(gx, gy, fx, fy);
+        rf_menu_push_mouse_buttons_and_wheel(0x01u, menu_wheel, 0);
+    } else if (g_menu_hover_req.exchange(0, std::memory_order_acq_rel) != 0) {
+        const float nx = bits_to_float(g_menu_target_nx_bits.load(std::memory_order_relaxed));
+        const float ny = bits_to_float(g_menu_target_ny_bits.load(std::memory_order_relaxed));
+        int32_t gx = 0, gy = 0;
+        float fx = 0.0f, fy = 0.0f;
+        rf_norm_to_guest_cursor(nx, ny, &gx, &gy, &fx, &fy);
+        (void)gta4_safe_wr32(GTA4_VA_MOUSE_X_PX, (uint32_t)gx);
+        (void)gta4_safe_wr32(GTA4_VA_MOUSE_Y_PX, (uint32_t)gy);
+        (void)gta4_safe_wrf32(GTA4_VA_FRONTEND_CURSOR_X, fx);
+        (void)gta4_safe_wrf32(GTA4_VA_FRONTEND_CURSOR_Y, fy);
+        rf_menu_push_mouse_buttons_and_wheel(0x00u, menu_wheel, 0);
+        finished_menu_click = 1;
+    } else if (menu_wheel != 0.0f) {
+        rf_menu_push_mouse_buttons_and_wheel(0x00u, menu_wheel, 0);
+        finished_menu_click = 1;
+    }
+
+    const int is_whm = (rf_range_ok(GTA4_VA_WHM_BROWSER_ACTIVE, 1u, 0) &&
+                        rd8(GTA4_VA_WHM_BROWSER_ACTIVE) != 0u) ? 1 : 0;
+    if (!g_physical_kbm_active.load(std::memory_order_relaxed) &&
+        !is_whm &&
+        !rf_is_synthetic_menu_touch_active()) {
+        if (gta4_get_input_mode_kbm() != 0) {
+            (void)gta4_set_input_mode_kbm(0);
+        }
+        if (finished_menu_click) {
+            (void)gta4_safe_wr8(GTA4_VA_MENU_HOVER_ACTIVE, 0u);
+        }
+    }
+}
+
 void gta4_fixes_on_direct_touch_cursor(float norm_x, float norm_y, int action, float wheel_delta)
 {
     ensure_initialized();
@@ -2303,29 +3024,24 @@ void gta4_fixes_on_direct_touch_cursor(float norm_x, float norm_y, int action, f
     if (norm_y < 0.0f) norm_y = 0.0f;
     if (norm_y > 1.0f) norm_y = 1.0f;
 
-    int32_t gw = 1520;
-    int32_t gh = 952;
-    if (rf_range_ok(0x0213CCECu, 4u, 0) && rf_range_ok(0x0213CCDCu, 4u, 0)) {
-        int32_t rw = (int32_t)rd32(0x0213CCECu);
-        int32_t rh = (int32_t)rd32(0x0213CCDCu);
-        if (rw >= 320 && rw <= 8192) gw = rw;
-        if (rh >= 200 && rh <= 8192) gh = rh;
-    }
-    int32_t gx = (int32_t)lroundf(norm_x * (float)gw);
-    int32_t gy = (int32_t)lroundf(norm_y * (float)gh);
-    if (gx < 0) gx = 0;
-    if (gx >= gw) gx = gw - 1;
-    if (gy < 0) gy = 0;
-    if (gy >= gh) gy = gh - 1;
-
-    if (rf_range_ok(0x02247A80u, 4u, 1)) wr32(0x02247A80u, (uint32_t)gx);
-    if (rf_range_ok(0x02247A8Cu, 4u, 1)) wr32(0x02247A8Cu, (uint32_t)gy);
-
+    /* Pure lock-free atomic mailbox: ZERO guest-memory writes on the JNI UI thread.
+     * All guest mutations run deterministically on the Main Game Thread inside
+     * gta4_fixes_on_main_thread_input_tick(). */
     const uint64_t cw = g_touch_context_word.load(std::memory_order_acquire);
     const uint32_t st = (uint32_t)(cw & 0xFull);
-    const int is_whm = (st == GTA4_CTX_WHM_BROWSER) || (rf_range_ok(0x024DBBE2u, 1u, 0) && rd8(0x024DBBE2u) != 0u);
+    const int is_pause_map_tab = ((cw & (1ull << 12)) != 0ull) ? 1 : 0;
+    const int is_whm = (st == GTA4_CTX_WHM_BROWSER) ||
+                       (rf_range_ok(GTA4_VA_WHM_BROWSER_ACTIVE, 1u, 0) && rd8(GTA4_VA_WHM_BROWSER_ACTIVE) != 0u);
+
+    if (action == 6) {
+        /* Pause Menu tab prev/next pill: clear submenu focus 0x022751CD on main thread */
+        g_pause_clear_subfocus_req.store(1, std::memory_order_release);
+        return;
+    }
 
     if (is_whm) {
+        int32_t gx = 0, gy = 0;
+        rf_norm_to_guest_cursor(norm_x, norm_y, &gx, &gy, NULL, NULL);
         const int32_t prev_x = g_whm_cur_x.exchange(gx, std::memory_order_relaxed);
         const int32_t prev_y = g_whm_cur_y.exchange(gy, std::memory_order_relaxed);
         const int32_t ddx = gx - prev_x;
@@ -2335,78 +3051,108 @@ void gta4_fixes_on_direct_touch_cursor(float norm_x, float norm_y, int action, f
             g_whm_pending_dy.fetch_add(ddy, std::memory_order_relaxed);
             g_whm_move_pending.store(1, std::memory_order_release);
         } else if (action == 1) {
-            /* Single source of truth: accumulate into override_GET_MOUSE_INPUT only (no double-push). */
             g_whm_pending_dx.fetch_add(ddx, std::memory_order_relaxed);
             g_whm_pending_dy.fetch_add(ddy, std::memory_order_relaxed);
             g_whm_move_pending.store(1, std::memory_order_release);
-#if !defined(_WIN32)
-            if (wheel_delta != 0.0f && gta4_input_push_mouse_delta) {
-                gta4_input_push_mouse_delta(0.0f, 0.0f, 0x00u, wheel_delta);
+            if (wheel_delta != 0.0f) {
+                rf_atomic_add_f32(&g_whm_pending_wheel_bits, wheel_delta);
             }
-#endif
         } else if (action == 2) {
             g_whm_pending_dx.fetch_add(ddx, std::memory_order_relaxed);
             g_whm_pending_dy.fetch_add(ddy, std::memory_order_relaxed);
             g_whm_move_pending.store(1, std::memory_order_release);
             g_whm_click_phase.store(1, std::memory_order_release);
-        } else if (action == 4) {
-#if !defined(_WIN32)
-            if (gta4_input_push_mouse_delta) {
-                gta4_input_push_mouse_delta(0.0f, 0.0f, 0x00u, wheel_delta);
-            }
-#endif
+        } else if (action == 4 && wheel_delta != 0.0f) {
+            rf_atomic_add_f32(&g_whm_pending_wheel_bits, wheel_delta);
         }
         return;
     }
 
-    if (st == GTA4_CTX_PAUSE_MENU_MAP) {
+    if (st == GTA4_CTX_PAUSE_MENU_MAP && is_pause_map_tab) {
         if (action == 0) {
-            g_pause_prev_gx.store(gx, std::memory_order_relaxed);
-            g_pause_prev_gy.store(gy, std::memory_order_relaxed);
-            g_pause_prev_valid.store(1, std::memory_order_release);
+            g_map_prev_nx_bits.store(float_to_bits(norm_x), std::memory_order_relaxed);
+            g_map_prev_ny_bits.store(float_to_bits(norm_y), std::memory_order_relaxed);
+            g_map_prev_valid.store(1, std::memory_order_release);
         } else if (action == 1) {
-            const int had_prev = g_pause_prev_valid.exchange(1, std::memory_order_acq_rel);
-            const int32_t px = g_pause_prev_gx.exchange(gx, std::memory_order_relaxed);
-            const int32_t py = g_pause_prev_gy.exchange(gy, std::memory_order_relaxed);
-#if !defined(_WIN32)
-            if (gta4_input_push_mouse_delta) {
-                const float dx = had_prev ? (float)(gx - px) : 0.0f;
-                const float dy = had_prev ? (float)(gy - py) : 0.0f;
-                const uint32_t btn_mask = (dx == 0.0f && dy == 0.0f && wheel_delta != 0.0f) ? 0x00u : 0x01u;
-                gta4_input_push_mouse_delta(dx, dy, btn_mask, wheel_delta);
+            const int had_prev = g_map_prev_valid.exchange(1, std::memory_order_acq_rel);
+            const float px = bits_to_float(g_map_prev_nx_bits.exchange(float_to_bits(norm_x), std::memory_order_relaxed));
+            const float py = bits_to_float(g_map_prev_ny_bits.exchange(float_to_bits(norm_y), std::memory_order_relaxed));
+            if (had_prev) {
+                rf_atomic_add_f32(&g_map_pan_dx_bits, norm_x - px);
+                rf_atomic_add_f32(&g_map_pan_dy_bits, norm_y - py);
             }
-#endif
+            if (wheel_delta != 0.0f) {
+                rf_atomic_add_f32(&g_map_zoom_delta_bits, wheel_delta);
+            }
         } else if (action == 2) {
-            /* 3-frame LMB click at (gx, gy) for Pause Menu top tabs & non-map list rows */
-            g_pause_prev_gx.store(gx, std::memory_order_relaxed);
-            g_pause_prev_gy.store(gy, std::memory_order_relaxed);
-            g_pause_prev_valid.store(1, std::memory_order_release);
-            g_pause_lmb_hold_frames.store(3, std::memory_order_release);
-#if !defined(_WIN32)
-            if (gta4_input_push_mouse_delta) {
-                gta4_input_push_mouse_delta(0.0f, 0.0f, 0x01u, 0.0f);
-            }
-#endif
+            /* Top tab strip tap from Pause Map: clear submenu focus & run 3-frame click on Main Thread */
+            g_map_prev_valid.store(0, std::memory_order_release);
+            g_pause_clear_subfocus_req.store(1, std::memory_order_release);
+            g_menu_target_nx_bits.store(float_to_bits(norm_x), std::memory_order_relaxed);
+            g_menu_target_ny_bits.store(float_to_bits(norm_y), std::memory_order_relaxed);
+            g_menu_lmb_held.store(0, std::memory_order_release);
+            g_menu_click_phase.store(1, std::memory_order_release);
         } else if (action == 3) {
-            /* 3-frame RMB waypoint click with zeroed (lX, lY) so map doesn't jump */
-            g_pause_rmb_hold_frames.store(3, std::memory_order_release);
-#if !defined(_WIN32)
-            if (gta4_input_push_mouse_delta) {
-                gta4_input_push_mouse_delta(0.0f, 0.0f, 0x02u, 0.0f);
-            }
-#endif
+            /* Double-tap waypoint toggle in pure Gamepad mode */
+            g_map_prev_valid.store(0, std::memory_order_release);
+            g_map_waypoint_nx_bits.store(float_to_bits(norm_x), std::memory_order_relaxed);
+            g_map_waypoint_ny_bits.store(float_to_bits(norm_y), std::memory_order_relaxed);
+            g_map_waypoint_req.store(1, std::memory_order_release);
         } else if (action == 4) {
-            g_pause_prev_valid.store(0, std::memory_order_release);
-#if !defined(_WIN32)
-            if (gta4_input_push_mouse_delta &&
-                g_pause_rmb_hold_frames.load(std::memory_order_relaxed) == 0 &&
-                g_pause_lmb_hold_frames.load(std::memory_order_relaxed) == 0) {
-                gta4_input_push_mouse_delta(0.0f, 0.0f, 0x00u, wheel_delta);
+            g_map_prev_valid.store(0, std::memory_order_release);
+            if (wheel_delta != 0.0f) {
+                rf_atomic_add_f32(&g_map_zoom_delta_bits, wheel_delta);
             }
-#endif
+        } else if (action == 5) {
+            /* Persistent +/- zoom pill */
+            rf_atomic_add_f32(&g_map_zoom_delta_bits, wheel_delta);
         }
         return;
     }
+
+    if (st == GTA4_CTX_FRONTEND_MENU || (st == GTA4_CTX_PAUSE_MENU_MAP && !is_pause_map_tab)) {
+        g_menu_target_nx_bits.store(float_to_bits(norm_x), std::memory_order_relaxed);
+        g_menu_target_ny_bits.store(float_to_bits(norm_y), std::memory_order_relaxed);
+
+        if (action == 0) {
+            g_menu_click_phase.store(0, std::memory_order_release);
+            g_menu_lmb_held.store(0, std::memory_order_release);
+            g_menu_hover_req.store(1, std::memory_order_release);
+        } else if (action == 1) {
+            g_menu_click_phase.store(0, std::memory_order_release);
+            g_menu_lmb_held.store(1, std::memory_order_release);
+            if (wheel_delta != 0.0f) {
+                rf_atomic_add_f32(&g_menu_wheel_bits, wheel_delta);
+            }
+        } else if (action == 2) {
+            g_menu_lmb_held.store(0, std::memory_order_release);
+            g_menu_click_phase.store(1, std::memory_order_release);
+        } else if (action == 4) {
+            g_menu_lmb_held.store(0, std::memory_order_release);
+            if (wheel_delta != 0.0f) {
+                rf_atomic_add_f32(&g_menu_wheel_bits, wheel_delta);
+            }
+        }
+        return;
+    }
+}
+
+void gta4_fixes_set_physical_kbm_active(int active)
+{
+    ensure_initialized();
+    const int en = active ? 1 : 0;
+    g_physical_kbm_active.store(en, std::memory_order_release);
+    if (!en && g_gta4_mem_base &&
+        !(rf_range_ok(GTA4_VA_WHM_BROWSER_ACTIVE, 1u, 0) && rd8(GTA4_VA_WHM_BROWSER_ACTIVE) != 0u) &&
+        !rf_is_synthetic_menu_touch_active()) {
+        (void)gta4_set_input_mode_kbm(0);
+        (void)gta4_safe_wr8(GTA4_VA_MENU_HOVER_ACTIVE, 0u);
+    }
+}
+
+int gta4_fixes_get_physical_kbm_active(void)
+{
+    return g_physical_kbm_active.load(std::memory_order_acquire) ? 1 : 0;
 }
 
 } /* extern "C" */

@@ -669,6 +669,17 @@ static int rgsc_qa_should_fire_frame(uint32_t cur_frame, const char *env_name,
     return 0;
 }
 
+typedef struct GTA4_ALIGN16 {
+    uint8_t bytes[offsetof(CPU, ic)];
+} rgsc_cpu_saved_t;
+
+static inline void rgsc_cpu_save(rgsc_cpu_saved_t *dst, const CPU *c) {
+    memcpy(dst->bytes, c, offsetof(CPU, ic));
+}
+static inline void rgsc_cpu_restore(CPU *c, const rgsc_cpu_saved_t *src) {
+    memcpy(c, src->bytes, offsetof(CPU, ic));
+}
+
 static void rgsc_qa_invoke_save(CPU *c, uint32_t slot_arg) {
     gta4_lifted_fn save_fn = gta4_dispatch_lookup(0x01257700u);
     if (!save_fn) return;
@@ -696,11 +707,12 @@ static void rgsc_qa_invoke_save(CPU *c, uint32_t slot_arg) {
             }
         }
     }
-    CPU saved = *c;
+    rgsc_cpu_saved_t saved;
+    rgsc_cpu_save(&saved, c);
     push32(c, slot_arg);
     push32(c, 0x0EFFFFFAu);
     save_fn(c);
-    *c = saved;
+    rgsc_cpu_restore(c, &saved);
 }
 
 static void rgsc_com_init_5(CPU *c) {
@@ -854,11 +866,12 @@ static void rgsc_qa_invoke_clear_room(CPU *c, uint32_t ped_handle) {
     /* GTAIV.exe 1.2.0.59 CLEAR_ROOM_FOR_CHAR(Ped): calls CPortalMgr::ClearRoom(0x01D24D60, ped_va). */
     gta4_lifted_fn fn = gta4_dispatch_lookup(0x01565BC0u);
     if (!fn) return;
-    CPU saved = *c;
+    rgsc_cpu_saved_t saved;
+    rgsc_cpu_save(&saved, c);
     push32(c, ped_handle);
     push32(c, 0x0EFFFFFAu);
     fn(c);
-    *c = saved;
+    rgsc_cpu_restore(c, &saved);
 }
 
 static void rgsc_qa_invoke_set_proofs(CPU *c, uint32_t ped_handle) {
@@ -866,7 +879,8 @@ static void rgsc_qa_invoke_set_proofs(CPU *c, uint32_t ped_handle) {
      * Verified in lifted .text L_0153C280 (RVA 0x007AC280 <= 0x00A72EFA). */
     gta4_lifted_fn fn = gta4_dispatch_lookup(0x0153C280u);
     if (!fn) return;
-    CPU saved = *c;
+    rgsc_cpu_saved_t saved;
+    rgsc_cpu_save(&saved, c);
     push32(c, 1u); /* meleeProof */
     push32(c, 1u); /* collisionProof */
     push32(c, 1u); /* explosionProof */
@@ -875,13 +889,14 @@ static void rgsc_qa_invoke_set_proofs(CPU *c, uint32_t ped_handle) {
     push32(c, ped_handle);
     push32(c, 0x0EFFFFFAu);
     fn(c);
-    *c = saved;
+    rgsc_cpu_restore(c, &saved);
 }
 
 static void rgsc_qa_invoke_teleport(CPU *c, uint32_t ped_va, float x, float y, float z) {
     gta4_lifted_fn fn = gta4_dispatch_lookup(0x012DE830u);
     if (!fn) return;
-    CPU saved = *c;
+    rgsc_cpu_saved_t saved;
+    rgsc_cpu_save(&saved, c);
     push32(c, 0u);
     push32(c, 1u);
     push32(c, 1u);
@@ -891,7 +906,7 @@ static void rgsc_qa_invoke_teleport(CPU *c, uint32_t ped_va, float x, float y, f
     push32(c, ped_va);
     push32(c, 0x0EFFFFFAu);
     fn(c);
-    *c = saved;
+    rgsc_cpu_restore(c, &saved);
 }
 
 static void rgsc_qa_orient_camera_level(CPU *c, uint32_t ped_va) {
@@ -903,24 +918,27 @@ static void rgsc_qa_orient_camera_level(CPU *c, uint32_t ped_va) {
     gta4_lifted_fn fn_heading = gta4_dispatch_lookup(0x01518B80u); /* SET_GAME_CAM_HEADING_Internal */
     gta4_lifted_fn fn_pitch   = gta4_dispatch_lookup(0x01518BB0u); /* SET_GAME_CAM_PITCH_Internal */
     if (fn_behind) {
-        CPU saved = *c;
+        rgsc_cpu_saved_t saved;
+        rgsc_cpu_save(&saved, c);
         push32(c, 0x0EFFFFFAu);
         fn_behind(c);
-        *c = saved;
+        rgsc_cpu_restore(c, &saved);
     }
     if (fn_heading) {
-        CPU saved = *c;
+        rgsc_cpu_saved_t saved;
+        rgsc_cpu_save(&saved, c);
         push32(c, qa_f2u(0.0f));
         push32(c, 0x0EFFFFFAu);
         fn_heading(c);
-        *c = saved;
+        rgsc_cpu_restore(c, &saved);
     }
     if (fn_pitch) {
-        CPU saved = *c;
+        rgsc_cpu_saved_t saved;
+        rgsc_cpu_save(&saved, c);
         push32(c, qa_f2u(0.0f));
         push32(c, 0x0EFFFFFAu);
         fn_pitch(c);
-        *c = saved;
+        rgsc_cpu_restore(c, &saved);
     }
 }
 
@@ -1106,25 +1124,27 @@ static void rgsc_qa_tick_scene_warp(CPU *c, uint32_t cur_frame) {
         /* 2. Stream target scene */
         gta4_lifted_fn fn_load_scene = gta4_dispatch_lookup(0x015479E0u);
         if (fn_load_scene) {
-            CPU saved = *c;
+            rgsc_cpu_saved_t saved;
+            rgsc_cpu_save(&saved, c);
             push32(c, qa_f2u(s_target_z));
             push32(c, qa_f2u(s_target_y));
             push32(c, qa_f2u(s_target_x));
             push32(c, 0x0EFFFFFAu);
             fn_load_scene(c);
-            *c = saved;
+            rgsc_cpu_restore(c, &saved);
         }
 
         /* 3. Request collision around target */
         gta4_lifted_fn fn_req_col = gta4_dispatch_lookup(0x01547C20u);
         if (fn_req_col) {
-            CPU saved = *c;
+            rgsc_cpu_saved_t saved;
+            rgsc_cpu_save(&saved, c);
             push32(c, qa_f2u(s_target_z));
             push32(c, qa_f2u(s_target_y));
             push32(c, qa_f2u(s_target_x));
             push32(c, 0x0EFFFFFAu);
             fn_req_col(c);
-            *c = saved;
+            rgsc_cpu_restore(c, &saved);
         }
 
         /* 4. Teleport player CPed outdoors, clear interior portal association, and orient camera level North */
@@ -1160,13 +1180,14 @@ static void rgsc_qa_tick_scene_warp(CPU *c, uint32_t cur_frame) {
             if ((s_qa_post_ticks % 20u) == 0u) {
                 gta4_lifted_fn fn_req_col = gta4_dispatch_lookup(0x01547C20u);
                 if (fn_req_col) {
-                    CPU saved = *c;
+                    rgsc_cpu_saved_t saved;
+                    rgsc_cpu_save(&saved, c);
                     push32(c, qa_f2u(s_target_z));
                     push32(c, qa_f2u(s_target_y));
                     push32(c, qa_f2u(s_target_x));
                     push32(c, 0x0EFFFFFAu);
                     fn_req_col(c);
-                    *c = saved;
+                    rgsc_cpu_restore(c, &saved);
                 }
                 rgsc_qa_invoke_teleport(c, ped_va, s_target_x, s_target_y, s_target_z + 1.0f);
             }

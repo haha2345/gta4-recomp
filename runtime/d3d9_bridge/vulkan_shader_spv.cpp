@@ -64,8 +64,11 @@ enum SpvOp : uint32_t {
     SpvOpImageSampleDrefImplicitLod = 89,
     SpvOpImageSampleDrefExplicitLod = 90,
     SpvOpImageRead                  = 98,
+    SpvOpImage                      = 100,
+    SpvOpImageQuerySizeLod          = 103,
     SpvOpConvertFToS            = 110,
     SpvOpConvertSToF            = 111,
+    SpvOpConvertUToF            = 112,
     SpvOpFNegate                = 127,
     SpvOpIAdd                   = 128,
     SpvOpFAdd                   = 129,
@@ -234,9 +237,11 @@ public:
     uint32_t t_v2i32_ = 0, t_v4i32_ = 0, t_fn_void_ = 0;
     uint32_t t_img_subpass_ = 0;
     bool     cap_input_att_ = false;
+    bool     cap_img_query_ = false;
     std::unordered_map<uint64_t, uint32_t> ptr_types_;
     std::unordered_map<uint64_t, uint32_t> arr_types_;
     std::unordered_map<uint32_t, uint32_t> img_types_;
+    std::unordered_map<uint32_t, uint32_t> depth_img_types_;
     std::unordered_map<uint32_t, uint32_t> samp_img_types_;
     std::unordered_map<uint32_t, uint32_t> samp_depth_img_types_;
 
@@ -336,10 +341,26 @@ public:
         if (it != samp_depth_img_types_.end()) return it->second;
         uint32_t img = alloc_id();
         emit_inst(sec_types_, SpvOpTypeImage, {img, t_f32_, dim, 1u, 0u, 0u, 1u, 0u});
+        depth_img_types_[dim] = img;
         uint32_t si = alloc_id();
         emit_inst(sec_types_, SpvOpTypeSampledImage, {si, img});
         samp_depth_img_types_[dim] = si;
         return si;
+    }
+
+    uint32_t query_tex_inv_size_2d(uint32_t si, bool is_depth) {
+        if (!cap_img_query_) {
+            emit_inst(sec_caps_, SpvOpCapability, {50u}); /* ImageQuery */
+            cap_img_query_ = true;
+        }
+        uint32_t img_ty = is_depth ? depth_img_types_[Dim2D] : img_types_[Dim2D];
+        uint32_t raw_img = alloc_id();
+        emit_inst(sec_body_, SpvOpImage, {img_ty, raw_img, si});
+        uint32_t sz_i = alloc_id();
+        emit_inst(sec_body_, SpvOpImageQuerySizeLod, {t_v2i32_, sz_i, raw_img, const_i32(0)});
+        uint32_t sz_f = unop(SpvOpConvertSToF, t_v2f32_, sz_i);
+        uint32_t safe_sz = ext(GLSL_NMax, t_v2f32_, {sz_f, const_v2f32(1.0f, 1.0f)});
+        return binop(SpvOpFDiv, t_v2f32_, const_v2f32(1.0f, 1.0f), safe_sz);
     }
 
     uint32_t vec_f32_type(uint32_t n) const {
@@ -519,11 +540,12 @@ public:
             t_u32_,   /* 9: ps_alpha_func */
             t_u32_,   /* 10: vs_clip_plane_mask */
             t_f32_,   /* 11: vs_point_size */
-            t_f32_    /* 12: vs_point_max */
+            t_f32_,   /* 12: vs_point_max */
+            t_v2f32_  /* 13: ps_rt_uv_scale */
         });
         decorate(pc_struct_, DecBlock);
-        static const uint32_t kOffs[13] = {0, 8, 12, 16, 24, 28, 32, 36, 40, 48, 52, 56, 60};
-        for (uint32_t m = 0; m < 13u; ++m) member_decorate(pc_struct_, m, DecOffset, kOffs[m]);
+        static const uint32_t kOffs[14] = {0, 8, 12, 16, 24, 28, 32, 36, 40, 48, 52, 56, 60, 64};
+        for (uint32_t m = 0; m < 14u; ++m) member_decorate(pc_struct_, m, DecOffset, kOffs[m]);
         pc_var_ = add_global_var(SC_PushConstant, pc_struct_);
     }
 
@@ -862,6 +884,7 @@ public:
             }
         }
         eff_sampler_mask_ = (ps_.is_ps && disable_depth && ps_.writes_depth) ? eff_samp_mask : ps_.sampler_mask;
+        prepass_r32f_and_schlick();
 
         /* Samplers (Set 1 combined image samplers, or Set 2 SubpassData input attachments) */
         const uint32_t lr_mask = ps_.is_ps ? (opts_.local_read_mask & eff_sampler_mask_) : 0u;
@@ -951,6 +974,216 @@ private:
     uint32_t ps_pointcoord_var_  = 0u;
     uint32_t ps_out_depth_var_   = 0u;
     uint32_t ps_l_depth_         = 0u;
+
+    /* R32F Vogel shadow + Schlick Fresnel tracking */
+    struct R32fTexInfo {
+        bool     active    = false;
+        uint8_t  samp_idx  = 0;
+        uint8_t  tap_start = 0;
+        uint8_t  tap_count = 0;
+        uint8_t  total_n   = 4;
+        uint32_t samp_id   = 0;
+        uint32_t uv_var    = 0;
+        uint32_t inv_var   = 0;
+        uint32_t z0_var    = 0;
+    };
+    struct RegShadowTrack {
+        uint8_t  kind  = 0; /* 0 = none, 1 = linear R32F shadow depth */
+        int8_t   sign  = 1;
+        uint16_t tex_i = 0;
+    };
+    std::vector<R32fTexInfo> r32f_tex_;
+    std::vector<RegShadowTrack> reg_shadow_; /* [reg * 4 + lane] */
+    std::vector<uint32_t> schlick_dp3_var_;     /* keyed by insn idx */
+    std::vector<uint32_t> schlick_tex_dp3_var_; /* keyed by texld insn idx */
+
+    void prepass_r32f_and_schlick() {
+        const size_t n = ps_.insns.size();
+        r32f_tex_.assign(n, R32fTexInfo{});
+        schlick_dp3_var_.assign(n, 0u);
+        schlick_tex_dp3_var_.assign(n, 0u);
+        if (!ps_.is_ps) return;
+
+        const uint32_t r32f_mask = opts_.r32f_shadow_samp_mask & eff_sampler_mask_ & ~opts_.hw_pcf_mask;
+        if (r32f_mask != 0u && opts_.r32f_vogel_taps > 0u) {
+            const uint8_t total_n = (opts_.r32f_vogel_taps >= 8u) ? 8u : 4u;
+            uint32_t cnt_per_s[16]{};
+            for (size_t idx = 0; idx < n; ++idx) {
+                if (idx < insn_live_.size() && !insn_live_[idx]) continue;
+                const auto &in = ps_.insns[idx];
+                if ((in.op == OP_TEXLD || in.op == OP_TEXLDL || in.op == OP_TEXLDD) && in.ops.size() >= 3u) {
+                    const uint32_t s = in.ops[2].rnum & 0xFu;
+                    if (((r32f_mask >> s) & 1u) != 0u &&
+                        ps_.samplers[s].stype != SAMP_CUBE && ps_.samplers[s].stype != SAMP_VOLUME) {
+                        cnt_per_s[s]++;
+                    }
+                }
+            }
+            uint32_t ord_per_s[16]{};
+            for (size_t idx = 0; idx < n; ++idx) {
+                if (idx < insn_live_.size() && !insn_live_[idx]) continue;
+                const auto &in = ps_.insns[idx];
+                if ((in.op == OP_TEXLD || in.op == OP_TEXLDL || in.op == OP_TEXLDD) && in.ops.size() >= 3u) {
+                    const uint32_t s = in.ops[2].rnum & 0xFu;
+                    if (((r32f_mask >> s) & 1u) != 0u && cnt_per_s[s] > 0u &&
+                        ps_.samplers[s].stype != SAMP_CUBE && ps_.samplers[s].stype != SAMP_VOLUME) {
+                        const uint32_t k = cnt_per_s[s];
+                        const uint32_t o = ord_per_s[s]++;
+                        R32fTexInfo info{};
+                        info.active    = true;
+                        info.samp_idx  = static_cast<uint8_t>(s);
+                        info.total_n   = total_n;
+                        if (k == 1u) {
+                            info.tap_start = 0u;
+                            info.tap_count = total_n;
+                        } else {
+                            uint8_t per = static_cast<uint8_t>(std::max<uint32_t>(1u, total_n / k));
+                            info.tap_start = static_cast<uint8_t>((o * per) % total_n);
+                            info.tap_count = per;
+                        }
+                        info.uv_var  = mod_.add_func_var(mod_.t_v2f32_, mod_.const_v2f32(0.0f, 0.0f));
+                        info.inv_var = mod_.add_func_var(mod_.t_v2f32_, mod_.const_v2f32(0.0f, 0.0f));
+                        info.z0_var  = mod_.add_func_var(mod_.t_f32_, mod_.const_f32(1.0f));
+                        r32f_tex_[idx] = info;
+                    }
+                }
+            }
+        }
+
+        if (opts_.enable_schlick_fresnel != 0u && opts_.schlick_refl_samp_mask != 0u) {
+            const uint32_t sch_m = opts_.schlick_refl_samp_mask & eff_sampler_mask_;
+            for (size_t idx = 0; idx < n; ++idx) {
+                if (idx < insn_live_.size() && !insn_live_[idx]) continue;
+                const auto &in = ps_.insns[idx];
+                if ((in.op == OP_TEXLD || in.op == OP_TEXLDL || in.op == OP_TEXLDD) && in.ops.size() >= 3u) {
+                    const uint32_t s = in.ops[2].rnum & 0xFu;
+                    if (((sch_m >> s) & 1u) == 0u) continue;
+                    std::vector<uint8_t> need_r(static_cast<size_t>(ps_.max_temp) + 2u, 0u);
+                    if (in.ops[1].rtype == REG_TEMP && in.ops[1].rnum < need_r.size()) {
+                        need_r[in.ops[1].rnum] = 1u;
+                    }
+                    ssize_t found_dp3 = -1;
+                    for (size_t j = idx; j-- > 0;) {
+                        if (j < insn_live_.size() && !insn_live_[j]) continue;
+                        const auto &pj = ps_.insns[j];
+                        if (pj.op == OP_DP3 && pj.ops.size() >= 3u &&
+                            pj.ops[1].token != pj.ops[2].token &&
+                            (pj.ops[1].rtype != pj.ops[2].rtype || pj.ops[1].rnum != pj.ops[2].rnum ||
+                             decode_swizzle(pj.ops[1].token) != decode_swizzle(pj.ops[2].token))) {
+                            if (pj.ops[0].rtype == REG_TEMP && pj.ops[0].rnum < need_r.size() && need_r[pj.ops[0].rnum]) {
+                                found_dp3 = static_cast<ssize_t>(j);
+                                break;
+                            }
+                            if (found_dp3 < 0 && (idx - j) <= 24u) {
+                                found_dp3 = static_cast<ssize_t>(j);
+                            }
+                        }
+                        if (insn_has_dst(pj.op) && !pj.ops.empty() && pj.ops[0].rtype == REG_TEMP &&
+                            pj.ops[0].rnum < need_r.size() && need_r[pj.ops[0].rnum]) {
+                            size_t sk = 1u;
+                            for (size_t k = sk; k < pj.ops.size(); ++k) {
+                                if (pj.ops[k].rtype == REG_TEMP && pj.ops[k].rnum < need_r.size()) {
+                                    need_r[pj.ops[k].rnum] = 1u;
+                                }
+                            }
+                        }
+                    }
+                    if (found_dp3 >= 0) {
+                        uint32_t dvar = schlick_dp3_var_[static_cast<size_t>(found_dp3)];
+                        if (!dvar) {
+                            dvar = mod_.add_func_var(mod_.t_f32_, mod_.const_f32(1.0f));
+                            schlick_dp3_var_[static_cast<size_t>(found_dp3)] = dvar;
+                        }
+                        schlick_tex_dp3_var_[idx] = dvar;
+                    }
+                }
+            }
+        }
+    }
+
+    static bool track_reg_slot(const Operand &op, uint32_t *out_base) {
+        if (op.rtype == REG_TEMP && op.rnum < 64u) { *out_base = op.rnum * 4u; return true; }
+        return false;
+    }
+
+    void clear_shadow_dst(const Operand &dst) {
+        uint32_t base = 0u;
+        if (!track_reg_slot(dst, &base) || base + 4u > reg_shadow_.size()) return;
+        const uint32_t wm = decode_wmask(dst.token);
+        for (uint32_t l = 0u; l < 4u; ++l) {
+            if ((wm >> l) & 1u) reg_shadow_[base + l] = RegShadowTrack{};
+        }
+    }
+
+    RegShadowTrack read_shadow_lane(const Operand &op, uint32_t lane) const {
+        uint32_t base = 0u;
+        if (!track_reg_slot(op, &base) || base + 4u > reg_shadow_.size()) return RegShadowTrack{};
+        uint32_t smod = decode_src_mod(op.token);
+        if (smod != SMOD_NONE && smod != SMOD_NEG) return RegShadowTrack{};
+        uint32_t sc = (decode_swizzle(op.token) >> (lane * 2u)) & 3u;
+        RegShadowTrack tk = reg_shadow_[base + sc];
+        if (tk.kind != 0u && smod == SMOD_NEG) tk.sign = static_cast<int8_t>(-tk.sign);
+        return tk;
+    }
+
+    uint32_t emit_vogel_cov(const R32fTexInfo &ti, uint32_t other_term, int8_t shadow_sgn, bool is_less_zero) {
+        /* Strictly FP32 IGN temporally-rotated Vogel disk PCF; NEVER OpImageSampleDref! */
+        uint32_t fc = ps_fragcoord_var_
+            ? mod_.load_var(mod_.t_v4f32_, ps_fragcoord_var_)
+            : mod_.const_v4f32_splat(0.5f);
+        uint32_t fxy = mod_.shuffle(mod_.t_v2f32_, fc, fc, {0u, 1u});
+        uint32_t frame_bits = mod_.binop(SpvOpShiftRightLogical, mod_.t_u32_,
+                                         mod_.load_pc(6u, mod_.t_u32_), mod_.const_u32(24u));
+        uint32_t frame_m = mod_.binop(SpvOpBitwiseAnd, mod_.t_u32_, frame_bits, mod_.const_u32(63u));
+        uint32_t frame_f = mod_.alloc_id();
+        emit_inst(mod_.sec_body_, SpvOpConvertUToF, {mod_.t_f32_, frame_f, frame_m});
+        uint32_t tf = mod_.binop(SpvOpFMul, mod_.t_f32_, frame_f, mod_.const_f32(5.588238f));
+        uint32_t fxy_t = mod_.binop(SpvOpFAdd, mod_.t_v2f32_, fxy, mod_.make_v2(tf, tf));
+        uint32_t ign_k = mod_.const_v2f32(0.06711056f, 0.00583715f);
+        uint32_t dt = mod_.binop(SpvOpDot, mod_.t_f32_, fxy_t, ign_k);
+        uint32_t fd = mod_.ext(GLSL_Fract, mod_.t_f32_, {dt});
+        uint32_t ign = mod_.ext(GLSL_Fract, mod_.t_f32_, {mod_.binop(SpvOpFMul, mod_.t_f32_, fd, mod_.const_f32(52.9829189f))});
+        uint32_t theta = mod_.binop(SpvOpFMul, mod_.t_f32_, ign, mod_.const_f32(6.2831853f));
+        uint32_t cs = mod_.ext(GLSL_Cos, mod_.t_f32_, {theta});
+        uint32_t sn = mod_.ext(GLSL_Sin, mod_.t_f32_, {theta});
+
+        uint32_t uv0 = mod_.load_var(mod_.t_v2f32_, ti.uv_var);
+        uint32_t inv_sz = mod_.load_var(mod_.t_v2f32_, ti.inv_var);
+        const float rad = (opts_.r32f_vogel_radius > 0.05f) ? opts_.r32f_vogel_radius : 1.5f;
+        const float bias = opts_.r32f_shadow_bias;
+        const uint8_t cnt = std::max<uint8_t>(1u, ti.tap_count);
+        const float inv_cnt = 1.0f / static_cast<float>(cnt);
+
+        uint32_t sum = 0u;
+        for (uint8_t k = 0u; k < cnt; ++k) {
+            const uint32_t gi = static_cast<uint32_t>(ti.tap_start + k);
+            const float rk = std::sqrt((static_cast<float>(gi) + 0.5f) / static_cast<float>(ti.total_n)) * rad;
+            const float ak = static_cast<float>(gi) * 2.39996323f;
+            const float dx = rk * std::cos(ak);
+            const float dy = rk * std::sin(ak);
+            uint32_t rx = mod_.binop(SpvOpFSub, mod_.t_f32_,
+                                     mod_.binop(SpvOpFMul, mod_.t_f32_, mod_.const_f32(dx), cs),
+                                     mod_.binop(SpvOpFMul, mod_.t_f32_, mod_.const_f32(dy), sn));
+            uint32_t ry = mod_.binop(SpvOpFAdd, mod_.t_f32_,
+                                     mod_.binop(SpvOpFMul, mod_.t_f32_, mod_.const_f32(dx), sn),
+                                     mod_.binop(SpvOpFMul, mod_.t_f32_, mod_.const_f32(dy), cs));
+            uint32_t off = mod_.binop(SpvOpFMul, mod_.t_v2f32_, mod_.make_v2(rx, ry), inv_sz);
+            uint32_t tuv = mod_.binop(SpvOpFAdd, mod_.t_v2f32_, uv0, off);
+            uint32_t tap4 = mod_.alloc_id();
+            emit_inst(mod_.sec_body_, SpvOpImageSampleExplicitLod,
+                      {mod_.t_v4f32_, tap4, ti.samp_id, tuv, ImgOpLod, mod_.const_f32(0.0f)});
+            uint32_t tz = mod_.extract(mod_.t_f32_, tap4, 0u);
+            if (bias != 0.0f) tz = mod_.binop(SpvOpFAdd, mod_.t_f32_, tz, mod_.const_f32(bias));
+            uint32_t cond_t = (shadow_sgn >= 0)
+                ? mod_.binop(SpvOpFAdd, mod_.t_f32_, other_term, tz)
+                : mod_.binop(SpvOpFSub, mod_.t_f32_, other_term, tz);
+            uint32_t pass = mod_.binop(is_less_zero ? SpvOpFOrdLessThan : SpvOpFOrdGreaterThanEqual,
+                                       mod_.t_bool_, cond_t, mod_.const_f32(0.0f));
+            uint32_t tv = mod_.select_val(mod_.t_f32_, pass, mod_.const_f32(1.0f), mod_.const_f32(0.0f));
+            sum = (sum == 0u) ? tv : mod_.binop(SpvOpFAdd, mod_.t_f32_, sum, tv);
+        }
+        return (cnt > 1u) ? mod_.binop(SpvOpFMul, mod_.t_f32_, sum, mod_.const_f32(inv_cnt)) : sum;
+    }
 
     std::vector<uint32_t> r_vars_;
     std::vector<uint32_t> hr_vars_;
@@ -1094,7 +1327,7 @@ private:
     bool setup_ps_io(bool emit_depth) {
         const uint32_t z4 = mod_.const_v4f32_splat(0.0f);
 
-        if (ps_.uses_vpos) {
+        if (ps_.uses_vpos || (opts_.r32f_vogel_taps > 0u && (opts_.r32f_shadow_samp_mask & eff_sampler_mask_ & ~opts_.hw_pcf_mask) != 0u)) {
             ps_fragcoord_var_ = mod_.add_global_var(SC_Input, mod_.t_v4f32_);
             mod_.decorate(ps_fragcoord_var_, DecBuiltIn, BuiltInFragCoord);
         }
@@ -1577,25 +1810,62 @@ private:
                     uv = mod_.binop(SpvOpVectorTimesScalar, mod_.t_v2f32_, uv, invw);
                     ref_z = mod_.binop(SpvOpFMul, mod_.t_f32_, ref_z, invw);
                 }
+                if (((opts_.rt_uv_scale_samp_mask >> s_idx) & 1u) != 0u) {
+                    uv = mod_.binop(SpvOpFMul, mod_.t_v2f32_, uv, mod_.load_pc(13u, mod_.t_v2f32_));
+                }
             }
+            const bool is_r32f_vogel = (i < r32f_tex_.size() && r32f_tex_[i].active && !is_hw_pcf);
             if (is_hw_pcf) {
-                uint32_t dref_res = mod_.alloc_id();
-                if (insn.op == OP_TEXLDL) {
-                    uint32_t lod = mod_.extract(mod_.t_f32_, cv, 3);
-                    emit_inst(mod_.sec_body_, SpvOpImageSampleDrefExplicitLod, {mod_.t_f32_, dref_res, si, uv, ref_z, ImgOpLod, lod});
-                } else if (insn.op == OP_TEXLDD && insn.ops.size() >= 5u) {
+                /* 4-tap hardware OpImageSampleDref* PCF for D24S8/D16 shadow maps (compareEnable=VK_TRUE) */
+                uint32_t inv_sz = mod_.query_tex_inv_size_2d(si, true);
+                uint32_t inv_x = mod_.extract(mod_.t_f32_, inv_sz, 0u);
+                uint32_t inv_y = mod_.extract(mod_.t_f32_, inv_sz, 1u);
+                static const float kPcf4[4][2] = {
+                    { 0.35f,  0.90f}, {-0.90f,  0.35f},
+                    {-0.35f, -0.90f}, { 0.90f, -0.35f}
+                };
+                uint32_t lod_v = (insn.op == OP_TEXLDL) ? mod_.extract(mod_.t_f32_, cv, 3) : 0u;
+                uint32_t dx_v = 0u, dy_v = 0u;
+                if (insn.op == OP_TEXLDD && insn.ops.size() >= 5u) {
                     uint32_t dx4 = read_src(i, insn.ops[3], 0xFu, false);
                     uint32_t dy4 = read_src(i, insn.ops[4], 0xFu, false);
-                    uint32_t dx = mod_.shuffle(mod_.t_v2f32_, dx4, dx4, {0u, 1u});
-                    uint32_t dy = mod_.shuffle(mod_.t_v2f32_, dy4, dy4, {0u, 1u});
-                    emit_inst(mod_.sec_body_, SpvOpImageSampleDrefExplicitLod, {mod_.t_f32_, dref_res, si, uv, ref_z, ImgOpGrad, dx, dy});
-                } else if (insn.op == OP_TEXLD && (insn.spec & 3u) == 2u) {
-                    uint32_t bias = mod_.extract(mod_.t_f32_, cv, 3);
-                    emit_inst(mod_.sec_body_, SpvOpImageSampleDrefImplicitLod, {mod_.t_f32_, dref_res, si, uv, ref_z, ImgOpBias, bias});
-                } else {
-                    emit_inst(mod_.sec_body_, SpvOpImageSampleDrefImplicitLod, {mod_.t_f32_, dref_res, si, uv, ref_z});
+                    dx_v = mod_.shuffle(mod_.t_v2f32_, dx4, dx4, {0u, 1u});
+                    dy_v = mod_.shuffle(mod_.t_v2f32_, dy4, dy4, {0u, 1u});
                 }
-                tex_res = mod_.splat_v4(dref_res);
+                uint32_t bias_v = (insn.op == OP_TEXLD && (insn.spec & 3u) == 2u) ? mod_.extract(mod_.t_f32_, cv, 3) : 0u;
+                uint32_t pcf_sum = 0u;
+                for (int ti = 0; ti < 4; ++ti) {
+                    uint32_t off = mod_.make_v2(
+                        mod_.binop(SpvOpFMul, mod_.t_f32_, inv_x, mod_.const_f32(kPcf4[ti][0])),
+                        mod_.binop(SpvOpFMul, mod_.t_f32_, inv_y, mod_.const_f32(kPcf4[ti][1])));
+                    uint32_t tuv = mod_.binop(SpvOpFAdd, mod_.t_v2f32_, uv, off);
+                    uint32_t dref_res = mod_.alloc_id();
+                    if (insn.op == OP_TEXLDL) {
+                        emit_inst(mod_.sec_body_, SpvOpImageSampleDrefExplicitLod, {mod_.t_f32_, dref_res, si, tuv, ref_z, ImgOpLod, lod_v});
+                    } else if (insn.op == OP_TEXLDD && insn.ops.size() >= 5u) {
+                        emit_inst(mod_.sec_body_, SpvOpImageSampleDrefExplicitLod, {mod_.t_f32_, dref_res, si, tuv, ref_z, ImgOpGrad, dx_v, dy_v});
+                    } else if (insn.op == OP_TEXLD && (insn.spec & 3u) == 2u) {
+                        emit_inst(mod_.sec_body_, SpvOpImageSampleDrefImplicitLod, {mod_.t_f32_, dref_res, si, tuv, ref_z, ImgOpBias, bias_v});
+                    } else {
+                        emit_inst(mod_.sec_body_, SpvOpImageSampleDrefImplicitLod, {mod_.t_f32_, dref_res, si, tuv, ref_z});
+                    }
+                    pcf_sum = (ti == 0) ? dref_res : mod_.binop(SpvOpFAdd, mod_.t_f32_, pcf_sum, dref_res);
+                }
+                uint32_t pcf_avg = mod_.binop(SpvOpFMul, mod_.t_f32_, pcf_sum, mod_.const_f32(0.25f));
+                tex_res = mod_.splat_v4(pcf_avg);
+            } else if (is_r32f_vogel) {
+                /* Daytime FMT_R32F: STRICT FP32 sample (NO OpImageSampleDref!), capture UV & inv_sz for Vogel compare-then-filter */
+                tex_res = mod_.alloc_id();
+                emit_inst(mod_.sec_body_, SpvOpImageSampleExplicitLod, {mod_.t_v4f32_, tex_res, si, uv, ImgOpLod, mod_.const_f32(0.0f)});
+                uint32_t inv_sz = mod_.query_tex_inv_size_2d(si, false);
+                r32f_tex_[i].samp_id = si;
+                mod_.store_var(r32f_tex_[i].uv_var, uv);
+                mod_.store_var(r32f_tex_[i].inv_var, inv_sz);
+                uint32_t z0 = mod_.extract(mod_.t_f32_, tex_res, 0u);
+                if (opts_.r32f_shadow_bias != 0.0f) {
+                    z0 = mod_.binop(SpvOpFAdd, mod_.t_f32_, z0, mod_.const_f32(opts_.r32f_shadow_bias));
+                }
+                mod_.store_var(r32f_tex_[i].z0_var, z0);
             } else {
                 if (insn.op == OP_TEXLDL) {
                     uint32_t lod = mod_.extract(mod_.t_f32_, cv, 3);
@@ -1634,12 +1904,41 @@ private:
         }
 
         const bool is_depth_samp = ps_.is_ps && (((opts_.depth_sampler_mask >> s_idx) & 1u) != 0u);
-        const bool tex_res_fp16 = ps_.is_ps && !is_depth_samp && fp16_.enabled && !opts_.disable_fp16 && !fp16_.is_fp32_out[i];
+        const bool is_r32f_s     = (i < r32f_tex_.size() && r32f_tex_[i].active && !is_hw_pcf);
+        const bool tex_res_fp16  = ps_.is_ps && !is_depth_samp && !is_r32f_s && fp16_.enabled && !opts_.disable_fp16 && !fp16_.is_fp32_out[i];
         uint32_t sswiz = decode_swizzle(samp.token);
         if (sswiz != 0xE4u) {
             tex_res = mod_.shuffle(mod_.t_v4f32_, tex_res, tex_res, {sswiz & 3u, (sswiz >> 2) & 3u, (sswiz >> 4) & 3u, (sswiz >> 6) & 3u}, tex_res_fp16);
         }
+        /* Schlick Fresnel clearcoat: F = 0.04 + 0.96 * pow(1 - saturate(|dot(N, V)|), 5) on RGB, preserve Alpha */
+        if (ps_.is_ps && i < schlick_tex_dp3_var_.size() && schlick_tex_dp3_var_[i] != 0u) {
+            uint32_t ndv = mod_.load_var(mod_.t_f32_, schlick_tex_dp3_var_[i]);
+            uint32_t sat_nv = mod_.ext(GLSL_NClamp, mod_.t_f32_, {mod_.ext(GLSL_FAbs, mod_.t_f32_, {ndv}), mod_.const_f32(0.0f), mod_.const_f32(1.0f)});
+            uint32_t om  = mod_.binop(SpvOpFSub, mod_.t_f32_, mod_.const_f32(1.0f), sat_nv);
+            uint32_t om2 = mod_.binop(SpvOpFMul, mod_.t_f32_, om, om);
+            uint32_t om5 = mod_.binop(SpvOpFMul, mod_.t_f32_, mod_.binop(SpvOpFMul, mod_.t_f32_, om2, om2), om);
+            uint32_t fresnel = mod_.binop(SpvOpFAdd, mod_.t_f32_, mod_.const_f32(0.04f),
+                                          mod_.binop(SpvOpFMul, mod_.t_f32_, mod_.const_f32(0.96f), om5));
+            uint32_t r = mod_.binop(SpvOpFMul, mod_.t_f32_, mod_.extract(mod_.t_f32_, tex_res, 0u, tex_res_fp16), fresnel);
+            uint32_t g = mod_.binop(SpvOpFMul, mod_.t_f32_, mod_.extract(mod_.t_f32_, tex_res, 1u, tex_res_fp16), fresnel);
+            uint32_t b = mod_.binop(SpvOpFMul, mod_.t_f32_, mod_.extract(mod_.t_f32_, tex_res, 2u, tex_res_fp16), fresnel);
+            uint32_t a = mod_.extract(mod_.t_f32_, tex_res, 3u, tex_res_fp16);
+            tex_res = mod_.make_v4(r, g, b, a);
+        }
         write_dst(i, dst, tex_res, tex_res_fp16);
+        if (is_r32f_s) {
+            uint32_t base = 0u;
+            if (track_reg_slot(dst, &base) && base + 4u <= reg_shadow_.size()) {
+                const uint32_t wm = decode_wmask(dst.token);
+                for (uint32_t l = 0u; l < 4u; ++l) {
+                    if ((wm >> l) & 1u) {
+                        reg_shadow_[base + l] = RegShadowTrack{1u, 1, static_cast<uint16_t>(i)};
+                    }
+                }
+            }
+        } else {
+            clear_shadow_dst(dst);
+        }
     }
 
     void emit_matrix_mul(size_t i, const Instruction &insn, int rows, int cols) {
@@ -1673,6 +1972,7 @@ private:
     bool emit_body(std::string &err) {
         const uint32_t z4 = mod_.const_v4f32_splat(0.0f);
         const uint32_t o4 = mod_.const_v4f32_splat(1.0f);
+        reg_shadow_.assign(64u * 4u, RegShadowTrack{});
 
         for (size_t i = 0; i < ps_.insns.size(); ++i) {
             if (i < insn_live_.size() && !insn_live_[i]) continue;
@@ -1708,7 +2008,22 @@ private:
                                 (wm & 4u) ? 6u : 2u, (wm & 8u) ? 7u : 3u}));
                         }
                     } else {
+                        RegShadowTrack src_tks[4]{};
+                        if (!reg_shadow_.empty()) {
+                            for (uint32_t l = 0u; l < 4u; ++l) src_tks[l] = read_shadow_lane(insn.ops[1], l);
+                        }
                         write_dst(i, insn.ops[0], src(1, exec16), exec16);
+                        uint32_t base = 0u;
+                        const uint32_t dst_mod = decode_dst_mod(insn.ops[0].token);
+                        if (dst_mod == 0u && decode_dst_shift(insn.ops[0].token) == 0u &&
+                            track_reg_slot(insn.ops[0], &base) && base + 4u <= reg_shadow_.size()) {
+                            const uint32_t wm = decode_wmask(insn.ops[0].token);
+                            for (uint32_t l = 0u; l < 4u; ++l) {
+                                if ((wm >> l) & 1u) reg_shadow_[base + l] = src_tks[l];
+                            }
+                        } else {
+                            clear_shadow_dst(insn.ops[0]);
+                        }
                     }
                     break;
 
@@ -1729,8 +2044,70 @@ private:
                     }
                     break;
 
-                case OP_ADD: write_dst(i, insn.ops[0], mod_.binop(SpvOpFAdd, mod_.t_v4f32_, src(1, exec16), src(2, exec16), exec16), exec16); break;
-                case OP_SUB: write_dst(i, insn.ops[0], mod_.binop(SpvOpFSub, mod_.t_v4f32_, src(1, exec16), src(2, exec16), exec16), exec16); break;
+                case OP_ADD: {
+                    RegShadowTrack tk1[4]{}, tk2[4]{};
+                    if (!reg_shadow_.empty()) {
+                        for (uint32_t l = 0u; l < 4u; ++l) {
+                            tk1[l] = read_shadow_lane(insn.ops[1], l);
+                            tk2[l] = read_shadow_lane(insn.ops[2], l);
+                        }
+                    }
+                    bool any_sh = false;
+                    for (uint32_t l = 0u; l < 4u; ++l) {
+                        if (tk1[l].kind != 0u || tk2[l].kind != 0u) { any_sh = true; break; }
+                    }
+                    const bool op16 = any_sh ? false : exec16;
+                    write_dst(i, insn.ops[0], mod_.binop(SpvOpFAdd, mod_.t_v4f32_, src(1, op16), src(2, op16), op16), op16);
+                    uint32_t base = 0u;
+                    if (any_sh && decode_dst_mod(insn.ops[0].token) == 0u && decode_dst_shift(insn.ops[0].token) == 0u &&
+                        track_reg_slot(insn.ops[0], &base) && base + 4u <= reg_shadow_.size()) {
+                        const uint32_t wm = decode_wmask(insn.ops[0].token);
+                        for (uint32_t l = 0u; l < 4u; ++l) {
+                            if (!((wm >> l) & 1u)) continue;
+                            if (tk1[l].kind != 0u && tk2[l].kind == 0u)      reg_shadow_[base + l] = tk1[l];
+                            else if (tk2[l].kind != 0u && tk1[l].kind == 0u) reg_shadow_[base + l] = tk2[l];
+                            else                                             reg_shadow_[base + l] = RegShadowTrack{};
+                        }
+                    } else {
+                        clear_shadow_dst(insn.ops[0]);
+                    }
+                    break;
+                }
+                case OP_SUB: {
+                    RegShadowTrack tk1[4]{}, tk2[4]{};
+                    if (!reg_shadow_.empty()) {
+                        for (uint32_t l = 0u; l < 4u; ++l) {
+                            tk1[l] = read_shadow_lane(insn.ops[1], l);
+                            tk2[l] = read_shadow_lane(insn.ops[2], l);
+                        }
+                    }
+                    bool any_sh = false;
+                    for (uint32_t l = 0u; l < 4u; ++l) {
+                        if (tk1[l].kind != 0u || tk2[l].kind != 0u) { any_sh = true; break; }
+                    }
+                    const bool op16 = any_sh ? false : exec16;
+                    write_dst(i, insn.ops[0], mod_.binop(SpvOpFSub, mod_.t_v4f32_, src(1, op16), src(2, op16), op16), op16);
+                    uint32_t base = 0u;
+                    if (any_sh && decode_dst_mod(insn.ops[0].token) == 0u && decode_dst_shift(insn.ops[0].token) == 0u &&
+                        track_reg_slot(insn.ops[0], &base) && base + 4u <= reg_shadow_.size()) {
+                        const uint32_t wm = decode_wmask(insn.ops[0].token);
+                        for (uint32_t l = 0u; l < 4u; ++l) {
+                            if (!((wm >> l) & 1u)) continue;
+                            if (tk1[l].kind != 0u && tk2[l].kind == 0u) {
+                                reg_shadow_[base + l] = tk1[l];
+                            } else if (tk2[l].kind != 0u && tk1[l].kind == 0u) {
+                                RegShadowTrack nt = tk2[l];
+                                nt.sign = static_cast<int8_t>(-nt.sign);
+                                reg_shadow_[base + l] = nt;
+                            } else {
+                                reg_shadow_[base + l] = RegShadowTrack{};
+                            }
+                        }
+                    } else {
+                        clear_shadow_dst(insn.ops[0]);
+                    }
+                    break;
+                }
                 case OP_MUL: write_dst(i, insn.ops[0], mod_.binop(SpvOpFMul, mod_.t_v4f32_, src(1, exec16), src(2, exec16), exec16), exec16); break;
                 case OP_MAD: write_dst(i, insn.ops[0], mod_.ext(GLSL_Fma, mod_.t_v4f32_, {src(1, exec16), src(2, exec16), src(3, exec16)}, exec16), exec16); break;
                 case OP_MIN: write_dst(i, insn.ops[0], mod_.ext(GLSL_FMin, mod_.t_v4f32_, {src(1, exec16), src(2, exec16)}, exec16), exec16); break;
@@ -1778,10 +2155,15 @@ private:
                     break;
                 }
                 case OP_DP3: {
-                    uint32_t a = src(1, exec16), b = src(2, exec16);
-                    uint32_t a3 = mod_.shuffle(mod_.t_v3f32_, a, a, {0u, 1u, 2u}, exec16);
-                    uint32_t b3 = mod_.shuffle(mod_.t_v3f32_, b, b, {0u, 1u, 2u}, exec16);
-                    write_dst(i, insn.ops[0], mod_.splat_v4(mod_.binop(SpvOpDot, mod_.t_f32_, a3, b3, exec16), exec16), exec16);
+                    const bool keep_f32 = (i < schlick_dp3_var_.size() && schlick_dp3_var_[i] != 0u);
+                    const bool d16 = keep_f32 ? false : exec16;
+                    uint32_t a = src(1, d16), b = src(2, d16);
+                    uint32_t a3 = mod_.shuffle(mod_.t_v3f32_, a, a, {0u, 1u, 2u}, d16);
+                    uint32_t b3 = mod_.shuffle(mod_.t_v3f32_, b, b, {0u, 1u, 2u}, d16);
+                    uint32_t dv = mod_.binop(SpvOpDot, mod_.t_f32_, a3, b3, d16);
+                    if (keep_f32) mod_.store_var(schlick_dp3_var_[i], dv);
+                    write_dst(i, insn.ops[0], mod_.splat_v4(dv, d16), d16);
+                    clear_shadow_dst(insn.ops[0]);
                     break;
                 }
                 case OP_DP4: {
@@ -1798,27 +2180,119 @@ private:
                     write_dst(i, insn.ops[0], mod_.splat_v4(s, exec16), exec16);
                     break;
                 }
-                case OP_SLT: {
-                    uint32_t res16 = ps_.is_ps && fp16_.enabled && !fp16_.is_fp32_out[i];
-                    uint32_t cnd = mod_.binop(SpvOpFOrdLessThan, mod_.t_v4b_, src(1, exec16), src(2, exec16));
-                    write_dst(i, insn.ops[0], mod_.select_val(mod_.t_v4f32_, cnd, o4, z4, res16), res16);
-                    break;
-                }
+                case OP_SLT:
                 case OP_SGE: {
-                    uint32_t res16 = ps_.is_ps && fp16_.enabled && !fp16_.is_fp32_out[i];
-                    uint32_t cnd = mod_.binop(SpvOpFOrdGreaterThanEqual, mod_.t_v4b_, src(1, exec16), src(2, exec16));
-                    write_dst(i, insn.ops[0], mod_.select_val(mod_.t_v4f32_, cnd, o4, z4, res16), res16);
+                    const bool is_slt = (insn.op == OP_SLT);
+                    const uint32_t wm = decode_wmask(insn.ops[0].token);
+                    bool any_vogel = false;
+                    RegShadowTrack tk1[4]{}, tk2[4]{};
+                    if (!reg_shadow_.empty()) {
+                        for (uint32_t l = 0u; l < 4u; ++l) {
+                            if (!((wm >> l) & 1u)) continue;
+                            tk1[l] = read_shadow_lane(insn.ops[1], l);
+                            tk2[l] = read_shadow_lane(insn.ops[2], l);
+                            if ((tk1[l].kind != 0u) != (tk2[l].kind != 0u)) any_vogel = true;
+                        }
+                    }
+                    if (any_vogel) {
+                        uint32_t va = src(1, false), vb = src(2, false);
+                        uint32_t elems[4]{mod_.const_f32(0.0f), mod_.const_f32(0.0f), mod_.const_f32(0.0f), mod_.const_f32(0.0f)};
+                        const uint32_t sw1 = decode_swizzle(insn.ops[1].token), sw2 = decode_swizzle(insn.ops[2].token);
+                        for (uint32_t l = 0u; l < 4u; ++l) {
+                            if (!((wm >> l) & 1u)) continue;
+                            bool reused = false;
+                            for (uint32_t p = 0u; p < l; ++p) {
+                                if (((wm >> p) & 1u) &&
+                                    ((sw1 >> (l * 2u)) & 3u) == ((sw1 >> (p * 2u)) & 3u) &&
+                                    ((sw2 >> (l * 2u)) & 3u) == ((sw2 >> (p * 2u)) & 3u)) {
+                                    elems[l] = elems[p];
+                                    reused = true;
+                                    break;
+                                }
+                            }
+                            if (reused) continue;
+                            uint32_t al = mod_.extract(mod_.t_f32_, va, l);
+                            uint32_t bl = mod_.extract(mod_.t_f32_, vb, l);
+                            if ((tk1[l].kind != 0u) != (tk2[l].kind != 0u)) {
+                                const RegShadowTrack tk = (tk1[l].kind != 0u) ? tk1[l] : RegShadowTrack{1u, static_cast<int8_t>(-tk2[l].sign), tk2[l].tex_i};
+                                const auto &rti = r32f_tex_[tk.tex_i];
+                                uint32_t z0 = mod_.load_var(mod_.t_f32_, rti.z0_var);
+                                uint32_t base_diff = mod_.binop(SpvOpFSub, mod_.t_f32_, al, bl);
+                                uint32_t s_z0 = (tk.sign >= 0) ? z0 : mod_.unop(SpvOpFNegate, mod_.t_f32_, z0);
+                                uint32_t other = mod_.binop(SpvOpFSub, mod_.t_f32_, base_diff, s_z0);
+                                elems[l] = emit_vogel_cov(rti, other, tk.sign, is_slt);
+                            } else {
+                                uint32_t cnd = mod_.binop(is_slt ? SpvOpFOrdLessThan : SpvOpFOrdGreaterThanEqual,
+                                                          mod_.t_bool_, al, bl);
+                                elems[l] = mod_.select_val(mod_.t_f32_, cnd, mod_.const_f32(1.0f), mod_.const_f32(0.0f));
+                            }
+                        }
+                        write_dst(i, insn.ops[0], mod_.make_v4(elems[0], elems[1], elems[2], elems[3]), false);
+                    } else {
+                        uint32_t res16 = ps_.is_ps && fp16_.enabled && !fp16_.is_fp32_out[i];
+                        uint32_t cnd = mod_.binop(is_slt ? SpvOpFOrdLessThan : SpvOpFOrdGreaterThanEqual,
+                                                  mod_.t_v4b_, src(1, exec16), src(2, exec16));
+                        write_dst(i, insn.ops[0], mod_.select_val(mod_.t_v4f32_, cnd, o4, z4, res16), res16);
+                    }
+                    clear_shadow_dst(insn.ops[0]);
                     break;
                 }
                 case OP_CMP: {
-                    bool has_pp = (decode_dst_mod(insn.ops[0].token) & 2u) != 0u;
-                    bool cmp16 = ps_.is_ps && fp16_.enabled && !fp16_.is_fp32_sink_read[i][1] &&
-                                 (has_pp || !fp16_.is_operand_fp32(ps_, opts_.ps_allowed_loc_mask, i, 1, operand_needed_lanes(insn, 1), opts_.strict_fp16_taint == 0));
-                    bool val16 = ps_.is_ps && fp16_.enabled && !fp16_.is_fp32_sink_def[i] &&
-                                 (has_pp || (!fp16_.is_operand_fp32(ps_, opts_.ps_allowed_loc_mask, i, 2, operand_needed_lanes(insn, 2), opts_.strict_fp16_taint == 0) &&
-                                             !fp16_.is_operand_fp32(ps_, opts_.ps_allowed_loc_mask, i, 3, operand_needed_lanes(insn, 3), opts_.strict_fp16_taint == 0)));
-                    uint32_t cnd = mod_.binop(SpvOpFOrdGreaterThanEqual, mod_.t_v4b_, src(1, cmp16), z4);
-                    write_dst(i, insn.ops[0], mod_.select_val(mod_.t_v4f32_, cnd, src(2, val16), src(3, val16), val16), val16);
+                    const uint32_t wm = decode_wmask(insn.ops[0].token);
+                    bool any_vogel = false;
+                    RegShadowTrack tkc[4]{};
+                    if (!reg_shadow_.empty()) {
+                        for (uint32_t l = 0u; l < 4u; ++l) {
+                            if (!((wm >> l) & 1u)) continue;
+                            tkc[l] = read_shadow_lane(insn.ops[1], l);
+                            if (tkc[l].kind != 0u) any_vogel = true;
+                        }
+                    }
+                    if (any_vogel) {
+                        uint32_t vc = src(1, false), vg = src(2, false), vl = src(3, false);
+                        uint32_t covs[4]{};
+                        uint32_t elems[4]{mod_.const_f32(0.0f), mod_.const_f32(0.0f), mod_.const_f32(0.0f), mod_.const_f32(0.0f)};
+                        const uint32_t swc = decode_swizzle(insn.ops[1].token);
+                        for (uint32_t l = 0u; l < 4u; ++l) {
+                            if (!((wm >> l) & 1u)) continue;
+                            uint32_t cl = mod_.extract(mod_.t_f32_, vc, l);
+                            uint32_t gl = mod_.extract(mod_.t_f32_, vg, l);
+                            uint32_t ll = mod_.extract(mod_.t_f32_, vl, l);
+                            if (tkc[l].kind != 0u) {
+                                uint32_t cov = 0u;
+                                for (uint32_t p = 0u; p < l; ++p) {
+                                    if (((wm >> p) & 1u) && covs[p] != 0u &&
+                                        ((swc >> (l * 2u)) & 3u) == ((swc >> (p * 2u)) & 3u)) {
+                                        cov = covs[p];
+                                        break;
+                                    }
+                                }
+                                if (cov == 0u) {
+                                    const auto &rti = r32f_tex_[tkc[l].tex_i];
+                                    uint32_t z0 = mod_.load_var(mod_.t_f32_, rti.z0_var);
+                                    uint32_t s_z0 = (tkc[l].sign >= 0) ? z0 : mod_.unop(SpvOpFNegate, mod_.t_f32_, z0);
+                                    uint32_t other = mod_.binop(SpvOpFSub, mod_.t_f32_, cl, s_z0);
+                                    cov = emit_vogel_cov(rti, other, tkc[l].sign, false);
+                                }
+                                covs[l] = cov;
+                                elems[l] = mod_.ext(GLSL_FMix, mod_.t_f32_, {ll, gl, cov});
+                            } else {
+                                uint32_t cnd = mod_.binop(SpvOpFOrdGreaterThanEqual, mod_.t_bool_, cl, mod_.const_f32(0.0f));
+                                elems[l] = mod_.select_val(mod_.t_f32_, cnd, gl, ll);
+                            }
+                        }
+                        write_dst(i, insn.ops[0], mod_.make_v4(elems[0], elems[1], elems[2], elems[3]), false);
+                    } else {
+                        bool has_pp = (decode_dst_mod(insn.ops[0].token) & 2u) != 0u;
+                        bool cmp16 = ps_.is_ps && fp16_.enabled && !fp16_.is_fp32_sink_read[i][1] &&
+                                     (has_pp || !fp16_.is_operand_fp32(ps_, opts_.ps_allowed_loc_mask, i, 1, operand_needed_lanes(insn, 1), opts_.strict_fp16_taint == 0));
+                        bool val16 = ps_.is_ps && fp16_.enabled && !fp16_.is_fp32_sink_def[i] &&
+                                     (has_pp || (!fp16_.is_operand_fp32(ps_, opts_.ps_allowed_loc_mask, i, 2, operand_needed_lanes(insn, 2), opts_.strict_fp16_taint == 0) &&
+                                                 !fp16_.is_operand_fp32(ps_, opts_.ps_allowed_loc_mask, i, 3, operand_needed_lanes(insn, 3), opts_.strict_fp16_taint == 0)));
+                        uint32_t cnd = mod_.binop(SpvOpFOrdGreaterThanEqual, mod_.t_v4b_, src(1, cmp16), z4);
+                        write_dst(i, insn.ops[0], mod_.select_val(mod_.t_v4f32_, cnd, src(2, val16), src(3, val16), val16), val16);
+                    }
+                    clear_shadow_dst(insn.ops[0]);
                     break;
                 }
                 case OP_NRM: {
@@ -1930,6 +2404,7 @@ private:
                 }
 
                 case OP_ELSE: {
+                    std::fill(reg_shadow_.begin(), reg_shadow_.end(), RegShadowTrack{});
                     if (!cf_stack_.empty() && !cf_stack_.back().is_loop) {
                         auto &cf = cf_stack_.back();
                         mod_.emit_branch(cf.merge_lbl);
@@ -1955,6 +2430,7 @@ private:
 
                 case OP_REP:
                 case OP_LOOP: {
+                    std::fill(reg_shadow_.begin(), reg_shadow_.end(), RegShadowTrack{});
                     CfEntry cf;
                     cf.is_loop   = true;
                     cf.is_rep    = (insn.op == OP_REP);
@@ -2050,6 +2526,11 @@ private:
                     err = buf;
                     return false;
                 }
+            }
+            if (insn.op != OP_TEXLD && insn.op != OP_TEXLDL && insn.op != OP_TEXLDD &&
+                insn.op != OP_MOV && insn.op != OP_ADD && insn.op != OP_SUB &&
+                insn_has_dst(insn.op) && !insn.ops.empty()) {
+                clear_shadow_dst(insn.ops[0]);
             }
         }
         return true;
@@ -2262,11 +2743,16 @@ static void build_fs_blit_copy(std::vector<uint32_t> &out) {
     SpvModule m(true);
     uint32_t in_uv = m.add_global_var(SC_Input, m.t_v4f32_); m.decorate(in_uv, DecLocation, 2u);
     uint32_t o_col = m.add_global_var(SC_Output, m.t_v4f32_); m.decorate(o_col, DecLocation, 0u); m.relaxed(o_col, true);
+    uint32_t ubo   = m.add_ubo(0u, 1u, 1u); /* c0 = {uv_sx, uv_sy, 0, 0} */
     uint32_t samp  = m.add_sampler(1u, 0u, Dim2D);
-    uint32_t uv4 = m.load_var(m.t_v4f32_, in_uv);
-    uint32_t uv2 = m.shuffle(m.t_v2f32_, uv4, uv4, {0u, 1u});
-    uint32_t si  = m.load_var(m.sampled_img_type(Dim2D), samp);
-    uint32_t col = m.alloc_id();
+    uint32_t ptr   = m.alloc_id();
+    emit_inst(m.sec_body_, SpvOpAccessChain, {m.ptr_type(SC_Uniform, m.t_v4f32_), ptr, ubo, m.const_i32(0), m.const_i32(0)});
+    uint32_t p0    = m.load_var(m.t_v4f32_, ptr);
+    uint32_t uv_sc = m.shuffle(m.t_v2f32_, p0, p0, {0u, 1u});
+    uint32_t uv4   = m.load_var(m.t_v4f32_, in_uv);
+    uint32_t uv2   = m.binop(SpvOpFMul, m.t_v2f32_, m.shuffle(m.t_v2f32_, uv4, uv4, {0u, 1u}), uv_sc);
+    uint32_t si    = m.load_var(m.sampled_img_type(Dim2D), samp);
+    uint32_t col   = m.alloc_id();
     emit_inst(m.sec_body_, SpvOpImageSampleImplicitLod, {m.t_v4f32_, col, si, uv2});
     m.store_var(o_col, m.make_v4(m.extract(m.t_f32_, col, 0, true), m.extract(m.t_f32_, col, 1, true),
                                  m.extract(m.t_f32_, col, 2, true), m.const_f32(0.0f), true));
@@ -2278,19 +2764,23 @@ static void build_fs_sgsr_v1_5tap(std::vector<uint32_t> &out) {
     SpvModule m(true);
     uint32_t in_uv = m.add_global_var(SC_Input, m.t_v4f32_); m.decorate(in_uv, DecLocation, 2u);
     uint32_t o_col = m.add_global_var(SC_Output, m.t_v4f32_); m.decorate(o_col, DecLocation, 0u); m.relaxed(o_col, true);
-    uint32_t ubo   = m.add_ubo(0u, 1u, 1u); /* c0 = {inv_w, inv_h, sharpness, edge_thresh} */
+    uint32_t ubo   = m.add_ubo(0u, 1u, 2u); /* c0 = {inv_tex_w, inv_tex_h, sharpness, edge_thresh}, c1 = {uv_sx, uv_sy, 0, 0} */
     uint32_t samp  = m.add_sampler(1u, 0u, Dim2D);
 
     uint32_t ptr = m.alloc_id();
     emit_inst(m.sec_body_, SpvOpAccessChain, {m.ptr_type(SC_Uniform, m.t_v4f32_), ptr, ubo, m.const_i32(0), m.const_i32(0)});
     uint32_t params = m.load_var(m.t_v4f32_, ptr);
+    uint32_t ptr1 = m.alloc_id();
+    emit_inst(m.sec_body_, SpvOpAccessChain, {m.ptr_type(SC_Uniform, m.t_v4f32_), ptr1, ubo, m.const_i32(0), m.const_i32(1)});
+    uint32_t p1 = m.load_var(m.t_v4f32_, ptr1);
+    uint32_t uv_sc = m.shuffle(m.t_v2f32_, p1, p1, {0u, 1u});
     uint32_t inv_w = m.extract(m.t_f32_, params, 0);
     uint32_t inv_h = m.extract(m.t_f32_, params, 1);
     uint32_t sharp = m.extract(m.t_f32_, params, 2, true);
     uint32_t eth   = m.extract(m.t_f32_, params, 3, true);
 
     uint32_t uv4 = m.load_var(m.t_v4f32_, in_uv);
-    uint32_t uv  = m.shuffle(m.t_v2f32_, uv4, uv4, {0u, 1u});
+    uint32_t uv  = m.binop(SpvOpFMul, m.t_v2f32_, m.shuffle(m.t_v2f32_, uv4, uv4, {0u, 1u}), uv_sc);
     uint32_t si  = m.load_var(m.sampled_img_type(Dim2D), samp);
     auto tap = [&](float ox, float oy) -> uint32_t {
         uint32_t o = m.make_v2(m.binop(SpvOpFMul, m.t_f32_, inv_w, m.const_f32(ox)),
@@ -2572,22 +3062,31 @@ static void build_fs_sgsr2_convert(std::vector<uint32_t> &out) {
     uint32_t m3 = load_ubo_c(m, ubo, 4);
     uint32_t c5 = load_ubo_c(m, ubo, 5);
     uint32_t cur_jit = m.shuffle(m.t_v2f32_, c5, c5, {0u, 1u});
+    uint32_t uvs_raw = m.shuffle(m.t_v2f32_, c5, c5, {2u, 3u});
+    uint32_t uvs_ok  = m.binop(SpvOpFOrdGreaterThan, m.t_v2b_, uvs_raw, m.const_v2f32(0.0f, 0.0f));
+    uint32_t uv_s    = m.select_val(m.t_v2f32_, uvs_ok, uvs_raw, m.const_v2f32(1.0f, 1.0f));
     uint32_t iw = m.extract(m.t_f32_, c0, 0);
     uint32_t ih = m.extract(m.t_f32_, c0, 1);
     uint32_t cut = m.extract(m.t_f32_, c0, 2);
+    uint32_t uv_max = m.binop(SpvOpFSub, m.t_v2f32_, uv_s,
+        m.binop(SpvOpFMul, m.t_v2f32_, m.binop(SpvOpFMul, m.t_v2f32_, m.make_v2(iw, ih), uv_s), m.const_v2f32(0.5f, 0.5f)));
 
     uint32_t uv4 = m.load_var(m.t_v4f32_, in_uv);
     uint32_t uv  = m.shuffle(m.t_v2f32_, uv4, uv4, {0u, 1u});
     uint32_t si  = m.load_var(m.sampled_img_type(Dim2D), d_sam);
 
-    uint32_t min_d   = m.extract(m.t_f32_, sample_2d_lod0(m, si, uv, false), 0);
+    auto samp_scaled_d = [&](uint32_t vp_uv) -> uint32_t {
+        uint32_t suv = m.ext(GLSL_NClamp, m.t_v2f32_, {m.binop(SpvOpFMul, m.t_v2f32_, vp_uv, uv_s), m.const_v2f32(0.0f, 0.0f), uv_max});
+        return m.extract(m.t_f32_, sample_2d_lod0(m, si, suv, false), 0);
+    };
+    uint32_t min_d   = samp_scaled_d(uv);
     uint32_t best_uv = uv;
     static const int kCross4[4][2] = {{0, -1}, {0, 1}, {-1, 0}, {1, 0}};
     for (int i = 0; i < 4; ++i) {
         uint32_t n_uv = m.binop(SpvOpFAdd, m.t_v2f32_, uv, m.make_v2(
             m.binop(SpvOpFMul, m.t_f32_, iw, m.const_f32(static_cast<float>(kCross4[i][0]))),
             m.binop(SpvOpFMul, m.t_f32_, ih, m.const_f32(static_cast<float>(kCross4[i][1])))));
-        uint32_t nd = m.extract(m.t_f32_, sample_2d_lod0(m, si, n_uv, false), 0);
+        uint32_t nd = samp_scaled_d(n_uv);
         uint32_t closer = m.binop(SpvOpFOrdLessThan, m.t_bool_, nd, min_d);
         min_d   = m.select_val(m.t_f32_, closer, nd, min_d);
         best_uv = m.select_val(m.t_v2f32_, m.make_v2_bool(closer, closer), n_uv, best_uv);
@@ -2643,6 +3142,7 @@ static void build_fs_sgsr2_upscale(std::vector<uint32_t> &out) {
     uint32_t c0 = load_ubo_c(m, ubo, 0);
     uint32_t c1 = load_ubo_c(m, ubo, 1);
     uint32_t c2 = load_ubo_c(m, ubo, 2);
+    uint32_t c3 = load_ubo_c(m, ubo, 3);
     uint32_t inv_s = m.shuffle(m.t_v2f32_, c0, c0, {0u, 1u});
     uint32_t isw   = m.extract(m.t_f32_, c0, 0);
     uint32_t ish   = m.extract(m.t_f32_, c0, 1);
@@ -2651,6 +3151,11 @@ static void build_fs_sgsr2_upscale(std::vector<uint32_t> &out) {
     uint32_t sharp = m.extract(m.t_f32_, c1, 3, true);
     uint32_t alpha_base = m.extract(m.t_f32_, c2, 2, true);
     uint32_t gamma = m.extract(m.t_f32_, c2, 3, true);
+    uint32_t uvs_raw = m.shuffle(m.t_v2f32_, c3, c3, {0u, 1u});
+    uint32_t uvs_ok  = m.binop(SpvOpFOrdGreaterThan, m.t_v2b_, uvs_raw, m.const_v2f32(0.0f, 0.0f));
+    uint32_t uv_s    = m.select_val(m.t_v2f32_, uvs_ok, uvs_raw, m.const_v2f32(1.0f, 1.0f));
+    uint32_t uv_max  = m.binop(SpvOpFSub, m.t_v2f32_, uv_s,
+        m.binop(SpvOpFMul, m.t_v2f32_, m.binop(SpvOpFMul, m.t_v2f32_, m.make_v2(isw, ish), uv_s), m.const_v2f32(0.5f, 0.5f)));
 
     uint32_t uv4 = m.load_var(m.t_v4f32_, in_uv);
     uint32_t uv  = m.shuffle(m.t_v2f32_, uv4, uv4, {0u, 1u});
@@ -2664,7 +3169,8 @@ static void build_fs_sgsr2_upscale(std::vector<uint32_t> &out) {
         uint32_t tuv = m.binop(SpvOpFAdd, m.t_v2f32_, uv_unjit, m.make_v2(
             m.binop(SpvOpFMul, m.t_f32_, isw, m.const_f32(ox)),
             m.binop(SpvOpFMul, m.t_f32_, ish, m.const_f32(oy))));
-        uint32_t v = sample_2d_lod0(m, ic, tuv, true);
+        uint32_t stuv = m.ext(GLSL_NClamp, m.t_v2f32_, {m.binop(SpvOpFMul, m.t_v2f32_, tuv, uv_s), m.const_v2f32(0.0f, 0.0f), uv_max});
+        uint32_t v = sample_2d_lod0(m, ic, stuv, true);
         return m.shuffle(m.t_v3f32_, v, v, {0u, 1u, 2u}, true);
     };
     uint32_t cur_c = ctap(0.0f, 0.0f);
@@ -2688,7 +3194,8 @@ static void build_fs_sgsr2_upscale(std::vector<uint32_t> &out) {
     uint32_t bmax = m.binop(SpvOpFAdd, m.t_v3f32_, mu, m.binop(SpvOpVectorTimesScalar, m.t_v3f32_, sd, gamma, true), true);
 
     /* Motion-reprojected history sample (strict FP32 UV; align MV lookup with jittered depth/color layout!) */
-    uint32_t mvd = sample_2d_lod0(m, imv, uv_unjit, false);
+    uint32_t mv_uv = m.ext(GLSL_NClamp, m.t_v2f32_, {m.binop(SpvOpFMul, m.t_v2f32_, uv_unjit, uv_s), m.const_v2f32(0.0f, 0.0f), uv_max});
+    uint32_t mvd = sample_2d_lod0(m, imv, mv_uv, false);
     uint32_t mv  = m.shuffle(m.t_v2f32_, mvd, mvd, {0u, 1u});
     uint32_t conf = m.extract(m.t_f32_, mvd, 3);
     uint32_t prev_uv = m.binop(SpvOpFAdd, m.t_v2f32_, uv, mv);
