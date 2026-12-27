@@ -1,0 +1,129 @@
+{
+  "schema_version": "2.1.0",
+  "phase": "A",
+  "readiness_after_phaseA": 0.0417,
+  "open_p0_after_phaseA": 11,
+  "overall_status": "BLOCKED",
+  "decisions": {
+    "userdata_vault_topology": {
+      "decision_id": "D-A1",
+      "value": "external_canonical_single_source_of_truth (<Y700_GAME_DIR>/_y700_userdata/saves)",
+      "evidence_file": "docs/phases/evidence/phaseA/ma_6_3_export_manifest.json",
+      "evidence_sha256": "565792970524d17e5538284c37582bc3e643403a4bac4f24ebf655d425517724"
+    },
+    "migration_mechanism": {
+      "decision_id": "D-A2",
+      "value": "same_signature_bridge_apk_self_export_without_deleting_legacy_filesDir",
+      "evidence_file": "docs/phases/evidence/phaseA/ma_6_4_crosscheck.json",
+      "evidence_sha256": "3ad99e80b4deffe4e68680dd5148aec6f4670aff7dd9ba35d51262af45c199c3"
+    },
+    "signing_key_rotation": {
+      "decision_id": "D-A3",
+      "value": {
+        "method": "uninstall_reinstall_external_rsa4096_keychain",
+        "old_cert_sha256": "f8c950ad67b99a95edb88f063d55157bb940534ae8a2b89c8e06402cba047a64",
+        "new_cert_sha256": "53e2431b37f1f685e508a9efc50e7d985eb962c1c323bb5e125e5956f7c182da",
+        "match_ratio": 1.0,
+        "cert_rotated": true
+      },
+      "evidence_file": "docs/phases/evidence/phaseA/ma_6_7_post_reinstall_verify.json",
+      "evidence_sha256": "498e5f5371d3de6b5ad9d60da2c3be0ad01b9423d45f3d0cca70eddf33d4b8bc"
+    },
+    "old_key_disposed": {
+      "decision_id": "DEC-01",
+      "value": true,
+      "evidence_file": "docs/phases/evidence/phaseA/ma_7_1_old_key_disposed.json",
+      "evidence_sha256": "67de6e578366306f542fd514f20ece8013474cfb1564f5f2b50c94a7fd8de358"
+    },
+    "qa_profile_isolation": {
+      "decision_id": "D-A4",
+      "value": "userdata_profile=qa isolated in _y700_userdata/qa_sandbox; player manifest untouched",
+      "evidence_file": "docs/phases/evidence/phaseA/ma_6_9_qa_isolation.json",
+      "evidence_sha256": "4d773bbd1e419a7b9a99b0d81714f62da1fcd27429ef6ec1b1debee344d51970"
+    },
+    "l0_allowlists_removed": {
+      "decision_id": "D-A6",
+      "value": {
+        "allowlists_removed": true,
+        "tracked_secret_hits": 0,
+        "bash4_syntax_hits": 0,
+        "darwin_linuxism_hits": 0,
+        "hardcoded_pass_hits": 0
+      },
+      "evidence_file": "docs/phases/evidence/phaseA/ma_7_2_clean_l0_l1.json",
+      "evidence_sha256": "7ce34ffcef2d68006ed4f95328374ce266a9aa1164de86587849373d5511c478"
+    },
+    "gate_exit_code_contract": {
+      "decision_id": "D-A5",
+      "value": {
+        "PASS": 0,
+        "PENDING_future_phase": 0,
+        "FAIL": 1,
+        "BLOCKED": 2,
+        "CLI_PARSE_ERROR": 3
+      },
+      "evidence_file": "docs/phases/evidence/phaseA/ma_4_1_gates_lib_unit.log",
+      "evidence_sha256": "059135f408354910b642163283417ab217fd55aaefcc6dfb8491aec1778c765c"
+    },
+    "fault_injection_caught_ratio": {
+      "decision_id": "IronLaw-7",
+      "value": {
+        "caught": 24,
+        "total": 24,
+        "all_caught": true,
+        "positive_controls_passed": 5,
+        "positive_controls_total": 5
+      },
+      "evidence_file": "docs/phases/evidence/phaseA/ma_7_3_fault_injection_final.json",
+      "evidence_sha256": "c980247e97efd346c2a510f8df0fe5fedddbe1d65a2cab9467daeedd7cf266f0"
+    },
+    "ffmpeg_license": {
+      "decision_id": "DEC-07",
+      "value": {
+        "android_apk_archives_lgpl21": 5,
+        "android_gpl_hits": 0,
+        "android_nonfree_hits": 0,
+        "macos_local_homebrew_ffmpeg_disclosed": "GPL version 3 or later (local offline pre-verification only; do not redistribute)"
+      },
+      "evidence_file": "docs/phases/evidence/phaseA/ma_5_2_ffmpeg_license.json",
+      "evidence_sha256": "f84744747ecc0cf0d36916d117e0eb507b89c195ba2ce093e82ff6607b6fd606"
+    },
+    "drift_reassignment_to_phase_b": {
+      "decision_id": "D-A7",
+      "value": {
+        "closed_in_phaseA": [
+          "DRIFT-04",
+          "DRIFT-05"
+        ],
+        "reassigned_to_phaseB_WP_B1": [
+          "DRIFT-01",
+          "DRIFT-02",
+          "DRIFT-11"
+        ],
+        "reassigned_to_phaseC_WP_C1": [
+          "DRIFT-09"
+        ]
+      },
+      "evidence_file": "docs/phases/phase0_mac_build_and_lift_drift.json",
+      "evidence_sha256": "425f2f282e3b72492f7ff697a73b40cb8e891c13cecd4e06d620a363ab3ac72e"
+    },
+    "gap_status": {
+      "decision_id": "D-A10",
+      "value": {
+        "closed": [
+          "GAP-P0-11",
+          "GAP-P2-12"
+        ],
+        "partial": [
+          "GAP-P0-12",
+          "GAP-P0-14"
+        ],
+        "open_p0_after_phaseA": 11,
+        "readiness_after_phaseA": 0.0417,
+        "overall_status": "BLOCKED"
+      },
+      "evidence_file": "docs/phases/evidence/phaseA/ma_7_2_clean_l0_l1.json",
+      "evidence_sha256": "7ce34ffcef2d68006ed4f95328374ce266a9aa1164de86587849373d5511c478"
+    }
+  }
+}
