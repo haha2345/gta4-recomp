@@ -1,0 +1,19 @@
+Milestone: M0.1.1
+Commit SHA: f7a2114ad586d87b6c83c5bf8efb6bdfc5bff867
+Tag: v2.1-phase0-mac-base
+Checkboxes verified unchecked before commit: 46/46
+JSON validation: python3 -m json.tool docs/y700_gates_v2.json -> exit 0
+schema_version: 2.1.0
+git status --short docs/: <clean: "">
+
+git show --stat v2.1-phase0-mac-base:
+commit f7a2114ad586d87b6c83c5bf8efb6bdfc5bff867
+Author: haha2345 <24988090+haha2345@users.noreply.github.com>
+Date:   Sun Dec 27 11:49:05 2026 +0800
+
+    docs(y700): commit v2.1 pure-Mac + real-Y700 Phase 0 SSOT baseline
+
+ ...256\236\346\226\275\346\226\271\346\241\210.md" | 949 ++++++++++++---------
+ ...250\213\347\242\221\346\270\205\345\215\225.md" | 435 ++++++++++
+ docs/y700_gates_v2.json                            | 426 +++++++++
+ 3 files changed, 1414 insertions(+), 396 deletions(-)

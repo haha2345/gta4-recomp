@@ -1,0 +1,5 @@
+Milestone: M0.1.2
+Tag ref: refs/tags/v2.1-phase0-mac-base
+git rev-parse refs/tags/v2.1-phase0-mac-base: f7a2114ad586d87b6c83c5bf8efb6bdfc5bff867
+git rev-parse refs/tags/v2.1-phase0-mac-base^{commit}: f7a2114ad586d87b6c83c5bf8efb6bdfc5bff867
+git rev-parse --verify refs/tags/v2.1-phase0-mac-base: f7a2114ad586d87b6c83c5bf8efb6bdfc5bff867
