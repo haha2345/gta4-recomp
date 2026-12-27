@@ -137,3 +137,13 @@ __pycache__/
 *.pyo
 .pytest_cache/
 *.orig
+
+# === Archive Corpus & Phase 0 Evidence Allowlist ===
+*.7z
+*.7Z
+!docs/phases/evidence/
+!docs/phases/evidence/**
+!docs/phases/evidence/**/*.log
+!docs/phases/evidence/**/*.json
+!docs/phases/evidence/**/*.jsonl
+!docs/phases/evidence/**/*.txt

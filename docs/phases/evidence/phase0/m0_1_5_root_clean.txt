@@ -1,0 +1,9 @@
+Milestone: M0.1.5
+Removed 7 stale root files: dzn_check_d3d9.log gta4_dxvk_selftest_d3d9.log gta4_host_d3d9.log null.o rage_fixes.o smoke_test_d3d9.log vfs_hud_scaler.o
+Remaining root *.o / *.log count: 0
+git check-ignore phase0_audit_final.json: NOT ignored (exit 1)
+git check-ignore m0_1_1_ssot_commit.txt: NOT ignored (exit 1)
+git check-ignore m0_2_2_macos_smoke.log: NOT ignored (exit 1)
+git check-ignore dummy.7z: IGNORED (exit 0)
+git check-ignore dummy.7Z: IGNORED (exit 0)
+Verification: exit 0

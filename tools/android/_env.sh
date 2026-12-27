@@ -176,8 +176,20 @@ if [[ -z "$KOTLIN_COMPILER_JAR" || -z "$KOTLIN_STDLIB_JAR" ]]; then
         "${GRADLE_HOME:-$HOME/gradle-8.7}/lib"
     do
         [[ -d "$_cand_dir" ]] || continue
-        _kc="$(ls "$_cand_dir"/kotlin-compiler-embeddable-*.jar "$_cand_dir"/kotlin-compiler-*.jar "$_cand_dir"/kotlin-compiler.jar 2>/dev/null | head -n 1 || true)"
-        _ks="$(ls "$_cand_dir"/kotlin-stdlib-*.jar "$_cand_dir"/kotlin-stdlib.jar 2>/dev/null | grep -v -E 'jdk7|jdk8|sources|js' | head -n 1 || true)"
+        _kc=""
+        for _pat in 'kotlin-compiler-embeddable-*.jar' 'kotlin-compiler-*.jar' 'kotlin-compiler.jar'; do
+            _kc="$(find "$_cand_dir" -maxdepth 1 -type f -name "$_pat" 2>/dev/null | sort | head -n 1 || true)"
+            if [[ -n "$_kc" ]]; then
+                break
+            fi
+        done
+        _ks=""
+        for _pat in 'kotlin-stdlib-*.jar' 'kotlin-stdlib.jar'; do
+            _ks="$(find "$_cand_dir" -maxdepth 1 -type f -name "$_pat" 2>/dev/null | grep -v -E 'jdk7|jdk8|sources|js' | sort | head -n 1 || true)"
+            if [[ -n "$_ks" ]]; then
+                break
+            fi
+        done
         if [[ -n "$_kc" && -n "$_ks" ]]; then
             KOTLIN_COMPILER_JAR="$_kc"
             KOTLIN_STDLIB_JAR="$_ks"
@@ -185,7 +197,7 @@ if [[ -z "$KOTLIN_COMPILER_JAR" || -z "$KOTLIN_STDLIB_JAR" ]]; then
             break
         fi
     done
-    unset _cand_dir _kc _ks
+    unset _cand_dir _kc _ks _pat
 fi
 
 if [[ -z "${ADB_BIN:-}" ]]; then
@@ -208,3 +220,11 @@ if [[ -x "$SDK_HOME/cmake/3.22.1/bin/cmake" ]] && ! command -v cmake >/dev/null 
     export PATH="$SDK_HOME/cmake/3.22.1/bin:$PATH"
 fi
 export PATH="${JAVA_HOME:+$JAVA_HOME/bin:}$SDK_HOME/build-tools/$GTA4_BUILD_TOOLS_VER:$SDK_HOME/platform-tools:$PATH"
+export ADB_BIN
+export ADB="${ADB:-$ADB_BIN}"
+export NDK_TOOLCHAIN_BIN
+export KOTLIN_COMPILER_JAR
+export KOTLIN_STDLIB_JAR
+export GTA4_ANDROID_API
+export GTA4_BUILD_TOOLS_VER
+export GTA4_JOBS

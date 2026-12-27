@@ -1,0 +1,9 @@
+Milestone: M0.1.6
+Script: tools/qa/check_y700_arm64_isa.sh
+bash -n: exit 0
+Forbidden Linux-ism / Bash 4+ grep: 0 hits (exit 0)
+NEON legal cnt/abs/smax self-test: [PASS] neon_ok.o: SVE=0 MOPS=0 CSSC=0 (insns=6)
+CSSC negative test (rc=1): [FAIL] bad_cssc.o: SVE=0 MOPS=0 CSSC=1 (insns=2)
+SVE negative test (rc=1): [FAIL] bad_sve.o: SVE=2 MOPS=0 CSSC=0 (insns=3)
+MOPS negative test (rc=1): [FAIL] bad_mops.o: SVE=0 MOPS=2 CSSC=0 (insns=3)
+Verification: exit 0
