@@ -3,8 +3,8 @@
 #
 # Full GTAIV.exe (.text RVA 0x00001000..0x00A72EFA) static lift + dual-arch
 # parallel Clang compilation into:
-#   - build/lifted/libgta4_lifted_x64.a          (host x86_64, no ThinLTO)
-#   - build/android_arm64/libgta4_lifted_arm64.a (arm64-v8a cortex-x3 ThinLTO + NDK llvm-ar)
+#   - build/lifted/libgta4_lifted_x64.a          (host x86_64)
+#   - build/android_arm64/libgta4_lifted_arm64.a (arm64-v8a android-35 ARMv9.2-A +nosve cortex-x4 ThinLTO + NDK llvm-ar)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -36,7 +36,7 @@ X64_BUILD_DIR="$REPO_ROOT/build/lifted"
 X64_ARCHIVE="$X64_BUILD_DIR/libgta4_lifted_x64.a"
 
 NDK_BIN="$NDK_TOOLCHAIN_BIN"
-ARM64_CLANG="${GTA4_ARM64_CLANG:-$NDK_BIN/aarch64-linux-android29-clang}"
+ARM64_CLANG="${GTA4_ARM64_CLANG:-$NDK_BIN/aarch64-linux-android35-clang}"
 ARM64_AR="${GTA4_ARM64_AR:-$NDK_BIN/llvm-ar}"
 ARM64_OBJ_DIR="/tmp/gta4_lift_obj_arm64"
 ARM64_BUILD_DIR="$REPO_ROOT/build/android_arm64"
@@ -146,8 +146,8 @@ compile_and_archive() {
         ' _ {}
 
     local obj_count recompiled_count
-    obj_count="$(find "$obj_dir" -maxdepth 1 -name '*.o' | wc -l)"
-    recompiled_count="$(wc -l < "$recompiled_log")"
+    obj_count="$(find "$obj_dir" -maxdepth 1 -name '*.o' | wc -l | tr -d ' ')"
+    recompiled_count="$(wc -l < "$recompiled_log" | tr -d ' ')"
     echo "      Compiled $recompiled_count/$obj_count objects ($((obj_count - recompiled_count)) cached)."
 
     if [[ "$recompiled_count" -eq 0 && "$stale_removed" -eq 0 && -f "$archive_path" ]]; then
@@ -175,7 +175,7 @@ fi
 if [[ "$BUILD_TARGET" == "both" || "$BUILD_TARGET" == "arm64" ]]; then
     compile_and_archive "4/5 arm64-v8a" \
         "$ARM64_CLANG" "$ARM64_AR" "$ARM64_OBJ_DIR" "$ARM64_BUILD_DIR" "$ARM64_ARCHIVE" \
-        "-O3 -std=c11 -march=armv8.5-a+crypto+fp16+dotprod+rcpc+i8mm+bf16 -mtune=cortex-x3 -fomit-frame-pointer -fno-math-errno -fno-trapping-math -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections -flto=thin -fstrict-aliasing"
+        "-O3 -std=c11 -march=armv9.2-a+crypto+fp16+dotprod+rcpc3+i8mm+bf16+nosve -mtune=cortex-x4 -fomit-frame-pointer -ffixed-x28 -DGTA4_LIFTED_FIXED_X28=1 -fno-math-errno -fno-trapping-math -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections -flto=thin -fstrict-aliasing"
 fi
 
 echo "[5/5] Dual-arch lifted build complete (RECOMP_TODO=$TODO_COUNT)."

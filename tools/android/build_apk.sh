@@ -202,6 +202,11 @@ if [[ "${GTA4_ENABLE_BOLT:-1}" == "0" || "${GTA4_ENABLE_BOLT:-1}" == "OFF" ]]; t
     CMAKE_ENABLE_BOLT="OFF"
 fi
 
+if [[ -f "$CMAKE_DIR/CMakeCache.txt" ]] && ! grep -q '^ANDROID_PLATFORM:.*=android-35$' "$CMAKE_DIR/CMakeCache.txt"; then
+    echo "    [CMake] Refreshing stale ANDROID_PLATFORM cache in $CMAKE_DIR (-> android-35)..."
+    rm -rf "$CMAKE_DIR"
+fi
+
 CMAKE_ARGS=(
     -G Ninja
     -S "$REPO_ROOT/android/app/src/main/cpp"
@@ -209,7 +214,7 @@ CMAKE_ARGS=(
     -DCMAKE_TOOLCHAIN_FILE="$NDK_HOME/build/cmake/android.toolchain.cmake"
     -DCMAKE_BUILD_TYPE="$CMAKE_BUILD_TYPE"
     -DANDROID_ABI=arm64-v8a
-    -DANDROID_PLATFORM=android-29
+    -DANDROID_PLATFORM=android-35
     -DANDROID_STL=c++_shared
     -DGTA4_LINK_RUNTIME=ON
     -DGTA4_LINK_LIFTED_ARCHIVE=ON
@@ -251,8 +256,8 @@ PY
     --manifest "$APK_WORK/AndroidManifest.xml" \
     --min-sdk-version 29 \
     --target-sdk-version "$GTA4_ANDROID_API" \
-    --version-code 2 \
-    --version-name "2.1-phaseA-vault" \
+    --version-code 3 \
+    --version-name "2.1-phaseB-tso-blackbox" \
     --java "$APK_WORK/gen_java" \
     --auto-add-overlay \
     -o "$APK_WORK/base.apk" \
@@ -317,14 +322,12 @@ cp -f "$DEPS_DIR/sdl2/lib/libSDL2.so"          "$ABI_DIR/"
 cp -f "$DEPS_DIR/openal-soft/lib/libopenal.so" "$ABI_DIR/"
 cp -f "$LIBCPP_SHARED"                         "$ABI_DIR/"
 
+SYMBOLS_DIR="$BUILD_ROOT/symbols"
+mkdir -p "$SYMBOLS_DIR"
+
 if [[ "$BUILD_TYPE" == "release" && -x "$STRIP_BIN" ]]; then
-    if [[ -x "$NDK_BIN/llvm-objdump" && -f "$CMAKE_DIR/libgta4recomp.so" ]]; then
-        SVE_CNT="$("$NDK_BIN/llvm-objdump" -d "$CMAKE_DIR/libgta4recomp.so" 2>/dev/null | grep -cE '\bz[0-9]+\.' || true)"
-        echo "    Final linked libgta4recomp.so SVE_TOTAL=$SVE_CNT"
-        if [[ "$SVE_CNT" -ne 0 ]]; then
-            echo "[ERR] Non-zero SVE count in libgta4recomp.so: $SVE_CNT" >&2
-            exit 1
-        fi
+    if [[ -f "$CMAKE_DIR/libgta4recomp.so" ]]; then
+        bash "$REPO_ROOT/tools/qa/check_y700_arm64_isa.sh" "$CMAKE_DIR/libgta4recomp.so"
     fi
 
     if [[ "${GTA4_PGO_MODE:-}" == "use" && "$CMAKE_ENABLE_BOLT" == "ON" && -x "$NDK_BIN/llvm-bolt" && -f "${GTA4_PGO_PROFDATA:-}" ]]; then
@@ -362,10 +365,8 @@ if [[ "$BUILD_TYPE" == "release" && -x "$STRIP_BIN" ]]; then
                 echo "    [BOLT] Validation failed: DT_NEEDED count too low ($needed_cnt)"
                 return 1
             fi
-            local bolt_sve
-            bolt_sve="$("$NDK_BIN/llvm-objdump" -d "$cand" 2>/dev/null | grep -cE '\bz[0-9]+\.' || true)"
-            if [[ "$bolt_sve" -ne 0 ]]; then
-                echo "    [BOLT] Validation failed: SVE_TOTAL=$bolt_sve"
+            if ! bash "$REPO_ROOT/tools/qa/check_y700_arm64_isa.sh" "$cand"; then
+                echo "    [BOLT] Validation failed: check_y700_arm64_isa.sh failed on $cand"
                 return 1
             fi
             return 0
@@ -423,6 +424,9 @@ if [[ "$BUILD_TYPE" == "release" && -x "$STRIP_BIN" ]]; then
         fi
     fi
 
+    echo "    Archiving post-BOLT unstripped libgta4recomp.so -> $SYMBOLS_DIR/libgta4recomp.so..."
+    cp -f "$ABI_DIR/libgta4recomp.so" "$SYMBOLS_DIR/libgta4recomp.so"
+
     echo "    Stripping unneeded symbols from arm64-v8a .so libs..."
     "$STRIP_BIN" --strip-unneeded "$ABI_DIR"/*.so
 
@@ -435,6 +439,9 @@ if [[ "$BUILD_TYPE" == "release" && -x "$STRIP_BIN" ]]; then
             exit 1
         fi
     fi
+else
+    echo "    Archiving debug/unstripped libgta4recomp.so -> $SYMBOLS_DIR/libgta4recomp.so..."
+    cp -f "$ABI_DIR/libgta4recomp.so" "$SYMBOLS_DIR/libgta4recomp.so"
 fi
 
 echo "--- Verifying ELF64 AArch64 headers, DT_NEEDED, and Y700 ISA (SVE/MOPS/CSSC) on all staged lib/arm64-v8a/*.so ---"
@@ -444,22 +451,14 @@ if [[ "$DXVK_NEEDED_CNT" -ne 0 ]]; then
     echo "[ERR] libgta4recomp.so must NOT link libdxvk_d3d9.so as DT_NEEDED (found $DXVK_NEEDED_CNT)" >&2
     exit 1
 fi
-bash "$REPO_ROOT/tools/qa/check_y700_arm64_isa.sh" "$ABI_DIR/libgta4recomp.so"
 for so_file in "$ABI_DIR"/*.so; do
     mach="$("$READELF_BIN" -h "$so_file" | grep "Machine:" | sed 's/^[[:space:]]*//')"
-    sve_so="N/A"
-    if [[ -x "$NDK_BIN/llvm-objdump" ]]; then
-        sve_so="$("$NDK_BIN/llvm-objdump" -d "$so_file" 2>/dev/null | grep -cE '\bz[0-9]+\.' || true)"
-        if [[ "$sve_so" -ne 0 ]]; then
-            echo "[ERR] Non-zero SVE count in $(basename "$so_file"): $sve_so" >&2
-            exit 1
-        fi
-    fi
-    echo "  $(basename "$so_file"): $mach ($(gta4_stat_bytes "$so_file") bytes, SVE_TOTAL=$sve_so)"
     if [[ "$mach" != *"AArch64"* ]]; then
-        echo "[ERR] Non-AArch64 shared library: $so_file" >&2
+        echo "[ERR] Non-AArch64 shared library: $so_file ($mach)" >&2
         exit 1
     fi
+    bash "$REPO_ROOT/tools/qa/check_y700_arm64_isa.sh" "$so_file"
+    echo "  $(basename "$so_file"): $mach ($(gta4_stat_bytes "$so_file") bytes)"
 done
 
 python3 - "$APK_WORK/base.apk" "$APK_WORK/dex" "$ABI_DIR" "$ASSETS_DIR" "$APK_WORK/unaligned.apk" "$REPO_ROOT/THIRD_PARTY_NOTICES.md" <<'PY'
@@ -568,10 +567,10 @@ echo "--- apksigner verify ---"
 "$APKSIGNER" verify --verbose "$OUT_APK"
 
 echo ""
-ls -lh "$OUT_APK" "$CMAKE_DIR/libgta4recomp.so"
+ls -lh "$OUT_APK" "$SYMBOLS_DIR/libgta4recomp.so"
 echo "APK exact size: $(gta4_stat_bytes "$OUT_APK") bytes"
-echo "libgta4recomp.so unstripped size: $(gta4_stat_bytes "$CMAKE_DIR/libgta4recomp.so") bytes"
-echo "libgta4recomp.so stripped size:   $(gta4_stat_bytes "$ABI_DIR/libgta4recomp.so") bytes"
+echo "libgta4recomp.so archived symbols: $(gta4_stat_bytes "$SYMBOLS_DIR/libgta4recomp.so") bytes ($SYMBOLS_DIR/libgta4recomp.so)"
+echo "libgta4recomp.so stripped size:    $(gta4_stat_bytes "$ABI_DIR/libgta4recomp.so") bytes"
 
 if [[ "$DO_DEPLOY" -eq 1 ]]; then
     echo ""

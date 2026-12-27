@@ -16,8 +16,8 @@ android {
         applicationId = "com.gta4recomp"
         minSdk = 29
         targetSdk = 36
-        versionCode = 2
-        versionName = "2.1-phaseA-vault"
+        versionCode = 3
+        versionName = "2.1-phaseB-tso-blackbox"
 
         // Lenovo Legion Y700 Gen5 (SM8850P / Adreno 840) is strictly arm64-v8a.
         ndk {
@@ -30,7 +30,8 @@ android {
                     abiFilters("arm64-v8a")
                     arguments(
                         "-DANDROID_STL=c++_shared",
-                        "-DANDROID_PLATFORM=android-29",
+                        "-DANDROID_PLATFORM=android-35",
+                        "-DGTA4_ARM64_ISA_FLAGS=-march=armv9.2-a+crypto+fp16+dotprod+rcpc3+i8mm+bf16+nosve -mtune=cortex-x4",
                         "-DGTA4_ENABLE_DXVK_NATIVE=ON",
                         "-DGTA4_ENABLE_OPENAL=ON",
                         "-DGTA4_ENABLE_SDL2=ON",
@@ -40,8 +41,8 @@ android {
                         "-DGTA4_LINK_LIFTED_ARCHIVE=ON",
                         "-DGTA4_LINK_RUNTIME=ON"
                     )
-                    cFlags("-O3", "-march=armv8.6-a+crypto+fp16+dotprod+rcpc+i8mm+bf16", "-mtune=cortex-x4")
-                    cppFlags("-O3", "-std=c++20", "-march=armv8.6-a+crypto+fp16+dotprod+rcpc+i8mm+bf16", "-mtune=cortex-x4")
+                    cFlags("-O3", "-march=armv9.2-a+crypto+fp16+dotprod+rcpc3+i8mm+bf16+nosve", "-mtune=cortex-x4")
+                    cppFlags("-O3", "-std=c++20", "-march=armv9.2-a+crypto+fp16+dotprod+rcpc3+i8mm+bf16+nosve", "-mtune=cortex-x4")
                 }
             }
         }

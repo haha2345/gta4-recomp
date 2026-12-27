@@ -11,6 +11,8 @@ if(ANDROID)
     return()
 endif()
 
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/gta4_strong_lifted_syms.cmake")
+
 option(GTA4_BUILD_HOST_PC "Build desktop PC host and smoke_test targets" ON)
 option(GTA4_LINK_LIFTED   "Link prebuilt build/lifted/libgta4_lifted_x64.a into gta4_host" ON)
 option(GTA4_ENABLE_DXVK   "Enable dxvk-native D3D9 Vulkan backend on desktop host" ON)
@@ -491,124 +493,6 @@ if(GTA4_BUILD_HOST_PC)
             "-Wl,-U,_L_01491AB0_orig"
             "-Wl,-U,_gta4_d3d9_begin_ui_phase"
         )
-        set(_GTA4_MAC_STRONG_LIFTED_SYMS
-            "-Wl,-u,_L_012AF0F0_orig"
-            "-Wl,-u,_L_012B2BB0_orig"
-            "-Wl,-u,_L_012AF920_orig"
-            "-Wl,-u,_L_012A00A0_orig"
-            "-Wl,-u,_L_012AC7C0_orig"
-            "-Wl,-u,_L_012ABDE0_orig"
-            "-Wl,-u,_L_012AC1E0_orig"
-            "-Wl,-u,_L_012AC6C0_orig"
-            "-Wl,-u,_L_012B1140_orig"
-            "-Wl,-u,_L_012AC150"
-            "-Wl,-u,_L_01241F50_orig"
-            "-Wl,-u,_L_00FC7870_orig"
-            "-Wl,-u,_L_01212AC0_orig"
-            "-Wl,-u,_L_00FCAFD0_orig"
-            "-Wl,-u,_L_01184450_orig"
-            "-Wl,-u,_L_014E58E0_orig"
-            "-Wl,-u,_L_01236EB0_orig"
-            "-Wl,-u,_L_00DD4C50_orig"
-            "-Wl,-u,_L_01483640_orig"
-            "-Wl,-u,_L_00FD5180_orig"
-            "-Wl,-u,_L_01583280_orig"
-            "-Wl,-u,_L_012402B0_orig"
-            "-Wl,-u,_L_01492D30_orig"
-            "-Wl,-u,_L_00F95C10_orig"
-            "-Wl,-u,_L_01241830_orig"
-            "-Wl,-u,_L_0121FC40_orig"
-            "-Wl,-u,_L_00DF6BE0_orig"
-            "-Wl,-u,_L_00FCB8B0_orig"
-            "-Wl,-u,_L_01228280_orig"
-            "-Wl,-u,_L_00FD6E50_orig"
-            "-Wl,-u,_L_00FCAA40_orig"
-            "-Wl,-u,_L_01213BD0_orig"
-            "-Wl,-u,_L_010BFF30_orig"
-            "-Wl,-u,_L_012096C0_orig"
-            "-Wl,-u,_L_0147E600_orig"
-            "-Wl,-u,_L_012E3A90_orig"
-            "-Wl,-u,_L_012E2080_orig"
-            "-Wl,-u,_L_01028950_orig"
-            "-Wl,-u,_L_010C2B60_orig"
-            "-Wl,-u,_L_01227440_orig"
-            "-Wl,-u,_L_01352710_orig"
-            "-Wl,-u,_L_00DC0BF0_orig"
-            "-Wl,-u,_L_01268F70_orig"
-            "-Wl,-u,_L_012B5290_orig"
-            "-Wl,-u,_L_012B8AC0_orig"
-            "-Wl,-u,_L_012BBB50_orig"
-            "-Wl,-u,_L_012BD2D0_orig"
-            "-Wl,-u,_L_012BE2A0_orig"
-            "-Wl,-u,_L_01491AB0_orig"
-            "-Wl,-u,_L_014E9420_orig"
-            "-Wl,-u,_L_014E9690_orig"
-            "-Wl,-u,_L_016E18D0_orig"
-            "-Wl,-u,_L_016F8730_orig"
-            "-Wl,-u,_L_016F8BC0_orig"
-            "-Wl,-u,_L_01706C10_orig"
-            "-Wl,-u,_L_01707130_orig"
-            "-Wl,-u,_L_00F3DB20_orig"
-            "-Wl,-u,_L_013C2530_orig"
-            "-Wl,-u,_L_0146BA40_orig"
-            "-Wl,-u,_L_014743A0_orig"
-            "-Wl,-u,_L_01475CB0_orig"
-            "-Wl,-u,_L_01475D70_orig"
-            "-Wl,-u,_L_014767A0_orig"
-            "-Wl,-u,_L_014777F0_orig"
-            "-Wl,-u,_L_01477990_orig"
-            "-Wl,-u,_L_01478680_orig"
-            "-Wl,-u,_L_01479260_orig"
-            "-Wl,-u,_L_01479400_orig"
-            "-Wl,-u,_L_014934E0_orig"
-            "-Wl,-u,_L_01493D30_orig"
-            "-Wl,-u,_L_00D9E020_orig"
-            "-Wl,-u,_L_00D9E1A0_orig"
-            "-Wl,-u,_L_0101FE90_orig"
-            "-Wl,-u,_L_01153270_orig"
-            "-Wl,-u,_L_01199040_orig"
-            "-Wl,-u,_L_01617B00_orig"
-            "-Wl,-u,_L_011FD0A0_orig"
-            "-Wl,-u,_L_0121B280_orig"
-            "-Wl,-u,_L_01225A00_orig"
-            "-Wl,-u,_L_0123DB80_orig"
-            "-Wl,-u,_L_0123F600_orig"
-            "-Wl,-u,_L_01242A50_orig"
-            "-Wl,-u,_L_01290780"
-            "-Wl,-u,_L_01352F50"
-            "-Wl,-u,_L_01472520"
-            "-Wl,-u,_L_01493B40"
-            "-Wl,-u,_L_017894F9"
-            "-Wl,-u,_L_0178B24D"
-            "-Wl,-u,_L_00D936A0"
-            "-Wl,-u,_L_00D965E0"
-            "-Wl,-u,_L_00D9CE60"
-            "-Wl,-u,_L_0112C940"
-            "-Wl,-u,_L_01198FA0"
-            "-Wl,-u,_L_011A80C0"
-            "-Wl,-u,_L_011A8530"
-            "-Wl,-u,_L_011FCBE0"
-            "-Wl,-u,_L_011FCCD0"
-            "-Wl,-u,_L_011FCEA0"
-            "-Wl,-u,_L_011FD070"
-            "-Wl,-u,_L_012214F0"
-            "-Wl,-u,_L_01236DA0"
-            "-Wl,-u,_L_01238020"
-            "-Wl,-u,_L_01238340"
-            "-Wl,-u,_L_012384A0"
-            "-Wl,-u,_L_01238550"
-            "-Wl,-u,_L_0123B680"
-            "-Wl,-u,_L_0123BC70"
-            "-Wl,-u,_L_01240900"
-            "-Wl,-u,_L_01240C80"
-            "-Wl,-u,_L_0141E5F0"
-            "-Wl,-u,_L_0159A800"
-            "-Wl,-u,_L_01617010"
-            "-Wl,-u,_L_01617F40"
-            "-Wl,-u,_L_01789E88"
-            "-Wl,-u,_L_00DBEBE0"
-            "-Wl,-u,_L_00DEDF60"
-        )
         target_link_options(smoke_test PRIVATE
             ${_GTA4_HOST_LTO_LINK}
             "-Wl,-dead_strip"
@@ -681,10 +565,10 @@ if(GTA4_BUILD_HOST_PC)
                 "-Wl,-export_dynamic"
                 "-Wl,-force_load,$<TARGET_FILE:gta4_runtime>"
                 ${_GTA4_MAC_RPATHS}
-                ${_GTA4_MAC_STRONG_LIFTED_SYMS}
-                "-Wl,-U,_L_0139D720"
+                "-Wl,-U,_gta4_font_set_hud_draw_cb"
                 "-Wl,-U,_gta4_d3d9_begin_ui_phase"
             )
+            gta4_target_link_strong_lifted_syms(gta4_host)
             target_link_libraries(gta4_host PRIVATE
                 "${GTA4_LIFTED_ARCHIVE}"
                 gta4_runtime
@@ -701,13 +585,10 @@ if(GTA4_BUILD_HOST_PC)
                 "-Wl,-export_dynamic"
                 "-Wl,-force_load,$<TARGET_FILE:gta4_runtime>"
                 ${_GTA4_MAC_RPATHS}
-                ${_GTA4_MAC_STRONG_LIFTED_SYMS}
-                "-Wl,-U,_L_0139D720"
-                "-Wl,-U,_L_00DB55C0_orig"
-                "-Wl,-U,_L_010334F0_orig"
                 "-Wl,-U,_gta4_font_set_hud_draw_cb"
                 "-Wl,-U,_gta4_d3d9_begin_ui_phase"
             )
+            gta4_target_link_strong_lifted_syms(gta4_neon_override_test)
             target_link_libraries(gta4_neon_override_test PRIVATE
                 "${GTA4_LIFTED_ARCHIVE}"
                 gta4_runtime
@@ -722,6 +603,7 @@ if(GTA4_BUILD_HOST_PC)
             add_executable(gta4_host host_pc/main.c)
             target_compile_options(gta4_host PRIVATE ${_GTA4_OPT_FLAGS} ${_GTA4_PGO_COMPILE_FLAGS})
             target_link_options(gta4_host PRIVATE ${_GTA4_HOST_LTO_LINK} "-Wl,--gc-sections" "-rdynamic" "-Wl,-rpath,${_GTA4_RPATH}")
+            gta4_target_link_strong_lifted_syms(gta4_host)
             target_link_libraries(gta4_host PRIVATE
                 "-Wl,--start-group"
                 "${GTA4_LIFTED_ARCHIVE}"
@@ -734,6 +616,7 @@ if(GTA4_BUILD_HOST_PC)
                 target_compile_definitions(gta4_host_y700 PRIVATE GTA4_DEFAULT_Y700_SIM=1)
                 target_compile_options(gta4_host_y700 PRIVATE ${_GTA4_OPT_FLAGS} ${_GTA4_PGO_COMPILE_FLAGS})
                 target_link_options(gta4_host_y700 PRIVATE ${_GTA4_HOST_LTO_LINK} "-Wl,--gc-sections" "-rdynamic" "-Wl,-rpath,${_GTA4_RPATH}")
+                gta4_target_link_strong_lifted_syms(gta4_host_y700)
                 target_link_libraries(gta4_host_y700 PRIVATE
                     "-Wl,--start-group"
                     "${GTA4_LIFTED_ARCHIVE}"

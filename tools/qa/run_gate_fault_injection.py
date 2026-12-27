@@ -3,8 +3,8 @@
 tools/qa/run_gate_fault_injection.py
 
 Bidirectional zero-fake-PASS gate verification harness:
-  - 24 real sandboxed fault-injection cases (L0:8, L1:4, L2:7, Trilogy:2, Vault:3)
-  - 5 clean positive-control cases (1 per gate family)
+  - 36 real sandboxed fault-injection cases (L0:8, L1:4, L1_B:9, FR:3, L2:7, Trilogy:2, Vault:3)
+  - 7 clean positive-control cases (1 per gate family)
 
 Calls the REAL repository gate scripts inside isolated TemporaryDirectory()
 sandboxes. Builds all test hazard strings from short fragments so tracked
@@ -39,6 +39,7 @@ SHARD_SCRIPT = REPO_ROOT / "tools" / "qa" / "mac_y700_shard_runner.py"
 TRILOGY_SCRIPT = REPO_ROOT / "tools" / "qa" / "run_trilogy_regression.py"
 VAULT_SCRIPT = REPO_ROOT / "tools" / "qa" / "userdata_vault_manifest.py"
 MIGRATE_SCRIPT = REPO_ROOT / "tools" / "android" / "migrate_y700_userdata.sh"
+FLIGHT_REC_SCRIPT = REPO_ROOT / "tools" / "qa" / "verify_flight_recorder.py"
 
 
 def _init_clean_l0_sandbox(root: pathlib.Path, gates_version: str = "2.1.0") -> None:
@@ -342,10 +343,193 @@ def run_suite() -> Dict[str, Any]:
         )
         rec_fault("VAULT_F3_ROTATE_DRYRUN_NO_EVIDENCE", "VAULT", proc_rot.returncode != 0, f"rc={proc_rot.returncode}")
 
+    # === 6. L1-Mac Phase B Positive + 9 Faults ===
+    with tempfile.TemporaryDirectory(prefix="fi_l1b_") as td:
+        d = pathlib.Path(td)
+
+        def _write_json(name: str, obj: Dict[str, Any]) -> pathlib.Path:
+            p = d / name
+            p.write_text(json.dumps(obj), encoding="utf-8")
+            return p
+
+        smoke_ok = d / "smoke_86.log"
+        _make_smoke_log(smoke_ok, 86, 86)
+
+        base_elf: Dict[str, Any] = {
+            "sve": 0,
+            "mops": 0,
+            "cssc": 0,
+            "bionic_collisions": 0,
+            "unresolved_weak_L_syms": 0,
+            "aot_orig_count": 120,
+            "crt_runtime_overrides": 5,
+            "rage_fixes_hooks": 18,
+            "build_id_present": True,
+            "build_id_match": True,
+            "pass": True,
+        }
+        base_tso: Dict[str, Any] = {
+            "pass": True,
+            "mac_litmus_pass": True,
+            "spin_hoist_pass": True,
+            "strict_tso_sb_iriw_pass": True,
+        }
+        base_fpcr: Dict[str, Any] = {
+            "pass": True,
+            "fpcr_host_leak_count": 0,
+            "fpcr_nested_hle_pass": True,
+            "wri_rounding_pass": True,
+            "seh_unwind_pass": True,
+            "xmm_context_roundtrip_pass": True,
+            "safeseh_invalid_rejected": True,
+        }
+        base_neon: Dict[str, Any] = {"pass": True, "rc": 0}
+        base_metal: Dict[str, Any] = {"pass": True, "rc": 0}
+        base_bolt: Dict[str, Any] = {"pass": True, "ndk_llvm_bolt_present": True}
+        base_apk: Dict[str, Any] = {
+            "pass": True,
+            "apk_packaging_ready": True,
+            "signature_verified": True,
+            "version_code": 3,
+        }
+
+        def _run_l1b(
+            tag: str,
+            elf_obj: Optional[Dict[str, Any]] = None,
+            tso_obj: Optional[Dict[str, Any]] = None,
+            fpcr_obj: Optional[Dict[str, Any]] = None,
+            neon_obj: Optional[Dict[str, Any]] = None,
+            metal_obj: Optional[Dict[str, Any]] = None,
+            bolt_obj: Optional[Dict[str, Any]] = None,
+            apk_obj: Optional[Dict[str, Any]] = None,
+        ) -> tuple[int, Optional[Dict[str, Any]]]:
+            out = d / f"{tag}.json"
+            proc = subprocess.run(
+                [
+                    sys.executable, str(MAC_GATES_SCRIPT),
+                    "--levels", "L1", "--phase", "B",
+                    "--gates", str(REAL_GATES),
+                    "--smoke-log", str(smoke_ok), "--smoke-rc", "0",
+                    "--elf-json", str(_write_json(f"{tag}_elf.json", elf_obj or base_elf)),
+                    "--tso-json", str(_write_json(f"{tag}_tso.json", tso_obj or base_tso)),
+                    "--fpcr-json", str(_write_json(f"{tag}_fpcr.json", fpcr_obj or base_fpcr)),
+                    "--neon-json", str(_write_json(f"{tag}_neon.json", neon_obj or base_neon)),
+                    "--metal-boot-json", str(_write_json(f"{tag}_metal.json", metal_obj or base_metal)),
+                    "--bolt-json", str(_write_json(f"{tag}_bolt.json", bolt_obj or base_bolt)),
+                    "--apk-json", str(_write_json(f"{tag}_apk.json", apk_obj or base_apk)),
+                    "--json", str(out),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            data = json.loads(out.read_text(encoding="utf-8")) if out.is_file() else None
+            return proc.returncode, data
+
+        rc, data = _run_l1b("pos")
+        rec_pos(
+            "L1B_POS_CLEAN",
+            "L1_B",
+            rc == 0 and bool(data and data["l1"]["status"] == "PASS" and data["l1"]["pending_b_count"] == 0),
+            f"rc={rc}",
+        )
+
+        l1b_faults = [
+            ("L1B_F1_UNRESOLVED_WEAK_L_SYMS", {"elf_obj": {**base_elf, "unresolved_weak_L_syms": 2}}),
+            ("L1B_F2_AOT_ORIG_NOT_120", {"elf_obj": {**base_elf, "aot_orig_count": 119}}),
+            ("L1B_F3_BUILD_ID_MISMATCH", {"elf_obj": {**base_elf, "build_id_match": False}}),
+            ("L1B_F4_TSO_LITMUS_FAIL", {"tso_obj": {**base_tso, "strict_tso_sb_iriw_pass": False}}),
+            ("L1B_F5_FPCR_HOST_LEAK", {"fpcr_obj": {**base_fpcr, "fpcr_host_leak_count": 1}}),
+            ("L1B_F6_NEON_OVERRIDE_FAIL", {"neon_obj": {**base_neon, "pass": False}}),
+            ("L1B_F7_METAL_BOOT_FAIL", {"metal_obj": {**base_metal, "pass": False}}),
+            ("L1B_F8_BOLT_MISSING", {"bolt_obj": {**base_bolt, "ndk_llvm_bolt_present": False}}),
+            ("L1B_F9_APK_VERSION_CODE_2", {"apk_obj": {**base_apk, "version_code": 2}}),
+        ]
+        for cid, kwargs in l1b_faults:
+            rc, data = _run_l1b(cid, **kwargs)
+            rec_fault(cid, "L1_B", rc != 0 and bool(data and data["l1"]["status"] == "FAIL"), f"rc={rc}")
+
+    # === 7. Flight Recorder Schema Positive + 3 Faults ===
+    with tempfile.TemporaryDirectory(prefix="fi_fr_") as td:
+        d = pathlib.Path(td)
+        base_hang: Dict[str, Any] = {
+            "watchdog_kind": "present_stall",
+            "stalled_duration_ms": 2050,
+            "present_frame": 42,
+            "build_id": "a493fcf4e4f53c10f2d88b2097dd395aa20187f8",
+            "lib_base_hex": "0x7000000000",
+            "guest_eip_va": "0x01290780",
+            "sample_wait_us": 420,
+            "threads_arm64_pc_lr_x28": [
+                {
+                    "name": "GTA4_Main",
+                    "ktid": 1234,
+                    "is_lifted": True,
+                    "pc": "0x7000100000",
+                    "lr": "0x7000100040",
+                    "x28": "0x7100000000",
+                    "pc_rel": "0x100000",
+                    "lr_rel": "0x100040",
+                    "guest_eip_va": "0x01290780",
+                    "sampled_ok": True,
+                }
+            ],
+            "last_d3d9_vk_breadcrumbs": [
+                {"tag": "vk_draw_indexed", "arg0": 1, "arg1": 2}
+            ],
+        }
+        base_jank: Dict[str, Any] = {
+            "frame_ms": 44.5,
+            "present_frame": 17,
+            "timestamp_ms": 1735300000000,
+            "pso_compile_ms": 12.0,
+            "stream_io_decompress_ms": 8.0,
+            "cpu_logic_ms": 16.5,
+            "gpu_present_ms": 8.0,
+            "therm_stage": 0,
+        }
+
+        def _run_fr(tag: str, hang_obj: Dict[str, Any], jank_obj: Dict[str, Any]) -> tuple[int, Optional[Dict[str, Any]]]:
+            hp = d / f"{tag}_hang.json"
+            jp = d / f"{tag}_jank.jsonl"
+            out = d / f"{tag}_out.json"
+            hp.write_text(json.dumps(hang_obj), encoding="utf-8")
+            jp.write_text(json.dumps(jank_obj) + "\n", encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    sys.executable, str(FLIGHT_REC_SCRIPT),
+                    "--gates", str(REAL_GATES),
+                    "--no-static-scan",
+                    "--hang-json", str(hp),
+                    "--jank-jsonl", str(jp),
+                    "--json", str(out),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            data = json.loads(out.read_text(encoding="utf-8")) if out.is_file() else None
+            return proc.returncode, data
+
+        rc, data = _run_fr("pos", base_hang, base_jank)
+        rec_pos("FR_POS_CLEAN", "FR", rc == 0 and bool(data and data.get("pass") is True), f"rc={rc}")
+
+        hang_no_bid = dict(base_hang)
+        del hang_no_bid["build_id"]
+        rc, data = _run_fr("f1", hang_no_bid, base_jank)
+        rec_fault("FR_F1_HANG_MISSING_BUILD_ID", "FR", rc != 0 and bool(data and data.get("pass") is False), f"rc={rc}")
+
+        hang_short_stall = {**base_hang, "stalled_duration_ms": 1500}
+        rc, data = _run_fr("f2", hang_short_stall, base_jank)
+        rec_fault("FR_F2_HANG_STALL_BELOW_2000MS", "FR", rc != 0 and bool(data and data.get("pass") is False), f"rc={rc}")
+
+        jank_missing_bucket = dict(base_jank)
+        del jank_missing_bucket["pso_compile_ms"]
+        rc, data = _run_fr("f3", base_hang, jank_missing_bucket)
+        rec_fault("FR_F3_JANK_MISSING_BUCKET", "FR", rc != 0 and bool(data and data.get("pass") is False), f"rc={rc}")
+
     caught = sum(1 for f in faults if f["caught"])
     pos_passed = sum(1 for p in positives if p["pass"])
-    all_caught = (caught == len(faults)) and (len(faults) >= 24)
-    all_pos = (pos_passed == len(positives)) and (len(positives) >= 5)
+    all_caught = (caught == len(faults)) and (len(faults) >= 34)
+    all_pos = (pos_passed == len(positives)) and (len(positives) >= 7)
 
     return {
         "schema_version": "2.1.0",
@@ -362,7 +546,7 @@ def run_suite() -> Dict[str, Any]:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Run 24-fault + 5-positive-control gate injection suite")
+    parser = argparse.ArgumentParser(description="Run >=34-fault + >=7-positive-control gate injection suite")
     parser.add_argument("--json", dest="json_out", type=pathlib.Path)
     args = parser.parse_args(argv)
 

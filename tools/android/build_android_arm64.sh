@@ -2,7 +2,7 @@
 # tools/android/build_android_arm64.sh
 #
 # Cross-compiles all lifted GTA IV functions (256 chunks + gta4_lifted_table.c = 257 objects)
-# to Android arm64-v8a (aarch64-linux-android35, Oryon-1 probe or ARMv8.6-A + cortex-x4 + ThinLTO for SM8850P / Y700 Gen5)
+# to Android arm64-v8a (aarch64-linux-android35, ARMv9.2-A +nosve + cortex-x4 + ThinLTO for SM8850P / Y700 Gen5)
 # using /tmp/gta4_lifted_arm64_objs for scratch objects and archives them into:
 #   build/android_arm64/libgta4_lifted_arm64.a
 set -euo pipefail
@@ -29,10 +29,9 @@ JOBS="${GTA4_JOBS}"
 OPT_LEVEL="${GTA4_OPT_LEVEL:--O3}"
 if [[ -n "${GTA4_ARCH_FLAGS:-}" ]]; then
     ARCH_FLAGS="$GTA4_ARCH_FLAGS"
-elif [[ -x "$CLANG_BIN" ]] && "$CLANG_BIN" -x c -c -mcpu=oryon-1 -O3 -o /dev/null - </dev/null >/dev/null 2>&1; then
-    ARCH_FLAGS="-mcpu=oryon-1 -fomit-frame-pointer -ffixed-x28 -DGTA4_LIFTED_FIXED_X28=1"
 else
-    # Verified SIGILL-free on Y700 Gen5 (TB323FU / SM8850P): rcpc3 OK, CSSC/MOPS SIGILL; +nosve keeps binary clean NEON
+    # Verified SIGILL-free on Y700 Gen5 (TB323FU / SM8850P): NDK 28.2 rejects -mcpu=oryon-1+nosve;
+    # rcpc3 OK, CSSC/MOPS SIGILL; +nosve keeps binary clean NEON.
     ARCH_FLAGS="-march=armv9.2-a+crypto+fp16+dotprod+rcpc3+i8mm+bf16+nosve -mtune=cortex-x4 -fomit-frame-pointer -ffixed-x28 -DGTA4_LIFTED_FIXED_X28=1"
 fi
 case " $ARCH_FLAGS " in
@@ -160,6 +159,15 @@ if [[ -n "$LTO_FLAGS" ]]; then
 elif [[ -f "$REPO_ROOT/tools/qa/check_y700_arm64_isa.sh" ]]; then
     bash "$REPO_ROOT/tools/qa/check_y700_arm64_isa.sh" "$ARCHIVE_PATH"
 fi
+
+PGO_STAMP_MODE="${PGO_MODE:-off}"
+PGO_STAMP_SHA="none"
+if [[ -n "$PGO_PROFDATA" && -f "$PGO_PROFDATA" ]]; then
+    PGO_STAMP_SHA="$(shasum -a 256 "$PGO_PROFDATA" | awk '{print $1}')"
+fi
+printf 'PGO_MODE=%s|PROFDATA_SHA=%s|THINLTO=%s|ARCH=%s\n' \
+    "$PGO_STAMP_MODE" "$PGO_STAMP_SHA" "${GTA4_ENABLE_THINLTO:-1}" "${GTA4_ARCH_FLAGS:-default}" \
+    > "$ARCHIVE_PATH.stamp"
 
 echo ""
 echo "[OK] Built $ARCHIVE_PATH"

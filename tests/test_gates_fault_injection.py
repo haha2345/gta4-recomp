@@ -2,7 +2,7 @@
 """
 tests/test_gates_fault_injection.py
 
-Unit test wrapper ensuring the full 24-fault + 5-positive-control injection
+Unit test wrapper ensuring the full >=34-fault + >=7-positive-control injection
 suite passes end-to-end against real repository gate entrypoints.
 """
 
@@ -25,10 +25,10 @@ class TestGatesFaultInjection(unittest.TestCase):
         failed_pos = [p for p in report["positive_controls"] if not p["pass"]]
         self.assertEqual(missed, [], f"Missed faults: {missed}")
         self.assertEqual(failed_pos, [], f"Failed positive controls: {failed_pos}")
-        self.assertGreaterEqual(report["total"], 24)
+        self.assertGreaterEqual(report["total"], 34)
         self.assertEqual(report["caught"], report["total"])
         self.assertTrue(report["all_caught"])
-        self.assertGreaterEqual(report["positive_controls_total"], 5)
+        self.assertGreaterEqual(report["positive_controls_total"], 7)
         self.assertEqual(report["positive_controls_passed"], report["positive_controls_total"])
         self.assertTrue(report["all_positive_controls_passed"])
 

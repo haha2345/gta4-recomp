@@ -12,6 +12,7 @@ endif()
 
 # Repository root relative to android/app/src/main/cpp
 get_filename_component(GTA4_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../../.." ABSOLUTE)
+include("${GTA4_REPO_ROOT}/cmake/gta4_strong_lifted_syms.cmake")
 set(GTA4_RUNTIME_DIR       "${GTA4_REPO_ROOT}/runtime")
 set(GTA4_ANDROID_BUILD_DIR "${GTA4_REPO_ROOT}/build/android_arm64")
 set(GTA4_DEPS_DIR          "${GTA4_ANDROID_BUILD_DIR}/deps")
@@ -344,6 +345,7 @@ target_link_options(gta4recomp PRIVATE
     "-fuse-ld=lld"
     ${GTA4_LTO_FLAGS}
     "-Wl,-O2"
+    "-Wl,--build-id=sha1"
     "-Wl,-z,max-page-size=0x4000"
     "-Wl,-z,now"
     "-Wl,--icf=safe"
@@ -384,6 +386,7 @@ if(GTA4_LINK_LIFTED_ARCHIVE AND EXISTS "${GTA4_LIFTED_ARCHIVE}")
     set_target_properties(gta4_lifted_arm64 PROPERTIES
         IMPORTED_LOCATION "${GTA4_LIFTED_ARCHIVE}"
     )
+    gta4_target_link_strong_lifted_syms(gta4recomp)
     if(GTA4_LINK_RUNTIME)
         target_compile_definitions(gta4recomp PRIVATE GTA4_LINK_RUNTIME=1)
         target_link_libraries(gta4recomp PRIVATE
