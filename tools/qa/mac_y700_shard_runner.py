@@ -4,8 +4,9 @@ tools/qa/mac_y700_shard_runner.py
 
 Pure Mac single-device ADB shard runner & §7.3 evaluator for Lenovo Y700
 (TB323FU). Strictly reads thresholds from docs/y700_gates_v2.json, enforces
-userdata_profile=qa isolation, and rejects synthetic telemetry (est_watts /
-SYNTHETIC_ESTIMATE / UNFLAGGED_AVG).
+userdata_profile=qa isolation, and rejects synthetic telemetry via
+classify_power_source() (est_watts without real CURRENT_NOW/SYSFS
+watts_source, SYNTHETIC_ESTIMATE, UNFLAGGED_AVG/CURRENT_AVERAGE).
 
 Pure Python 3 stdlib only.
 Exit codes: 0=PASS (structural ok; future PENDING allowed), 1=FAIL, 2=BLOCKED, 3=ERROR.
@@ -34,10 +35,27 @@ import img_compare as ic  # noqa: E402
 
 FATAL_PAT = re.compile(r"\b(SIGSEGV|SIGABRT|FATAL EXCEPTION)\b|ANR in ")
 CREATE_IMG_FAIL_PAT = re.compile(r"CreateImage\s*\(\s*tex\s*\)\s*failed", re.IGNORECASE)
-FORBIDDEN_TELEM_PAT = re.compile(r"\b(est_watts|SYNTHETIC_ESTIMATE|UNFLAGGED_AVG)\b")
+SYNTHETIC_EST_PAT = re.compile(r"\b(SYNTHETIC_ESTIMATE|EST_SYNTHETIC)\b")
+UNFLAGGED_AVG_PAT = re.compile(r"\b(UNFLAGGED_AVG|CURRENT_AVERAGE)\b")
+EST_WATTS_PAT = re.compile(r"\best_watts\b")
+REAL_BATT_W_PAT = re.compile(r'\breal_batt_w=[-+]?\d|"real_batt_w"\s*:\s*[-+]?\d')
+REAL_WATTS_SRC_PAT = re.compile(r'\bwatts_source=(CURRENT_NOW|SYSFS)\b|"watts_source"\s*:\s*"(CURRENT_NOW|SYSFS)"')
 VVL_ERR_PAT = re.compile(r"VVL_ERRORS=(\d+)")
 VVL_SYNC_PAT = re.compile(r"VVL_SYNC_HAZARDS=(\d+)")
 VVL_CB_PAT = re.compile(r"DEBUG_UTILS_CALLBACK_COUNT=(\d+)")
+
+
+def classify_power_source(log_text: str) -> List[str]:
+    violations: List[str] = []
+    for line in log_text.splitlines():
+        if SYNTHETIC_EST_PAT.search(line):
+            violations.append("SYNTHETIC_ESTIMATE")
+        if UNFLAGGED_AVG_PAT.search(line):
+            violations.append("UNFLAGGED_AVG")
+        if EST_WATTS_PAT.search(line):
+            if not (REAL_BATT_W_PAT.search(line) and REAL_WATTS_SRC_PAT.search(line)):
+                violations.append("SYNTHETIC_ESTIMATE (est_watts without real CURRENT_NOW/SYSFS watts_source)")
+    return violations
 
 
 def evaluate_y700_shard(
@@ -76,7 +94,7 @@ def evaluate_y700_shard(
             fatal_matches = FATAL_PAT.findall(log_text)
             if fatal_matches:
                 errors.append(f"fatal/ANR marker detected: {fatal_matches[:3]}")
-            telem_matches = FORBIDDEN_TELEM_PAT.findall(log_text)
+            telem_matches = classify_power_source(log_text)
             if telem_matches:
                 errors.append(f"forbidden synthetic/unflagged telemetry detected: {sorted(set(telem_matches))}")
 
