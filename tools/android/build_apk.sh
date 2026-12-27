@@ -184,6 +184,7 @@ REQ_DEPS=(
     "$ASSETS_DIR/rp6_fonts.pak"
     "$ASSETS_DIR/rp6_font_metrics.bin"
     "$ASSETS_DIR/rp6_buttons.pak"
+    "$REPO_ROOT/THIRD_PARTY_NOTICES.md"
 )
 for dep in "${REQ_DEPS[@]}"; do
     if [[ ! -f "$dep" ]]; then
@@ -461,15 +462,16 @@ for so_file in "$ABI_DIR"/*.so; do
     fi
 done
 
-python3 - "$APK_WORK/base.apk" "$APK_WORK/dex" "$ABI_DIR" "$ASSETS_DIR" "$APK_WORK/unaligned.apk" <<'PY'
+python3 - "$APK_WORK/base.apk" "$APK_WORK/dex" "$ABI_DIR" "$ASSETS_DIR" "$APK_WORK/unaligned.apk" "$REPO_ROOT/THIRD_PARTY_NOTICES.md" <<'PY'
 import sys, zipfile
 from pathlib import Path
 
-base_apk    = Path(sys.argv[1])
-dex_dir     = Path(sys.argv[2])
-abi_dir     = Path(sys.argv[3])
-assets_dir  = Path(sys.argv[4])
-out_apk     = Path(sys.argv[5])
+base_apk     = Path(sys.argv[1])
+dex_dir      = Path(sys.argv[2])
+abi_dir      = Path(sys.argv[3])
+assets_dir   = Path(sys.argv[4])
+out_apk      = Path(sys.argv[5])
+notices_path = Path(sys.argv[6])
 
 with zipfile.ZipFile(base_apk, "r") as zin, \
      zipfile.ZipFile(out_apk, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zout:
@@ -491,6 +493,8 @@ with zipfile.ZipFile(base_apk, "r") as zin, \
     for pak_name in ("rp6_fonts.pak", "rp6_font_metrics.bin", "rp6_buttons.pak"):
         p = assets_dir / pak_name
         zout.write(p, f"assets/{pak_name}", compress_type=zipfile.ZIP_DEFLATED)
+
+    zout.write(notices_path, "assets/THIRD_PARTY_NOTICES.md", compress_type=zipfile.ZIP_DEFLATED)
 PY
 
 "$ZIPALIGN" -f -p 4 "$APK_WORK/unaligned.apk" "$APK_WORK/aligned.apk"
@@ -539,16 +543,18 @@ REQUIRED_ENTRIES=(
     "assets/rp6_fonts.pak"
     "assets/rp6_font_metrics.bin"
     "assets/rp6_buttons.pak"
+    "assets/THIRD_PARTY_NOTICES.md"
 )
 
-APK_LIST="$(unzip -l "$OUT_APK")"
+APK_ENTRIES="$(unzip -Z1 "$OUT_APK")"
 for entry in "${REQUIRED_ENTRIES[@]}"; do
-    if ! printf '%s\n' "$APK_LIST" | grep -q "[[:space:]]${entry}$"; then
+    if ! printf '%s\n' "$APK_ENTRIES" | grep -Fxq "$entry"; then
         echo "[ERR] Missing expected APK entry: $entry" >&2
         exit 1
     fi
 done
 
+APK_LIST="$(unzip -l "$OUT_APK")"
 echo "--- Verified APK entries ---"
 printf '%s\n' "$APK_LIST" | grep -E "AndroidManifest\.xml|resources\.arsc|classes[0-9]*\.dex|lib/arm64-v8a/|assets/"
 

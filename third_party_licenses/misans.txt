@@ -1,0 +1,12 @@
+Component: MiSans
+Version: BYOG user-supplied MiSans.zip / MiSans_Latin.zip
+SPDX-License-Identifier: LicenseRef-MiSans-Commercial-Free
+Status: UPSTREAM_SPDX_REF_LOCAL_TARBALL_ABSENT
+Local-Source: BYOG external game directory (no font binaries or LICENSE file committed in repo)
+Upstream-URL: https://hyperos.mi.com/font/en/details/
+Usage: Offline font atlas baking input (tools/font_baker/bake_misans.py) generating local build/assets/rp6_fonts.pak. Font binaries are excluded from git.
+
+NOTE: No verbatim upstream LICENSE/COPYING file was unpacked locally when
+this manifest was generated. Per repository compliance policy, no full
+license text is fabricated here. Re-run tools/android/setup_third_party.sh
+when staging the upstream archive to copy the verbatim license file.

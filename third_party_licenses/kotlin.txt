@@ -1,0 +1,12 @@
+Component: Kotlin
+Version: 2.1.21-release-317 (kotlin-stdlib)
+SPDX-License-Identifier: Apache-2.0
+Status: UPSTREAM_SPDX_REF_LOCAL_TARBALL_ABSENT
+Local-Source: Android Studio Kotlin plugin kotlin-stdlib.jar (no standalone LICENSE file inside JAR)
+Upstream-URL: https://github.com/JetBrains/kotlin
+Usage: Android launcher Kotlin runtime standard library dexed into APK classes.dex.
+
+NOTE: No verbatim upstream LICENSE/COPYING file was unpacked locally when
+this manifest was generated. Per repository compliance policy, no full
+license text is fabricated here. Re-run tools/android/setup_third_party.sh
+when staging the upstream archive to copy the verbatim license file.

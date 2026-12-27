@@ -1,0 +1,12 @@
+Component: Vulkan-ValidationLayers
+Version: Khronos Android release (fetched externally in Phase C)
+SPDX-License-Identifier: Apache-2.0
+Status: UPSTREAM_SPDX_REF_LOCAL_TARBALL_ABSENT
+Local-Source: tools/android/fetch_khronos_vvl_android.sh (not bundled or staged locally)
+Upstream-URL: https://github.com/KhronosGroup/Vulkan-ValidationLayers
+Usage: External debug-only Vulkan validation layer metadata scaffold for Phase C QA.
+
+NOTE: No verbatim upstream LICENSE/COPYING file was unpacked locally when
+this manifest was generated. Per repository compliance policy, no full
+license text is fabricated here. Re-run tools/android/setup_third_party.sh
+when staging the upstream archive to copy the verbatim license file.

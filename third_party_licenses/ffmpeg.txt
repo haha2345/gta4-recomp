@@ -1,0 +1,12 @@
+Component: FFmpeg
+Version: 6.1.2 (Android arm64-v8a static archives); 9.0.2 (macOS Homebrew local-only)
+SPDX-License-Identifier: LGPL-2.1-or-later (Android APK); GPL-3.0-or-later (macOS local Homebrew only)
+Status: UPSTREAM_SPDX_REF_LOCAL_TARBALL_ABSENT
+Local-Source: build/android_arm64/deps/ffmpeg/include/libavcodec/avcodec.h (full tarball absent locally)
+Upstream-URL: https://ffmpeg.org/releases/ffmpeg-6.1.2.tar.xz
+Usage: Media decoding (Bink/ASF/WMV/WMA/MP3/AAC/WAV). Android APK links 5 LGPLv2.1+ static archives built via tools/android/build_ffmpeg.sh without --enable-gpl/--enable-nonfree/--enable-version3. macOS local gta4_host / build/macos_release/*.zip link Homebrew FFmpeg (GPL version 3 or later) and MUST NOT be redistributed.
+
+NOTE: No verbatim upstream LICENSE/COPYING file was unpacked locally when
+this manifest was generated. Per repository compliance policy, no full
+license text is fabricated here. Re-run tools/android/setup_third_party.sh
+when staging the upstream archive to copy the verbatim license file.

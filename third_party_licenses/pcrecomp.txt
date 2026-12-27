@@ -1,0 +1,12 @@
+Component: pcrecomp
+Version: commit e3a44f0
+SPDX-License-Identifier: UPSTREAM_REF_CHECK_SOURCE_TREE
+Status: UPSTREAM_SPDX_REF_LOCAL_TARBALL_ABSENT
+Local-Source: tools/android/setup_third_party.sh (local source tree absent)
+Upstream-URL: https://github.com/sp00nznet/pcrecomp
+Usage: Referenced static recompilation tooling dependency in setup_third_party.sh; license text not cached locally.
+
+NOTE: No verbatim upstream LICENSE/COPYING file was unpacked locally when
+this manifest was generated. Per repository compliance policy, no full
+license text is fabricated here. Re-run tools/android/setup_third_party.sh
+when staging the upstream archive to copy the verbatim license file.

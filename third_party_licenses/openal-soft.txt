@@ -1,0 +1,12 @@
+Component: OpenAL Soft
+Version: 1.24.3
+SPDX-License-Identifier: LGPL-2.0-or-later
+Status: UPSTREAM_SPDX_REF_LOCAL_TARBALL_ABSENT
+Local-Source: tools/android/setup_third_party.sh (full tarball absent locally)
+Upstream-URL: https://github.com/kcat/openal-soft/archive/refs/tags/1.24.3.tar.gz
+Usage: 3D audio backend packaged as lib/arm64-v8a/libopenal.so.
+
+NOTE: No verbatim upstream LICENSE/COPYING file was unpacked locally when
+this manifest was generated. Per repository compliance policy, no full
+license text is fabricated here. Re-run tools/android/setup_third_party.sh
+when staging the upstream archive to copy the verbatim license file.

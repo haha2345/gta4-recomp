@@ -1,0 +1,1 @@
+MA.5.1 assertions OK: components=19 verbatim_copied=10 spdx_ref_stubs=9 fabricated_texts=0 missing_keywords=0

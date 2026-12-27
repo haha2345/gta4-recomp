@@ -1,0 +1,12 @@
+Component: Oboe
+Version: 1.9.3
+SPDX-License-Identifier: Apache-2.0
+Status: UPSTREAM_SPDX_REF_LOCAL_TARBALL_ABSENT
+Local-Source: tools/android/setup_third_party.sh (full tarball absent locally)
+Upstream-URL: https://github.com/google/oboe/archive/refs/tags/1.9.3.tar.gz
+Usage: Low-latency Android AAudio/OpenSL ES audio library staged by setup_third_party.sh.
+
+NOTE: No verbatim upstream LICENSE/COPYING file was unpacked locally when
+this manifest was generated. Per repository compliance policy, no full
+license text is fabricated here. Re-run tools/android/setup_third_party.sh
+when staging the upstream archive to copy the verbatim license file.

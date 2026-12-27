@@ -1,0 +1,12 @@
+Component: DirectXMath
+Version: commit df93130
+SPDX-License-Identifier: MIT
+Status: UPSTREAM_SPDX_REF_LOCAL_TARBALL_ABSENT
+Local-Source: build/android_arm64/deps/DirectXMath/Inc/DirectXMath.h (LICENSE file absent locally)
+Upstream-URL: https://github.com/microsoft/DirectXMath
+Usage: Header-only SIMD math library (header confirms Copyright (c) Microsoft Corporation, Licensed under the MIT License).
+
+NOTE: No verbatim upstream LICENSE/COPYING file was unpacked locally when
+this manifest was generated. Per repository compliance policy, no full
+license text is fabricated here. Re-run tools/android/setup_third_party.sh
+when staging the upstream archive to copy the verbatim license file.

@@ -1,0 +1,35 @@
+{
+  "scope": "android_arm64_static_archives",
+  "archives": {
+    "libavcodec.a": {
+      "lgpl21": 1,
+      "gpl": 0,
+      "nonfree": 0
+    },
+    "libavformat.a": {
+      "lgpl21": 1,
+      "gpl": 0,
+      "nonfree": 0
+    },
+    "libavutil.a": {
+      "lgpl21": 1,
+      "gpl": 0,
+      "nonfree": 0
+    },
+    "libswresample.a": {
+      "lgpl21": 1,
+      "gpl": 0,
+      "nonfree": 0
+    },
+    "libswscale.a": {
+      "lgpl21": 1,
+      "gpl": 0,
+      "nonfree": 0
+    }
+  },
+  "lgpl21_archives": 5,
+  "static_bad_flags": [],
+  "gpl_hits": 0,
+  "nonfree_hits": 0,
+  "pass": true
+}
