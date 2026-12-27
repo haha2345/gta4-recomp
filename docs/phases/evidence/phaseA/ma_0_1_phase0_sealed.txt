@@ -1,0 +1,95 @@
+=== Phase 0 strict audit ===
+{
+  "schema_version": "2.1.0",
+  "scope": "ALL",
+  "strict": true,
+  "gates_file_valid": true,
+  "total_checkboxes": 46,
+  "registry_entries": 46,
+  "registry_bijection_ok": true,
+  "in_scope_total": 46,
+  "checked_count": 46,
+  "unchecked_count": 0,
+  "unchecked_ids": [],
+  "invalid_checked_count": 0,
+  "invalid_checked": [],
+  "sha256_mismatches": [],
+  "errors": [],
+  "exit_code": 0
+}
+=== tag rev-parse ===
+f9255c20b6ed10ef3347d65f3dd2c9f81ba8af56
+=== tag show ===
+f9255c2 chore(phase0): seal Phase 0 exit evidence
+ CMakeLists.txt                                     |   18 +
+ android/app/src/main/cpp/CMakeLists.txt            |   16 +
+ android/app/src/main/cpp/jni_bridge.cpp            |  493 ++-
+ .../src/main/cpp/power_telemetry_classifier.cpp    |  145 +
+ .../app/src/main/cpp/power_telemetry_classifier.h  |   91 +
+ .../src/main/java/com/gta4recomp/MainActivity.kt   |  111 +-
+ ...256\236\346\226\275\346\226\271\346\241\210.md" |    4 +-
+ docs/baselines/trilogy_save_corpus_manifest.json   | 3329 ++++++++++++++++++++
+ docs/baselines/y700_real_7630def_baseline.json     |  120 +
+ ...250\213\347\242\221\346\270\205\345\215\225.md" |  114 +-
+ docs/phases/evidence/phase0/m0_2_1_l0_report.json  |  189 ++
+ docs/phases/evidence/phase0/m0_2_2_macos_smoke.log |   88 +
+ .../evidence/phase0/m0_2_3_neon_override.log       |   64 +
+ .../evidence/phase0/m0_2_4_macos_boot_verify.log   |    9 +
+ .../evidence/phase0/m0_2_5_arm64_elf_audit.json    |   17 +
+ .../evidence/phase0/m0_2_6_mac_apk_ready.json      |   12 +
+ .../evidence/phase0/m0_2_7_vvl_fetch_dryrun.json   |   13 +
+ .../evidence/phase0/m0_2_8_cooldown_dryrun.log     |    1 +
+ docs/phases/evidence/phase0/m0_3_1_relabel.log     |    6 +
+ docs/phases/evidence/phase0/m0_3_2_bm_source.log   |    1 +
+ .../evidence/phase0/m0_3_3_classifier_test.log     |    6 +
+ .../phase0/m0_3_4_jsonl_schema_selftest.json       |   57 +
+ .../evidence/phase0/m0_3_5_sop_script_dryrun.log   |    1 +
+ .../evidence/phase0/m0_3_6_libgta4recomp_isa.log   |    1 +
+ .../evidence/phase0/m0_4_1_probe_src_check.log     |    1 +
+ docs/phases/evidence/phase0/m0_4_2_probe_isa.log   |    1 +
+ docs/phases/evidence/phase0/m0_5_2_build.log       |   35 +
+ docs/phases/evidence/phase0/m0_5_3_telem_unit.log  |    1 +
+ .../evidence/phase0/m0_5_4_autopilot_build.log     |    4 +
+ .../phase0/m0_5_7_3ep_save_compat_mac.json         |   18 +
+ docs/phases/evidence/phase0/m0_6_1_py_compile.log  |   20 +
+ docs/phases/evidence/phase0/m0_6_2_unittest.log    |   14 +
+ .../evidence/phase0/m0_7_1_cooldown_live.json      |    9 +
+ .../evidence/phase0/m0_7_2_shell_sysfs_acl.txt     |    8 +
+ .../evidence/phase0/m0_7_3_app_sysfs_acl.log       |   10 +
+ .../phase0/m0_7_9_3ep_save_compat_y700.json        |   18 +
+ .../phases/evidence/phase0/phase0_audit_final.json |   18 +
+ .../evidence/phase0/phase0_audit_mac_host.json     |   18 +
+ .../evidence/phase0/phase0_decision_log.json       |   61 +
+ docs/phases/evidence/phase0/sha256sums.txt         |   40 +
+ .../evidence/phase0/spike1_bypass_check.jsonl      |   66 +
+ .../evidence/phase0/spike1_eco_unplugged.jsonl     |    6 +
+ .../phases/evidence/phase0/spike2_tile_matrix.json |   93 +
+ .../evidence/phase0/spike3a_macos_s00_roman1.json  |   22 +
+ .../evidence/phase0/spike3a_y700_s00_roman1.json   |   22 +
+ .../evidence/phase0/spike3b_macos_d3d9_telem.json  |   68 +
+ .../evidence/phase0/spike3b_y700_d3d9_telem.json   |   68 +
+ docs/phases/phase0_mac_build_and_lift_drift.json   |  107 +
+ docs/phases/phase0_s00_va_audit.json               |  247 ++
+ docs/y700_gates_v2.json                            |   18 +-
+ host_pc/main.c                                     |    9 +
+ runtime/d3d9_bridge/d3d9_api_telem.h               |  169 +
+ runtime/d3d9_bridge/d3d9_shim.c                    |  513 ++-
+ runtime/d3d9_bridge/vulkan_adreno_ops.cpp          |    3 +
+ runtime/native_overrides/rage_vis_neon.cpp         |    3 +
+ runtime/qa/qa_autopilot.c                          |  602 ++++
+ runtime/qa/qa_autopilot.h                          |   37 +
+ runtime/rage_fixes/rage_fixes.cpp                  |   71 +-
+ tests/d3d9_api_telem_test.c                        |  186 ++
+ tests/test_verify_phase0_completion.py             |  409 +++
+ tools/android/day1_y700_probe.cpp                  |  525 ++-
+ tools/android/fetch_khronos_vvl_android.sh         |   86 +
+ tools/android/y700_hil_cooldown_wrapper.sh         |  177 ++
+ tools/android/y700_power_sop_capture.sh            |  374 +++
+ tools/qa/audit_android_arm64_elf.sh                |  173 +
+ tools/qa/index_trilogy_save_corpus.py              |  440 +++
+ tools/qa/run_l0_ci.sh                              |  209 ++
+ tools/qa/test_power_classifier.cpp                 |  228 ++
+ tools/qa/validate_telemetry_schema.py              |  384 +++
+ tools/qa/verify_phase0_completion.py               |  415 +++
+ 70 files changed, 10734 insertions(+), 178 deletions(-)
+=== clean check (excl Phase A) ===

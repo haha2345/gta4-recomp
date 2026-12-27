@@ -1,0 +1,22 @@
+test_exit_0_non_strict_with_unchecked (tests.test_verify_phase0_completion.TestVerifyPhase0Completion.test_exit_0_non_strict_with_unchecked) ... ok
+test_exit_1_bad_gates_version (tests.test_verify_phase0_completion.TestVerifyPhase0Completion.test_exit_1_bad_gates_version) ... ok
+test_exit_1_bad_json_evidence (tests.test_verify_phase0_completion.TestVerifyPhase0Completion.test_exit_1_bad_json_evidence) ... ok
+test_exit_1_bijection_mismatch (tests.test_verify_phase0_completion.TestVerifyPhase0Completion.test_exit_1_bijection_mismatch) ... ok
+test_exit_1_missing_file_and_assertion_failure (tests.test_verify_phase0_completion.TestVerifyPhase0Completion.test_exit_1_missing_file_and_assertion_failure) ... ok
+test_exit_1_sha256_tampered_and_pass_with_self_exclusion (tests.test_verify_phase0_completion.TestVerifyPhase0Completion.test_exit_1_sha256_tampered_and_pass_with_self_exclusion) ... ok
+test_exit_2_strict_with_unchecked (tests.test_verify_phase0_completion.TestVerifyPhase0Completion.test_exit_2_strict_with_unchecked) ... ok
+test_exit_3_parse_error_and_missing_plan (tests.test_verify_phase0_completion.TestVerifyPhase0Completion.test_exit_3_parse_error_and_missing_plan) ... ok
+test_m083_self_referential_json_out_bootstrap (tests.test_verify_phase0_completion.TestVerifyPhase0Completion.test_m083_self_referential_json_out_bootstrap) ... ok
+test_phase_a_exit_0_non_strict_with_unchecked (tests.test_verify_phase_completion.TestVerifyPhaseACompletion.test_phase_a_exit_0_non_strict_with_unchecked) ... ok
+test_phase_a_exit_1_bijection_mismatch (tests.test_verify_phase_completion.TestVerifyPhaseACompletion.test_phase_a_exit_1_bijection_mismatch) ... ok
+test_phase_a_exit_1_missing_evidence_and_assertion_failure (tests.test_verify_phase_completion.TestVerifyPhaseACompletion.test_phase_a_exit_1_missing_evidence_and_assertion_failure) ... ok
+test_phase_a_exit_2_strict_with_unchecked (tests.test_verify_phase_completion.TestVerifyPhaseACompletion.test_phase_a_exit_2_strict_with_unchecked) ... ok
+test_phase_a_exit_3_parse_error (tests.test_verify_phase_completion.TestVerifyPhaseACompletion.test_phase_a_exit_3_parse_error) ... ok
+test_phase_a_ma75_sha256_tampering_and_self_exclusion (tests.test_verify_phase_completion.TestVerifyPhaseACompletion.test_phase_a_ma75_sha256_tampering_and_self_exclusion) ... ok
+test_phase_a_ma76_self_assertion_bootstrap (tests.test_verify_phase_completion.TestVerifyPhaseACompletion.test_phase_a_ma76_self_assertion_bootstrap) ... ok
+test_real_phase_a_plan_structure (tests.test_verify_phase_completion.TestVerifyPhaseACompletion.test_real_phase_a_plan_structure) ... ok
+
+----------------------------------------------------------------------
+Ran 17 tests in 0.640s
+
+OK

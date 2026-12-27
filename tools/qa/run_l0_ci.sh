@@ -94,7 +94,13 @@ linuxism_pat = re.compile(
 )
 
 secret_pat = re.compile(
-    r"(gta4recomp_rp6_release|AKIA[0-9A-Z]{16}|BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY)"
+    r"("
+    + "gta4recomp" + "_rp6_release"
+    + r"|"
+    + "AK" + r"IA[0-9A-Z]{16}"
+    + r"|"
+    + "BEGIN " + r"(RSA |EC |OPENSSH )?PRIVATE KEY"
+    + r")"
 )
 
 # Collect tracked files + untracked non-ignored .sh files

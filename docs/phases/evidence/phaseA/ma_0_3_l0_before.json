@@ -1,0 +1,189 @@
+{
+  "schema_version": "2.1.0",
+  "gates_file_schema_version": "2.1.0",
+  "gates_valid": true,
+  "tracked_new_secret_hits": 0,
+  "tracked_secret_new_details": [],
+  "tracked_secret_known_warnings": [
+    {
+      "file": "android/app/build.gradle.kts",
+      "line": 65,
+      "status": "WARN-PHASE-A-PENDING"
+    },
+    {
+      "file": "tools/android/build_apk.sh",
+      "line": 481,
+      "status": "WARN-PHASE-A-PENDING"
+    }
+  ],
+  "bash4_new_hits": 0,
+  "bash4_new_details": [],
+  "bash4_known_warnings": [
+    {
+      "file": "tools/android/build_openal_soft.sh",
+      "line": 32,
+      "status": "WARN-PHASE-A-OR-B-PENDING"
+    },
+    {
+      "file": "tools/android/build_openal_soft.sh",
+      "line": 67,
+      "status": "WARN-PHASE-A-OR-B-PENDING"
+    },
+    {
+      "file": "tools/android/run_y700_multiscene.sh",
+      "line": 123,
+      "status": "WARN-PHASE-A-OR-B-PENDING"
+    }
+  ],
+  "new_darwin_linuxism_hits": 0,
+  "linuxism_new_details": [],
+  "linuxism_known_warnings": [
+    {
+      "file": "host_pc/run_rp6_sim_test.sh",
+      "line": 29,
+      "status": "WARN-PHASE-A-OR-B-PENDING"
+    },
+    {
+      "file": "host_pc/run_rp6_sim_test.sh",
+      "line": 32,
+      "status": "WARN-PHASE-A-OR-B-PENDING"
+    },
+    {
+      "file": "host_pc/run_rp6_sim_test.sh",
+      "line": 39,
+      "status": "WARN-PHASE-A-OR-B-PENDING"
+    },
+    {
+      "file": "tools/android/_env.sh",
+      "line": 22,
+      "status": "WARN-PHASE-A-OR-B-PENDING"
+    },
+    {
+      "file": "tools/android/_env.sh",
+      "line": 28,
+      "status": "WARN-PHASE-A-OR-B-PENDING"
+    },
+    {
+      "file": "tools/android/_env.sh",
+      "line": 29,
+      "status": "WARN-PHASE-A-OR-B-PENDING"
+    },
+    {
+      "file": "tools/android/_env.sh",
+      "line": 61,
+      "status": "WARN-PHASE-A-OR-B-PENDING"
+    },
+    {
+      "file": "tools/android/build_openal_soft.sh",
+      "line": 152,
+      "status": "WARN-PHASE-A-OR-B-PENDING"
+    },
+    {
+      "file": "tools/android/build_openal_soft.sh",
+      "line": 153,
+      "status": "WARN-PHASE-A-OR-B-PENDING"
+    },
+    {
+      "file": "tools/android/build_openal_soft.sh",
+      "line": 155,
+      "status": "WARN-PHASE-A-OR-B-PENDING"
+    },
+    {
+      "file": "tools/android/build_openal_soft.sh",
+      "line": 162,
+      "status": "WARN-PHASE-A-OR-B-PENDING"
+    },
+    {
+      "file": "tools/android/build_openal_soft.sh",
+      "line": 163,
+      "status": "WARN-PHASE-A-OR-B-PENDING"
+    },
+    {
+      "file": "tools/android/build_openal_soft.sh",
+      "line": 165,
+      "status": "WARN-PHASE-A-OR-B-PENDING"
+    },
+    {
+      "file": "tools/android/build_sdl2_dxvk.sh",
+      "line": 27,
+      "status": "WARN-PHASE-A-OR-B-PENDING"
+    },
+    {
+      "file": "tools/android/build_sdl2_dxvk.sh",
+      "line": 776,
+      "status": "WARN-PHASE-A-OR-B-PENDING"
+    },
+    {
+      "file": "tools/android/build_sdl2_dxvk.sh",
+      "line": 777,
+      "status": "WARN-PHASE-A-OR-B-PENDING"
+    },
+    {
+      "file": "tools/android/build_sdl2_dxvk.sh",
+      "line": 778,
+      "status": "WARN-PHASE-A-OR-B-PENDING"
+    },
+    {
+      "file": "tools/android/fetch_turnip_drivers.sh",
+      "line": 35,
+      "status": "WARN-PHASE-A-OR-B-PENDING"
+    },
+    {
+      "file": "tools/android/fetch_turnip_drivers.sh",
+      "line": 45,
+      "status": "WARN-PHASE-A-OR-B-PENDING"
+    },
+    {
+      "file": "tools/android/fetch_turnip_drivers.sh",
+      "line": 49,
+      "status": "WARN-PHASE-A-OR-B-PENDING"
+    },
+    {
+      "file": "tools/android/fetch_turnip_drivers.sh",
+      "line": 64,
+      "status": "WARN-PHASE-A-OR-B-PENDING"
+    },
+    {
+      "file": "tools/android/fetch_turnip_drivers.sh",
+      "line": 69,
+      "status": "WARN-PHASE-A-OR-B-PENDING"
+    },
+    {
+      "file": "tools/android/setup_wsl_rtx4090_vulkan.sh",
+      "line": 1300,
+      "status": "WARN-PHASE-A-OR-B-PENDING"
+    },
+    {
+      "file": "tools/lift/build_lifted.sh",
+      "line": 104,
+      "status": "WARN-PHASE-A-OR-B-PENDING"
+    },
+    {
+      "file": "tools/lift/build_lifted.sh",
+      "line": 109,
+      "status": "WARN-PHASE-A-OR-B-PENDING"
+    },
+    {
+      "file": "tools/lift/build_lifted.sh",
+      "line": 130,
+      "status": "WARN-PHASE-A-OR-B-PENDING"
+    },
+    {
+      "file": "tools/lift/build_lifted.sh",
+      "line": 152,
+      "status": "WARN-PHASE-A-OR-B-PENDING"
+    },
+    {
+      "file": "tools/lift/build_lifted.sh",
+      "line": 162,
+      "status": "WARN-PHASE-A-OR-B-PENDING"
+    },
+    {
+      "file": "tools/qa/run_official_benchmark.sh",
+      "line": 137,
+      "status": "WARN-PHASE-A-OR-B-PENDING"
+    }
+  ],
+  "forbidden_tracked_corpus_files": [],
+  "pass": true
+}
