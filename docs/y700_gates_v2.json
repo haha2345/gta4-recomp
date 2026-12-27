@@ -1,0 +1,426 @@
+{
+  "schema_version": "2.1.0",
+  "architecture_model": "pure_mac_plus_real_y700",
+  "host_platform": "darwin_arm64",
+  "document_ref": "docs/Y700_商业上线差距审计与超越级全内容闭环实施方案.md",
+  "baseline_commit": "529148ed0a7e687129ebf5f524ab11f20057b4d4",
+  "docs_head": "f8f64a1",
+  "retired_under_dec11": [
+    "windows_compilation",
+    "wsl2",
+    "dozen_d3d12_vulkan",
+    "lavapipe",
+    "y700_sim_kit_x86_64_simulator",
+    "linux_qemu_aarch64"
+  ],
+  "scope_and_legal": {
+    "distribution_model": "personal_byog_single_device_only",
+    "commercial_grade_meaning": "engineering_quality_and_reliability_benchmark_not_public_redistribution",
+    "forbid_redistributing_lifted_or_compiled_game_code": true,
+    "third_party_notices_file": "THIRD_PARTY_NOTICES.md"
+  },
+  "target_device": {
+    "model": "TB323FU",
+    "marketing_name": "Lenovo Legion Y700 Gen 5",
+    "soc": "SM8850P",
+    "cpu_topology": "Oryon 2x Prime (CPU 6,7 max OPP 4608 MHz, typical sustained top step 4512 MHz; 192 KiB L1I + 96 KiB L1D) + 6x Perf (CPU 0..5 max 3628 MHz); 12 MiB shared L2 per cluster",
+    "cpu_l1i_kib": 192,
+    "cpu_l1d_kib": 96,
+    "cpu_l2_mib_per_cluster": 12,
+    "cpu_prime_max_opp_mhz": 4608,
+    "cpu_prime_sustained_top_step_mhz": 4512,
+    "cpu_perf_max_opp_mhz": 3628,
+    "gpu": "Adreno (TM) 840",
+    "vendor_id": "0x5143",
+    "device_id": "0x44050A31",
+    "driver_version": "0x8034A01F",
+    "panel_native": "3040x1904",
+    "corner_radius_px": 22,
+    "display_mode_selection": "dynamic_by_refresh_rate_and_3040x1904_never_hardcode_modeId",
+    "android_api": 36,
+    "ndk_version": "28.2.13676358",
+    "forbidden_isa_extensions": ["cssc", "mops", "sve"],
+    "required_isa_flags": ["+nosve", "-ffixed-x28"]
+  },
+  "readiness_formula": {
+    "formula": "0.50 * p0_closed_ratio + 0.30 * p1_closed_ratio + 0.20 * verified_shard_ratio",
+    "weights": {
+      "p0_closed_ratio": 0.50,
+      "p1_closed_ratio": 0.30,
+      "verified_shard_ratio": 0.20
+    },
+    "total_active_gaps": {
+      "p0": 12,
+      "p1": 19,
+      "p2": 11,
+      "total": 42,
+      "retired_gaps_note": "GAP-P0-02 retired in-place under DEC-11; GAP-P0-07 demoted to GAP-P2-11; GAP-P2-04 promoted to GAP-P1-17"
+    },
+    "total_shards": 36,
+    "any_open_p0_forces_status": "BLOCKED",
+    "release_threshold": 0.90,
+    "release_requires_p0_open": 0
+  },
+  "measurement_sop": {
+    "ambient_temp_c_range": [24.0, 26.0],
+    "reference_ambient_c": 25.0,
+    "pre_run_cooldown_gate": {
+      "batt_c_max": 31.0,
+      "soc_c_max": 42.0
+    },
+    "display_brightness_nits": 200,
+    "auto_brightness": false,
+    "audio_load": "speakers_50pct_or_documented_headphone",
+    "warmup_seconds": 900,
+    "steady_measurement_seconds": 900,
+    "fuel_gauge_protocol": {
+      "sysfs_nodes": [
+        "/sys/class/power_supply/battery/current_now",
+        "/sys/class/power_supply/battery/voltage_now"
+      ],
+      "app_domain_source": "BatteryManager.getIntProperty(CURRENT_NOW)+ACTION_BATTERY_CHANGED_EXTRA_VOLTAGE",
+      "sampling_hz": 1.0,
+      "unit_sanity_watts_range": [0.5, 25.0],
+      "auto_normalize_ua_ma_and_discharge_polarity": true,
+      "forbid_unflagged_current_average_fallback": true,
+      "forbid_synthetic_est_watts_for_gate": true
+    },
+    "bypass_verification_protocol": {
+      "require_vendor_bypass_state_or_usb_input": true,
+      "max_sustained_abs_battery_current_ma": 50.0,
+      "max_sustained_battery_discharge_watts": 0.25,
+      "sustained_window_seconds": 60,
+      "exceeded_classification": "PLUGGED_SUPPLEMENTAL_DRAIN"
+    }
+  },
+  "operating_modes": {
+    "eco_battery": {
+      "target_refresh_hz": 60.0,
+      "target_fps": 60.0,
+      "mode_selection": "dynamic_3040x1904_abs_hz_diff_lt_0.5_plus_setFrameRate_FIXED_SOURCE",
+      "real_battery_watts_mean_max": 6.5,
+      "spike1_contingency_max_watts": 7.0,
+      "batt_c_max": 36.0,
+      "skin_c_max": 38.0,
+      "skin_delta_over_ambient_max": 13.0,
+      "soc_c_max": 78.0,
+      "soc_hysteresis_c": {
+        "engage": 75.0,
+        "release": 70.0
+      }
+    },
+    "balanced": {
+      "target_refresh_hz": 60.0,
+      "alt_2to1_refresh_hz": 120.0,
+      "target_fps": 60.0,
+      "battery_equiv_watts_max": 7.0,
+      "batt_c_max": 37.5,
+      "skin_c_max": 40.0,
+      "skin_delta_over_ambient_max": 15.0,
+      "soc_c_max": 80.0,
+      "soc_hysteresis_c": {
+        "engage": 78.0,
+        "release": 73.0
+      }
+    },
+    "bypass_turbo": {
+      "requires_classification": "BYPASS_ACTIVE",
+      "primary_target_refresh_hz": 90.0,
+      "primary_target_fps": 90.0,
+      "unlocked_120hz_interior_only": true,
+      "urban_120fps_claimed": false,
+      "auto_stepdown_to_60hz": {
+        "drs_below_pct": 50,
+        "duration_s": 3.0,
+        "thermal_headroom_max": 0.85
+      },
+      "batt_c_max": 36.0,
+      "skin_c_max": 41.0,
+      "skin_delta_over_ambient_max": 16.0,
+      "soc_c_max": 82.0,
+      "soc_hysteresis_c": {
+        "engage": 80.0,
+        "release": 75.0
+      }
+    }
+  },
+  "environments": {
+    "l0_mac_static_corpus": {
+      "host_platform": "darwin_arm64",
+      "secret_scan_hits_max": 0,
+      "hardcoded_pass_hits_max": 0,
+      "wtd_valid": 192,
+      "fxc_valid": 715,
+      "bik_deep_probe_valid": 9,
+      "gxt_valid": 7,
+      "chs_missing_glyphs_max": 0,
+      "third_party_notices_present": true,
+      "new_darwin_linuxism_hits_max": 0,
+      "bash4_syntax_hits_max": 0,
+      "env_sh_adb_alias_present": true
+    },
+    "l1_mac_native_and_ndk": {
+      "host_platform": "darwin_arm64",
+      "native_macos_arm64": {
+        "smoke_checks_expected_macos_metal": 86,
+        "neon_override_test_pass": true,
+        "tso_litmus_test_pass": true,
+        "metal_host_boot_verify_pass": true
+      },
+      "ndk_cross_compile_and_static_elf": {
+        "ndk_version": "28.2.13676358",
+        "compiler_api": "android35-clang",
+        "require_ffixed_x28": true,
+        "sve_total_max": 0,
+        "mops_total_max": 0,
+        "cssc_total_max": 0,
+        "bionic_collisions_max": 0,
+        "unresolved_weak_L_syms_max": 0,
+        "expected_aot_orig_count": 120,
+        "expected_crt_runtime_overrides": 5,
+        "expected_rage_fixes_hooks": 18,
+        "fpcr_host_leak_count_max": 0,
+        "ndk_llvm_bolt_present": true,
+        "apk_packaging_ready": true
+      }
+    },
+    "l2_y700_device_audit": {
+      "transport": "mac_adb_single_device",
+      "env_bootstrap": "source tools/android/_env.sh",
+      "adb_var": "$ADB",
+      "cli_probes": {
+        "day1_probe_tile_matrix_configs": 60,
+        "sysfs_acl_dual_domain_required": true
+      },
+      "on_device_vvl_audit": {
+        "apk_variant": "y700VvlAudit",
+        "bundled_layer": "libVkLayer_khronos_validation.so",
+        "layer_source": "khronos_github_android_arm64_v8a_release",
+        "bundled_in_ndk_28_2": false,
+        "sync_validation_enabled": true,
+        "require_debug_utils_callback_counter": true,
+        "vvl_error_count_max": 0,
+        "vvl_sync_hazard_count_max": 0
+      },
+      "shard_runner": {
+        "range": "S00..S35",
+        "sequential_single_device": true,
+        "cooldown_between_shards": true,
+        "create_image_fail_max": 0,
+        "viewport_subrect_clip_check": true,
+        "full_g4vk_pso_capture_required": true,
+        "golden_ssim_min": 0.92,
+        "golden_psnr_db_min": 28.0
+      }
+    },
+    "l3_y700_device_perf": {
+      "transport": "mac_adb_single_device",
+      "env_bootstrap": "source tools/android/_env.sh",
+      "adb_var": "$ADB",
+      "common_hard_gates": {
+        "create_image_fail_max": 0,
+        "vk_tile_demote_max": 0,
+        "vk_tile_demote_semantics": "zero_mid_pass_local_read_or_transient_renderpass_breaks_regardless_of_heap2_vs_type9",
+        "fb_gfx_max": 0,
+        "audio_underruns_max": 0,
+        "pso_misses_post_prewarm_max": 0,
+        "sve_total_max": 0,
+        "surface_hot_resume_ms_max": 20.0,
+        "anr_count_max": 0,
+        "crash_count_max": 0,
+        "forbid_synthetic_est_watts": true
+      },
+      "frame_pacing_60fps": {
+        "metric_source": "VK_GOOGLE_display_timing_actual_present_interval_deltas",
+        "measurement_window_seconds": 900,
+        "p99_ms_max": 17.5,
+        "p99_9_ms_max": 25.0,
+        "max_present_ms_max": 34.0,
+        "jank_frames_gt_25ms_per_min_max": 2.0,
+        "consecutive_missed_vsyncs_max": 0
+      },
+      "frame_pacing_90fps_turbo": {
+        "metric_source": "VK_GOOGLE_display_timing_actual_present_interval_deltas",
+        "measurement_window_seconds": 900,
+        "p99_ms_max": 12.5,
+        "p99_9_ms_max": 22.5,
+        "max_present_ms_max": 34.0,
+        "jank_frames_gt_18ms_per_min_max": 3.0
+      },
+      "endurance_soak_4h": {
+        "duration_hours": 4.0,
+        "warmup_plateau_minutes": 30,
+        "pss_max_mib": 3891,
+        "pss_normal_target_mib": 3379,
+        "pss_linear_slope_mib_per_hr_max": 16.0,
+        "vk_device_local_slope_mib_per_hr_max": 8.0,
+        "stream_pool_high_water_pct_max": 85.0,
+        "taxi_bug_incidents_max": 0,
+        "session_crash_free_rate_min": 0.995
+      }
+    }
+  },
+  "spike_conditional_targets": {
+    "heap2_tile_memory_active": "enabled_if_phase0_spike2_confirms_type10_support_else_clean_type9_plus_fdm",
+    "vk_qcom_tile_shading_active": "enabled_only_if_phase0_spike2_confirms_extension_on_driver_0x8034A01F",
+    "occlusion_query_issued_positive": "enabled_only_if_phase0_spike3_d3d9_telemetry_shows_guest_creates_occlusion_queries_forbid_synthetic_queries",
+    "gamma_ramp_lut_active": "enabled_if_phase0_spike3_confirms_guest_calls_SetGammaRamp_or_shader_brightness"
+  },
+  "save_corpus": {
+    "corpus_dir_env": "GTA4_SAVE_CORPUS_DIR",
+    "corpus_dir_default": "..",
+    "git_tracked": false,
+    "apk_bundled": false,
+    "extractor": "/usr/bin/bsdtar",
+    "extractor_invocation": "argv_list_never_shell_true",
+    "forbid_7z_cli": true,
+    "indexer_script": "tools/qa/index_trilogy_save_corpus.py",
+    "manifest_path": "docs/baselines/trilogy_save_corpus_manifest.json",
+    "total_saves": 154,
+    "integrity_ok": 154,
+    "block_chain_ok": 154,
+    "checksum_ok": 154,
+    "duplicate_sha256_groups": 0,
+    "save_format": "TCE_v1.2.0.59_SAVE_v57_unencrypted_32_BLOCK_END_dcsum0",
+    "primary_key": ["episode", "slot", "sha256"],
+    "rage_visible_slot_range": "SGTA400..SGTA414",
+    "staging_slot": "SGTA400",
+    "predecessor_rule": "save_N_captures_state_immediately_after_completing_mission_N_so_mission_shards_load_the_save_before_target_mission",
+    "archives": [
+      {
+        "episode": "iv",
+        "filename": "GTA4全任务100%存档.7z",
+        "trailing_space_before_ext": false,
+        "entry_range": "Backup/SGTA401..SGTA4102",
+        "save_count": 102,
+        "save_size_bytes": 1982878,
+        "unk8_hex": "0xfe1f",
+        "completion_save": "SGTA4102",
+        "completion_sha256_prefix": "a894f32bcce6",
+        "completion_title_utf16le": "主线剧情完成",
+        "matches_profile_save": "SGTA410",
+        "readmes": ["使用说明.txt", "存档说明.txt"],
+        "readme_typos_note": "dup numbering 76 (SGTA476 truck hustle, SGTA477 Pegorino's Pride 'Pegorino的威严')"
+      },
+      {
+        "episode": "tlad",
+        "filename": "GTA4失落与诅咒100%全任务存档.7z",
+        "trailing_space_before_ext": false,
+        "entry_range": "TLAD-Backup/SGTA401..SGTA424",
+        "save_count": 24,
+        "save_size_bytes": 1879774,
+        "unk8_hex": "0x996f",
+        "completion_save": "SGTA424",
+        "completion_sha256_prefix": "b699ad5a3719",
+        "completion_title_utf16le": "TLAD - TLAD完成",
+        "matches_profile_save": null,
+        "delta_vs_pre_tce_profile_bytes": 4944,
+        "readmes": ["使用说明.txt", "存档说明.txt"],
+        "readme_typos_note": "使用说明.txt copy-paste typo says 102号为100%存档 (actual 100% is SGTA424)"
+      },
+      {
+        "episode": "tbogt",
+        "filename": "GTA4夜生活之曲全金牌全任务100%存档 .7z",
+        "trailing_space_before_ext": true,
+        "entry_range": "TBoGT-Backup/SGTA401..SGTA428",
+        "save_count": 28,
+        "save_size_bytes": 1898046,
+        "unk8_hex": "0xab47",
+        "completion_save": "SGTA428",
+        "completion_sha256_prefix": "1cc46cd9a0ea",
+        "completion_title_utf16le": "TBoGT - TBoGT完成",
+        "matches_profile_save": null,
+        "delta_vs_pre_tce_profile_bytes": 4944,
+        "all_gold_medals_and_cage_fights": true,
+        "readmes": ["使用说明.txt", "全金牌要求.txt", "存档说明.txt"],
+        "readme_typos_note": "dup numbering 18 (SGTA418/SGTA419); 全金牌要求.txt #18 mislabels T点黑夜俱乐部任务3 instead of 4"
+      }
+    ],
+    "duplicate_title_ranges": {
+      "iv": "SGTA492..SGTA4102 ('主线剧情完成')",
+      "tlad": "SGTA422..SGTA424 ('TLAD - TLAD完成')",
+      "tbogt": "SGTA426..SGTA428 ('TBoGT - TBoGT完成')"
+    },
+    "clean_new_game_shards": [
+      {"shard": "S00", "episode": "iv", "target": "The Cousins Bellic"},
+      {"shard": "S19", "episode": "tlad", "target": "Clean and Serene"},
+      {"shard": "S25", "episode": "tbogt", "target": "I Luv LC (sub-item; Practice Swing uses TBoGT/SGTA402)"}
+    ],
+    "uncovered_post_choice_branches": [
+      {"id": "iv_kill_dwayne", "episode": "iv", "choice": "The Holland Play", "branch_from": "IV/SGTA440", "title": "Holland死局...", "requires_live_branch": true},
+      {"id": "iv_kill_francis", "episode": "iv", "choice": "Blood Brothers", "branch_from": "IV/SGTA469", "title": "死亡隧道", "requires_live_branch": true},
+      {"id": "tlad_kill_brian", "episode": "tlad", "choice": "Bad Standing", "branch_from": "TLAD/SGTA413", "title": "TLAD - 落暮", "requires_live_branch": true},
+      {"id": "iv_deal_finale", "episode": "iv", "choice": "Deal (If the Price is Right -> A Revenger's Tragedy / finalea)", "branch_from": "IV/SGTA489", "title": "最后一件事...", "requires_live_branch": true}
+    ],
+    "known_codebase_traps": [
+      "MainActivity.kt:2539-2548 logs 'scene save missing: off' and omits GTA4_LOAD_SAVE when load_save=off",
+      "rage_fixes.cpp:2079 parse_load_save_slot('off') falls through to -1 (autoload continue) if GTA4_LOAD_SAVE=off is passed directly",
+      "MainActivity.kt:2578-2591 remaps non-0..14 filenames to SGTA400 (+2s mtime) without clearing stale SGTA400..414 or copying ControlMap.dat/ProfileSettings; mitigated by rage_fixes.cpp:2226-2252 pinning slot=0",
+      "jni_bridge.cpp:647,653,660 forwards stdout/stderr to Android logcat tag GTA4Native (not GTA4_Runtime)"
+    ]
+  },
+  "bot_execution_policy": {
+    "forbid_forced_script_flag_completion": true,
+    "tier_a_vertical_slices": {
+      "range": "S00..S31",
+      "mechanism": "external_checkpoint_save_plus_fixed_dt_1_60_and_rng_seed_plus_virtual_xinput_waypoint_aim_autopilot",
+      "optional_combat_assist_env": "GTA4_QA_BOT_ASSIST=1"
+    },
+    "tier_b_subsystem_exercisers": {
+      "range": "S32..S35",
+      "mechanism": "deterministic_state_machine_drivers_for_9_bik_23_radio_episode_restart_menus_cheats_weather_6star"
+    },
+    "per_shard_timeout_sec": 240,
+    "extended_timeout_shards": {
+      "S09": 360,
+      "S16": 360,
+      "S22": 360,
+      "S30": 360,
+      "S32": 360,
+      "S33": 360
+    },
+    "max_retries_on_failure": 1,
+    "retry_pass_classification": "FLAKY_QUARANTINE_NOT_SILENT_PASS",
+    "device_workers": 1,
+    "execution_transport": "mac_adb_single_device",
+    "estimated_full_l2_wall_minutes": 95
+  },
+  "shards": [
+    {"id": "S00", "episode": "iv", "tier": "A", "timeout_sec": 240, "golden_ssim_min": 0.92, "save_fixtures": ["CLEAN_NEW_GAME"]},
+    {"id": "S01", "episode": "iv", "tier": "A", "timeout_sec": 240, "golden_ssim_min": 0.92, "save_fixtures": ["IV/SGTA409"]},
+    {"id": "S02", "episode": "iv", "tier": "A", "timeout_sec": 240, "golden_ssim_min": 0.92, "save_fixtures": ["IV/SGTA417"]},
+    {"id": "S03", "episode": "iv", "tier": "A", "timeout_sec": 240, "golden_ssim_min": 0.92, "save_fixtures": ["IV/SGTA423", "IV/SGTA446"]},
+    {"id": "S04", "episode": "iv", "tier": "A", "timeout_sec": 240, "golden_ssim_min": 0.92, "save_fixtures": ["IV/SGTA425", "IV/SGTA426"]},
+    {"id": "S05", "episode": "iv", "tier": "A", "timeout_sec": 240, "golden_ssim_min": 0.92, "save_fixtures": ["IV/SGTA427"]},
+    {"id": "S06", "episode": "iv", "tier": "A", "timeout_sec": 240, "golden_ssim_min": 0.92, "save_fixtures": ["IV/SGTA432"]},
+    {"id": "S07", "episode": "iv", "tier": "A", "timeout_sec": 240, "golden_ssim_min": 0.92, "save_fixtures": ["IV/SGTA431", "IV/SGTA433"]},
+    {"id": "S08", "episode": "iv", "tier": "A", "timeout_sec": 240, "golden_ssim_min": 0.92, "save_fixtures": ["IV/SGTA438", "IV/SGTA474"], "notes": "SGTA474 (#74 completed -> triggers Ransom before #75)"},
+    {"id": "S09", "episode": "iv", "tier": "A", "timeout_sec": 360, "golden_ssim_min": 0.92, "save_fixtures": ["IV/SGTA451"]},
+    {"id": "S10", "episode": "iv", "tier": "A", "timeout_sec": 240, "golden_ssim_min": 0.92, "save_fixtures": ["IV/SGTA448"]},
+    {"id": "S11", "episode": "iv", "tier": "A", "timeout_sec": 240, "golden_ssim_min": 0.92, "save_fixtures": ["IV/SGTA452", "IV/SGTA453"]},
+    {"id": "S12", "episode": "iv", "tier": "A", "timeout_sec": 240, "golden_ssim_min": 0.92, "save_fixtures": ["IV/SGTA457", "IV/SGTA459"], "notes": "IV/SGTA459 also covers optional non-plot kills in ★60 Late Checkout"},
+    {"id": "S13", "episode": "iv", "tier": "A", "timeout_sec": 240, "golden_ssim_min": 0.92, "save_fixtures": ["IV/SGTA463"]},
+    {"id": "S14", "episode": "iv", "tier": "A", "timeout_sec": 240, "golden_ssim_min": 0.92, "save_fixtures": ["IV/SGTA468", "IV/SGTA475"]},
+    {"id": "S15", "episode": "iv", "tier": "A", "timeout_sec": 240, "golden_ssim_min": 0.92, "save_fixtures": ["IV/SGTA410", "IV/SGTA436", "IV/SGTA440", "IV/SGTA447", "IV/SGTA459", "IV/SGTA469", "IV/SGTA487", "IV/SGTA489"], "live_branch_required": true},
+    {"id": "S16", "episode": "iv", "tier": "A", "timeout_sec": 360, "golden_ssim_min": 0.92, "save_fixtures": ["IV/SGTA491", "IV/SGTA489"], "notes": "Revenge (finaleb) from IV/SGTA491; Deal (finalea) requires live branch from IV/SGTA489", "live_branch_required": true},
+    {"id": "S17", "episode": "iv", "tier": "A", "timeout_sec": 240, "golden_ssim_min": 0.92, "save_fixtures": ["IV/SGTA493", "IV/SGTA4102", "IV/SGTA452", "IV/SGTA467"]},
+    {"id": "S18", "episode": "iv", "tier": "A", "timeout_sec": 240, "golden_ssim_min": 0.92, "save_fixtures": ["IV/SGTA4102", "IV/SGTA451", "IV/SGTA488"]},
+    {"id": "S19", "episode": "tlad", "tier": "A", "timeout_sec": 240, "golden_ssim_min": 0.92, "save_fixtures": ["CLEAN_NEW_GAME"]},
+    {"id": "S20", "episode": "tlad", "tier": "A", "timeout_sec": 240, "golden_ssim_min": 0.92, "save_fixtures": ["TLAD/SGTA403", "TLAD/SGTA405", "TLAD/SGTA412", "TLAD/SGTA413"], "notes": "TLAD/SGTA413 is pre-branch for ★14 Brian Jeremy"},
+    {"id": "S21", "episode": "tlad", "tier": "A", "timeout_sec": 240, "golden_ssim_min": 0.92, "save_fixtures": ["TLAD/SGTA408", "TLAD/SGTA420"]},
+    {"id": "S22", "episode": "tlad", "tier": "A", "timeout_sec": 360, "golden_ssim_min": 0.92, "save_fixtures": ["TLAD/SGTA421"]},
+    {"id": "S23", "episode": "tlad", "tier": "A", "timeout_sec": 240, "golden_ssim_min": 0.92, "save_fixtures": ["TLAD/SGTA423", "TLAD/SGTA424", "TLAD/SGTA411", "TLAD/SGTA405"]},
+    {"id": "S24", "episode": "tlad", "tier": "A", "timeout_sec": 240, "golden_ssim_min": 0.92, "save_fixtures": ["TLAD/SGTA424"]},
+    {"id": "S25", "episode": "tbogt", "tier": "A", "timeout_sec": 240, "golden_ssim_min": 0.92, "save_fixtures": ["CLEAN_NEW_GAME", "TBoGT/SGTA402"], "notes": "I Luv LC uses CLEAN_NEW_GAME; Practice Swing uses TBoGT/SGTA402"},
+    {"id": "S26", "episode": "tbogt", "tier": "A", "timeout_sec": 240, "golden_ssim_min": 0.92, "save_fixtures": ["TBoGT/SGTA403", "TBoGT/SGTA414"]},
+    {"id": "S27", "episode": "tbogt", "tier": "A", "timeout_sec": 240, "golden_ssim_min": 0.92, "save_fixtures": ["TBoGT/SGTA412", "TBoGT/SGTA408"]},
+    {"id": "S28", "episode": "tbogt", "tier": "A", "timeout_sec": 240, "golden_ssim_min": 0.92, "save_fixtures": ["TBoGT/SGTA406", "TBoGT/SGTA422"]},
+    {"id": "S29", "episode": "tbogt", "tier": "A", "timeout_sec": 240, "golden_ssim_min": 0.92, "save_fixtures": ["TBoGT/SGTA407", "TBoGT/SGTA420", "TBoGT/SGTA416"]},
+    {"id": "S30", "episode": "tbogt", "tier": "A", "timeout_sec": 360, "golden_ssim_min": 0.92, "save_fixtures": ["TBoGT/SGTA410", "TBoGT/SGTA425"]},
+    {"id": "S31", "episode": "tbogt", "tier": "A", "timeout_sec": 240, "golden_ssim_min": 0.92, "save_fixtures": ["TBoGT/SGTA427", "TBoGT/SGTA428"]},
+    {"id": "S32", "episode": "all", "tier": "B", "timeout_sec": 360, "golden_ssim_min": 0.92, "save_fixtures": ["IV/SGTA4102", "TLAD/SGTA424", "TBoGT/SGTA428"]},
+    {"id": "S33", "episode": "all", "tier": "B", "timeout_sec": 360, "golden_ssim_min": 0.92, "save_fixtures": ["IV/SGTA4102", "TLAD/SGTA424", "TBoGT/SGTA428"]},
+    {"id": "S34", "episode": "all", "tier": "B", "timeout_sec": 240, "golden_ssim_min": 0.92, "save_fixtures": ["IV/SGTA4102", "TLAD/SGTA424", "TBoGT/SGTA428"]},
+    {"id": "S35", "episode": "all", "tier": "B", "timeout_sec": 240, "golden_ssim_min": 0.92, "save_fixtures": ["IV/SGTA4102", "TLAD/SGTA424", "TBoGT/SGTA428"]}
+  ]
+}
