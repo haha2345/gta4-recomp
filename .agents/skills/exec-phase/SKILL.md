@@ -1,20 +1,23 @@
 ---
 name: exec-phase
 description: >-
-  End-to-end phase execution workflow with strict Gemini model routing, real-time checkbox updates,
-  single-writer ledger protection, and zero-fake-PASS verification. Activate whenever the user asks
-  to execute, implement, or run a phase plan (e.g., Phase B, Phase C, Phase D, Phase E, Phase F).
+  End-to-end phase execution workflow with Orchestrator-compatible model pinning, real-time checkbox
+  updates, single-writer ledger protection, and zero-fake-PASS verification. Activate whenever the user
+  asks to execute, implement, or run a phase plan (e.g., Phase B, Phase C, Phase D, Phase E, Phase F).
+  Don't use for drafting or revising a phase plan (use plan-phase) or one-off bug triage (use pull-blackbox).
 ---
 
 # Automated Phase Executor (`exec-phase`)
 
-Execute the target `docs/phases/PHASE<Phase>_实施方案与里程碑清单.md` strictly from start to `--strict` exit seal.
+Execute the target `docs/phases/PHASE<Phase>_实施方案与里程碑清单.md` strictly from start to `--strict` exit seal. All repo-relative paths and commands assume CWD is `gta4-recomp/` (run `cd gta4-recomp` first if opened in parent folder `gta4recomp/`).
 
-## 1. Subagent Model Routing
-- **Core Systems / AOT Lifter / ARM64 TSO / Vulkan / JNI / Concurrency**: `invoke_subagent` with `Model: "Gemini Carbon (High)"`
-- **Python/Bash QA Tooling, Unit Tests, Fault Injection & Glue Code**: `invoke_subagent` with `Model: "Gemini Helium (High)"`
-- **Read-Only Log Parsing, Evidence Summarization & Asset Checks**: `invoke_subagent` with `Model: "Gemini Helium (Medium)"`
-- Ensure parallel write workers operate on **disjoint file sets** (or isolated workspaces) so two workers never edit the same source file simultaneously.
+## 1. Orchestrator-First Execution & Explicit Worker Model Pinning
+- If the active session already runs under **Orchestrator** (Planner + Executor), rely on Orchestrator natively for single-stream work instead of manually emulating planner/executor splits.
+- Whenever fanning out via `invoke_subagent` or `/swarm`, **always pin `model` / `Model` explicitly** (never leave routine workers on heavy default models):
+  - **Core Systems / AOT Lifter / ARM64 TSO / Vulkan / JNI / Concurrency**: `Gemini Carbon (High)`
+  - **Python/Bash QA Tooling, Unit Tests, Fault Injection & Glue Code**: `Gemini Helium (High)`
+  - **Read-Only Log Parsing, Evidence Summarization & Asset Checks**: `Gemini Helium (Medium)`
+- **Concurrency & Budget Hygiene**: Cap parallel write workers to 2–4 **disjoint file sets** (or `workspace: "share"` when editing in parallel under `/swarm`), integrate changes before retiring finished workers, and keep sessions bounded (if approaching compaction or `> 150` steps, commit cleanly so a fresh session can resume from the ledger with zero context loss).
 
 ## 2. Real-Time Ledger & Verification Loop
 - **Single-Writer Rule**: Only the coordinator updates checkboxes and progress tables in `docs/phases/PHASE<Phase>_实施方案与里程碑清单.md`.

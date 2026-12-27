@@ -1,6 +1,7 @@
 # GTA IV Recomp (Y700 Gen 5 Exclusive) — Workspace Rules
 
 ## 1. Single Source of Truth (SSOT) & Scope
+- **Repo Root**: The git repository root is `gta4-recomp/`. If the current workspace CWD is the parent directory `gta4recomp/`, always `cd gta4-recomp` before running repo-relative commands or `git`.
 - **Purpose**: Personal BYOG single-device static recompilation port of *Grand Theft Auto IV: The Complete Edition* (`v1.2.0.59`, `GTAIV.exe` `28,225,536` bytes, SHA-256 `409B3C973522765D5C7282555B8EA64F514528F11F695BFD0FCE1D7B175C29DC`). Strictly forbid redistributing lifted C chunks, compiled game binaries/APKs, or committing proprietary assets, saves, or signing keys.
 - **Authoritative Specs**:
   - Master Plan: `docs/Y700_商业上线差距审计与超越级全内容闭环实施方案.md`
