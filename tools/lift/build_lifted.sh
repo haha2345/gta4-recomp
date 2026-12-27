@@ -9,9 +9,12 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+# shellcheck source=../android/_env.sh
+source "$REPO_ROOT/tools/android/_env.sh"
 
-PYTHON_BIN="${GTA4_PYTHON:-/opt/dw8-venv/bin/python}"
-PE_PATH="${GTA4_PE_PATH:-/mnt/d/BaiduNetdiskDownload/Grand Theft Auto IV-TCE/GTAIV.exe}"
+PYTHON_BIN="${GTA4_PYTHON:-python3}"
+GAME_DIR="${GTA4_GAME_DIR:-$REPO_ROOT/../Grand Theft Auto IV-TCE}"
+PE_PATH="${GTA4_PE_PATH:-$GAME_DIR/GTAIV.exe}"
 FUNCS_TXT="$REPO_ROOT/analysis/GTAIV_funcs.txt"
 CFG_JSON="$REPO_ROOT/analysis/GTAIV_cfg.json"
 RTTI_JSON="$REPO_ROOT/analysis/rtti_seeds.json"
@@ -32,7 +35,7 @@ X64_OBJ_DIR="/tmp/gta4_lift_obj_x64"
 X64_BUILD_DIR="$REPO_ROOT/build/lifted"
 X64_ARCHIVE="$X64_BUILD_DIR/libgta4_lifted_x64.a"
 
-NDK_BIN="/opt/android-ndk/current/toolchains/llvm/prebuilt/linux-x86_64/bin"
+NDK_BIN="$NDK_TOOLCHAIN_BIN"
 ARM64_CLANG="${GTA4_ARM64_CLANG:-$NDK_BIN/aarch64-linux-android29-clang}"
 ARM64_AR="${GTA4_ARM64_AR:-$NDK_BIN/llvm-ar}"
 ARM64_OBJ_DIR="/tmp/gta4_lift_obj_arm64"
@@ -40,7 +43,7 @@ ARM64_BUILD_DIR="$REPO_ROOT/build/android_arm64"
 ARM64_ARCHIVE="$ARM64_BUILD_DIR/libgta4_lifted_arm64.a"
 
 NUM_CHUNKS="${GTA4_NUM_CHUNKS:-256}"
-JOBS="${GTA4_JOBS:-16}"
+JOBS="${GTA4_JOBS}"
 SKIP_RELIFT="${GTA4_SKIP_RELIFT:-0}"
 BUILD_TARGET="${GTA4_ARCH:-both}"
 
@@ -101,12 +104,12 @@ compile_and_archive() {
     done
 
     local decls_prefix_hash
-    decls_prefix_hash="$(grep -v '^extern void L_' "$CHUNKS_DIR/gta4_lifted_decls.h" | sha256sum | awk '{print $1}')"
+    decls_prefix_hash="$(grep -v '^extern void L_' "$CHUNKS_DIR/gta4_lifted_decls.h" | shasum -a 256 | awk '{print $1}')"
     local global_hash
     global_hash="$( {
         printf '%s\n%s\n%s\n' "$clang_bin" "$extra_flags" "$decls_prefix_hash"
         cat "$REPO_ROOT/runtime/core/cpu.h" "$REPO_ROOT/runtime/core/cpu_fpu_ext.h"
-    } | sha256sum | awk '{print $1}' )"
+    } | shasum -a 256 | awk '{print $1}' )"
 
     echo "[$label] Incremental compile ($JOBS jobs, cache=$obj_dir)..."
 
@@ -127,7 +130,7 @@ compile_and_archive() {
             base="$(basename "$src" .c)"
             obj="$GTA4_O_DIR/$base.o"
             hfile="$GTA4_O_DIR/$base.hash"
-            cur_hash="$( { printf "%s\n" "$GTA4_GLOBAL_HASH"; cat "$src"; } | sha256sum | awk "{print \$1}" )"
+            cur_hash="$( { printf "%s\n" "$GTA4_GLOBAL_HASH"; cat "$src"; } | shasum -a 256 | awk "{print \$1}" )"
             if [[ -f "$obj" && -f "$hfile" ]] && [[ "$(< "$hfile")" == "$cur_hash" ]]; then
                 exit 0
             fi
@@ -149,7 +152,7 @@ compile_and_archive() {
 
     if [[ "$recompiled_count" -eq 0 && "$stale_removed" -eq 0 && -f "$archive_path" ]]; then
         local sz
-        sz="$(stat -c '%s' "$archive_path")"
+        sz="$(gta4_stat_bytes "$archive_path")"
         echo "[OK] Cached $archive_path ($sz bytes, $obj_count objects)"
         return 0
     fi
@@ -159,7 +162,7 @@ compile_and_archive() {
     find "$obj_dir" -maxdepth 1 -name '*.o' | sort | xargs "$ar_bin" rcs "$archive_path"
 
     local sz
-    sz="$(stat -c '%s' "$archive_path")"
+    sz="$(gta4_stat_bytes "$archive_path")"
     echo "[OK] Built $archive_path ($sz bytes, $obj_count objects)"
 }
 

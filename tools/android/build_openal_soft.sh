@@ -8,17 +8,18 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+# shellcheck source=_env.sh
+source "${SCRIPT_DIR}/_env.sh"
 
-NDK_HOME="${ANDROID_NDK_HOME:-/opt/android-ndk/current}"
 TOOLCHAIN_CMAKE="${NDK_HOME}/build/cmake/android.toolchain.cmake"
-TOOLCHAIN_BIN="${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+TOOLCHAIN_BIN="${NDK_TOOLCHAIN_BIN}"
 NDK_READELF="${TOOLCHAIN_BIN}/llvm-readelf"
 NDK_NM="${TOOLCHAIN_BIN}/llvm-nm"
 
 BUILD_ROOT="${GTA4_BUILD_ROOT:-/tmp/gta4_deps_build}"
 SRC_DIR="${BUILD_ROOT}/openal-soft"
 OBOE_SRC="${BUILD_ROOT}/oboe"
-JOBS="${GTA4_JOBS:-16}"
+JOBS="${GTA4_JOBS}"
 
 OUT_X64="${REPO_ROOT}/build/deps_x64/openal-soft"
 OUT_ARM64="${REPO_ROOT}/build/android_arm64/deps/openal-soft"
@@ -29,7 +30,9 @@ fi
 
 build_openal_x64() {
     local libtype="$1"
-    local work="${BUILD_ROOT}/build_openal_x64_${libtype,,}"
+    local libtype_lc
+    libtype_lc="$(printf '%s' "${libtype}" | tr '[:upper:]' '[:lower:]')"
+    local work="${BUILD_ROOT}/build_openal_x64_${libtype_lc}"
     local stage="${BUILD_ROOT}/stage_x64/openal-soft"
     rm -rf "${work}"
     mkdir -p "${work}" "${stage}"
@@ -64,7 +67,9 @@ build_openal_x64() {
 
 build_openal_arm64() {
     local libtype="$1"
-    local work="${BUILD_ROOT}/build_openal_arm64_${libtype,,}"
+    local libtype_lc
+    libtype_lc="$(printf '%s' "${libtype}" | tr '[:upper:]' '[:lower:]')"
+    local work="${BUILD_ROOT}/build_openal_arm64_${libtype_lc}"
     local stage="${BUILD_ROOT}/stage_arm64/openal-soft"
     rm -rf "${work}"
     mkdir -p "${work}" "${stage}"
@@ -149,18 +154,20 @@ for f in "${OUT_X64}/lib/libopenal.a" "${OUT_X64}/lib/libopenal.so" "${OUT_ARM64
     fi
 done
 
-file "${OUT_X64}/lib/libopenal.a" "$(readlink -f "${OUT_X64}/lib/libopenal.so")" \
-     "${OUT_ARM64}/lib/libopenal.a" "$(readlink -f "${OUT_ARM64}/lib/libopenal.so")"
+X64_SO_REAL="$(gta4_realpath "${OUT_X64}/lib/libopenal.so")"
+ARM_SO_REAL="$(gta4_realpath "${OUT_ARM64}/lib/libopenal.so")"
+file "${OUT_X64}/lib/libopenal.a" "${X64_SO_REAL}" \
+     "${OUT_ARM64}/lib/libopenal.a" "${ARM_SO_REAL}"
 
-ARM_SO_OK="$("${NDK_READELF}" -h "$(readlink -f "${OUT_ARM64}/lib/libopenal.so")" | grep -c "Machine:.*AArch64" || true)"
+ARM_SO_OK="$("${NDK_READELF}" -h "${ARM_SO_REAL}" | grep -c "Machine:.*AArch64" || true)"
 if [[ "${ARM_SO_OK}" -ne 1 ]]; then
     echo "[ERR] ARM64 libopenal.so is not AArch64!" >&2
     exit 1
 fi
 
 echo "  Checking alcOpenDevice & AL_EFFECT_EAXREVERB:"
-nm -D --defined-only "$(readlink -f "${OUT_X64}/lib/libopenal.so")" | grep -E " (alcOpenDevice|alEffecti)$"
-"${NDK_NM}" -D --defined-only "$(readlink -f "${OUT_ARM64}/lib/libopenal.so")" | grep -E " (alcOpenDevice|alEffecti)$"
+nm -D --defined-only "${X64_SO_REAL}" | grep -E " (alcOpenDevice|alEffecti)$"
+"${NDK_NM}" -D --defined-only "${ARM_SO_REAL}" | grep -E " (alcOpenDevice|alEffecti)$"
 grep -n "AL_EFFECT_EAXREVERB" "${OUT_ARM64}/include/AL/efx.h"
-"${NDK_READELF}" -d "$(readlink -f "${OUT_ARM64}/lib/libopenal.so")" | grep -E "SONAME|NEEDED"
+"${NDK_READELF}" -d "${ARM_SO_REAL}" | grep -E "SONAME|NEEDED"
 ls -lh "${OUT_X64}/lib/libopenal."* "${OUT_ARM64}/lib/libopenal."*

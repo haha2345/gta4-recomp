@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # tools/android/_env.sh
 #
-# Portable macOS (Darwin) + Linux/WSL2 environment & helper library for
-# gta4-recomp Android ARM64 builds and ADB deployment.
+# Pure macOS (Darwin arm64, Bash 3.2 & BSD userland) environment & helper library
+# for gta4-recomp Android ARM64 builds and real Y700 (TB323FU) ADB deployment.
 
 if [[ -n "${_GTA4_ANDROID_ENV_LOADED:-}" ]]; then
     return 0
@@ -15,21 +15,11 @@ GTA4_HOST_OS="$(uname -s)"
 # Portable shell helpers (safe on macOS bash 3.2 & BSD userland)
 # ---------------------------------------------------------------------------
 gta4_stat_bytes() {
-    local path="$1"
-    if [[ "$GTA4_HOST_OS" == "Darwin" ]]; then
-        stat -f '%z' "$path"
-    else
-        stat -c '%s' "$path"
-    fi
+    stat -f '%z' "$1"
 }
 
 gta4_sha256() {
-    local path="$1"
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$path" | awk '{print $1}'
-    else
-        shasum -a 256 "$path" | awk '{print $1}'
-    fi
+    shasum -a 256 "$1" | awk '{print $1}'
 }
 
 gta4_now_ms() {
@@ -41,13 +31,7 @@ gta4_tolower() {
 }
 
 gta4_sed_inplace() {
-    local expr="$1"
-    local file="$2"
-    if [[ "$GTA4_HOST_OS" == "Darwin" ]]; then
-        sed -i '' "$expr" "$file"
-    else
-        sed -i "$expr" "$file"
-    fi
+    sed -i '' "$1" "$2"
 }
 
 gta4_realpath() {
@@ -55,11 +39,7 @@ gta4_realpath() {
 }
 
 gta4_cpu_count() {
-    if [[ "$GTA4_HOST_OS" == "Darwin" ]]; then
-        sysctl -n hw.ncpu 2>/dev/null || echo 8
-    else
-        nproc 2>/dev/null || echo 8
-    fi
+    sysctl -n hw.ncpu 2>/dev/null || echo 8
 }
 
 # ---------------------------------------------------------------------------
@@ -91,14 +71,12 @@ SDK_HOME="$ANDROID_SDK_ROOT"
 if [[ -z "${ANDROID_NDK_HOME:-}" ]]; then
     if [[ -d "$SDK_HOME/ndk/28.2.13676358" ]]; then
         ANDROID_NDK_HOME="$SDK_HOME/ndk/28.2.13676358"
-    elif [[ -d "/opt/android-ndk/current" ]]; then
-        ANDROID_NDK_HOME="/opt/android-ndk/current"
     else
         _latest_ndk="$(_gta4_pick_highest_dir "$SDK_HOME/ndk")"
         if [[ -n "$_latest_ndk" ]]; then
             ANDROID_NDK_HOME="$SDK_HOME/ndk/$_latest_ndk"
         else
-            ANDROID_NDK_HOME="/opt/android-ndk/current"
+            ANDROID_NDK_HOME="$SDK_HOME/ndk/28.2.13676358"
         fi
         unset _latest_ndk
     fi
@@ -106,14 +84,10 @@ fi
 export ANDROID_NDK_HOME
 NDK_HOME="$ANDROID_NDK_HOME"
 
-if [[ "$GTA4_HOST_OS" == "Darwin" ]]; then
-    if [[ -d "$NDK_HOME/toolchains/llvm/prebuilt/darwin-arm64/bin" ]]; then
-        NDK_HOST_TAG="darwin-arm64"
-    else
-        NDK_HOST_TAG="darwin-x86_64"
-    fi
+if [[ -d "$NDK_HOME/toolchains/llvm/prebuilt/darwin-arm64/bin" ]]; then
+    NDK_HOST_TAG="darwin-arm64"
 else
-    NDK_HOST_TAG="linux-x86_64"
+    NDK_HOST_TAG="darwin-x86_64"
 fi
 NDK_PREBUILT_DIR="$NDK_HOME/toolchains/llvm/prebuilt/$NDK_HOST_TAG"
 NDK_TOOLCHAIN_BIN="$NDK_PREBUILT_DIR/bin"

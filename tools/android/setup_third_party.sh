@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # tools/android/setup_third_party.sh
 #
-# Prepares clean third-party source trees inside native WSL2 ext4 (/tmp/gta4_deps_build)
-# for fast builds without mutating dw8-recomp or Grand Theft Auto IV-TCE.
+# Prepares clean third-party source trees inside /tmp/gta4_deps_build
+# on macOS (Darwin) without mutating dw8-recomp or Grand Theft Auto IV-TCE.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+# shellcheck source=_env.sh
+source "${SCRIPT_DIR}/_env.sh"
 
-DW8_THIRD_PARTY="${GTA4_DW8_THIRD_PARTY:-/mnt/d/BaiduNetdiskDownload/wushuang7/dw8-recomp/third_party}"
+DW8_THIRD_PARTY="${GTA4_DW8_THIRD_PARTY:-${DW8_THIRD_PARTY:-}}"
 BUILD_ROOT="${GTA4_BUILD_ROOT:-/tmp/gta4_deps_build}"
-NDK_HOME="${ANDROID_NDK_HOME:-/opt/android-ndk/current}"
 
 ZLIB_NG_TAG="${GTA4_ZLIB_NG_TAG:-2.2.4}"
 OPENAL_TAG="${GTA4_OPENAL_TAG:-1.24.3}"
@@ -34,8 +35,8 @@ for cmd in cmake ninja meson pkg-config clang clang++ python3 tar git; do
     fi
 done
 
-if [[ ! -x "${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang" ]]; then
-    echo "[ERR] Android NDK r27c not found at ${NDK_HOME}" >&2
+if [[ ! -x "${NDK_TOOLCHAIN_BIN}/aarch64-linux-android29-clang" ]]; then
+    echo "[ERR] Android NDK clang not found at ${NDK_TOOLCHAIN_BIN} (NDK_HOME=${NDK_HOME})" >&2
     exit 1
 fi
 
@@ -45,7 +46,7 @@ for pkg in sdl2 vulkan; do
     fi
 done
 
-# Helper: download URL to local path (prefer Windows curl.exe under WSL2 NAT for GitHub speed)
+# Helper: download URL to local path via curl
 download_tarball() {
     local url="$1"
     local dest="$2"
@@ -56,18 +57,26 @@ download_tarball() {
     echo "[DL] ${url} -> ${dest}"
     local tmp="${dest}.part"
     rm -f "${tmp}"
-    if [[ -x "/mnt/c/Windows/System32/curl.exe" ]] && command -v wslpath >/dev/null 2>&1; then
-        local win_tmp
-        # Download via Windows temp path on /mnt/d or local temp if wslpath -w works cleanly
-        win_tmp="$(wslpath -w "${tmp}" 2>/dev/null || true)"
-        if [[ -n "${win_tmp}" ]] && /mnt/c/Windows/System32/curl.exe -fL --retry 3 --retry-delay 2 -o "${win_tmp}" "${url}"; then
-            mv -f "${tmp}" "${dest}"
-            return 0
-        fi
-        rm -f "${tmp}"
-    fi
     curl -fL --retry 3 --retry-delay 2 -o "${tmp}" "${url}"
     mv -f "${tmp}" "${dest}"
+}
+
+copy_license_files() {
+    local name="$1"
+    local src_dir="$2"
+    local lic_out="${REPO_ROOT}/third_party_licenses/${name}"
+    [[ -d "${src_dir}" ]] || return 0
+    local found=0
+    local f
+    for f in "${src_dir}"/LICENSE* "${src_dir}"/COPYING*; do
+        if [[ -f "${f}" ]]; then
+            if [[ "${found}" -eq 0 ]]; then
+                mkdir -p "${lic_out}"
+                found=1
+            fi
+            cp -f "${f}" "${lic_out}/"
+        fi
+    done
 }
 
 # 1. Stage third-party git trees: prefer local read-only dw8-recomp cache, else clone pinned upstream commits
@@ -106,19 +115,21 @@ stage_git_tree() {
 
     if [[ -d "${dst}" ]]; then
         echo "[OK] Already staged: ${dst}"
+        copy_license_files "${name}" "${dst}"
         return 0
     fi
 
-    if [[ -d "${src}" ]]; then
+    if [[ -n "${DW8_THIRD_PARTY}" && -d "${src}" ]]; then
         echo "[COPY] ${src} -> ${dst}"
         cp -a "${src}" "${dst}"
         if [[ "${reset_git}" == "1" && -d "${dst}/.git" ]]; then
             git -C "${dst}" -c core.fileMode=false checkout -- .
         fi
     else
-        echo "[INFO] Local cache not found (${src}); fetching pinned upstream ${name}..."
+        echo "[INFO] Local cache not found (${src:-unset}); fetching pinned upstream ${name}..."
         clone_upstream_tree "${name}" "${repo_url}" "${commit_rev}" "${recursive}"
     fi
+    copy_license_files "${name}" "${dst}"
 }
 
 stage_git_tree "DirectXMath"    0 "https://github.com/microsoft/DirectXMath.git" "df93130" 0
@@ -148,8 +159,10 @@ if [[ ! -f "${FFMPEG_DST}/configure" ]]; then
     EXTRACTED_FFMPEG="$(find "${BUILD_ROOT}/.ffmpeg_extract" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
     mv "${EXTRACTED_FFMPEG}" "${FFMPEG_DST}"
     rm -rf "${BUILD_ROOT}/.ffmpeg_extract"
+    copy_license_files "FFmpeg" "${FFMPEG_DST}"
 else
     echo "[OK] Already staged: ${FFMPEG_DST}"
+    copy_license_files "FFmpeg" "${FFMPEG_DST}"
 fi
 
 # 3. Fetch zlib-ng & openal-soft
@@ -169,6 +182,7 @@ if [[ ! -f "${ZLIB_DST}/CMakeLists.txt" ]]; then
 else
     echo "[OK] Already staged: ${ZLIB_DST}"
 fi
+copy_license_files "zlib-ng" "${ZLIB_DST}"
 
 OPENAL_TAR="${BUILD_ROOT}/tarballs/openal-soft-${OPENAL_TAG}.tar.gz"
 OPENAL_DST="${BUILD_ROOT}/openal-soft"
@@ -186,6 +200,7 @@ if [[ ! -f "${OPENAL_DST}/CMakeLists.txt" ]]; then
 else
     echo "[OK] Already staged: ${OPENAL_DST}"
 fi
+copy_license_files "openal-soft" "${OPENAL_DST}"
 
 OBOE_TAR="${BUILD_ROOT}/tarballs/oboe-${OBOE_TAG}.tar.gz"
 OBOE_DST="${BUILD_ROOT}/oboe"
@@ -203,6 +218,7 @@ if [[ ! -f "${OBOE_DST}/CMakeLists.txt" ]]; then
 else
     echo "[OK] Already staged: ${OBOE_DST}"
 fi
+copy_license_files "oboe" "${OBOE_DST}"
 
 echo ""
 echo "[OK] All clean third-party sources ready in ${BUILD_ROOT}"

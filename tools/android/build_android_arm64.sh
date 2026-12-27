@@ -155,8 +155,10 @@ fi
 ORIG_COUNT="$("$NM_BIN" --defined-only "$ARCHIVE_PATH" 2>/dev/null | grep -cE '^[-0-9a-fA-F]+ T L_[0-9A-Fa-f]+_orig$' || true)"
 HAS_01241F50="$("$NM_BIN" --defined-only "$ARCHIVE_PATH" 2>/dev/null | grep -c ' L_01241F50_orig$' || true)"
 SVE_TOTAL=0
-if [[ -z "$LTO_FLAGS" && -x "$OBJDUMP_BIN" ]]; then
-    SVE_TOTAL="$("$OBJDUMP_BIN" -d "$ARCHIVE_PATH" 2>/dev/null | grep -cE '\bz[0-9]+\.' || true)"
+if [[ -n "$LTO_FLAGS" ]]; then
+    echo "ISA_CHECK: DEFERRED_TO_FINAL_SO_CHECK (ThinLTO bitcode archive)"
+elif [[ -f "$REPO_ROOT/tools/qa/check_y700_arm64_isa.sh" ]]; then
+    bash "$REPO_ROOT/tools/qa/check_y700_arm64_isa.sh" "$ARCHIVE_PATH"
 fi
 
 echo ""

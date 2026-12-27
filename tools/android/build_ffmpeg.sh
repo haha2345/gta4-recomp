@@ -10,9 +10,10 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+# shellcheck source=_env.sh
+source "${SCRIPT_DIR}/_env.sh"
 
-NDK_HOME="${ANDROID_NDK_HOME:-/opt/android-ndk/current}"
-TOOLCHAIN_BIN="${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+TOOLCHAIN_BIN="${NDK_TOOLCHAIN_BIN}"
 CC_ARM64="${TOOLCHAIN_BIN}/aarch64-linux-android29-clang"
 CXX_ARM64="${TOOLCHAIN_BIN}/aarch64-linux-android29-clang++"
 AR_ARM64="${TOOLCHAIN_BIN}/llvm-ar"
@@ -23,7 +24,7 @@ READELF_ARM64="${TOOLCHAIN_BIN}/llvm-readelf"
 
 BUILD_ROOT="${GTA4_BUILD_ROOT:-/tmp/gta4_deps_build}"
 FFMPEG_SRC="${BUILD_ROOT}/ffmpeg"
-JOBS="${GTA4_JOBS:-16}"
+JOBS="${GTA4_JOBS}"
 
 OUT_X64="${REPO_ROOT}/build/deps_x64/ffmpeg"
 OUT_ARM64="${REPO_ROOT}/build/android_arm64/deps/ffmpeg"
@@ -130,8 +131,8 @@ for lib in libavformat.a libavcodec.a libswresample.a libswscale.a libavutil.a; 
         echo "[ERR] Missing FFmpeg library ${lib}" >&2
         exit 1
     fi
-    X_OK="$(readelf -h "${X_LIB}" | grep -c "Machine:.*Advanced Micro Devices X86-64" || true)"
-    X_BAD="$(readelf -h "${X_LIB}" | grep "Machine:" | grep -cv "Advanced Micro Devices X86-64" || true)"
+    X_OK="$("${READELF_ARM64}" -h "${X_LIB}" | grep -c "Machine:.*Advanced Micro Devices X86-64" || true)"
+    X_BAD="$("${READELF_ARM64}" -h "${X_LIB}" | grep "Machine:" | grep -cv "Advanced Micro Devices X86-64" || true)"
     A_OK="$("${READELF_ARM64}" -h "${A_LIB}" | grep -c "Machine:.*AArch64" || true)"
     A_BAD="$("${READELF_ARM64}" -h "${A_LIB}" | grep "Machine:" | grep -cv "AArch64" || true)"
     if [[ "${X_OK}" -eq 0 || "${X_BAD}" -ne 0 || "${A_OK}" -eq 0 || "${A_BAD}" -ne 0 ]]; then

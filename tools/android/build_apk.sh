@@ -6,7 +6,7 @@
 # Works natively on both macOS (Apple Silicon) and Linux/WSL2.
 #
 # Usage:
-#   ./tools/android/build_apk.sh [--deploy] [--push-byog] [--debug] [--turnip] [--no-tail]
+#   ./tools/android/build_apk.sh [--deploy] [--push-byog] [--debug] [--out <apk_path>] [--no-tail]
 #
 # Output:
 #   build/android_arm64/gta4-recomp-y700.apk       (when GTA4_BUILD_TYPE=release, default)
@@ -21,7 +21,10 @@ source "$SCRIPT_DIR/_env.sh"
 
 BUILD_TYPE="${GTA4_BUILD_TYPE:-release}"
 ENABLE_THINLTO="${GTA4_ENABLE_THINLTO:-ON}"
-GTA4_USE_TURNIP="${GTA4_USE_TURNIP:-0}"
+if [[ "${GTA4_USE_TURNIP:-0}" == "1" ]]; then
+    echo "[ERR] --turnip is retired under DEC-11 (TB323FU uses stock Adreno 840 system driver)" >&2
+    exit 2
+fi
 OUT_APK_OVERRIDE=""
 DO_DEPLOY=0
 DEPLOY_ARGS=()
@@ -31,8 +34,10 @@ while [[ $# -gt 0 ]]; do
         --deploy)    DO_DEPLOY=1; shift ;;
         --debug)     BUILD_TYPE="debug"; shift ;;
         --release)   BUILD_TYPE="release"; shift ;;
-        --turnip)    GTA4_USE_TURNIP=1; shift ;;
-        --no-turnip) GTA4_USE_TURNIP=0; shift ;;
+        --turnip)
+            echo "[ERR] --turnip is retired under DEC-11 (TB323FU uses stock Adreno 840 system driver)" >&2
+            exit 2 ;;
+        --no-turnip) shift ;;
         --out)
             if [[ $# -lt 2 ]]; then
                 echo "[ERR] --out requires an APK output path argument" >&2
@@ -48,7 +53,7 @@ while [[ $# -gt 0 ]]; do
         --push-byog|--skip-launch|--no-tail|--tail)
             DEPLOY_ARGS+=("$1"); shift ;;
         -h|--help)
-            echo "Usage: $0 [--deploy] [--serial <id>] [--debug|--release] [--out <apk_path>] [--turnip|--no-turnip] [--push-byog] [--skip-launch] [--no-tail]"
+            echo "Usage: $0 [--deploy] [--serial <id>] [--debug|--release] [--out <apk_path>] [--push-byog] [--skip-launch] [--no-tail]"
             exit 0 ;;
         *)
             echo "[ERR] Unknown argument: $1" >&2
@@ -101,7 +106,6 @@ STRIP_BIN="$NDK_BIN/llvm-strip"
 
 BUILD_ROOT="$REPO_ROOT/build/android_arm64"
 DEPS_DIR="$BUILD_ROOT/deps"
-DRIVERS_DIR="$BUILD_ROOT/drivers"
 ASSETS_DIR="$REPO_ROOT/build/assets"
 
 WORK_ROOT="${GTA4_ANDROID_WORK:-/tmp/gta4_android_build}"
@@ -142,7 +146,7 @@ echo "JAVA_HOME:    $JAVA_HOME"
 echo "ANDROID_HOME: $SDK_HOME (API $GTA4_ANDROID_API, build-tools $GTA4_BUILD_TOOLS_VER)"
 echo "NDK_HOME:     $NDK_HOME"
 echo "Kotlin JAR:   $KOTLIN_COMPILER_JAR"
-echo "Turnip Mode:  $GTA4_USE_TURNIP (0=stock Adreno 840 Vulkan 1.4)"
+echo "GPU Driver:   stock Adreno 840 Vulkan 1.4 (Turnip retired under DEC-11)"
 echo "WorkDir:      $WORK_ROOT"
 echo "Jobs:         $JOBS"
 echo ""
@@ -171,11 +175,6 @@ if [[ ! -f "$LIFTED_ARCHIVE" || "$CUR_STAMP" != "$WANT_STAMP" || "$LIFTED_STALE"
     bash "$SCRIPT_DIR/build_android_arm64.sh"
     printf '%s\n' "$WANT_STAMP" > "$LIFTED_STAMP"
 fi
-if [[ "$GTA4_USE_TURNIP" == "1" && ! -f "$DRIVERS_DIR/Turnip_v25.3.0_R11.zip" ]]; then
-    echo "[INFO] Turnip drivers missing; running fetch_turnip_drivers.sh..."
-    bash "$SCRIPT_DIR/fetch_turnip_drivers.sh"
-fi
-
 REQ_DEPS=(
     "$DEPS_DIR/dxvk/lib/libdxvk_d3d9.so"
     "$DEPS_DIR/sdl2/lib/libSDL2.so"
@@ -186,9 +185,6 @@ REQ_DEPS=(
     "$ASSETS_DIR/rp6_font_metrics.bin"
     "$ASSETS_DIR/rp6_buttons.pak"
 )
-if [[ "$GTA4_USE_TURNIP" == "1" ]]; then
-    REQ_DEPS+=("$DEPS_DIR/libadrenotools/CMakeLists.txt")
-fi
 for dep in "${REQ_DEPS[@]}"; do
     if [[ ! -f "$dep" ]]; then
         echo "[ERR] Missing required ARM64 dependency or baked asset: $dep" >&2
@@ -197,7 +193,7 @@ for dep in "${REQ_DEPS[@]}"; do
 done
 
 # 2. Build libgta4recomp.so via NDK CMake+Ninja
-echo "[1/6] Building libgta4recomp.so (ThinLTO=$ENABLE_THINLTO, type=$CMAKE_BUILD_TYPE, turnip=$GTA4_USE_TURNIP)..."
+echo "[1/6] Building libgta4recomp.so (ThinLTO=$ENABLE_THINLTO, type=$CMAKE_BUILD_TYPE)..."
 mkdir -p "$WORK_ROOT"
 
 CMAKE_ENABLE_BOLT="ON"
@@ -226,12 +222,9 @@ CMAKE_ARGS=(
     -DGTA4_PGO_MODE="${GTA4_PGO_MODE:-}"
     -DGTA4_PGO_PROFDATA="${GTA4_PGO_PROFDATA:-}"
     -DGTA4_ENABLE_BOLT="$CMAKE_ENABLE_BOLT"
+    -DGTA4_ENABLE_ADRENOTOOLS=OFF
+    -DGTA4_ADRENOTOOLS_DIR=
 )
-if [[ "$GTA4_USE_TURNIP" == "1" ]]; then
-    CMAKE_ARGS+=(-DGTA4_ENABLE_ADRENOTOOLS=ON)
-else
-    CMAKE_ARGS+=(-DGTA4_ENABLE_ADRENOTOOLS=OFF -DGTA4_ADRENOTOOLS_DIR=)
-fi
 
 cmake "${CMAKE_ARGS[@]}"
 cmake --build "$CMAKE_DIR" -j "$JOBS"
@@ -312,7 +305,7 @@ else
         "$KOTLIN_STDLIB_JAR"
 fi
 
-# 6. Stage arm64-v8a .so libs, baked assets (and optional Turnip drivers), zipalign, and sign
+# 6. Stage arm64-v8a .so libs and baked assets, zipalign, and sign
 echo "[5/6] Packaging arm64-v8a .so libs + baked assets, zipaligning, and signing..."
 LIBCPP_SHARED="$NDK_PREBUILT_DIR/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
 ABI_DIR="$APK_WORK/stage/lib/arm64-v8a"
@@ -322,13 +315,6 @@ cp -f "$DEPS_DIR/dxvk/lib/libdxvk_d3d9.so"     "$ABI_DIR/"
 cp -f "$DEPS_DIR/sdl2/lib/libSDL2.so"          "$ABI_DIR/"
 cp -f "$DEPS_DIR/openal-soft/lib/libopenal.so" "$ABI_DIR/"
 cp -f "$LIBCPP_SHARED"                         "$ABI_DIR/"
-
-if [[ "$GTA4_USE_TURNIP" == "1" ]]; then
-    cp -f "$CMAKE_DIR/libadrenotools/src/hook/libhook_impl.so"          "$ABI_DIR/"
-    cp -f "$CMAKE_DIR/libadrenotools/src/hook/libmain_hook.so"          "$ABI_DIR/"
-    cp -f "$CMAKE_DIR/libadrenotools/src/hook/libgsl_alloc_hook.so"     "$ABI_DIR/"
-    cp -f "$CMAKE_DIR/libadrenotools/src/hook/libfile_redirect_hook.so" "$ABI_DIR/"
-fi
 
 if [[ "$BUILD_TYPE" == "release" && -x "$STRIP_BIN" ]]; then
     if [[ -x "$NDK_BIN/llvm-objdump" && -f "$CMAKE_DIR/libgta4recomp.so" ]]; then
@@ -450,13 +436,14 @@ if [[ "$BUILD_TYPE" == "release" && -x "$STRIP_BIN" ]]; then
     fi
 fi
 
-echo "--- Verifying ELF64 AArch64 headers, DT_NEEDED, and SVE_TOTAL==0 on all staged lib/arm64-v8a/*.so ---"
+echo "--- Verifying ELF64 AArch64 headers, DT_NEEDED, and Y700 ISA (SVE/MOPS/CSSC) on all staged lib/arm64-v8a/*.so ---"
 DXVK_NEEDED_CNT="$("$READELF_BIN" -d "$ABI_DIR/libgta4recomp.so" | grep -c "libdxvk_d3d9.so" || true)"
 echo "  libgta4recomp.so DT_NEEDED libdxvk_d3d9.so count=$DXVK_NEEDED_CNT"
 if [[ "$DXVK_NEEDED_CNT" -ne 0 ]]; then
     echo "[ERR] libgta4recomp.so must NOT link libdxvk_d3d9.so as DT_NEEDED (found $DXVK_NEEDED_CNT)" >&2
     exit 1
 fi
+bash "$REPO_ROOT/tools/qa/check_y700_arm64_isa.sh" "$ABI_DIR/libgta4recomp.so"
 for so_file in "$ABI_DIR"/*.so; do
     mach="$("$READELF_BIN" -h "$so_file" | grep "Machine:" | sed 's/^[[:space:]]*//')"
     sve_so="N/A"
@@ -474,21 +461,15 @@ for so_file in "$ABI_DIR"/*.so; do
     fi
 done
 
-DRIVERS_ARG=""
-if [[ "$GTA4_USE_TURNIP" == "1" ]]; then
-    DRIVERS_ARG="$DRIVERS_DIR"
-fi
-
-python3 - "$APK_WORK/base.apk" "$APK_WORK/dex" "$ABI_DIR" "$DRIVERS_ARG" "$ASSETS_DIR" "$APK_WORK/unaligned.apk" <<'PY'
+python3 - "$APK_WORK/base.apk" "$APK_WORK/dex" "$ABI_DIR" "$ASSETS_DIR" "$APK_WORK/unaligned.apk" <<'PY'
 import sys, zipfile
 from pathlib import Path
 
 base_apk    = Path(sys.argv[1])
 dex_dir     = Path(sys.argv[2])
 abi_dir     = Path(sys.argv[3])
-drivers_dir = Path(sys.argv[4]) if sys.argv[4] else None
-assets_dir  = Path(sys.argv[5])
-out_apk     = Path(sys.argv[6])
+assets_dir  = Path(sys.argv[4])
+out_apk     = Path(sys.argv[5])
 
 with zipfile.ZipFile(base_apk, "r") as zin, \
      zipfile.ZipFile(out_apk, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zout:
@@ -506,10 +487,6 @@ with zipfile.ZipFile(base_apk, "r") as zin, \
 
     for so in sorted(abi_dir.glob("*.so")):
         zout.write(so, f"lib/arm64-v8a/{so.name}", compress_type=zipfile.ZIP_DEFLATED)
-
-    if drivers_dir is not None and drivers_dir.is_dir():
-        for drv_zip in sorted(drivers_dir.glob("Turnip_*.zip")):
-            zout.write(drv_zip, f"assets/drivers/{drv_zip.name}", compress_type=zipfile.ZIP_STORED)
 
     for pak_name in ("rp6_fonts.pak", "rp6_font_metrics.bin", "rp6_buttons.pak"):
         p = assets_dir / pak_name
@@ -563,15 +540,6 @@ REQUIRED_ENTRIES=(
     "assets/rp6_font_metrics.bin"
     "assets/rp6_buttons.pak"
 )
-if [[ "$GTA4_USE_TURNIP" == "1" ]]; then
-    REQUIRED_ENTRIES+=(
-        "lib/arm64-v8a/libhook_impl.so"
-        "lib/arm64-v8a/libmain_hook.so"
-        "lib/arm64-v8a/libgsl_alloc_hook.so"
-        "lib/arm64-v8a/libfile_redirect_hook.so"
-        "assets/drivers/Turnip_v25.3.0_R11.zip"
-    )
-fi
 
 APK_LIST="$(unzip -l "$OUT_APK")"
 for entry in "${REQUIRED_ENTRIES[@]}"; do

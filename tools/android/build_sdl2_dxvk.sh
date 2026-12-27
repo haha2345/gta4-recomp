@@ -11,25 +11,15 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+# shellcheck source=_env.sh
+source "${SCRIPT_DIR}/_env.sh"
 
-HOST_OS="$(uname -s)"
+HOST_OS="${GTA4_HOST_OS}"
 HOST_ARCH="$(uname -m)"
-if [[ "${HOST_OS}" == "Darwin" ]]; then
-    HOST_TAG="darwin-x86_64"
-    DEFAULT_NDK="${HOME}/Library/Android/sdk/ndk/28.2.13676358"
-    if [[ ! -d "${DEFAULT_NDK}" && -d "${HOME}/Library/Android/sdk/ndk" ]]; then
-        DEFAULT_NDK="$(ls -1d "${HOME}/Library/Android/sdk/ndk/"* 2>/dev/null | sort -V | tail -n1 || true)"
-    fi
-    JOBS="${GTA4_JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 8)}"
-else
-    HOST_TAG="linux-x86_64"
-    DEFAULT_NDK="/opt/android-ndk/current"
-    JOBS="${GTA4_JOBS:-$(nproc 2>/dev/null || echo 16)}"
-fi
-
-NDK_HOME="${ANDROID_NDK_HOME:-${DEFAULT_NDK}}"
+HOST_TAG="${NDK_HOST_TAG}"
+JOBS="${GTA4_JOBS}"
 TOOLCHAIN_CMAKE="${NDK_HOME}/build/cmake/android.toolchain.cmake"
-TOOLCHAIN_BIN="${NDK_HOME}/toolchains/llvm/prebuilt/${HOST_TAG}/bin"
+TOOLCHAIN_BIN="${NDK_TOOLCHAIN_BIN}"
 READELF_BIN="${TOOLCHAIN_BIN}/llvm-readelf"
 NM_BIN="${TOOLCHAIN_BIN}/llvm-nm"
 
@@ -773,16 +763,16 @@ cp -f "${ADRENO_WORK}/lib/linkernsbypass/liblinkernsbypass.a" "${DEPS_ARM64}/lib
 
 echo ""
 echo "=== [5/5] Verifying SDL2, dxvk-native, and libadrenotools outputs ==="
-SDL2_SO="$(readlink -f "${DEPS_ARM64}/sdl2/lib/libSDL2.so")"
-DXVK_ARM_SO="$(readlink -f "${DEPS_ARM64}/dxvk/lib/libdxvk_d3d9.so")"
-DXVK_X64_SO="$(readlink -f "${DEPS_X64}/dxvk/lib/libdxvk_d3d9.so")"
+SDL2_SO="$(gta4_realpath "${DEPS_ARM64}/sdl2/lib/libSDL2.so")"
+DXVK_ARM_SO="$(gta4_realpath "${DEPS_ARM64}/dxvk/lib/libdxvk_d3d9.so")"
+DXVK_X64_SO="$(gta4_realpath "${DEPS_X64}/dxvk/lib/libdxvk_d3d9.so")"
 ADRENO_A="${DEPS_ARM64}/libadrenotools/lib_arm64/libadrenotools.a"
 
 file "${SDL2_SO}" "${DEPS_ARM64}/sdl2/lib/libSDL2.a" "${DXVK_ARM_SO}" "${DXVK_X64_SO}" "${ADRENO_A}"
 
 "${READELF_BIN}" -h "${SDL2_SO}" | grep -E "Class:|Machine:"
 "${READELF_BIN}" -h "${DXVK_ARM_SO}" | grep -E "Class:|Machine:"
-readelf -h "${DXVK_X64_SO}" | grep -E "Class:|Machine:"
+"${READELF_BIN}" -h "${DXVK_X64_SO}" | grep -E "Class:|Machine:"
 "${READELF_BIN}" -h "${ADRENO_A}" | grep "Machine:" | sort -u
 
 echo "Exported D3D9 symbols (arm64):"

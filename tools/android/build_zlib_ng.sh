@@ -8,16 +8,17 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+# shellcheck source=_env.sh
+source "${SCRIPT_DIR}/_env.sh"
 
-NDK_HOME="${ANDROID_NDK_HOME:-/opt/android-ndk/current}"
 TOOLCHAIN_CMAKE="${NDK_HOME}/build/cmake/android.toolchain.cmake"
-TOOLCHAIN_BIN="${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+TOOLCHAIN_BIN="${NDK_TOOLCHAIN_BIN}"
 NDK_READELF="${TOOLCHAIN_BIN}/llvm-readelf"
 NDK_NM="${TOOLCHAIN_BIN}/llvm-nm"
 
 BUILD_ROOT="${GTA4_BUILD_ROOT:-/tmp/gta4_deps_build}"
 SRC_DIR="${BUILD_ROOT}/zlib-ng"
-JOBS="${GTA4_JOBS:-16}"
+JOBS="${GTA4_JOBS}"
 
 OUT_X64="${REPO_ROOT}/build/deps_x64/zlib-ng"
 OUT_ARM64="${REPO_ROOT}/build/android_arm64/deps/zlib-ng"
@@ -96,8 +97,8 @@ cp -a "${STAGE_ARM64}/." "${OUT_ARM64}/"
 echo ""
 echo "=== Verifying zlib-ng archives ==="
 file "${OUT_X64}/lib/libz.a" "${OUT_ARM64}/lib/libz.a"
-X64_OK="$(readelf -h "${OUT_X64}/lib/libz.a" | grep -c "Machine:.*Advanced Micro Devices X86-64" || true)"
-X64_BAD="$(readelf -h "${OUT_X64}/lib/libz.a" | grep "Machine:" | grep -cv "Advanced Micro Devices X86-64" || true)"
+X64_OK="$("${NDK_READELF}" -h "${OUT_X64}/lib/libz.a" | grep -c "Machine:.*Advanced Micro Devices X86-64" || true)"
+X64_BAD="$("${NDK_READELF}" -h "${OUT_X64}/lib/libz.a" | grep "Machine:" | grep -cv "Advanced Micro Devices X86-64" || true)"
 ARM_OK="$("${NDK_READELF}" -h "${OUT_ARM64}/lib/libz.a" | grep -c "Machine:.*AArch64" || true)"
 ARM_BAD="$("${NDK_READELF}" -h "${OUT_ARM64}/lib/libz.a" | grep "Machine:" | grep -cv "AArch64" || true)"
 

@@ -119,8 +119,11 @@ android/drivers/*.so
 
 # === Android Signing Keystores (Never commit private keys) ===
 android/keystore/
+keystore.properties
 *.jks
 *.keystore
+*.p12
+*.pfx
 
 # === QA Reports / Runtime Captures ===
 release_acceptance_report.json

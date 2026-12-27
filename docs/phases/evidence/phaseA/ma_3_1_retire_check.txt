@@ -1,0 +1,2 @@
+MA.3.1 assertions OK
+build_apk.sh --turnip rejected (rc=2)

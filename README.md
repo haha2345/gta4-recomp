@@ -111,7 +111,7 @@ flowchart LR
 | `tools/audit/` | `cleanroom_repo_audit.py`（Tier 0 洁净室检查） |
 | `tools/android/` | 依赖构建、`build_android_arm64.sh`、`build_apk.sh`（PGO+BOLT+SVE 校验）、`gen_bolt_fdata_from_pgo.py`、`deploy_y700.sh`、`run_y700_multiscene.sh` |
 | `tools/macos/` | `setup_macos_deps.sh`、`build_macos_deps.sh`、`build_macos.sh`、`pgo_train.sh`、`precompile_metal_shaders.mm`、`package_macos_release.py` |
-| `tools/qa/` | `run_all_local_gates.sh`、`ui_ergonomics_audit.py`、`run_trilogy_regression.py`、`rp6_hw_bench.py` |
+| `tools/qa/` | `run_all_local_gates.sh`、`ui_ergonomics_audit.py`、`run_trilogy_regression.py` |
 | `runtime/core/` | 4 GiB 客户机内存窗口、PE 加载器、TLS/SafeSEH、4096-slot 间接跳转分派 |
 | `runtime/d3d9_bridge/` | `d3d9_shim.c`、`vulkan_adreno_{backend.h,core.cpp,ops.cpp}`、`vulkan_shader_spv.*`、`sm3_ir.*`、`metal_backend.mm`、`metal_shader.cpp`、`dxvk_backend.cpp`（按需加载）、`rp6_glyphs.*`（只读 WTD 按键哈希极性同步） |
 | `runtime/native_overrides/` | `rage_hotspots_neon.cpp`（Top-20+ NEON）、`rage_hash_math.cpp`、`rage_font.cpp`、`zlib_ng_bridge.c`、`crt_overrides.c` |
@@ -178,7 +178,7 @@ python3 tools/macos/package_macos_release.py --version v1.0.0
 ```bash
 cmake -S . -B /tmp/gta4_host_build -G Ninja \
   -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release
-cmake --build /tmp/gta4_host_build --target smoke_test gta4_host -j "$(nproc)"
+cmake --build /tmp/gta4_host_build --target smoke_test gta4_host -j "$(sysctl -n hw.ncpu)"
 /tmp/gta4_host_build/smoke_test "$GAME_DIR"
 
 # 或运行全部本地自动化门禁
@@ -303,7 +303,7 @@ flowchart LR
 | `tools/audit/` | `cleanroom_repo_audit.py` (Tier 0 compliance gate) |
 | `tools/android/` | Dependency builders, `build_android_arm64.sh`, `build_apk.sh` (PGO+BOLT+SVE gate), `gen_bolt_fdata_from_pgo.py`, `deploy_y700.sh`, `run_y700_multiscene.sh` |
 | `tools/macos/` | `setup_macos_deps.sh`, `build_macos_deps.sh`, `build_macos.sh`, `pgo_train.sh`, `precompile_metal_shaders.mm`, `package_macos_release.py` |
-| `tools/qa/` | `run_all_local_gates.sh`, `ui_ergonomics_audit.py`, `run_trilogy_regression.py`, `rp6_hw_bench.py` |
+| `tools/qa/` | `run_all_local_gates.sh`, `ui_ergonomics_audit.py`, `run_trilogy_regression.py` |
 | `runtime/core/` | 4 GiB guest window, PE loader, TLS/SafeSEH, 4096-slot indirect-call dispatch |
 | `runtime/d3d9_bridge/` | `d3d9_shim.c`, `vulkan_adreno_{backend.h,core.cpp,ops.cpp}`, `vulkan_shader_spv.*`, `sm3_ir.*`, `metal_backend.mm`, `metal_shader.cpp`, on-demand `dxvk_backend.cpp`, read-only `rp6_glyphs.*` |
 | `runtime/native_overrides/` | `rage_hotspots_neon.cpp` (Top-20+ NEON), `rage_hash_math.cpp`, `rage_font.cpp`, `zlib_ng_bridge.c`, `crt_overrides.c` |
@@ -370,7 +370,7 @@ python3 tools/macos/package_macos_release.py --version v1.0.0
 ```bash
 cmake -S . -B /tmp/gta4_host_build -G Ninja \
   -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release
-cmake --build /tmp/gta4_host_build --target smoke_test gta4_host -j "$(nproc)"
+cmake --build /tmp/gta4_host_build --target smoke_test gta4_host -j "$(sysctl -n hw.ncpu)"
 /tmp/gta4_host_build/smoke_test "$GAME_DIR"
 
 # Or run the full local gate suite

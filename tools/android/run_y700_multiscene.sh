@@ -120,7 +120,7 @@ fi
 echo "[OK] Target ADB device: $SERIAL ($(adb_cmd shell getprop ro.product.model | tr -d '\r'))"
 
 resolve_episode_name() {
-    case "${1,,}" in
+    case "$(gta4_tolower "$1")" in
         0|iv)    echo "iv" ;;
         1|tlad)  echo "tlad" ;;
         2|tbogt) echo "tbogt" ;;
