@@ -369,12 +369,27 @@
       "jni_bridge.cpp:647,653,660 forwards stdout/stderr to Android logcat tag GTA4Native (not GTA4_Runtime)"
     ]
   },
+  "flight_recorder_policy": {
+    "target_phase": "Phase B WP-B4",
+    "telemetry_dir": "<Y700_GAME_DIR>/_y700_userdata/telemetry",
+    "hang_watchdog": {
+      "present_stall_threshold_ms": 2000,
+      "artifact_glob": "hang_dump_*.json",
+      "required_fields": ["stalled_duration_ms", "present_frame", "threads_arm64_pc_lr_x28", "guest_eip_va", "last_d3d9_vk_breadcrumbs", "build_id"]
+    },
+    "jank_spike_recorder": {
+      "frame_spike_threshold_ms": 33.0,
+      "artifact_glob": "jank_spike_*.jsonl",
+      "attribution_buckets": ["pso_compile_ms", "stream_io_decompress_ms", "cpu_logic_ms", "gpu_present_ms", "therm_stage"]
+    }
+  },
   "bot_execution_policy": {
+    "execution_model": "deterministic_154_save_checkpoint_and_memory_sensor_benchmark",
     "forbid_forced_script_flag_completion": true,
+    "forbid_chaotic_traffic_pathfinding_ai": true,
     "tier_a_vertical_slices": {
       "range": "S00..S31",
-      "mechanism": "external_checkpoint_save_plus_fixed_dt_1_60_and_rng_seed_plus_virtual_xinput_waypoint_aim_autopilot",
-      "optional_combat_assist_env": "GTA4_QA_BOT_ASSIST=1"
+      "mechanism": "external_154_save_checkpoint_staging_plus_deterministic_camera_streaming_sweep_script_cutscene_boot_and_micro_action_checks_plus_readonly_rage_memory_sensors"
     },
     "tier_b_subsystem_exercisers": {
       "range": "S32..S35",
@@ -393,7 +408,8 @@
     "retry_pass_classification": "FLAKY_QUARANTINE_NOT_SILENT_PASS",
     "device_workers": 1,
     "execution_transport": "mac_adb_single_device",
-    "estimated_full_l2_wall_minutes": 95
+    "userdata_profile": "qa",
+    "estimated_full_l2_wall_minutes": 55
   },
   "shards": [
     {"id": "S00", "episode": "iv", "tier": "A", "timeout_sec": 240, "golden_ssim_min": 0.92, "save_fixtures": ["CLEAN_NEW_GAME"]},

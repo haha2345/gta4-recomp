@@ -119,7 +119,7 @@ flowchart LR
 | `runtime/win32/`, `audio/`, `video/`, `input/`, `vcomp/` | 21 DLL HLE、OpenAL Soft AAudio/EAX、FFmpeg 6.1.2、SDL2 触控/手柄、Oryon/SD8G2 ADPF 调度 |
 | `android/` | `MainActivity.kt`、`TouchControlConfig.kt`（v4）、`TouchOverlayView.kt`、`TouchEditorOverlay.kt`、`ControllerRemapDialog.kt`、`jni_bridge.cpp`、`CMakeLists.txt` |
 | `host_pc/`, `tests/` | `main.c`、`smoke_test.c`（86 项）、`gta4_metal_selftest.cpp`、`gta4_neon_override_test.cpp`（27 套件）等 |
-| `docs/` | `IMPLEMENTATION_PLAN.md` 及设计附录 `drafts/01..04` |
+| `docs/` | `Y700_商业上线差距审计与超越级全内容闭环实施方案.md`、`y700_gates_v2.json`、`phases/`（旧版 RP6 蓝图已归档至 `docs/archive_rp6_legacy/`） |
 
 ### 4. 环境准备与从零构建指南
 
@@ -205,11 +205,9 @@ python3 tools/audit/cleanroom_repo_audit.py
 
 | 文档 | 内容 |
 | :--- | :--- |
-| [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) | 全栈架构蓝图：PE 基线、静态重编译、4 GiB 内存池、渲染与验收总表 |
-| [docs/drafts/01_recomp_and_perf.md](docs/drafts/01_recomp_and_perf.md) | PE 节区、TLS/SafeSEH、`gta4_lift.py` 优化 Pass、NEON 覆盖与调度 |
-| [docs/drafts/02_gfx_media_and_fixes.md](docs/drafts/02_gfx_media_and_fixes.md) | D3D9 桥接、OpenAL+EAX、FFmpeg Bink/WMV、21 DLL HLE 与 `rage_fixes` |
-| [docs/drafts/03_rp6_55inch_ui_ux.md](docs/drafts/03_rp6_55inch_ui_ux.md) | `hud.dat` VFS 缩放、`MiSans` 图集、动态图标与 Android 启动器 |
-| [docs/drafts/04_test_and_acceptance.md](docs/drafts/04_test_and_acceptance.md) | Tier 0–Tier 4 门禁、双架构 `smoke_test` 与三部曲回归规范 |
+| [docs/Y700_商业上线差距审计与超越级全内容闭环实施方案.md](docs/Y700_商业上线差距审计与超越级全内容闭环实施方案.md) | **Y700 五代（`TB323FU`）唯一权威总方案（v2.1 纯 Mac + 真机 SSOT）** |
+| [docs/y700_gates_v2.json](docs/y700_gates_v2.json) | 机器可读 4 级硬退出门禁、154 存档检查点 Benchmark 与黑匣子契约（`2.1.0`） |
+| [docs/archive_rp6_legacy/IMPLEMENTATION_PLAN.md](docs/archive_rp6_legacy/IMPLEMENTATION_PLAN.md) | 【历史归档】早期 RP6 架构蓝图及附录 `archive_rp6_legacy/drafts/01..04`（仅供历史溯源） |
 
 ---
 
@@ -311,7 +309,7 @@ flowchart LR
 | `runtime/win32/`, `audio/`, `video/`, `input/`, `vcomp/` | 21-DLL HLE, OpenAL Soft AAudio/EAX, FFmpeg 6.1.2, SDL2 touch/gamepad, Oryon/SD8G2 ADPF scheduler |
 | `android/` | `MainActivity.kt`, `TouchControlConfig.kt` (v4), `TouchOverlayView.kt`, `TouchEditorOverlay.kt`, `ControllerRemapDialog.kt`, `jni_bridge.cpp`, `CMakeLists.txt` |
 | `host_pc/`, `tests/` | `main.c`, `smoke_test.c` (86 checks), `gta4_metal_selftest.cpp`, `gta4_neon_override_test.cpp` (27 suites), etc. |
-| `docs/` | `IMPLEMENTATION_PLAN.md` and design appendices `drafts/01..04` |
+| `docs/` | `Y700_商业上线差距审计与超越级全内容闭环实施方案.md`, `y700_gates_v2.json`, `phases/` (legacy RP6 docs archived under `docs/archive_rp6_legacy/`) |
 
 ### 4. Building From Scratch & Deployment
 
@@ -397,8 +395,6 @@ python3 tools/audit/cleanroom_repo_audit.py
 
 | Document | Summary |
 | :--- | :--- |
-| [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) | Full-stack blueprint: PE baseline, static recompilation, 4 GiB memory map, rendering & acceptance matrix |
-| [docs/drafts/01_recomp_and_perf.md](docs/drafts/01_recomp_and_perf.md) | PE sections, TLS/SafeSEH, `gta4_lift.py` optimization passes, NEON overrides & scheduling |
-| [docs/drafts/02_gfx_media_and_fixes.md](docs/drafts/02_gfx_media_and_fixes.md) | D3D9 bridge, OpenAL+EAX, FFmpeg Bink/WMV, 21-DLL HLE & `rage_fixes` |
-| [docs/drafts/03_rp6_55inch_ui_ux.md](docs/drafts/03_rp6_55inch_ui_ux.md) | `hud.dat` VFS scaling, `MiSans` atlas, dynamic icons & Android launcher |
-| [docs/drafts/04_test_and_acceptance.md](docs/drafts/04_test_and_acceptance.md) | Tier 0–Tier 4 gates, dual-arch `smoke_test` & trilogy regression spec |
+| [docs/Y700_商业上线差距审计与超越级全内容闭环实施方案.md](docs/Y700_商业上线差距审计与超越级全内容闭环实施方案.md) | **Authoritative Y700 Gen 5 (`TB323FU`) Master Plan (v2.1 Pure-Mac + Real-Device SSOT)** |
+| [docs/y700_gates_v2.json](docs/y700_gates_v2.json) | Machine-readable 4-tier hard gates, 154-save checkpoint benchmark & flight-recorder contract (`2.1.0`) |
+| [docs/archive_rp6_legacy/IMPLEMENTATION_PLAN.md](docs/archive_rp6_legacy/IMPLEMENTATION_PLAN.md) | [Archived Legacy] Original RP6 blueprint and `archive_rp6_legacy/drafts/01..04` (historical reference only) |
