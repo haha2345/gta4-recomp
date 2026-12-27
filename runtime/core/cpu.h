@@ -4,7 +4,7 @@
  * Portable 64-bit-host (Linux x86_64 & Android ARM64) CPU runtime header for
  * gta4-recomp, preserving 100% compatibility with pcrecomp lift32_cpu.py and
  * dw8-recomp/runtime/core/cpu.h, extended with:
- *   - 4096-slot per-thread Inline Cache (`dispatch_icall`)
+ *   - 16384-slot per-thread Inline Cache (`dispatch_icall`)
  *   - MSVC 2012 / SSSE3 / SSE3 / SSE4.1 / SSE4.2 GTA IV instruction helpers:
  *     sse_palignr, sse_movhlps, sse_pcmpistri, sse_cvttpd2dq, sse_pmulld,
  *     gta4_fastfail, sse_addsubps, sse_pinsrb, sse_rcpss, sse_roundps.
@@ -168,11 +168,41 @@ __attribute__((aligned(64)))
 
 #if defined(__APPLE__) && !defined(GTA4_DISPATCH_C) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((weak)) const gta4_disp_hot_t *g_disp_hot_ro = NULL;
+__attribute__((weak)) int g_gta4_strict_tso = 0;
 #elif !defined(GTA4_DISPATCH_C) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((weak)) extern const gta4_disp_hot_t *g_disp_hot_ro;
+__attribute__((weak)) extern int g_gta4_strict_tso;
 #else
 extern const gta4_disp_hot_t *g_disp_hot_ro;
+extern int g_gta4_strict_tso;
 #endif
+
+static inline void gta4_compiler_barrier(void) {
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ volatile("" ::: "memory");
+#endif
+}
+
+static inline int gta4_is_strict_tso_active(void) {
+#if defined(GTA4_STRICT_TSO) && (GTA4_STRICT_TSO != 0)
+    return 1;
+#elif defined(__APPLE__) || defined(GTA4_DISPATCH_C) || (!defined(__GNUC__) && !defined(__clang__))
+    return GTA4_UNLIKELY(__atomic_load_n(&g_gta4_strict_tso, __ATOMIC_RELAXED) != 0);
+#else
+    return GTA4_UNLIKELY((&g_gta4_strict_tso != NULL) &&
+                         (__atomic_load_n(&g_gta4_strict_tso, __ATOMIC_RELAXED) != 0));
+#endif
+}
+
+static inline void gta4_set_strict_tso(int enabled) {
+#if defined(__APPLE__) || defined(GTA4_DISPATCH_C) || (!defined(__GNUC__) && !defined(__clang__))
+    __atomic_store_n(&g_gta4_strict_tso, enabled ? 1 : 0, __ATOMIC_SEQ_CST);
+#else
+    if (&g_gta4_strict_tso != NULL) {
+        __atomic_store_n(&g_gta4_strict_tso, enabled ? 1 : 0, __ATOMIC_SEQ_CST);
+    }
+#endif
+}
 
 /* ---- Reentrant per-thread x86-32 CPU state ---- */
 typedef struct GTA4_ALIGN16 CPU {
@@ -187,17 +217,248 @@ typedef struct GTA4_ALIGN16 CPU {
     XMM            xmm[8];
     uint16_t       es, fs, gs, ss;
     uint16_t       fpu_cw_xor;
-    uint32_t       ic_reserved;
+    uint16_t       mxcsr_set;
+    uint32_t       mxcsr;
     gta4_ic_slot_t ic[GTA4_CPU_IC_SIZE];
 } CPU;
 
 #ifdef __cplusplus
 static_assert(sizeof(XMM) == 16, "XMM must be 16 bytes");
 static_assert((offsetof(CPU, xmm) & 15u) == 0u, "CPU::xmm must be 16-byte aligned");
+static_assert(offsetof(CPU, ic) == 0x120u, "CPU::ic offset must remain 0x120");
+static_assert(sizeof(CPU) == (0x120u + GTA4_CPU_IC_SIZE * sizeof(gta4_ic_slot_t)),
+              "sizeof(CPU) must be preserved");
 #else
 _Static_assert(sizeof(XMM) == 16, "XMM must be 16 bytes");
 _Static_assert((offsetof(CPU, xmm) & 15u) == 0u, "CPU.xmm must be 16-byte aligned");
+_Static_assert(offsetof(CPU, ic) == 0x120u, "CPU.ic offset must remain 0x120");
+_Static_assert(sizeof(CPU) == (0x120u + GTA4_CPU_IC_SIZE * sizeof(gta4_ic_slot_t)),
+               "sizeof(CPU) must be preserved");
 #endif
+
+/* ---- MXCSR & Scoped ARM64 FPCR synchronization (zero AFP, zero host leak) ---- */
+#define GTA4_MXCSR_DEFAULT          0x1F80u
+#define GTA4_MXCSR_FPCR_MASK        0xE040u  /* FTZ (bit 15) | RC (bits 14:13) | DAZ (bit 6) */
+#define GTA4_MXCSR_FZ_MASK          0x8040u  /* FTZ (bit 15) | DAZ (bit 6) -> ARM64 FPCR.FZ (bit 24) */
+
+#define GTA4_MXCSR_FLAG_SET         0x0001u
+#define GTA4_MXCSR_FLAG_IN_GUEST    0x0002u
+#define GTA4_MXCSR_FLAG_HW_DIRTY    0x0004u
+
+#define GTA4_ARM64_FPCR_FZ_BIT      (1ULL << 24)
+#define GTA4_ARM64_FPCR_RMODE_MASK  (3ULL << 22)
+#define GTA4_ARM64_FPCR_AFP_MASK    0x7ULL   /* NEP|AH|FIZ: strictly forbidden in guest & host */
+#define GTA4_ARM64_FPCR_GUEST_CLR   (GTA4_ARM64_FPCR_FZ_BIT | GTA4_ARM64_FPCR_RMODE_MASK | GTA4_ARM64_FPCR_AFP_MASK)
+
+#if defined(__APPLE__) && !defined(GTA4_DISPATCH_C) && (defined(__GNUC__) || defined(__clang__))
+uint64_t *gta4_fpcr_host_baseline_slot(void);
+__attribute__((weak, noinline, visibility("hidden"))) uint64_t *gta4_fpcr_host_baseline_slot(void) {
+    static __thread uint64_t s_host_fpcr = 0ULL;
+    return &s_host_fpcr;
+}
+#elif !defined(GTA4_DISPATCH_C) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((weak, visibility("hidden"))) extern uint64_t *gta4_fpcr_host_baseline_slot(void);
+#else
+__attribute__((visibility("hidden"))) uint64_t *gta4_fpcr_host_baseline_slot(void);
+#endif
+
+static inline uint64_t *gta4_fpcr_get_host_slot(void) {
+#if defined(__APPLE__) || defined(GTA4_DISPATCH_C) || (!defined(__GNUC__) && !defined(__clang__))
+    return gta4_fpcr_host_baseline_slot();
+#else
+    if (&gta4_fpcr_host_baseline_slot != NULL) {
+        return gta4_fpcr_host_baseline_slot();
+    }
+    static __thread uint64_t s_local_fallback = 0ULL;
+    return &s_local_fallback;
+#endif
+}
+
+static inline uint64_t gta4_arm64_read_fpcr(void) {
+#if defined(__aarch64__)
+    uint64_t v = 0ULL;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(v));
+    return v;
+#else
+    return 0ULL;
+#endif
+}
+
+static inline void gta4_arm64_write_fpcr(uint64_t v) {
+#if defined(__aarch64__)
+    __asm__ volatile("msr fpcr, %0" :: "r"(v) : "memory");
+#else
+    (void)v;
+#endif
+}
+
+static inline uint64_t gta4_mxcsr_to_arm64_fpcr(uint64_t base_fpcr, uint32_t mxcsr) {
+    uint64_t fpcr = base_fpcr & ~GTA4_ARM64_FPCR_GUEST_CLR;
+    if ((mxcsr & GTA4_MXCSR_FZ_MASK) != 0u) {
+        fpcr |= GTA4_ARM64_FPCR_FZ_BIT;
+    }
+    uint32_t rc = (mxcsr >> 13) & 3u;
+    uint32_t rmode = (rc == 1u) ? 2u : ((rc == 2u) ? 1u : rc);
+    fpcr |= ((uint64_t)rmode << 22);
+    return fpcr;
+}
+
+static inline uint32_t gta4_cpu_get_mxcsr(const CPU *c) {
+    return ((c->mxcsr_set & GTA4_MXCSR_FLAG_SET) != 0u) ? c->mxcsr : GTA4_MXCSR_DEFAULT;
+}
+
+static inline void gta4_cpu_ldmxcsr(CPU *c, uint32_t v) {
+    uint32_t mx = v & 0xFFFFu;
+    uint16_t flags = (uint16_t)(c->mxcsr_set | GTA4_MXCSR_FLAG_SET);
+    c->mxcsr = mx;
+#if defined(__aarch64__)
+    if ((flags & GTA4_MXCSR_FLAG_IN_GUEST) != 0u) {
+        if ((flags & GTA4_MXCSR_FLAG_HW_DIRTY) == 0u) {
+            if (GTA4_UNLIKELY((mx & GTA4_MXCSR_FPCR_MASK) != 0u)) {
+                uint64_t host_fpcr = gta4_arm64_read_fpcr();
+                *gta4_fpcr_get_host_slot() = host_fpcr;
+                gta4_arm64_write_fpcr(gta4_mxcsr_to_arm64_fpcr(host_fpcr, mx));
+                flags = (uint16_t)(flags | GTA4_MXCSR_FLAG_HW_DIRTY);
+            }
+        } else {
+            uint64_t host_fpcr = *gta4_fpcr_get_host_slot();
+            uint64_t guest_fpcr = gta4_mxcsr_to_arm64_fpcr(host_fpcr, mx);
+            gta4_arm64_write_fpcr(guest_fpcr);
+            if ((mx & GTA4_MXCSR_FPCR_MASK) == 0u && guest_fpcr == host_fpcr) {
+                flags = (uint16_t)(flags & ~GTA4_MXCSR_FLAG_HW_DIRTY);
+            }
+        }
+    }
+#endif
+    c->mxcsr_set = flags;
+}
+
+static inline void gta4_cpu_set_mxcsr(CPU *c, uint32_t v) {
+    gta4_cpu_ldmxcsr(c, v);
+}
+
+static inline uint32_t gta4_cpu_stmxcsr(const CPU *c) {
+    return gta4_cpu_get_mxcsr(c);
+}
+
+typedef struct {
+    CPU     *cpu;
+    uint64_t saved_fpcr;
+    uint8_t  active;
+    uint8_t  entered_from_host;
+} gta4_fpcr_scope_t;
+
+static inline gta4_fpcr_scope_t gta4_fpcr_scope_enter(const CPU *c) {
+    gta4_fpcr_scope_t s;
+    s.cpu = (CPU *)c;
+    s.saved_fpcr = 0ULL;
+    s.active = 0u;
+    s.entered_from_host = 0u;
+    if (GTA4_UNLIKELY(c == NULL)) {
+        return s;
+    }
+    uint16_t flags = c->mxcsr_set;
+    uint32_t mx = ((flags & GTA4_MXCSR_FLAG_SET) != 0u) ? c->mxcsr : GTA4_MXCSR_DEFAULT;
+    if ((flags & GTA4_MXCSR_FLAG_IN_GUEST) == 0u) {
+        s.entered_from_host = 1u;
+        flags = (uint16_t)(flags | GTA4_MXCSR_FLAG_IN_GUEST);
+    }
+    if (GTA4_LIKELY((mx & GTA4_MXCSR_FPCR_MASK) == 0u)) {
+        s.cpu->mxcsr_set = flags;
+        return s;
+    }
+    s.active = 1u;
+#if defined(__aarch64__)
+    uint64_t prev_fpcr = gta4_arm64_read_fpcr();
+    s.saved_fpcr = prev_fpcr;
+    uint64_t base_fpcr = prev_fpcr;
+    if (s.entered_from_host || (flags & GTA4_MXCSR_FLAG_HW_DIRTY) == 0u) {
+        *gta4_fpcr_get_host_slot() = prev_fpcr;
+    } else {
+        base_fpcr = *gta4_fpcr_get_host_slot();
+    }
+    flags = (uint16_t)(flags | GTA4_MXCSR_FLAG_HW_DIRTY);
+    s.cpu->mxcsr_set = flags;
+    uint64_t guest_fpcr = gta4_mxcsr_to_arm64_fpcr(base_fpcr, mx);
+    if (guest_fpcr != prev_fpcr) {
+        gta4_arm64_write_fpcr(guest_fpcr);
+    }
+#else
+    s.cpu->mxcsr_set = flags;
+#endif
+    return s;
+}
+
+static inline void gta4_fpcr_scope_leave(gta4_fpcr_scope_t s) {
+    if (GTA4_UNLIKELY(s.cpu == NULL)) {
+        return;
+    }
+    uint16_t flags = s.cpu->mxcsr_set;
+    if (GTA4_LIKELY(!s.active && ((flags & GTA4_MXCSR_FLAG_HW_DIRTY) == 0u))) {
+        if (s.entered_from_host) {
+            s.cpu->mxcsr_set = (uint16_t)(flags & ~GTA4_MXCSR_FLAG_IN_GUEST);
+        }
+        return;
+    }
+    if (s.entered_from_host) {
+#if defined(__aarch64__)
+        uint64_t restore_fpcr = s.active ? s.saved_fpcr : *gta4_fpcr_get_host_slot();
+        gta4_arm64_write_fpcr(restore_fpcr);
+#endif
+        s.cpu->mxcsr_set = (uint16_t)(flags & ~(GTA4_MXCSR_FLAG_IN_GUEST | GTA4_MXCSR_FLAG_HW_DIRTY));
+    }
+}
+
+typedef struct {
+    uint64_t host_fpcr;
+    uint8_t  was_in_guest;
+    uint8_t  was_hw_dirty;
+} gta4_fpcr_hle_scope_t;
+
+static inline gta4_fpcr_hle_scope_t gta4_fpcr_hle_enter(CPU *c) {
+    gta4_fpcr_hle_scope_t hs = { 0ULL, 0u, 0u };
+    if (GTA4_UNLIKELY(c == NULL)) {
+        return hs;
+    }
+    uint16_t flags = c->mxcsr_set;
+    if ((flags & GTA4_MXCSR_FLAG_IN_GUEST) == 0u) {
+        return hs;
+    }
+    hs.was_in_guest = 1u;
+#if defined(__aarch64__)
+    if (GTA4_UNLIKELY((flags & GTA4_MXCSR_FLAG_HW_DIRTY) != 0u)) {
+        hs.was_hw_dirty = 1u;
+        hs.host_fpcr = *gta4_fpcr_get_host_slot();
+        gta4_arm64_write_fpcr(hs.host_fpcr);
+    }
+#endif
+    c->mxcsr_set = (uint16_t)(flags & ~(GTA4_MXCSR_FLAG_IN_GUEST | GTA4_MXCSR_FLAG_HW_DIRTY));
+    return hs;
+}
+
+static inline void gta4_fpcr_hle_leave(CPU *c, gta4_fpcr_hle_scope_t hs) {
+    if (GTA4_UNLIKELY(c == NULL) || !hs.was_in_guest) {
+        return;
+    }
+    uint16_t flags = (uint16_t)(c->mxcsr_set | GTA4_MXCSR_FLAG_IN_GUEST);
+#if defined(__aarch64__)
+    uint32_t mx = gta4_cpu_get_mxcsr(c);
+    if (GTA4_UNLIKELY((mx & GTA4_MXCSR_FPCR_MASK) != 0u)) {
+        uint64_t host_fpcr = hs.was_hw_dirty ? hs.host_fpcr : gta4_arm64_read_fpcr();
+        *gta4_fpcr_get_host_slot() = host_fpcr;
+        gta4_arm64_write_fpcr(gta4_mxcsr_to_arm64_fpcr(host_fpcr, mx));
+        flags = (uint16_t)(flags | GTA4_MXCSR_FLAG_HW_DIRTY);
+    } else if (GTA4_UNLIKELY(hs.was_hw_dirty)) {
+        *gta4_fpcr_get_host_slot() = hs.host_fpcr;
+        uint64_t g_fpcr = gta4_mxcsr_to_arm64_fpcr(hs.host_fpcr, mx);
+        gta4_arm64_write_fpcr(g_fpcr);
+        if (g_fpcr != hs.host_fpcr) {
+            flags = (uint16_t)(flags | GTA4_MXCSR_FLAG_HW_DIRTY);
+        }
+    }
+#endif
+    c->mxcsr_set = flags;
+}
 
 /* Central indirect/direct call & import/COM thunk dispatcher */
 void dispatch(CPU *c, uint32_t target_va);
@@ -207,6 +468,12 @@ void gta4_dispatch_ic_slow(CPU *c, uint32_t target_va, gta4_ic_slot_t *slot);
 static inline void dispatch_icall(CPU * __restrict c, uint32_t target_va, uint32_t ic_slot) {
     gta4_ic_slot_t *slot = &c->ic[ic_slot & (GTA4_CPU_IC_SIZE - 1u)];
     if (GTA4_LIKELY(slot->va == target_va && target_va != 0u)) {
+        if (GTA4_UNLIKELY(target_va >= 0x0E000000u)) {
+            gta4_fpcr_hle_scope_t hs = gta4_fpcr_hle_enter(c);
+            slot->fn(c);
+            gta4_fpcr_hle_leave(c, hs);
+            return;
+        }
         slot->fn(c);
         return;
     }
@@ -215,6 +482,12 @@ static inline void dispatch_icall(CPU * __restrict c, uint32_t target_va, uint32
         gta4_ic_slot_t tmp = *slot;
         *slot = *pslot;
         *pslot = tmp;
+        if (GTA4_UNLIKELY(target_va >= 0x0E000000u)) {
+            gta4_fpcr_hle_scope_t hs = gta4_fpcr_hle_enter(c);
+            slot->fn(c);
+            gta4_fpcr_hle_leave(c, hs);
+            return;
+        }
         slot->fn(c);
         return;
     }
@@ -269,15 +542,173 @@ GTA4_COLD GTA4_NORETURN void gta4_fastfail(CPU *c, uint32_t code);
 #define SET8H(r, v)   ((r) = ((r) & 0xFFFF00FFu) | ((uint32_t)(uint8_t)(v) << 8))
 #define SET16(r, v)   ((r) = ((r) & 0xFFFF0000u) | (uint16_t)(v))
 
-/* ---- Unaligned-safe guest memory reads/writes (x86_64 & ARM64) ---- */
-static inline uint8_t  rd8 (uint32_t a) { return *(uint8_t *)GTA4_PTR(a); }
-static inline uint16_t rd16(uint32_t a) { uint16_t v; memcpy(&v, GTA4_PTR(a), 2); return v; }
-static inline uint32_t rd32(uint32_t a) { uint32_t v; memcpy(&v, GTA4_PTR(a), 4); return v; }
-static inline uint64_t rd64(uint32_t a) { uint64_t v; memcpy(&v, GTA4_PTR(a), 8); return v; }
-static inline void wr8 (uint32_t a, uint8_t  v) { *(uint8_t *)GTA4_PTR(a) = v; }
-static inline void wr16(uint32_t a, uint16_t v) { memcpy(GTA4_PTR(a), &v, 2); }
-static inline void wr32(uint32_t a, uint32_t v) { memcpy(GTA4_PTR(a), &v, 4); }
-static inline void wr64(uint32_t a, uint64_t v) { memcpy(GTA4_PTR(a), &v, 8); }
+/* ---- Unaligned-safe guest memory reads/writes & Layered ARM64 TSO helpers ---- */
+#define GTA4_PTR_M(m, a) ((void *)((m) + (uint64_t)(uint32_t)(a)))
+#define DW8_PTR_M(m, a)  GTA4_PTR_M((m), (a))
+
+static inline uint8_t  _gta4_rd8_raw (uint8_t * __restrict m, uint32_t a) { return *(uint8_t *)GTA4_PTR_M(m, a); }
+static inline uint16_t _gta4_rd16_raw(uint8_t * __restrict m, uint32_t a) { uint16_t v; memcpy(&v, GTA4_PTR_M(m, a), 2); return v; }
+static inline uint32_t _gta4_rd32_raw(uint8_t * __restrict m, uint32_t a) { uint32_t v; memcpy(&v, GTA4_PTR_M(m, a), 4); return v; }
+static inline uint64_t _gta4_rd64_raw(uint8_t * __restrict m, uint32_t a) { uint64_t v; memcpy(&v, GTA4_PTR_M(m, a), 8); return v; }
+static inline void     _gta4_wr8_raw (uint8_t * __restrict m, uint32_t a, uint8_t  v) { *(uint8_t *)GTA4_PTR_M(m, a) = v; }
+static inline void     _gta4_wr16_raw(uint8_t * __restrict m, uint32_t a, uint16_t v) { memcpy(GTA4_PTR_M(m, a), &v, 2); }
+static inline void     _gta4_wr32_raw(uint8_t * __restrict m, uint32_t a, uint32_t v) { memcpy(GTA4_PTR_M(m, a), &v, 4); }
+static inline void     _gta4_wr64_raw(uint8_t * __restrict m, uint32_t a, uint64_t v) { memcpy(GTA4_PTR_M(m, a), &v, 8); }
+
+static inline uint8_t _gta4_rd8_tso(uint8_t * __restrict m, uint32_t a) {
+    const uint8_t *p = (const uint8_t *)GTA4_PTR_M(m, a);
+    if (gta4_is_strict_tso_active()) {
+        return __atomic_load_n(p, __ATOMIC_SEQ_CST);
+    }
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+}
+
+static inline uint16_t _gta4_rd16_tso(uint8_t * __restrict m, uint32_t a) {
+    const int strict = gta4_is_strict_tso_active();
+    if (GTA4_LIKELY((a & 1u) == 0u)) {
+        const uint16_t *p = (const uint16_t *)GTA4_PTR_M(m, a);
+        return strict ? __atomic_load_n(p, __ATOMIC_SEQ_CST)
+                      : __atomic_load_n(p, __ATOMIC_ACQUIRE);
+    }
+    const uint8_t *bp = (const uint8_t *)GTA4_PTR_M(m, a);
+    uint16_t v = (uint16_t)__atomic_load_n(&bp[0], __ATOMIC_RELAXED) |
+                 ((uint16_t)__atomic_load_n(&bp[1], __ATOMIC_RELAXED) << 8);
+    __atomic_thread_fence(strict ? __ATOMIC_SEQ_CST : __ATOMIC_ACQUIRE);
+    return v;
+}
+
+static inline uint32_t _gta4_rd32_tso(uint8_t * __restrict m, uint32_t a) {
+    const int strict = gta4_is_strict_tso_active();
+    if (GTA4_LIKELY((a & 3u) == 0u)) {
+        const uint32_t *p = (const uint32_t *)GTA4_PTR_M(m, a);
+        return strict ? __atomic_load_n(p, __ATOMIC_SEQ_CST)
+                      : __atomic_load_n(p, __ATOMIC_ACQUIRE);
+    }
+    const uint8_t *bp = (const uint8_t *)GTA4_PTR_M(m, a);
+    uint32_t v = (uint32_t)__atomic_load_n(&bp[0], __ATOMIC_RELAXED) |
+                 ((uint32_t)__atomic_load_n(&bp[1], __ATOMIC_RELAXED) << 8) |
+                 ((uint32_t)__atomic_load_n(&bp[2], __ATOMIC_RELAXED) << 16) |
+                 ((uint32_t)__atomic_load_n(&bp[3], __ATOMIC_RELAXED) << 24);
+    __atomic_thread_fence(strict ? __ATOMIC_SEQ_CST : __ATOMIC_ACQUIRE);
+    return v;
+}
+
+static inline uint64_t _gta4_rd64_tso(uint8_t * __restrict m, uint32_t a) {
+    const int strict = gta4_is_strict_tso_active();
+    if (GTA4_LIKELY((a & 7u) == 0u)) {
+        const uint64_t *p = (const uint64_t *)GTA4_PTR_M(m, a);
+        return strict ? __atomic_load_n(p, __ATOMIC_SEQ_CST)
+                      : __atomic_load_n(p, __ATOMIC_ACQUIRE);
+    }
+    const uint8_t *bp = (const uint8_t *)GTA4_PTR_M(m, a);
+    uint64_t v = 0ULL;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        v |= ((uint64_t)__atomic_load_n(&bp[i], __ATOMIC_RELAXED) << (i * 8u));
+    }
+    __atomic_thread_fence(strict ? __ATOMIC_SEQ_CST : __ATOMIC_ACQUIRE);
+    return v;
+}
+
+static inline void _gta4_wr8_tso(uint8_t * __restrict m, uint32_t a, uint8_t v) {
+    uint8_t *p = (uint8_t *)GTA4_PTR_M(m, a);
+    if (gta4_is_strict_tso_active()) {
+        __atomic_store_n(p, v, __ATOMIC_SEQ_CST);
+    } else {
+        __atomic_store_n(p, v, __ATOMIC_RELEASE);
+    }
+}
+
+static inline void _gta4_wr16_tso(uint8_t * __restrict m, uint32_t a, uint16_t v) {
+    const int strict = gta4_is_strict_tso_active();
+    if (GTA4_LIKELY((a & 1u) == 0u)) {
+        uint16_t *p = (uint16_t *)GTA4_PTR_M(m, a);
+        if (strict) {
+            __atomic_store_n(p, v, __ATOMIC_SEQ_CST);
+        } else {
+            __atomic_store_n(p, v, __ATOMIC_RELEASE);
+        }
+        return;
+    }
+    uint8_t *bp = (uint8_t *)GTA4_PTR_M(m, a);
+    __atomic_thread_fence(strict ? __ATOMIC_SEQ_CST : __ATOMIC_RELEASE);
+    __atomic_store_n(&bp[0], (uint8_t)(v & 0xFFu), __ATOMIC_RELAXED);
+    __atomic_store_n(&bp[1], (uint8_t)((v >> 8) & 0xFFu), __ATOMIC_RELAXED);
+    if (strict) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    }
+}
+
+static inline void _gta4_wr32_tso(uint8_t * __restrict m, uint32_t a, uint32_t v) {
+    const int strict = gta4_is_strict_tso_active();
+    if (GTA4_LIKELY((a & 3u) == 0u)) {
+        uint32_t *p = (uint32_t *)GTA4_PTR_M(m, a);
+        if (strict) {
+            __atomic_store_n(p, v, __ATOMIC_SEQ_CST);
+        } else {
+            __atomic_store_n(p, v, __ATOMIC_RELEASE);
+        }
+        return;
+    }
+    uint8_t *bp = (uint8_t *)GTA4_PTR_M(m, a);
+    __atomic_thread_fence(strict ? __ATOMIC_SEQ_CST : __ATOMIC_RELEASE);
+    __atomic_store_n(&bp[0], (uint8_t)(v & 0xFFu), __ATOMIC_RELAXED);
+    __atomic_store_n(&bp[1], (uint8_t)((v >> 8) & 0xFFu), __ATOMIC_RELAXED);
+    __atomic_store_n(&bp[2], (uint8_t)((v >> 16) & 0xFFu), __ATOMIC_RELAXED);
+    __atomic_store_n(&bp[3], (uint8_t)((v >> 24) & 0xFFu), __ATOMIC_RELAXED);
+    if (strict) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    }
+}
+
+static inline void _gta4_wr64_tso(uint8_t * __restrict m, uint32_t a, uint64_t v) {
+    const int strict = gta4_is_strict_tso_active();
+    if (GTA4_LIKELY((a & 7u) == 0u)) {
+        uint64_t *p = (uint64_t *)GTA4_PTR_M(m, a);
+        if (strict) {
+            __atomic_store_n(p, v, __ATOMIC_SEQ_CST);
+        } else {
+            __atomic_store_n(p, v, __ATOMIC_RELEASE);
+        }
+        return;
+    }
+    uint8_t *bp = (uint8_t *)GTA4_PTR_M(m, a);
+    __atomic_thread_fence(strict ? __ATOMIC_SEQ_CST : __ATOMIC_RELEASE);
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        __atomic_store_n(&bp[i], (uint8_t)((v >> (i * 8u)) & 0xFFu), __ATOMIC_RELAXED);
+    }
+    if (strict) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    }
+}
+
+static inline uint8_t  rd8_tso (uint32_t a) { return _gta4_rd8_tso (g_gta4_mem_base, a); }
+static inline uint16_t rd16_tso(uint32_t a) { return _gta4_rd16_tso(g_gta4_mem_base, a); }
+static inline uint32_t rd32_tso(uint32_t a) { return _gta4_rd32_tso(g_gta4_mem_base, a); }
+static inline uint64_t rd64_tso(uint32_t a) { return _gta4_rd64_tso(g_gta4_mem_base, a); }
+static inline void     wr8_tso (uint32_t a, uint8_t  v) { _gta4_wr8_tso (g_gta4_mem_base, a, v); }
+static inline void     wr16_tso(uint32_t a, uint16_t v) { _gta4_wr16_tso(g_gta4_mem_base, a, v); }
+static inline void     wr32_tso(uint32_t a, uint32_t v) { _gta4_wr32_tso(g_gta4_mem_base, a, v); }
+static inline void     wr64_tso(uint32_t a, uint64_t v) { _gta4_wr64_tso(g_gta4_mem_base, a, v); }
+
+#if defined(GTA4_STRICT_TSO) && (GTA4_STRICT_TSO != 0)
+static inline uint8_t  rd8 (uint32_t a) { return rd8_tso(a); }
+static inline uint16_t rd16(uint32_t a) { return rd16_tso(a); }
+static inline uint32_t rd32(uint32_t a) { return rd32_tso(a); }
+static inline uint64_t rd64(uint32_t a) { return rd64_tso(a); }
+static inline void     wr8 (uint32_t a, uint8_t  v) { wr8_tso(a, v); }
+static inline void     wr16(uint32_t a, uint16_t v) { wr16_tso(a, v); }
+static inline void     wr32(uint32_t a, uint32_t v) { wr32_tso(a, v); }
+static inline void     wr64(uint32_t a, uint64_t v) { wr64_tso(a, v); }
+#else
+static inline uint8_t  rd8 (uint32_t a) { return _gta4_rd8_raw (g_gta4_mem_base, a); }
+static inline uint16_t rd16(uint32_t a) { return _gta4_rd16_raw(g_gta4_mem_base, a); }
+static inline uint32_t rd32(uint32_t a) { return _gta4_rd32_raw(g_gta4_mem_base, a); }
+static inline uint64_t rd64(uint32_t a) { return _gta4_rd64_raw(g_gta4_mem_base, a); }
+static inline void     wr8 (uint32_t a, uint8_t  v) { _gta4_wr8_raw (g_gta4_mem_base, a, v); }
+static inline void     wr16(uint32_t a, uint16_t v) { _gta4_wr16_raw(g_gta4_mem_base, a, v); }
+static inline void     wr32(uint32_t a, uint32_t v) { _gta4_wr32_raw(g_gta4_mem_base, a, v); }
+static inline void     wr64(uint32_t a, uint64_t v) { _gta4_wr64_raw(g_gta4_mem_base, a, v); }
+#endif
 
 /* ---- Simulated FS segment (per-thread TIB / SEH chain) ---- */
 #define FS_RD8(c, off)      rd8 ((c)->fs_base + (off))
@@ -311,12 +742,12 @@ static inline void eflags_unpack(CPU * __restrict c, uint32_t v) {
     c->zf = (v >> 6) & 1u; c->sf = (v >> 7) & 1u; c->df = (v >> 10) & 1u; c->of = (v >> 11) & 1u;
 }
 
-/* ---- Stack ---- */
+/* ---- Stack (always thread-local raw memory even under -DGTA4_STRICT_TSO=1) ---- */
 #ifndef STACK_BASE
 #define STACK_BASE(c) 0u
 #endif
-static inline void push32(CPU * __restrict c, uint32_t v) { c->esp -= 4; wr32(STACK_BASE(c) + c->esp, v); }
-static inline uint32_t pop32(CPU * __restrict c) { uint32_t v = rd32(STACK_BASE(c) + c->esp); c->esp += 4; return v; }
+static inline void push32(CPU * __restrict c, uint32_t v) { c->esp -= 4; _gta4_wr32_raw(g_gta4_mem_base, STACK_BASE(c) + c->esp, v); }
+static inline uint32_t pop32(CPU * __restrict c) { uint32_t v = _gta4_rd32_raw(g_gta4_mem_base, STACK_BASE(c) + c->esp); c->esp += 4; return v; }
 
 /* ---- Flag helpers ---- */
 static inline uint32_t parity8(uint8_t v) {
@@ -649,9 +1080,6 @@ static inline double rdi32(uint32_t a) { int32_t i; memcpy(&i, GTA4_PTR(a), 4); 
 static inline double rdi64(uint32_t a) { int64_t i; memcpy(&i, GTA4_PTR(a), 8); return (double)i; }
 static inline void   wrf32(uint32_t a, double v) { float  f = (float)v; memcpy(GTA4_PTR(a), &f, 4); }
 static inline void   wrf64(uint32_t a, double v) { memcpy(GTA4_PTR(a), &v, 8); }
-static inline void   wri32(uint32_t a, double v) { int32_t i = (int32_t)nearbyint(v); memcpy(GTA4_PTR(a), &i, 4); }
-static inline void   wri16(uint32_t a, double v) { int16_t i = (int16_t)nearbyint(v); memcpy(GTA4_PTR(a), &i, 2); }
-static inline void   wri64(uint32_t a, double v) { int64_t i = (int64_t)nearbyint(v); memcpy(GTA4_PTR(a), &i, 8); }
 static inline void   wri16_c(const CPU *c, uint32_t a, double v) { int16_t i = fpu_to_i16(c, v); memcpy(GTA4_PTR(a), &i, 2); }
 static inline void   wri32_c(const CPU *c, uint32_t a, double v) { int32_t i = fpu_to_i32(c, v); memcpy(GTA4_PTR(a), &i, 4); }
 static inline void   wri64_c(const CPU *c, uint32_t a, double v) { int64_t i = fpu_to_i64(c, v); memcpy(GTA4_PTR(a), &i, 8); }
@@ -1151,20 +1579,28 @@ static inline double fprem_op(CPU * __restrict c, double a, double b) {
 }
 
 /* ---- Alias-free local-memory helpers (parameterized on uint8_t * __restrict m) ---- */
-#define GTA4_PTR_M(m, a) ((void *)((m) + (uint64_t)(uint32_t)(a)))
-#define DW8_PTR_M(m, a)  GTA4_PTR_M((m), (a))
+#if defined(GTA4_STRICT_TSO) && (GTA4_STRICT_TSO != 0)
+static inline uint8_t  _gta4_rd8 (uint8_t * __restrict m, uint32_t a) { return _gta4_rd8_tso (m, a); }
+static inline uint16_t _gta4_rd16(uint8_t * __restrict m, uint32_t a) { return _gta4_rd16_tso(m, a); }
+static inline uint32_t _gta4_rd32(uint8_t * __restrict m, uint32_t a) { return _gta4_rd32_tso(m, a); }
+static inline uint64_t _gta4_rd64(uint8_t * __restrict m, uint32_t a) { return _gta4_rd64_tso(m, a); }
+static inline void     _gta4_wr8 (uint8_t * __restrict m, uint32_t a, uint8_t  v) { _gta4_wr8_tso (m, a, v); }
+static inline void     _gta4_wr16(uint8_t * __restrict m, uint32_t a, uint16_t v) { _gta4_wr16_tso(m, a, v); }
+static inline void     _gta4_wr32(uint8_t * __restrict m, uint32_t a, uint32_t v) { _gta4_wr32_tso(m, a, v); }
+static inline void     _gta4_wr64(uint8_t * __restrict m, uint32_t a, uint64_t v) { _gta4_wr64_tso(m, a, v); }
+#else
+static inline uint8_t  _gta4_rd8 (uint8_t * __restrict m, uint32_t a) { return _gta4_rd8_raw (m, a); }
+static inline uint16_t _gta4_rd16(uint8_t * __restrict m, uint32_t a) { return _gta4_rd16_raw(m, a); }
+static inline uint32_t _gta4_rd32(uint8_t * __restrict m, uint32_t a) { return _gta4_rd32_raw(m, a); }
+static inline uint64_t _gta4_rd64(uint8_t * __restrict m, uint32_t a) { return _gta4_rd64_raw(m, a); }
+static inline void     _gta4_wr8 (uint8_t * __restrict m, uint32_t a, uint8_t  v) { _gta4_wr8_raw (m, a, v); }
+static inline void     _gta4_wr16(uint8_t * __restrict m, uint32_t a, uint16_t v) { _gta4_wr16_raw(m, a, v); }
+static inline void     _gta4_wr32(uint8_t * __restrict m, uint32_t a, uint32_t v) { _gta4_wr32_raw(m, a, v); }
+static inline void     _gta4_wr64(uint8_t * __restrict m, uint32_t a, uint64_t v) { _gta4_wr64_raw(m, a, v); }
+#endif
 
-static inline uint8_t  _gta4_rd8 (uint8_t * __restrict m, uint32_t a) { return *(uint8_t *)GTA4_PTR_M(m, a); }
-static inline uint16_t _gta4_rd16(uint8_t * __restrict m, uint32_t a) { uint16_t v; memcpy(&v, GTA4_PTR_M(m, a), 2); return v; }
-static inline uint32_t _gta4_rd32(uint8_t * __restrict m, uint32_t a) { uint32_t v; memcpy(&v, GTA4_PTR_M(m, a), 4); return v; }
-static inline uint64_t _gta4_rd64(uint8_t * __restrict m, uint32_t a) { uint64_t v; memcpy(&v, GTA4_PTR_M(m, a), 8); return v; }
-static inline void     _gta4_wr8 (uint8_t * __restrict m, uint32_t a, uint8_t  v) { *(uint8_t *)GTA4_PTR_M(m, a) = v; }
-static inline void     _gta4_wr16(uint8_t * __restrict m, uint32_t a, uint16_t v) { memcpy(GTA4_PTR_M(m, a), &v, 2); }
-static inline void     _gta4_wr32(uint8_t * __restrict m, uint32_t a, uint32_t v) { memcpy(GTA4_PTR_M(m, a), &v, 4); }
-static inline void     _gta4_wr64(uint8_t * __restrict m, uint32_t a, uint64_t v) { memcpy(GTA4_PTR_M(m, a), &v, 8); }
-
-static inline void     _gta4_push32(uint8_t * __restrict m, CPU * __restrict c, uint32_t v) { c->esp -= 4; _gta4_wr32(m, STACK_BASE(c) + c->esp, v); }
-static inline uint32_t _gta4_pop32 (uint8_t * __restrict m, CPU * __restrict c) { uint32_t v = _gta4_rd32(m, STACK_BASE(c) + c->esp); c->esp += 4; return v; }
+static inline void     _gta4_push32(uint8_t * __restrict m, CPU * __restrict c, uint32_t v) { c->esp -= 4; _gta4_wr32_raw(m, STACK_BASE(c) + c->esp, v); }
+static inline uint32_t _gta4_pop32 (uint8_t * __restrict m, CPU * __restrict c) { uint32_t v = _gta4_rd32_raw(m, STACK_BASE(c) + c->esp); c->esp += 4; return v; }
 
 static inline double _gta4_rdf32(uint8_t * __restrict m, uint32_t a) { float   f; memcpy(&f, GTA4_PTR_M(m, a), 4); return (double)f; }
 static inline double _gta4_rdf64(uint8_t * __restrict m, uint32_t a) { double  d; memcpy(&d, GTA4_PTR_M(m, a), 8); return d; }
@@ -1173,9 +1609,6 @@ static inline double _gta4_rdi32(uint8_t * __restrict m, uint32_t a) { int32_t i
 static inline double _gta4_rdi64(uint8_t * __restrict m, uint32_t a) { int64_t i; memcpy(&i, GTA4_PTR_M(m, a), 8); return (double)i; }
 static inline void   _gta4_wrf32(uint8_t * __restrict m, uint32_t a, double v) { float   f = (float)v; memcpy(GTA4_PTR_M(m, a), &f, 4); }
 static inline void   _gta4_wrf64(uint8_t * __restrict m, uint32_t a, double v) { memcpy(GTA4_PTR_M(m, a), &v, 8); }
-static inline void   _gta4_wri32(uint8_t * __restrict m, uint32_t a, double v) { int32_t i = (int32_t)nearbyint(v); memcpy(GTA4_PTR_M(m, a), &i, 4); }
-static inline void   _gta4_wri16(uint8_t * __restrict m, uint32_t a, double v) { int16_t i = (int16_t)nearbyint(v); memcpy(GTA4_PTR_M(m, a), &i, 2); }
-static inline void   _gta4_wri64(uint8_t * __restrict m, uint32_t a, double v) { int64_t i = (int64_t)nearbyint(v); memcpy(GTA4_PTR_M(m, a), &i, 8); }
 static inline void   _gta4_wri16_c(uint8_t * __restrict m, const CPU *c, uint32_t a, double v) { int16_t i = fpu_to_i16(c, v); memcpy(GTA4_PTR_M(m, a), &i, 2); }
 static inline void   _gta4_wri32_c(uint8_t * __restrict m, const CPU *c, uint32_t a, double v) { int32_t i = fpu_to_i32(c, v); memcpy(GTA4_PTR_M(m, a), &i, 4); }
 static inline void   _gta4_wri64_c(uint8_t * __restrict m, const CPU *c, uint32_t a, double v) { int64_t i = fpu_to_i64(c, v); memcpy(GTA4_PTR_M(m, a), &i, 8); }
@@ -1374,6 +1807,14 @@ register uint8_t *_gta4_x28_mem __asm__("x28");
 #define wr16(a, v)                   _gta4_wr16(_GTA4_LOCAL_MEM_VAR, (a), (v))
 #define wr32(a, v)                   _gta4_wr32(_GTA4_LOCAL_MEM_VAR, (a), (v))
 #define wr64(a, v)                   _gta4_wr64(_GTA4_LOCAL_MEM_VAR, (a), (v))
+#define rd8_tso(a)                   _gta4_rd8_tso(_GTA4_LOCAL_MEM_VAR, (a))
+#define rd16_tso(a)                  _gta4_rd16_tso(_GTA4_LOCAL_MEM_VAR, (a))
+#define rd32_tso(a)                  _gta4_rd32_tso(_GTA4_LOCAL_MEM_VAR, (a))
+#define rd64_tso(a)                  _gta4_rd64_tso(_GTA4_LOCAL_MEM_VAR, (a))
+#define wr8_tso(a, v)                _gta4_wr8_tso(_GTA4_LOCAL_MEM_VAR, (a), (v))
+#define wr16_tso(a, v)               _gta4_wr16_tso(_GTA4_LOCAL_MEM_VAR, (a), (v))
+#define wr32_tso(a, v)               _gta4_wr32_tso(_GTA4_LOCAL_MEM_VAR, (a), (v))
+#define wr64_tso(a, v)               _gta4_wr64_tso(_GTA4_LOCAL_MEM_VAR, (a), (v))
 #undef  FS_RD8
 #undef  FS_RD16
 #undef  FS_RD32
@@ -1395,9 +1836,6 @@ register uint8_t *_gta4_x28_mem __asm__("x28");
 #define rdi64(a)                     _gta4_rdi64(_GTA4_LOCAL_MEM_VAR, (a))
 #define wrf32(a, v)                  _gta4_wrf32(_GTA4_LOCAL_MEM_VAR, (a), (v))
 #define wrf64(a, v)                  _gta4_wrf64(_GTA4_LOCAL_MEM_VAR, (a), (v))
-#define wri16(a, v)                  _gta4_wri16(_GTA4_LOCAL_MEM_VAR, (a), (v))
-#define wri32(a, v)                  _gta4_wri32(_GTA4_LOCAL_MEM_VAR, (a), (v))
-#define wri64(a, v)                  _gta4_wri64(_GTA4_LOCAL_MEM_VAR, (a), (v))
 #define wri16_c(c, a, v)             _gta4_wri16_c(_GTA4_LOCAL_MEM_VAR, (c), (a), (v))
 #define wri32_c(c, a, v)             _gta4_wri32_c(_GTA4_LOCAL_MEM_VAR, (c), (a), (v))
 #define wri64_c(c, a, v)             _gta4_wri64_c(_GTA4_LOCAL_MEM_VAR, (c), (a), (v))

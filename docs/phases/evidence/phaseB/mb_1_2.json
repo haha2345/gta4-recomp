@@ -1,0 +1,232 @@
+{
+  "milestone": "MB.1.2",
+  "pass": true,
+  "unique_ic_ids": 16384,
+  "mxcsr_sites_rewritten": 12,
+  "stmxcsr_sites_rewritten": 8,
+  "ldmxcsr_sites_rewritten": 4,
+  "ordinary_1f80_preserved": 3,
+  "func_count": 47453,
+  "orig_func_count": 120,
+  "recomp_todo_count": 0,
+  "x28_guard_chunks": 256,
+  "total_pe_insns_scanned": 2793138,
+  "unique_pe_mnemonics": 258,
+  "top200_count": 200,
+  "top200_covered_count": 200,
+  "top200_coverage_pct": 100.0,
+  "top200_weighted_coverage_pct": 100.0,
+  "top200_uncovered": [],
+  "diff_errors": 0,
+  "diff_checks_run": 193,
+  "fpcr_host_leak_count": 0,
+  "llvm_objdump_verification": {
+    "llvm_objdump_used": true,
+    "llvm_objdump_path": "/Users/mysterio/Library/Android/sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-objdump",
+    "objdump_window_insns": 36352,
+    "objdump_mxcsr_verified": 12,
+    "objdump_mismatches": []
+  },
+  "top50_histogram": [
+    {
+      "mnemonic": "mov",
+      "count": 675465
+    },
+    {
+      "mnemonic": "push",
+      "count": 330539
+    },
+    {
+      "mnemonic": "movss",
+      "count": 242577
+    },
+    {
+      "mnemonic": "call",
+      "count": 186933
+    },
+    {
+      "mnemonic": "je",
+      "count": 113380
+    },
+    {
+      "mnemonic": "test",
+      "count": 109420
+    },
+    {
+      "mnemonic": "pop",
+      "count": 108876
+    },
+    {
+      "mnemonic": "cmp",
+      "count": 107335
+    },
+    {
+      "mnemonic": "add",
+      "count": 87308
+    },
+    {
+      "mnemonic": "lea",
+      "count": 82032
+    },
+    {
+      "mnemonic": "mulss",
+      "count": 78360
+    },
+    {
+      "mnemonic": "ret",
+      "count": 75043
+    },
+    {
+      "mnemonic": "jne",
+      "count": 57138
+    },
+    {
+      "mnemonic": "xor",
+      "count": 51644
+    },
+    {
+      "mnemonic": "addss",
+      "count": 48386
+    },
+    {
+      "mnemonic": "jmp",
+      "count": 45476
+    },
+    {
+      "mnemonic": "movaps",
+      "count": 36907
+    },
+    {
+      "mnemonic": "sub",
+      "count": 27909
+    },
+    {
+      "mnemonic": "subss",
+      "count": 24744
+    },
+    {
+      "mnemonic": "movzx",
+      "count": 23524
+    },
+    {
+      "mnemonic": "and",
+      "count": 23041
+    },
+    {
+      "mnemonic": "comiss",
+      "count": 19123
+    },
+    {
+      "mnemonic": "inc",
+      "count": 19105
+    },
+    {
+      "mnemonic": "or",
+      "count": 17526
+    },
+    {
+      "mnemonic": "jbe",
+      "count": 13050
+    },
+    {
+      "mnemonic": "movq",
+      "count": 12957
+    },
+    {
+      "mnemonic": "xorps",
+      "count": 10944
+    },
+    {
+      "mnemonic": "dec",
+      "count": 10020
+    },
+    {
+      "mnemonic": "ja",
+      "count": 9754
+    },
+    {
+      "mnemonic": "jl",
+      "count": 9537
+    },
+    {
+      "mnemonic": "jle",
+      "count": 8991
+    },
+    {
+      "mnemonic": "shl",
+      "count": 7871
+    },
+    {
+      "mnemonic": "shr",
+      "count": 7851
+    },
+    {
+      "mnemonic": "jb",
+      "count": 6551
+    },
+    {
+      "mnemonic": "imul",
+      "count": 6121
+    },
+    {
+      "mnemonic": "movd",
+      "count": 6092
+    },
+    {
+      "mnemonic": "fstp",
+      "count": 5703
+    },
+    {
+      "mnemonic": "cvtdq2ps",
+      "count": 5242
+    },
+    {
+      "mnemonic": "lahf",
+      "count": 4679
+    },
+    {
+      "mnemonic": "ucomiss",
+      "count": 4678
+    },
+    {
+      "mnemonic": "movsx",
+      "count": 4307
+    },
+    {
+      "mnemonic": "divss",
+      "count": 3955
+    },
+    {
+      "mnemonic": "jae",
+      "count": 3769
+    },
+    {
+      "mnemonic": "jg",
+      "count": 3419
+    },
+    {
+      "mnemonic": "jge",
+      "count": 3212
+    },
+    {
+      "mnemonic": "andps",
+      "count": 2729
+    },
+    {
+      "mnemonic": "js",
+      "count": 2515
+    },
+    {
+      "mnemonic": "sar",
+      "count": 2298
+    },
+    {
+      "mnemonic": "cvttss2si",
+      "count": 2123
+    },
+    {
+      "mnemonic": "setne",
+      "count": 2047
+    }
+  ]
+}

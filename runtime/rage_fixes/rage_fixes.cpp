@@ -398,6 +398,7 @@ extern "C" void gta4_fixes_clamp_cascade_ranges_now(void)
 static inline void gta4_call_lifted_orig(gta4_lifted_fn fn, CPU *c)
 {
     if (!fn) return;
+    gta4_fpcr_scope_t fpcr_s = gta4_fpcr_scope_enter(c);
 #if defined(__aarch64__)
     register uint64_t _r_fn __asm__("x16") = (uint64_t)(uintptr_t)fn;
     register uint64_t _r_c  __asm__("x0")  = (uint64_t)(uintptr_t)c;
@@ -419,6 +420,7 @@ static inline void gta4_call_lifted_orig(gta4_lifted_fn fn, CPU *c)
 #else
     fn(c);
 #endif
+    gta4_fpcr_scope_leave(fpcr_s);
 }
 
 static inline int rf_range_ok(uint32_t va, uint32_t len, int need_write)
@@ -661,22 +663,22 @@ static inline void rf_call_menu_render_with_touch_prompts(CPU *c, gta4_lifted_fn
     }
 }
 
-static void override_CMenuManager_RenderMenuMain(CPU *c)
+static GTA4_NOINLINE __attribute__((used)) void override_CMenuManager_RenderMenuMain(CPU *c)
 {
     rf_call_menu_render_with_touch_prompts(c, s_orig_render_menu_main);
 }
 
-static void override_CMenuManager_RenderMenuOverlay(CPU *c)
+static GTA4_NOINLINE __attribute__((used)) void override_CMenuManager_RenderMenuOverlay(CPU *c)
 {
     rf_call_menu_render_with_touch_prompts(c, s_orig_render_menu_overlay);
 }
 
-static void override_CMenuManager_RenderHelperQueued(CPU *c)
+static GTA4_NOINLINE __attribute__((used)) void override_CMenuManager_RenderHelperQueued(CPU *c)
 {
     rf_call_menu_render_with_touch_prompts(c, s_orig_render_helper_queued);
 }
 
-static void override_CMenuManager_DrawHelperText(CPU *c)
+static GTA4_NOINLINE __attribute__((used)) void override_CMenuManager_DrawHelperText(CPU *c)
 {
     rf_call_menu_render_with_touch_prompts(c, s_orig_draw_helper_text);
 }
@@ -794,21 +796,21 @@ static void qte_apply_pulse_stretcher(int kind, uint32_t ctx_va)
     }
 }
 
-static void override_IS_BUTTON_JUST_PRESSED(CPU *c)
+static GTA4_NOINLINE __attribute__((used)) void override_IS_BUTTON_JUST_PRESSED(CPU *c)
 {
     const uint32_t ctx_va = rf_range_ok(c->esp + 4u, 4u, 0) ? rd32(c->esp + 4u) : 0u;
     gta4_call_lifted_orig(s_orig_is_btn_just_pressed, c);
     qte_apply_pulse_stretcher(0, ctx_va);
 }
 
-static void override_IS_CONTROL_JUST_PRESSED(CPU *c)
+static GTA4_NOINLINE __attribute__((used)) void override_IS_CONTROL_JUST_PRESSED(CPU *c)
 {
     const uint32_t ctx_va = rf_range_ok(c->esp + 4u, 4u, 0) ? rd32(c->esp + 4u) : 0u;
     gta4_call_lifted_orig(s_orig_is_ctrl_just_pressed, c);
     qte_apply_pulse_stretcher(1, ctx_va);
 }
 
-static void override_CBike_ProcessPhysics(CPU *c)
+static GTA4_NOINLINE __attribute__((used)) void override_CBike_ProcessPhysics(CPU *c)
 {
     const uint32_t bike_va = c->ecx;
     const float step_dt = rf_range_ok(c->esp + 4u, 4u, 0) ? rf_rd_f32(c->esp + 4u) : 0.0f;
@@ -838,7 +840,7 @@ static void override_CBike_ProcessPhysics(CPU *c)
     gta4_call_lifted_orig(s_orig_bike_process_physics, c);
 }
 
-static void override_CCamScripted_Process(CPU *c)
+static GTA4_NOINLINE __attribute__((used)) void override_CCamScripted_Process(CPU *c)
 {
     const uint32_t cam_va = c->ecx;
     g_last_scripted_cam_ns.store(monotonic_now_ns(), std::memory_order_relaxed);
@@ -876,7 +878,7 @@ static void override_CCamScripted_Process(CPU *c)
     }
 }
 
-static void override_CCamFinal_ProcessVirtual(CPU *c)
+static GTA4_NOINLINE __attribute__((used)) void override_CCamFinal_ProcessVirtual(CPU *c)
 {
     static float s_last_good_cam_mat[16] = {
         1.0f, 0.0f, 0.0f, 0.0f,
@@ -952,7 +954,7 @@ static void override_CCamFinal_ProcessVirtual(CPU *c)
     }
 }
 
-static void override_CCamFpsWeapon_Process(CPU *c)
+static GTA4_NOINLINE __attribute__((used)) void override_CCamFpsWeapon_Process(CPU *c)
 {
     const uint32_t cam_va = c->ecx;
     const int valid_fov = (cam_va >= 0x00400000u && rf_range_ok(cam_va + 0x60u, 4u, 1));
@@ -994,7 +996,7 @@ static void override_CCamFpsWeapon_Process(CPU *c)
     }
 }
 
-static void override_CCamAimWeapon_Process(CPU *c)
+static GTA4_NOINLINE __attribute__((used)) void override_CCamAimWeapon_Process(CPU *c)
 {
     /* NOTE: NEVER touch +0x150..+0x15C or +0x16D on CCamAimWeapon (Vector4 aim world target)! */
     const uint32_t cam_va = c->ecx;
@@ -1061,7 +1063,7 @@ static void override_CCamAimWeapon_Process(CPU *c)
     }
 }
 
-static void override_CObject_ProcessControl(CPU *c)
+static GTA4_NOINLINE __attribute__((used)) void override_CObject_ProcessControl(CPU *c)
 {
     const uint32_t obj_va = c->ecx;
     int is_door = 0;
@@ -1100,7 +1102,7 @@ static void override_CObject_ProcessControl(CPU *c)
     }
 }
 
-static void override_CObject_ProcessPhysics(CPU *c)
+static GTA4_NOINLINE __attribute__((used)) void override_CObject_ProcessPhysics(CPU *c)
 {
     /* __thiscall ret 0xC: [esp+4]=step_dt, [esp+8]=bCanPostpone, [esp+12]=nSlice */
     const uint32_t obj_va = c->ecx;
@@ -1122,7 +1124,7 @@ static void override_CObject_ProcessPhysics(CPU *c)
     gta4_call_lifted_orig(s_orig_obj_process_physics, c);
 }
 
-static void override_GET_MOUSE_INPUT(CPU *c)
+static GTA4_NOINLINE __attribute__((used)) void override_GET_MOUSE_INPUT(CPU *c)
 {
     const uint32_t ctx_va = rf_range_ok(c->esp + 4u, 4u, 0) ? rd32(c->esp + 4u) : 0u;
     gta4_call_lifted_orig(s_orig_get_mouse_input, c);
@@ -1187,17 +1189,17 @@ static void apply_tbogt_parachute_sprite_override(CPU *c, gta4_lifted_fn orig_fn
     gta4_call_lifted_orig(orig_fn, c);
 }
 
-static void override_DRAW_SPRITE(CPU *c)
+static GTA4_NOINLINE __attribute__((used)) void override_DRAW_SPRITE(CPU *c)
 {
     apply_tbogt_parachute_sprite_override(c, s_orig_draw_sprite);
 }
 
-static void override_DRAW_SPRITE_WITH_UV(CPU *c)
+static GTA4_NOINLINE __attribute__((used)) void override_DRAW_SPRITE_WITH_UV(CPU *c)
 {
     apply_tbogt_parachute_sprite_override(c, s_orig_draw_sprite_uv);
 }
 
-static void override_CViewportMobilePhone_ResetWindow(CPU *c)
+static GTA4_NOINLINE __attribute__((used)) void override_CViewportMobilePhone_ResetWindow(CPU *c)
 {
     const uint32_t vp = c->ecx;
     gta4_call_lifted_orig(s_orig_phone_reset_window, c);
@@ -1269,7 +1271,7 @@ static void override_CViewportMobilePhone_ResetWindow(CPU *c)
     }
 }
 
-static void override_GET_POSITION_OF_ANALOGUE_STICKS(CPU *c)
+static GTA4_NOINLINE __attribute__((used)) void override_GET_POSITION_OF_ANALOGUE_STICKS(CPU *c)
 {
     /* args[0] is padIndex BY VALUE — NEVER dereference it! args[1..4] are output int32_t* pointers. */
     const uint32_t ctx_va = rf_range_ok(c->esp + 4u, 4u, 0) ? rd32(c->esp + 4u) : 0u;
@@ -1310,6 +1312,27 @@ static int register_fix_hook(uint32_t va, gta4_lifted_fn *slot, gta4_lifted_fn o
 }
 
 extern "C" {
+
+__attribute__((used)) extern const gta4_func_entry_t g_rage_fixes_hook_table[18] = {
+    { 0x01528490u, override_IS_BUTTON_JUST_PRESSED },
+    { 0x01528450u, override_IS_CONTROL_JUST_PRESSED },
+    { 0x0167CF20u, override_CBike_ProcessPhysics },
+    { 0x015D7660u, override_CCamScripted_Process },
+    { 0x015D6560u, override_CCamFinal_ProcessVirtual },
+    { 0x015DBF30u, override_CCamFpsWeapon_Process },
+    { 0x013B6BC0u, override_CCamAimWeapon_Process },
+    { 0x014A65D0u, override_CObject_ProcessControl },
+    { 0x014A7000u, override_CObject_ProcessPhysics },
+    { 0x015282E0u, override_GET_MOUSE_INPUT },
+    { 0x015283D0u, override_GET_POSITION_OF_ANALOGUE_STICKS },
+    { 0x01563D20u, override_DRAW_SPRITE },
+    { 0x01563D80u, override_DRAW_SPRITE_WITH_UV },
+    { 0x00F64B80u, override_CViewportMobilePhone_ResetWindow },
+    { 0x00F390A0u, override_CMenuManager_RenderMenuMain },
+    { 0x00F3A7D0u, override_CMenuManager_RenderMenuOverlay },
+    { 0x00F3EF20u, override_CMenuManager_RenderHelperQueued },
+    { 0x00F405E0u, override_CMenuManager_DrawHelperText },
+};
 
 void gta4_register_rage_fixes(void)
 {

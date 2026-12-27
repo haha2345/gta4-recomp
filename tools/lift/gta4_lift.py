@@ -16,7 +16,7 @@ Key capabilities:
     peephole fusion (eliminates >50% of redundant flag & parity8 work).
   - Native 128-bit SIMD vectorization (Clang vector_size(16) / ARM64 NEON).
   - .reloc-driven GVA() constant folding (non-ASLR fixed 0x00D90000).
-  - 4096-slot per-thread Inline Cache (GTA4_CALL_IC) for indirect calls.
+  - 16384-slot per-thread Inline Cache (GTA4_CALL_IC) for indirect calls.
   - Direct Native Override redirection (CRT memcpy/memset, RAGE zlib inflate*,
     atStringHash, Matrix34::Set) with weak fallbacks for standalone builds.
   - Instruction-weighted 256-chunk C emission (gta4_chunk_000..255.c,
@@ -66,7 +66,8 @@ from lift32_cpu import (
     reg_write,
 )
 
-DEFAULT_PE = "/mnt/d/BaiduNetdiskDownload/Grand Theft Auto IV-TCE/GTAIV.exe"
+_DEFAULT_GAME_DIR = os.environ.get("GTA4_GAME_DIR") or str(REPO_ROOT.parent / "Grand Theft Auto IV-TCE")
+DEFAULT_PE = os.environ.get("GTA4_PE_PATH") or os.path.join(_DEFAULT_GAME_DIR, "GTAIV.exe")
 DEFAULT_FUNCS = str(REPO_ROOT / "analysis" / "GTAIV_funcs.txt")
 DEFAULT_CFG = str(REPO_ROOT / "analysis" / "GTAIV_cfg.json")
 DEFAULT_RTTI = str(REPO_ROOT / "analysis" / "rtti_seeds.json")
@@ -199,6 +200,7 @@ NATIVE_DIRECT_OVERRIDES = {
     0x012A00A0: "gta4_native_CFont_MapChar",
     0x012AC7C0: "gta4_native_CFont_GetCharSize",
     0x012ABDE0: "gta4_native_CFont_GetCharSizeNormal",
+    0x012AC1E0: "gta4_native_CFont_GetStringWidth",
     0x012AC6C0: "gta4_native_CFont_GetNextWord",
     0x012B1140: "gta4_native_CFont_RenderChar",
     0x00DD4C50: "gta4_native_grc_portal_frustum_cull",
@@ -307,7 +309,7 @@ def _can_fall_through(insn) -> bool:
 
 class GTA4Lifter(Lifter):
     """Static recompiler lifter for GTAIV.exe with 10 new MSVC 2012/SSE4.2
-    opcodes, comiss+lahf fused EFLAGS DCE, NEON vectorization, and 4096-slot IC."""
+    opcodes, comiss+lahf fused EFLAGS DCE, NEON vectorization, and 16384-slot IC."""
 
     def __init__(self, pe_path, image_base, image_size, read_va=None):
         super().__init__(pe_path, image_size, read_va)
@@ -329,6 +331,7 @@ class GTA4Lifter(Lifter):
             "haddps", "movlhps", "movhlps", "movhps", "movhpd",
             "pcmpistri", "cvttpd2dq", "pmulld",
             "addsubps", "pinsrb", "rcpss", "roundps",
+            "stmxcsr", "ldmxcsr",
         ):
             return True
         if m in ("pmaxsw", "palignr"):
@@ -340,6 +343,11 @@ class GTA4Lifter(Lifter):
         ops = insn.operands
         d = ops[0]
         s = ops[1] if len(ops) > 1 else None
+
+        if m == "stmxcsr":
+            return [f"wr32({self.addr_expr(insn, d)}, gta4_cpu_stmxcsr(c));"]
+        if m == "ldmxcsr":
+            return [f"gta4_cpu_ldmxcsr(c, rd32({self.addr_expr(insn, d)}));"]
 
         # ---- Inherited DW8 extensions ----
         if m == "haddps":
@@ -1267,6 +1275,11 @@ class GTA4Lifter(Lifter):
         if m == "std":
             return ["c->df = 1u;"]
 
+        if m == "stmxcsr":
+            return [f"wr32({self.addr_expr(insn, ops[0])}, gta4_cpu_stmxcsr(c));"]
+        if m == "ldmxcsr":
+            return [f"gta4_cpu_ldmxcsr(c, rd32({self.addr_expr(insn, ops[0])}));"]
+
         # int 0x29 (__fastfail)
         if m == "int" and ops and ops[0].type == X86_OP_IMM:
             vec = ops[0].imm & 0xFF
@@ -1275,17 +1288,17 @@ class GTA4Lifter(Lifter):
             if vec == 3:
                 return ["/* int3 */"]
 
-        # Indirect call / indirect tail-call jmp -> 4096-slot per-thread L1D-fit Inline Cache (GTA4_CALL_IC)
+        # Indirect call / indirect tail-call jmp -> 16384-slot per-thread Inline Cache (GTA4_CALL_IC)
         if m == "call" and ops and ops[0].type != X86_OP_IMM:
             if not (ops[0].type == X86_OP_MEM and ops[0].size == 6):
                 tgt = self._target(insn, ops[0])
-                site_id = ((ea * 0x9E3779B1) >> 20) & 0xFFF
+                site_id = ((ea * 0x9E3779B1) >> 18) & 0x3FFF
                 self.stat_icall_sites += 1
                 return [f"{{ uint32_t _ct = {tgt}; push32(c, 0x{nxt:08X}u); GTA4_CALL_IC(c, 0x{site_id:04X}u, _ct); }}"]
         if m == "jmp" and ops and ops[0].type != X86_OP_IMM and ea not in self.jumptables:
             if not (ops[0].type == X86_OP_MEM and ops[0].size == 6):
                 tgt = self._target(insn, ops[0])
-                site_id = ((ea * 0x9E3779B1) >> 20) & 0xFFF
+                site_id = ((ea * 0x9E3779B1) >> 18) & 0x3FFF
                 self.stat_icall_sites += 1
                 return [f"{{ uint32_t _ct = {tgt}; GTA4_CALL_IC(c, 0x{site_id:04X}u, _ct); return; }}"]
 
@@ -2372,10 +2385,16 @@ def selftest():
     assert "c->pf = !(_a == _b);" in out, out
     assert "sse_compare" not in out, out
 
-    # 3. Indirect call uses GTA4_CALL_IC 4096-slot inline cache
+    # 3. Indirect call uses GTA4_CALL_IC 16384-slot inline cache
     #    call dword ptr [eax + 0x10] (FF 50 10); ret (C3)
+    assert len(NATIVE_DIRECT_OVERRIDES) == 120, len(NATIVE_DIRECT_OVERRIDES)
     out = lift(b"\xff\x50\x10\xc3")
     assert "GTA4_CALL_IC(c, " in out, out
+
+    # 3a. stmxcsr / ldmxcsr emit gta4_cpu_stmxcsr / gta4_cpu_ldmxcsr
+    out_mx = lift(b"\x0f\xae\x5c\x24\x0c\x0f\xae\x54\x24\x0c\xc3")
+    assert "gta4_cpu_stmxcsr(c)" in out_mx, out_mx
+    assert "gta4_cpu_ldmxcsr(c, rd32(" in out_mx, out_mx
 
     # 3b. movhps / movhpd must load/store high 64 bits (u64[1]), never u64[0]
     out_mh = lift(b"\x0f\x16\x19\x0f\x17\x06\xc3")  # movhps xmm3, [ecx]; movhps [esi], xmm0; ret
@@ -2808,7 +2827,7 @@ def main():
         f"[*] Call stats: devirtualized_lifted={direct_lifted:,}, "
         f"devirtualized_ovr={direct_ovr:,}, "
         f"remaining_literal={rem_literal:,}, "
-        f"icall_4096_sites={icall_sites:,}, "
+        f"icall_16384_sites={icall_sites:,}, "
         f"remaining_indirect={rem_indirect:,}",
         file=sys.stderr,
     )

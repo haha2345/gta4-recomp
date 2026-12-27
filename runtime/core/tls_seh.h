@@ -50,11 +50,16 @@ extern "C" {
 #define GTA4_DLL_THREAD_ATTACH      2u
 #define GTA4_DLL_THREAD_DETACH      3u
 
-/* Win32 EXCEPTION_DISPOSITION values */
+/* Win32 EXCEPTION_DISPOSITION values & EXCEPTION_RECORD flags */
 #define GTA4_EXCEPTION_CONTINUE_EXECUTION 0u
 #define GTA4_EXCEPTION_CONTINUE_SEARCH    1u
 #define GTA4_EXCEPTION_NESTED_EXCEPTION   2u
 #define GTA4_EXCEPTION_COLLIDED_UNWIND    3u
+
+#define GTA4_EXCEPTION_NONCONTINUABLE     0x01u
+#define GTA4_EXCEPTION_UNWINDING          0x02u
+#define GTA4_EXCEPTION_EXIT_UNWIND        0x04u
+#define GTA4_STATUS_UNWIND                0xC0000027u
 
 /* Known GTAIV.exe SafeSEH handlers */
 #define GTA4_SEH_EXCEPT_HANDLER4    0x01794440u
@@ -99,11 +104,16 @@ uint32_t gta4_tls_get_slot_gen(uint32_t index);
 
 /* SafeSEH table & fs:[0] exception unwind bridge */
 int      gta4_safeseh_register_table(const uint32_t *handler_vas, uint32_t count);
+int      gta4_safeseh_set_table(const uint32_t *handler_vas, uint32_t count);
 int      gta4_safeseh_is_valid_handler(uint32_t handler_va);
+uint64_t gta4_safeseh_get_rejected_count(void);
+void     gta4_safeseh_reset_rejected_count(void);
 uint32_t gta4_seh_push_frame(CPU *c, uint32_t handler_va);
 void     gta4_seh_pop_frame(CPU *c);
 int      gta4_seh_raise_exception(CPU *c, uint32_t code, uint32_t flags,
                                   uint32_t num_args, const uint32_t *args);
+void     gta4_seh_rtl_unwind(CPU *c, uint32_t target_frame, uint32_t target_ip,
+                             uint32_t exc_rec_va, uint32_t ret_val);
 void     gta4_seh_set_unhandled_filter(uint32_t filter_va);
 uint32_t gta4_seh_get_unhandled_filter(void);
 

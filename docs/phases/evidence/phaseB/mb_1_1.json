@@ -1,0 +1,11 @@
+{
+  "milestone": "MB.1.1",
+  "pass": true,
+  "fpcr_host_leak_count": 0,
+  "fpcr_nested_hle_pass": true,
+  "wri_rounding_pass": true,
+  "seh_unwind_pass": true,
+  "xmm_context_roundtrip_pass": true,
+  "safeseh_invalid_rejected": true,
+  "safeseh_rejected_test_count": 6
+}

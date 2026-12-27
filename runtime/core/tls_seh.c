@@ -57,6 +57,7 @@ static pthread_mutex_t g_seh_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t        g_safeseh_handlers[GTA4_SAFESEH_MAX_CAP];
 static uint32_t        g_safeseh_count = 0u;
 static uint32_t        g_unhandled_filter_va = 0u;
+static uint64_t        g_safeseh_rejected_count = 0ULL;
 
 static void safeseh_reset_defaults_locked(void) {
     g_safeseh_handlers[0] = GTA4_SEH_EXCEPT_HANDLER4;
@@ -87,6 +88,7 @@ int gta4_tls_init(void) {
     pthread_mutex_lock(&g_seh_lock);
     safeseh_reset_defaults_locked();
     g_unhandled_filter_va = 0u;
+    __atomic_store_n(&g_safeseh_rejected_count, 0ULL, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_seh_lock);
     return 0;
 }
@@ -368,10 +370,41 @@ int gta4_safeseh_register_table(const uint32_t *handler_vas, uint32_t count) {
     return 0;
 }
 
-int gta4_safeseh_is_valid_handler(uint32_t handler_va) {
-    if (!handler_va) return 0;
+int gta4_safeseh_set_table(const uint32_t *handler_vas, uint32_t count) {
+    if (count > 0u && !handler_vas) return -1;
     pthread_mutex_lock(&g_seh_lock);
-    for (uint32_t i = 0u; i < g_safeseh_count; ++i) {
+    g_safeseh_count = 0u;
+    for (uint32_t i = 0u; i < count; ++i) {
+        uint32_t va = handler_vas[i];
+        if (!va) continue;
+        int dup = 0;
+        for (uint32_t j = 0u; j < g_safeseh_count; ++j) {
+            if (g_safeseh_handlers[j] == va) { dup = 1; break; }
+        }
+        if (!dup && g_safeseh_count < GTA4_SAFESEH_MAX_CAP) {
+            g_safeseh_handlers[g_safeseh_count++] = va;
+        }
+    }
+    pthread_mutex_unlock(&g_seh_lock);
+    return 0;
+}
+
+uint64_t gta4_safeseh_get_rejected_count(void) {
+    return __atomic_load_n(&g_safeseh_rejected_count, __ATOMIC_ACQUIRE);
+}
+
+void gta4_safeseh_reset_rejected_count(void) {
+    __atomic_store_n(&g_safeseh_rejected_count, 0ULL, __ATOMIC_RELEASE);
+}
+
+int gta4_safeseh_is_valid_handler(uint32_t handler_va) {
+    if (handler_va == 0u || handler_va == 0xFFFFFFFFu) {
+        __atomic_add_fetch(&g_safeseh_rejected_count, 1ULL, __ATOMIC_RELAXED);
+        return 0;
+    }
+    pthread_mutex_lock(&g_seh_lock);
+    uint32_t cnt = g_safeseh_count;
+    for (uint32_t i = 0u; i < cnt; ++i) {
         if (g_safeseh_handlers[i] == handler_va) {
             pthread_mutex_unlock(&g_seh_lock);
             return 1;
@@ -379,11 +412,19 @@ int gta4_safeseh_is_valid_handler(uint32_t handler_va) {
     }
     pthread_mutex_unlock(&g_seh_lock);
 
-    /* Also permit any lifted function inside genuine .text ceiling or test stub */
-    if (handler_va < GTA4_IMAGE_BASE + GTA4_TEXT_MAX_RVA &&
+    /* Strict SafeSEH enforcement: when LoadConfig table is registered (cnt > 0),
+     * reject stack, heap, unmapped, AND non-table .text addresses. */
+    if (cnt > 0u) {
+        __atomic_add_fetch(&g_safeseh_rejected_count, 1ULL, __ATOMIC_RELAXED);
+        return 0;
+    }
+
+    if (handler_va >= GTA4_IMAGE_BASE &&
+        handler_va < GTA4_IMAGE_BASE + GTA4_TEXT_MAX_RVA &&
         gta4_dispatch_lookup(handler_va) != NULL) {
         return 1;
     }
+    __atomic_add_fetch(&g_safeseh_rejected_count, 1ULL, __ATOMIC_RELAXED);
     return 0;
 }
 
@@ -422,26 +463,64 @@ uint32_t gta4_seh_get_unhandled_filter(void) {
 }
 
 /* 32-bit x86 CONTEXT offsets (Windows x86 SDK, 0x2CC bytes) */
-#define X86_CONTEXT_SIZE     0x2CCu
-#define X86_CTX_FLAGS        0x000u
-#define X86_CTX_EDI          0x09Cu
-#define X86_CTX_ESI          0x0A0u
-#define X86_CTX_EBX          0x0A4u
-#define X86_CTX_EDX          0x0A8u
-#define X86_CTX_ECX          0x0ACu
-#define X86_CTX_EAX          0x0B0u
-#define X86_CTX_EBP          0x0B4u
-#define X86_CTX_EIP          0x0B8u
-#define X86_CTX_CS           0x0BCu
-#define X86_CTX_EFLAGS       0x0C0u
-#define X86_CTX_ESP          0x0C4u
-#define X86_CTX_SS           0x0C8u
+#define X86_CONTEXT_SIZE          0x2CCu
+#define X86_CTX_FLAGS             0x000u
+/* FLOATING_SAVE_AREA FloatSave (0x01C..0x08B, 112 bytes) */
+#define X86_CTX_FPU_CW            0x01Cu
+#define X86_CTX_FPU_SW            0x020u
+#define X86_CTX_FPU_TW            0x024u
+#define X86_CTX_FPU_ST0           0x038u /* 8 * 10B FP80 at 0x038..0x087 */
+/* Segment, Integer, and Control registers (0x08C..0x0CB) */
+#define X86_CTX_GS                0x08Cu
+#define X86_CTX_FS                0x090u
+#define X86_CTX_ES                0x094u
+#define X86_CTX_DS                0x098u
+#define X86_CTX_EDI               0x09Cu
+#define X86_CTX_ESI               0x0A0u
+#define X86_CTX_EBX               0x0A4u
+#define X86_CTX_EDX               0x0A8u
+#define X86_CTX_ECX               0x0ACu
+#define X86_CTX_EAX               0x0B0u
+#define X86_CTX_EBP               0x0B4u
+#define X86_CTX_EIP               0x0B8u
+#define X86_CTX_CS                0x0BCu
+#define X86_CTX_EFLAGS            0x0C0u
+#define X86_CTX_ESP               0x0C4u
+#define X86_CTX_SS                0x0C8u
+/* ExtendedRegisters FXSAVE area (0x0CC..0x2CB, 512 bytes) */
+#define X86_CTX_FX_FCW            0x0CCu
+#define X86_CTX_FX_FSW            0x0CEu
+#define X86_CTX_FX_FTW            0x0D0u
+#define X86_CTX_FX_MXCSR          0x0E4u
+#define X86_CTX_FX_MXCSR_MASK     0x0E8u
+#define X86_CTX_FX_ST0            0x0ECu /* 8 * 16B ST0..7 at 0x0EC..0x16B */
+#define X86_CTX_FX_XMM0           0x16Cu /* 8 * 16B XMM0..7 at 0x16C..0x1EB */
 
-#define X86_EXC_RECORD_SIZE  80u
+#define X86_CTX_FLAG_FLOAT        0x00000008u
+#define X86_CTX_FLAG_EXTENDED     0x00000020u
+
+#define X86_EXC_RECORD_SIZE       80u
 
 static void write_guest_context(const CPU *c, uint32_t ctx_va) {
     memset(GTA4_PTR(ctx_va), 0, X86_CONTEXT_SIZE);
-    wr32(ctx_va + X86_CTX_FLAGS,  0x0001003Fu); /* CONTEXT_FULL */
+    wr32(ctx_va + X86_CTX_FLAGS,  0x0001003Fu); /* CONTEXT_FULL | CONTEXT_FLOATING_POINT | CONTEXT_EXTENDED_REGISTERS */
+
+    /* Populate FloatSave (0x01C..0x08B) */
+    uint16_t fcw = cpu_get_fcw(c);
+    uint16_t fsw = (uint16_t)((c->fpu_sw & ~0x3800u) | (((uint32_t)c->fpu_top & 7u) << 11));
+    wr32(ctx_va + X86_CTX_FPU_CW, (uint32_t)fcw);
+    wr32(ctx_va + X86_CTX_FPU_SW, (uint32_t)fsw);
+    wr32(ctx_va + X86_CTX_FPU_TW, 0x0000FFFFu);
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        double st_val = c->st[((uint32_t)c->fpu_top + i) & 7u];
+        wrf80(ctx_va + X86_CTX_FPU_ST0 + i * 10u, st_val);
+    }
+
+    /* Populate Segment, Integer, and Control registers */
+    wr32(ctx_va + X86_CTX_GS,     c->gs);
+    wr32(ctx_va + X86_CTX_FS,     c->fs ? c->fs : 0x53u);
+    wr32(ctx_va + X86_CTX_ES,     c->es ? c->es : 0x2Bu);
+    wr32(ctx_va + X86_CTX_DS,     c->ds ? c->ds : 0x2Bu);
     wr32(ctx_va + X86_CTX_EDI,    c->edi);
     wr32(ctx_va + X86_CTX_ESI,    c->esi);
     wr32(ctx_va + X86_CTX_EBX,    c->ebx);
@@ -454,9 +533,23 @@ static void write_guest_context(const CPU *c, uint32_t ctx_va) {
     wr32(ctx_va + X86_CTX_EFLAGS, eflags_pack((CPU *)c));
     wr32(ctx_va + X86_CTX_ESP,    c->esp);
     wr32(ctx_va + X86_CTX_SS,     c->ss ? c->ss : 0x2Bu);
+
+    /* Populate ExtendedRegisters FXSAVE area (0x0CC..0x2CB) */
+    wr16(ctx_va + X86_CTX_FX_FCW,        fcw);
+    wr16(ctx_va + X86_CTX_FX_FSW,        fsw);
+    wr8 (ctx_va + X86_CTX_FX_FTW,        0xFFu);
+    wr32(ctx_va + X86_CTX_FX_MXCSR,      gta4_cpu_get_mxcsr(c));
+    wr32(ctx_va + X86_CTX_FX_MXCSR_MASK, 0x0000FFFFu);
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        double st_val = c->st[((uint32_t)c->fpu_top + i) & 7u];
+        wrf80(ctx_va + X86_CTX_FX_ST0 + i * 16u, st_val);
+        wrxm (ctx_va + X86_CTX_FX_XMM0 + i * 16u, c->xmm[i]);
+    }
 }
 
 static void read_guest_context(CPU *c, uint32_t ctx_va) {
+    uint32_t ctx_flags = rd32(ctx_va + X86_CTX_FLAGS);
+
     c->edi = rd32(ctx_va + X86_CTX_EDI);
     c->esi = rd32(ctx_va + X86_CTX_ESI);
     c->ebx = rd32(ctx_va + X86_CTX_EBX);
@@ -467,6 +560,101 @@ static void read_guest_context(CPU *c, uint32_t ctx_va) {
     c->eip = rd32(ctx_va + X86_CTX_EIP);
     eflags_unpack(c, rd32(ctx_va + X86_CTX_EFLAGS));
     c->esp = rd32(ctx_va + X86_CTX_ESP);
+
+    if ((ctx_flags & X86_CTX_FLAG_EXTENDED) != 0u) {
+        uint16_t fcw = rd16(ctx_va + X86_CTX_FX_FCW);
+        uint16_t fsw = rd16(ctx_va + X86_CTX_FX_FSW);
+        cpu_set_fcw(c, fcw);
+        c->fpu_top = (int)((fsw >> 11) & 7u);
+        c->fpu_sw  = (uint32_t)(fsw & ~0x3800u);
+        gta4_cpu_ldmxcsr(c, rd32(ctx_va + X86_CTX_FX_MXCSR));
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            c->st[((uint32_t)c->fpu_top + i) & 7u] = rdf80(ctx_va + X86_CTX_FX_ST0 + i * 16u);
+            c->xmm[i] = rdxm(ctx_va + X86_CTX_FX_XMM0 + i * 16u);
+        }
+    } else if ((ctx_flags & X86_CTX_FLAG_FLOAT) != 0u) {
+        uint16_t fcw = (uint16_t)rd32(ctx_va + X86_CTX_FPU_CW);
+        uint16_t fsw = (uint16_t)rd32(ctx_va + X86_CTX_FPU_SW);
+        cpu_set_fcw(c, fcw);
+        c->fpu_top = (int)((fsw >> 11) & 7u);
+        c->fpu_sw  = (uint32_t)(fsw & ~0x3800u);
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            c->st[((uint32_t)c->fpu_top + i) & 7u] = rdf80(ctx_va + X86_CTX_FPU_ST0 + i * 10u);
+        }
+    }
+}
+
+void gta4_seh_rtl_unwind(CPU *c, uint32_t target_frame, uint32_t target_ip,
+                         uint32_t exc_rec_va, uint32_t ret_val) {
+    if (!c || !g_gta4_mem_base) return;
+    if (c->fs_base < GTA4_TIB_BASE || c->fs_base >= GTA4_TIB_END) return;
+
+    uint32_t saved_esp = c->esp;
+    uint32_t space = (X86_EXC_RECORD_SIZE + X86_CONTEXT_SIZE + 32u) & ~15u;
+    uint32_t frame_base = (c->esp - space) & ~15u;
+    uint32_t synth_exc_va = frame_base;
+    uint32_t ctx_va       = frame_base + X86_EXC_RECORD_SIZE;
+    uint32_t dctx_va      = ctx_va + X86_CONTEXT_SIZE;
+
+    uint32_t unwind_flags = GTA4_EXCEPTION_UNWINDING |
+        ((target_frame == 0u || target_frame == 0xFFFFFFFFu) ? GTA4_EXCEPTION_EXIT_UNWIND : 0u);
+
+    uint32_t active_exc_va = exc_rec_va;
+    if (active_exc_va == 0u) {
+        active_exc_va = synth_exc_va;
+        memset(GTA4_PTR(active_exc_va), 0, X86_EXC_RECORD_SIZE);
+        wr32(active_exc_va + 0u,  GTA4_STATUS_UNWIND);
+        wr32(active_exc_va + 4u,  unwind_flags);
+        wr32(active_exc_va + 8u,  0u);
+        wr32(active_exc_va + 12u, target_ip ? target_ip : c->eip);
+        wr32(active_exc_va + 16u, 0u);
+    } else {
+        wr32(active_exc_va + 4u, rd32(active_exc_va + 4u) | unwind_flags);
+    }
+
+    write_guest_context(c, ctx_va);
+    memset(GTA4_PTR(dctx_va), 0, 16u);
+
+    uint32_t reg_va = FS_RD32(c, GTA4_TIB_OFF_SEH);
+    for (uint32_t step = 0u; step < 256u; ++step) {
+        if (reg_va == 0xFFFFFFFFu || reg_va == 0u || reg_va == target_frame) {
+            break;
+        }
+        uint32_t next_va    = rd32(reg_va + 0u);
+        uint32_t handler_va = rd32(reg_va + 4u);
+
+        if (!gta4_safeseh_is_valid_handler(handler_va)) {
+            fprintf(stderr, "[tls_seh] SafeSEH rejected invalid unwind handler 0x%08X at frame 0x%08X\n",
+                    handler_va, reg_va);
+            break;
+        }
+
+        c->esp = frame_base;
+        push32(c, dctx_va);
+        push32(c, ctx_va);
+        push32(c, reg_va);
+        push32(c, active_exc_va);
+        push32(c, GTA4_TLS_SENTINEL_RET);
+        dispatch(c, handler_va);
+
+        uint32_t disp = c->eax;
+        if (disp == GTA4_EXCEPTION_COLLIDED_UNWIND) {
+            uint32_t collided_frame = rd32(dctx_va + 0u);
+            if (collided_frame != 0u && collided_frame != reg_va) {
+                FS_WR32(c, GTA4_TIB_OFF_SEH, collided_frame);
+                reg_va = collided_frame;
+                continue;
+            }
+        }
+        FS_WR32(c, GTA4_TIB_OFF_SEH, next_va);
+        reg_va = next_va;
+    }
+
+    c->esp = saved_esp;
+    c->eax = ret_val;
+    if (target_ip != 0u) {
+        c->eip = target_ip;
+    }
 }
 
 int gta4_seh_raise_exception(CPU *c, uint32_t code, uint32_t flags,

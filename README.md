@@ -112,11 +112,11 @@ flowchart LR
 | `tools/android/` | 依赖构建、`build_android_arm64.sh`、`build_apk.sh`（PGO+BOLT+SVE 校验）、`gen_bolt_fdata_from_pgo.py`、`deploy_y700.sh`、`run_y700_multiscene.sh` |
 | `tools/macos/` | `setup_macos_deps.sh`、`build_macos_deps.sh`、`build_macos.sh`、`pgo_train.sh`、`precompile_metal_shaders.mm`、`package_macos_release.py` |
 | `tools/qa/` | `run_all_local_gates.sh`、`ui_ergonomics_audit.py`、`run_trilogy_regression.py` |
-| `runtime/core/` | 4 GiB 客户机内存窗口、PE 加载器、TLS/SafeSEH、4096-slot 间接跳转分派 |
+| `runtime/core/` | 4 GiB 客户机内存窗口、PE 加载器、TLS/SafeSEH、16384-slot 间接跳转内联缓存分派 |
 | `runtime/d3d9_bridge/` | `d3d9_shim.c`、`vulkan_adreno_{backend.h,core.cpp,ops.cpp}`、`vulkan_shader_spv.*`、`sm3_ir.*`、`metal_backend.mm`、`metal_shader.cpp`、`dxvk_backend.cpp`（按需加载）、`rp6_glyphs.*`（只读 WTD 按键哈希极性同步） |
 | `runtime/native_overrides/` | `rage_hotspots_neon.cpp`（Top-20+ NEON）、`rage_hash_math.cpp`、`rage_font.cpp`、`zlib_ng_bridge.c`、`crt_overrides.c` |
 | `runtime/rage_fixes/` | `rage_fixes.cpp`（60+ FPS 物理/QTE/镜头/手机 `state=5`/16:10 适配）、`vfs_hud_scaler.cpp` |
-| `runtime/win32/`, `audio/`, `video/`, `input/`, `vcomp/` | 21 DLL HLE、OpenAL Soft AAudio/EAX、FFmpeg 6.1.2、SDL2 触控/手柄、Oryon/SD8G2 ADPF 调度 |
+| `runtime/win32/`, `audio/`, `video/`, `input/`, `vcomp/` | 21 DLL HLE、OpenAL Soft AAudio/EAX、FFmpeg 6.1.2、SDL2 触控/手柄、Y700 五代 (`TB323FU`) Oryon ADPF 调度 |
 | `android/` | `MainActivity.kt`、`TouchControlConfig.kt`（v4）、`TouchOverlayView.kt`、`TouchEditorOverlay.kt`、`ControllerRemapDialog.kt`、`jni_bridge.cpp`、`CMakeLists.txt` |
 | `host_pc/`, `tests/` | `main.c`、`smoke_test.c`（86 项）、`gta4_metal_selftest.cpp`、`gta4_neon_override_test.cpp`（27 套件）等 |
 | `docs/` | `Y700_商业上线差距审计与超越级全内容闭环实施方案.md`、`y700_gates_v2.json`、`phases/`（旧版 RP6 蓝图已归档至 `docs/archive_rp6_legacy/`） |
@@ -303,11 +303,11 @@ flowchart LR
 | `tools/android/` | Dependency builders, `build_android_arm64.sh`, `build_apk.sh` (PGO+BOLT+SVE gate), `gen_bolt_fdata_from_pgo.py`, `deploy_y700.sh`, `run_y700_multiscene.sh` |
 | `tools/macos/` | `setup_macos_deps.sh`, `build_macos_deps.sh`, `build_macos.sh`, `pgo_train.sh`, `precompile_metal_shaders.mm`, `package_macos_release.py` |
 | `tools/qa/` | `run_all_local_gates.sh`, `ui_ergonomics_audit.py`, `run_trilogy_regression.py` |
-| `runtime/core/` | 4 GiB guest window, PE loader, TLS/SafeSEH, 4096-slot indirect-call dispatch |
+| `runtime/core/` | 4 GiB guest window, PE loader, TLS/SafeSEH, 16384-slot indirect-call inline-cache dispatch |
 | `runtime/d3d9_bridge/` | `d3d9_shim.c`, `vulkan_adreno_{backend.h,core.cpp,ops.cpp}`, `vulkan_shader_spv.*`, `sm3_ir.*`, `metal_backend.mm`, `metal_shader.cpp`, on-demand `dxvk_backend.cpp`, read-only `rp6_glyphs.*` |
 | `runtime/native_overrides/` | `rage_hotspots_neon.cpp` (Top-20+ NEON), `rage_hash_math.cpp`, `rage_font.cpp`, `zlib_ng_bridge.c`, `crt_overrides.c` |
 | `runtime/rage_fixes/` | `rage_fixes.cpp` (60+ FPS physics/QTE/camera/phone `state=5`/16:10 hooks), `vfs_hud_scaler.cpp` |
-| `runtime/win32/`, `audio/`, `video/`, `input/`, `vcomp/` | 21-DLL HLE, OpenAL Soft AAudio/EAX, FFmpeg 6.1.2, SDL2 touch/gamepad, Oryon/SD8G2 ADPF scheduler |
+| `runtime/win32/`, `audio/`, `video/`, `input/`, `vcomp/` | 21-DLL HLE, OpenAL Soft AAudio/EAX, FFmpeg 6.1.2, SDL2 touch/gamepad, Y700 Gen 5 (`TB323FU`) Oryon ADPF scheduler |
 | `android/` | `MainActivity.kt`, `TouchControlConfig.kt` (v4), `TouchOverlayView.kt`, `TouchEditorOverlay.kt`, `ControllerRemapDialog.kt`, `jni_bridge.cpp`, `CMakeLists.txt` |
 | `host_pc/`, `tests/` | `main.c`, `smoke_test.c` (86 checks), `gta4_metal_selftest.cpp`, `gta4_neon_override_test.cpp` (27 suites), etc. |
 | `docs/` | `Y700_商业上线差距审计与超越级全内容闭环实施方案.md`, `y700_gates_v2.json`, `phases/` (legacy RP6 docs archived under `docs/archive_rp6_legacy/`) |
