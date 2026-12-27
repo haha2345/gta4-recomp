@@ -1,0 +1,275 @@
+{
+  "schema": "gta4.userdata_vault.v1",
+  "profile": "player",
+  "created_utc": "2026-12-27T09:54:13Z",
+  "source_cert_sha256": "f8c950ad67b99a95edb88f063d55157bb940534ae8a2b89c8e06402cba047a64",
+  "files_total": 41,
+  "bytes_total": 57659162,
+  "files": [
+    {
+      "rel_path": "gta4_docs/Rockstar Games/GTA IV/Profiles/F0000001/ProfileSettings",
+      "size": 1032,
+      "sha256": "5ec1d044719a7e0a2f2c08006f3f5b63f64925a8c6adbb99082864bae39dfbd3",
+      "mtime": 1798275500
+    },
+    {
+      "rel_path": "gta4_docs/Rockstar Games/GTA IV/Profiles/F0000001/ProfileSettings.bak",
+      "size": 1032,
+      "sha256": "5f3cc0d1532ab93ba93233f7f977a39aa2115e0571e804559c33574e3b27214e",
+      "mtime": 1798275500
+    },
+    {
+      "rel_path": "gta4_docs/Rockstar Games/GTA IV/Profiles/F0000001/SGTA400",
+      "size": 1898046,
+      "sha256": "1cc46cd9a0ea1e0712bd267dd2ce79f578edd80ab3efa3f86dc6273b2791cfb6",
+      "mtime": 1798353028
+    },
+    {
+      "rel_path": "gta4_docs/Rockstar Games/GTA IV/Profiles/F0000001/SGTA410",
+      "size": 1982878,
+      "sha256": "a894f32bcce62ad277bdf61388970933f395189c495a9b1f0d9016b47cd0af94",
+      "mtime": 1798289281
+    },
+    {
+      "rel_path": "gta4_docs/Rockstar Games/GTA IV/Profiles/F0000001/SGTA411",
+      "size": 1874830,
+      "sha256": "fa490c7f74a7d4723b88a468ba9a832017dbe0ec7c89cfdf9cf91971972e07fc",
+      "mtime": 1798289367
+    },
+    {
+      "rel_path": "gta4_docs/Rockstar Games/GTA IV/Profiles/F0000001/SGTA412",
+      "size": 1977934,
+      "sha256": "de535bf609d2b2e1b31c4239009b3e16069b877d2e827a5cb7c9ce3076564797",
+      "mtime": 1798289545
+    },
+    {
+      "rel_path": "gta4_docs/Rockstar Games/GTA IV/Profiles/F0000001/SGTA413",
+      "size": 1874830,
+      "sha256": "8ca49c21553241fdb055c1559cccfb557ff4c73a0ee440afc07be2914e6953af",
+      "mtime": 1798256993
+    },
+    {
+      "rel_path": "gta4_docs/Rockstar Games/GTA IV/SGTA4_EMERGENCY_GUARD.sav",
+      "size": 104,
+      "sha256": "d88e7599835799d370dd56e3c95c2a87d0630ef64d09e9f2b637c9aeba5b1826",
+      "mtime": 1798282640
+    },
+    {
+      "rel_path": "gta4_docs/Rockstar Games/GTA IV/savegames/Profiles/F0000001/SGTA400",
+      "size": 1898046,
+      "sha256": "1cc46cd9a0ea1e0712bd267dd2ce79f578edd80ab3efa3f86dc6273b2791cfb6",
+      "mtime": 1798353028
+    },
+    {
+      "rel_path": "gta4_docs/Rockstar Games/GTA IV/savegames/Profiles/F0000001/SGTA410",
+      "size": 1982878,
+      "sha256": "a894f32bcce62ad277bdf61388970933f395189c495a9b1f0d9016b47cd0af94",
+      "mtime": 1798289281
+    },
+    {
+      "rel_path": "gta4_docs/Rockstar Games/GTA IV/savegames/Profiles/F0000001/SGTA411",
+      "size": 1874830,
+      "sha256": "fa490c7f74a7d4723b88a468ba9a832017dbe0ec7c89cfdf9cf91971972e07fc",
+      "mtime": 1798289367
+    },
+    {
+      "rel_path": "gta4_docs/Rockstar Games/GTA IV/savegames/Profiles/F0000001/SGTA412",
+      "size": 1977934,
+      "sha256": "de535bf609d2b2e1b31c4239009b3e16069b877d2e827a5cb7c9ce3076564797",
+      "mtime": 1798289545
+    },
+    {
+      "rel_path": "gta4_docs/Rockstar Games/GTA IV/savegames/Profiles/F0000001/SGTA413",
+      "size": 1874830,
+      "sha256": "8ca49c21553241fdb055c1559cccfb557ff4c73a0ee440afc07be2914e6953af",
+      "mtime": 1798256993
+    },
+    {
+      "rel_path": "gta4_docs/Rockstar Games/GTA IV/savegames/SGTA400",
+      "size": 1898046,
+      "sha256": "1cc46cd9a0ea1e0712bd267dd2ce79f578edd80ab3efa3f86dc6273b2791cfb6",
+      "mtime": 1798353028
+    },
+    {
+      "rel_path": "gta4_docs/Rockstar Games/GTA IV/savegames/SGTA410",
+      "size": 1982878,
+      "sha256": "a894f32bcce62ad277bdf61388970933f395189c495a9b1f0d9016b47cd0af94",
+      "mtime": 1798289281
+    },
+    {
+      "rel_path": "gta4_docs/Rockstar Games/GTA IV/savegames/SGTA411",
+      "size": 1874830,
+      "sha256": "fa490c7f74a7d4723b88a468ba9a832017dbe0ec7c89cfdf9cf91971972e07fc",
+      "mtime": 1798289367
+    },
+    {
+      "rel_path": "gta4_docs/Rockstar Games/GTA IV/savegames/SGTA412",
+      "size": 1977934,
+      "sha256": "de535bf609d2b2e1b31c4239009b3e16069b877d2e827a5cb7c9ce3076564797",
+      "mtime": 1798289545
+    },
+    {
+      "rel_path": "gta4_docs/Rockstar Games/GTA IV/savegames/SGTA413",
+      "size": 1874830,
+      "sha256": "8ca49c21553241fdb055c1559cccfb557ff4c73a0ee440afc07be2914e6953af",
+      "mtime": 1798256993
+    },
+    {
+      "rel_path": "gta4_docs/Rockstar Games/GTA IV/savegames/user_e000000000000001/SGTA400",
+      "size": 1898046,
+      "sha256": "1cc46cd9a0ea1e0712bd267dd2ce79f578edd80ab3efa3f86dc6273b2791cfb6",
+      "mtime": 1798353028
+    },
+    {
+      "rel_path": "gta4_docs/Rockstar Games/GTA IV/savegames/user_e000000000000001/SGTA410",
+      "size": 1982878,
+      "sha256": "a894f32bcce62ad277bdf61388970933f395189c495a9b1f0d9016b47cd0af94",
+      "mtime": 1798289281
+    },
+    {
+      "rel_path": "gta4_docs/Rockstar Games/GTA IV/savegames/user_e000000000000001/SGTA411",
+      "size": 1874830,
+      "sha256": "fa490c7f74a7d4723b88a468ba9a832017dbe0ec7c89cfdf9cf91971972e07fc",
+      "mtime": 1798289367
+    },
+    {
+      "rel_path": "gta4_docs/Rockstar Games/GTA IV/savegames/user_e000000000000001/SGTA412",
+      "size": 1977934,
+      "sha256": "de535bf609d2b2e1b31c4239009b3e16069b877d2e827a5cb7c9ce3076564797",
+      "mtime": 1798289545
+    },
+    {
+      "rel_path": "gta4_docs/Rockstar Games/GTA IV/savegames/user_e000000000000001/SGTA413",
+      "size": 1874830,
+      "sha256": "8ca49c21553241fdb055c1559cccfb557ff4c73a0ee440afc07be2914e6953af",
+      "mtime": 1798256993
+    },
+    {
+      "rel_path": "gta4_docs/savegames/ProfileSettings",
+      "size": 1032,
+      "sha256": "5ec1d044719a7e0a2f2c08006f3f5b63f64925a8c6adbb99082864bae39dfbd3",
+      "mtime": 1798275500
+    },
+    {
+      "rel_path": "gta4_docs/savegames/ProfileSettings.bak",
+      "size": 1032,
+      "sha256": "5f3cc0d1532ab93ba93233f7f977a39aa2115e0571e804559c33574e3b27214e",
+      "mtime": 1798275500
+    },
+    {
+      "rel_path": "gta4_docs/savegames/SGTA400",
+      "size": 1898046,
+      "sha256": "1cc46cd9a0ea1e0712bd267dd2ce79f578edd80ab3efa3f86dc6273b2791cfb6",
+      "mtime": 1798353028
+    },
+    {
+      "rel_path": "gta4_docs/savegames/SGTA410",
+      "size": 1982878,
+      "sha256": "a894f32bcce62ad277bdf61388970933f395189c495a9b1f0d9016b47cd0af94",
+      "mtime": 1798289281
+    },
+    {
+      "rel_path": "gta4_docs/savegames/SGTA411",
+      "size": 1874830,
+      "sha256": "fa490c7f74a7d4723b88a468ba9a832017dbe0ec7c89cfdf9cf91971972e07fc",
+      "mtime": 1798289367
+    },
+    {
+      "rel_path": "gta4_docs/savegames/SGTA412",
+      "size": 1977934,
+      "sha256": "de535bf609d2b2e1b31c4239009b3e16069b877d2e827a5cb7c9ce3076564797",
+      "mtime": 1798289545
+    },
+    {
+      "rel_path": "gta4_docs/savegames/SGTA413",
+      "size": 1874830,
+      "sha256": "8ca49c21553241fdb055c1559cccfb557ff4c73a0ee440afc07be2914e6953af",
+      "mtime": 1798256993
+    },
+    {
+      "rel_path": "gta4_writable/LocalAppData/Rockstar Games/GTA IV/Settings/Limits.dat",
+      "size": 96,
+      "sha256": "8526136c21d716186b53591753808e270b4574d1522ed96d5d70a1a14cd2ab63",
+      "mtime": 1798234213
+    },
+    {
+      "rel_path": "gta4_writable/LocalAppData/Rockstar Games/GTA IV/Settings/XString.dat",
+      "size": 1440,
+      "sha256": "3f2f6308f55bdcc55747a5bb4ee856984706f7ca5d512ce6d6c2a205394fad22",
+      "mtime": 1798234213
+    },
+    {
+      "rel_path": "gta4_writable/LocalAppData/Rockstar Games/GTA IV/User Music/cpuinfo.txt",
+      "size": 26,
+      "sha256": "4868cd13dcf9c1e6b44693d2c2f59262e65e3d581795e633b96ce2abcf60292f",
+      "mtime": 1798353032
+    },
+    {
+      "rel_path": "gta4_writable/LocalAppData/Rockstar Games/GTA IV/User Music/cpuinfo.txt.bak",
+      "size": 26,
+      "sha256": "b3501dd15e9fb15dda17fd45e3e2b5b5792327559d7a61d6fc43cf7d0ccb9cbe",
+      "mtime": 1798353032
+    },
+    {
+      "rel_path": "gta4_writable/LocalAppData/Rockstar Games/GTA IV/savegames/user_e000000000000001/SGTA400",
+      "size": 1898046,
+      "sha256": "1cc46cd9a0ea1e0712bd267dd2ce79f578edd80ab3efa3f86dc6273b2791cfb6",
+      "mtime": 1798353028
+    },
+    {
+      "rel_path": "gta4_writable/LocalAppData/Rockstar Games/GTA IV/savegames/user_e000000000000001/SGTA410",
+      "size": 1982878,
+      "sha256": "a894f32bcce62ad277bdf61388970933f395189c495a9b1f0d9016b47cd0af94",
+      "mtime": 1798289281
+    },
+    {
+      "rel_path": "gta4_writable/LocalAppData/Rockstar Games/GTA IV/savegames/user_e000000000000001/SGTA411",
+      "size": 1874830,
+      "sha256": "fa490c7f74a7d4723b88a468ba9a832017dbe0ec7c89cfdf9cf91971972e07fc",
+      "mtime": 1798289367
+    },
+    {
+      "rel_path": "gta4_writable/LocalAppData/Rockstar Games/GTA IV/savegames/user_e000000000000001/SGTA412",
+      "size": 1977934,
+      "sha256": "de535bf609d2b2e1b31c4239009b3e16069b877d2e827a5cb7c9ce3076564797",
+      "mtime": 1798289545
+    },
+    {
+      "rel_path": "gta4_writable/LocalAppData/Rockstar Games/GTA IV/savegames/user_e000000000000001/SGTA413",
+      "size": 1874830,
+      "sha256": "8ca49c21553241fdb055c1559cccfb557ff4c73a0ee440afc07be2914e6953af",
+      "mtime": 1798256993
+    },
+    {
+      "rel_path": "gta4_writable/docs_cfg/Rockstar Games/GTA IV/Profiles/F0000001/ControlMap.dat",
+      "size": 756,
+      "sha256": "751f061cec5f8b5f9f4bef970a40c1383f9ac3deb8bd6f882e802ce6c89ddd71",
+      "mtime": 1798234213
+    },
+    {
+      "rel_path": "launcher_prefs.json",
+      "size": 1478,
+      "sha256": "91b7221c851c0b0ec3b9bca23b0ef1dbabd41686a1bd6001769d1b382a1e7aa2",
+      "mtime": 1798365253
+    }
+  ],
+  "inventory_unmigrated": [
+    {
+      "path": "cacheDir",
+      "reason": "recreatable_shader_pso_cache_uuid_versioned_in_phase_d"
+    },
+    {
+      "path": "filesDir/assets",
+      "reason": "recreatable_baked_apk_assets"
+    },
+    {
+      "path": "filesDir/alsoft_rp6.conf",
+      "reason": "recreatable_per_launch_openal_config"
+    },
+    {
+      "path": "pgo",
+      "reason": "instrumentation_only_profraw"
+    }
+  ],
+  "inventory_unmigrated_reasons_complete": true
+}

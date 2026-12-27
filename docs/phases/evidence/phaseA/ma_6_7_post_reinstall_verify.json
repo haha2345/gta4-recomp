@@ -1,0 +1,14 @@
+{
+  "old_cert_sha256": "f8c950ad67b99a95edb88f063d55157bb940534ae8a2b89c8e06402cba047a64",
+  "new_cert_sha256": "53e2431b37f1f685e508a9efc50e7d985eb962c1c323bb5e125e5956f7c182da",
+  "cert_rotated": true,
+  "appops_all_files": "allow",
+  "backup_snapshot_id": "20261227T100510Z",
+  "files_total": 40,
+  "matched": 40,
+  "missing": 0,
+  "mismatched": 0,
+  "extra": 0,
+  "match_ratio": 1.0,
+  "pass": true
+}

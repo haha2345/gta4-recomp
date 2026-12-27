@@ -1,0 +1,9 @@
+{
+  "player_manifest_before": "0a405ed90397739a9aa0c343c8609444dcfe8f4f99d667f980944f094838ae1f",
+  "player_manifest_after": "0a405ed90397739a9aa0c343c8609444dcfe8f4f99d667f980944f094838ae1f",
+  "player_untouched": true,
+  "qa_import_verified": true,
+  "s00_structural_status": "PASS",
+  "s00_visual_status": "PENDING(F)",
+  "pass": true
+}

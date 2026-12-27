@@ -1,0 +1,91 @@
+{
+  "schema_version": "2.1.0",
+  "generated_utc": "2026-12-27T10:16:21Z",
+  "target": "android",
+  "game_dir": "/Users/mysterio/0_projects/AI_projects/gta4recomp/Grand Theft Auto IV-TCE",
+  "saves_dir": "/Users/mysterio/0_projects/AI_projects/gta4recomp/Grand Theft Auto IV-TCE/tools/test_saves/profile",
+  "routes_total": 2,
+  "routes_passed": 2,
+  "all_routes_passed": true,
+  "all_required_assets_present": true,
+  "routes": [
+    {
+      "route_id": "R2",
+      "episode": "tlad",
+      "scene_name": "TLAD Star Junction Heavy Rain & Dense Traffic",
+      "duration_sec": 300,
+      "save_slot": "SGTA411",
+      "required_assets": [
+        "TLAD/common/text/american.gxt",
+        "TLAD/pc/data/timecyc.dat"
+      ],
+      "assertions": [
+        "raindrop_alpha_no_black_dots",
+        "tree_alpha_4_0_clean",
+        "taxi_bug_events == 0",
+        "streaming_pool_stable"
+      ],
+      "input_script": [
+        {
+          "t": 0.0,
+          "action": "cruise_star_junction",
+          "rt": 0.65,
+          "dur_s": 60.0
+        },
+        {
+          "t": 60.0,
+          "action": "camera_orbit_360",
+          "rx": 0.5,
+          "dur_s": 10.0
+        }
+      ],
+      "expected_ep": 1,
+      "save_ep": 1,
+      "save_ep_note": "v57 unk8=0x996f",
+      "save_present": true,
+      "missing_assets": [],
+      "status": "PASS",
+      "pass": true,
+      "adb_device": "HA2NC8TW",
+      "adb_rc": 0,
+      "observed_save_ep": 1,
+      "fatal": false,
+      "target_status": "ANDROID_PASS"
+    },
+    {
+      "route_id": "R5",
+      "episode": "tbogt",
+      "scene_name": "TBoGT Episode Boot & Star Junction Night",
+      "duration_sec": 180,
+      "save_slot": "SGTA414",
+      "required_assets": [
+        "TBoGT/common/text/american.gxt"
+      ],
+      "assertions": [
+        "fps == 60.0",
+        "episode_save_ep_matches_tbogt",
+        "cpu7_residency_pct >= 95.0"
+      ],
+      "input_script": [
+        {
+          "t": 0.0,
+          "action": "cruise_city_night",
+          "rt": 0.85,
+          "dur_s": 45.0
+        }
+      ],
+      "expected_ep": 2,
+      "save_ep": 2,
+      "save_ep_note": "v57 unk8=0xab47",
+      "save_present": true,
+      "missing_assets": [],
+      "status": "PASS",
+      "pass": true,
+      "adb_device": "HA2NC8TW",
+      "adb_rc": 0,
+      "observed_save_ep": 2,
+      "fatal": false,
+      "target_status": "ANDROID_PASS"
+    }
+  ]
+}

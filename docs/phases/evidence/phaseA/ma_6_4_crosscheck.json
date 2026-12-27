@@ -1,0 +1,16 @@
+{
+  "schema": "gta4.userdata_vault.v1",
+  "profile": "player",
+  "files_total": 41,
+  "bytes_total": 57659162,
+  "matched": 41,
+  "missing": 0,
+  "mismatched": 0,
+  "extra": 0,
+  "match_ratio": 1.0,
+  "missing_files": [],
+  "mismatched_files": [],
+  "extra_files": [],
+  "errors": [],
+  "pass": true
+}

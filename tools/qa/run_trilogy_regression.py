@@ -383,7 +383,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                     detail["fatal"] = fatal_found
                     if not fatal_found and matched_ep == expected_ep:
                         detail["save_ep"] = matched_ep
-                        detail["status"] = "ANDROID_PASS"
+                        detail["status"] = "PASS"
+                        detail["target_status"] = "ANDROID_PASS"
                         detail["pass"] = True
                     else:
                         detail["status"] = "ANDROID_FATAL" if fatal_found else "ANDROID_AUTOLOAD_MISMATCH"

@@ -1,0 +1,12 @@
+{
+  "backup_dir_env": "$GTA4_USERDATA_BACKUP_DIR",
+  "snapshot_id": "20261227T095604Z",
+  "files_total": 41,
+  "bytes_total": 57659162,
+  "matched": 41,
+  "mismatched": 0,
+  "missing": 0,
+  "extra": 0,
+  "match_ratio": 1.0,
+  "pass": true
+}
