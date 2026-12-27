@@ -33,5 +33,5 @@ Execute the target `docs/phases/PHASE<Phase>_实施方案与里程碑清单.md` 
 - Always invoke device commands via `bash -c 'set -euo pipefail; source tools/android/_env.sh; "$ADB" ...'`.
 - Always pass `userdata_profile=qa` on automated runs so `_y700_userdata/saves/` remains untouched.
 - Keep routine `[Y700-DEVICE]` runs `<= 10 minutes` (`am force-stop com.gta4recomp` afterward) and pass `tools/android/y700_hil_cooldown_wrapper.sh` before `L2/L3` runs.
-- After completing each parent milestone `M<Phase>.x`, run `python3 tools/audit/cleanroom_repo_audit.py` and `bash tools/qa/run_l0_ci.sh`, then create a local commit `feat(phase<Phase>): M<Phase>.x <summary>`. **Never `git push` unless asked.**
-- Seal the phase only when non-circular `sha256sums.txt` and `verify_phase_completion.py --strict` exit `0`, then tag `v2.1-phase<Phase>-exit`.
+- After completing each parent milestone `M<Phase>.x`, run `python3 tools/audit/cleanroom_repo_audit.py` and `bash tools/qa/run_l0_ci.sh`, update the live progress count in `docs/PROGRESS_ROADMAP.md`, and create a local commit `feat(phase<Phase>): M<Phase>.x <summary>`. **Never `git push` unless asked.**
+- Seal the phase only when non-circular `sha256sums.txt` and `verify_phase_completion.py --strict` exit `0`, update `docs/PROGRESS_ROADMAP.md` (marking the phase `✅` with its exit tag and advancing `🔜` to the next phase), and tag `v2.1-phase<Phase>-exit`.

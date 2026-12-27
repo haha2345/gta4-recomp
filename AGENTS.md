@@ -4,7 +4,8 @@
 - **Repo Root**: The git repository root is `gta4-recomp/`. If the current workspace CWD is the parent directory `gta4recomp/`, always `cd gta4-recomp` before running repo-relative commands or `git`.
 - **Purpose**: Personal BYOG single-device static recompilation port of *Grand Theft Auto IV: The Complete Edition* (`v1.2.0.59`, `GTAIV.exe` `28,225,536` bytes, SHA-256 `409B3C973522765D5C7282555B8EA64F514528F11F695BFD0FCE1D7B175C29DC`). Strictly forbid redistributing lifted C chunks, compiled game binaries/APKs, or committing proprietary assets, saves, or signing keys.
 - **Authoritative Specs**:
-  - Master Plan: `docs/Y700_商业上线差距审计与超越级全内容闭环实施方案.md`
+  - Player Progress Dashboard: `docs/PROGRESS_ROADMAP.md` (human-facing phase progress & in-game outcomes; keep updated whenever a phase is planned or sealed)
+  - Master Plan Index & Modular Specs: `docs/Y700_商业上线差距审计与超越级全内容闭环实施方案.md` (slim index + phase routing + `DEC-01..11`) and `docs/specs/01..07` (read only the 1–2 topic specs relevant to the active phase)
   - Machine-Readable Gate Contract: `docs/y700_gates_v2.json` (locked at `schema_version: "2.1.0"`)
   - Active Phase Plans & Progress: inspect `docs/phases/` and `git tag -l "v2.1*"` for current sealed milestones.
 - **Legacy Quarantine**: `docs/archive_rp6_legacy/` holds retired handheld blueprints. **Never** import `RP6`, `SD8 Gen 2`, `Adreno 740`, `Turnip`, or `1920x1080` assumptions into active code or plans.

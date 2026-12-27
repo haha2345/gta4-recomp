@@ -15,7 +15,7 @@ Execute all 4 stages end-to-end in a single run without asking the user to switc
 
 ## Step 1: Parallel Read-Only Reconnaissance (`Gemini Helium (Medium)`)
 Launch 2–4 parallel read-only `research` subagents via `invoke_subagent` with `Model: "Gemini Helium (Medium)"` to gather ground-truth facts only (forbid drafting prose plans in Step 1):
-1. Audit upstream requirements in `docs/Y700_商业上线差距审计与超越级全内容闭环实施方案.md`, `docs/y700_gates_v2.json`, `docs/phases/phase0_mac_build_and_lift_drift.json`, and prior `docs/phases/evidence/*/phase*_decision_log.json`.
+1. Audit upstream requirements in the slim master index `docs/Y700_商业上线差距审计与超越级全内容闭环实施方案.md`, **only the 1–2 `docs/specs/*.md` files mapped to the target phase** (do not load unrelated specs), `docs/y700_gates_v2.json`, `docs/phases/phase0_mac_build_and_lift_drift.json`, and prior `docs/phases/evidence/*/phase*_decision_log.json`.
 2. Inspect exact current source files, line numbers, symbols, CMake targets, and scripts in scope for the target phase.
 3. Return a compact structured factual ledger (verified `file:line`, existing behaviors, missing pieces, and gate dependencies).
 
@@ -36,4 +36,4 @@ Invoke a **fresh, blank-context** `research` subagent with `Model: "Gemini Neon 
 Integrate all valid red-team fixes and write `docs/phases/PHASE<Phase>_实施方案与里程碑清单.md`:
 1. **Context-Window Hygiene**: Keep the plan markdown concise and scannable (target `< 20 KB`). Whenever a milestone requires multi-line verification or fault-injection logic, place it in a standalone pure-stdlib script under `tools/qa/` instead of giant inline `python3 -c` strings.
 2. **1:1 Machine Bijection**: Ensure every `- [ ] M<Phase>.x.y [TAG]` checkbox in §0.3 has a matching entry in the `phase<Phase>-registry` JSON block, and include `M<Phase>.0.1` to register `<Phase>` in `tools/qa/verify_phase_completion.py`.
-3. **Pre-Flight Check**: Run `bash tools/qa/run_l0_ci.sh` and `python3 tools/audit/cleanroom_repo_audit.py` from `gta4-recomp/` before presenting the finished plan to the user.
+3. **Sync Player Dashboard & Pre-Flight Check**: Update the target phase row in `docs/PROGRESS_ROADMAP.md` (linking the new checklist and milestone count), then run `bash tools/qa/run_l0_ci.sh` and `python3 tools/audit/cleanroom_repo_audit.py` from `gta4-recomp/` before presenting the finished plan to the user.

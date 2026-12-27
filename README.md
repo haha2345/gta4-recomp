@@ -205,7 +205,8 @@ python3 tools/audit/cleanroom_repo_audit.py
 
 | 文档 | 内容 |
 | :--- | :--- |
-| [docs/Y700_商业上线差距审计与超越级全内容闭环实施方案.md](docs/Y700_商业上线差距审计与超越级全内容闭环实施方案.md) | **Y700 五代（`TB323FU`）唯一权威总方案（v2.1 纯 Mac + 真机 SSOT）** |
+| [docs/PROGRESS_ROADMAP.md](docs/PROGRESS_ROADMAP.md) | **玩家视角总进度看板与每阶段游玩体验路线图（无工程黑话，日常看这份即可）** |
+| [docs/Y700_商业上线差距审计与超越级全内容闭环实施方案.md](docs/Y700_商业上线差距审计与超越级全内容闭环实施方案.md) | **Y700 五代（`TB323FU`）精简总控索引、阶段路由与 `DEC-01..11`（详细工程细则见 `docs/specs/01..07`）** |
 | [docs/y700_gates_v2.json](docs/y700_gates_v2.json) | 机器可读 4 级硬退出门禁、154 存档检查点 Benchmark 与黑匣子契约（`2.1.0`） |
 | [docs/archive_rp6_legacy/IMPLEMENTATION_PLAN.md](docs/archive_rp6_legacy/IMPLEMENTATION_PLAN.md) | 【历史归档】早期 RP6 架构蓝图及附录 `archive_rp6_legacy/drafts/01..04`（仅供历史溯源） |
 
@@ -395,6 +396,7 @@ python3 tools/audit/cleanroom_repo_audit.py
 
 | Document | Summary |
 | :--- | :--- |
-| [docs/Y700_商业上线差距审计与超越级全内容闭环实施方案.md](docs/Y700_商业上线差距审计与超越级全内容闭环实施方案.md) | **Authoritative Y700 Gen 5 (`TB323FU`) Master Plan (v2.1 Pure-Mac + Real-Device SSOT)** |
+| [docs/PROGRESS_ROADMAP.md](docs/PROGRESS_ROADMAP.md) | **Player-facing overall progress dashboard & per-phase gameplay outcomes (jargon-free)** |
+| [docs/Y700_商业上线差距审计与超越级全内容闭环实施方案.md](docs/Y700_商业上线差距审计与超越级全内容闭环实施方案.md) | **Authoritative Y700 Gen 5 (`TB323FU`) slim master index, phase routing & `DEC-01..11` (modular specs in `docs/specs/01..07`)** |
 | [docs/y700_gates_v2.json](docs/y700_gates_v2.json) | Machine-readable 4-tier hard gates, 154-save checkpoint benchmark & flight-recorder contract (`2.1.0`) |
 | [docs/archive_rp6_legacy/IMPLEMENTATION_PLAN.md](docs/archive_rp6_legacy/IMPLEMENTATION_PLAN.md) | [Archived Legacy] Original RP6 blueprint and `archive_rp6_legacy/drafts/01..04` (historical reference only) |
