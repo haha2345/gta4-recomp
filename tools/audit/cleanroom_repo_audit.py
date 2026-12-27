@@ -37,10 +37,8 @@ ALLOWED_BAKED_ASSETS = {
     "build/assets/rp6_buttons.pak",
 }
 
-ALLOWED_TURNIP_DRIVER_RE = re.compile(r"build/android_arm64/drivers/Turnip_[^/]+\.zip")
 ALLOWED_ANDROID_APK_RE = re.compile(r"build/android_arm64/gta4-recomp-[^/]+\.apk")
 ALLOWED_MACOS_RELEASE_RE = re.compile(r"build/macos_release/GTA4Recomp-macOS-arm64-[^/]+\.zip")
-ALLOWED_ANDROID_KEYSTORE_RE = re.compile(r"android/keystore/[^/]+\.jks")
 
 # Constructed dynamically so this auditor never embeds raw forbidden literals.
 _DRM_NAMES = (
@@ -178,15 +176,11 @@ def _is_pe_header(path: Path) -> bool:
 
 
 def _match_gitignored_artifact(rel_p: str, fn: str) -> str | None:
-    """Return violation detail if rel_p is a conditional local build/keystore artifact."""
-    if ALLOWED_TURNIP_DRIVER_RE.fullmatch(rel_p) and "misans" not in fn.lower():
-        return "Turnip driver package must be gitignored and untracked"
+    """Return violation detail if rel_p is a conditional local build artifact."""
     if ALLOWED_ANDROID_APK_RE.fullmatch(rel_p):
         return "Android APK build artifact must be gitignored and untracked"
     if ALLOWED_MACOS_RELEASE_RE.fullmatch(rel_p):
         return "macOS release archive must be gitignored and untracked"
-    if ALLOWED_ANDROID_KEYSTORE_RE.fullmatch(rel_p):
-        return "Android keystore must be gitignored and untracked"
     return None
 
 

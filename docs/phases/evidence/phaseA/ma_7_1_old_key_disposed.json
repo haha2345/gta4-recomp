@@ -1,0 +1,9 @@
+{
+  "keystore_dir_absent": true,
+  "legacy_rp6_apks_absent": true,
+  "legacy_bridge_apks_absent": true,
+  "cleanroom_allowlist_removed": true,
+  "installed_cert_sha256": "53e2431b37f1f685e508a9efc50e7d985eb962c1c323bb5e125e5956f7c182da",
+  "device_cert_rotated": true,
+  "pass": true
+}
