@@ -1,0 +1,77 @@
+{
+  "schema_version": "2.1.0",
+  "phase": "A",
+  "levels": [
+    "L1"
+  ],
+  "status": "PASS",
+  "exit_code": 0,
+  "l0": null,
+  "l1": {
+    "status": "PASS",
+    "exit_code": 0,
+    "smoke_expected": 86,
+    "smoke_passed": 86,
+    "smoke_rc": 0,
+    "smoke_summary_present": true,
+    "smoke_status": "PASS",
+    "elf_status": "PASS",
+    "elf": {
+      "schema_version": "2.1.0",
+      "input": "/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/build/android_arm64/gta4-recomp-y700.apk",
+      "input_kind": "apk",
+      "so_member": "lib/arm64-v8a/libgta4recomp.so",
+      "so_bytes": 56734592,
+      "isa_script": "tools/qa/check_y700_arm64_isa.sh",
+      "isa_exit_code": 0,
+      "isa_output": "[PASS] libgta4recomp.so: SVE=0 MOPS=0 CSSC=0 (insns=12591619)",
+      "sve": 0,
+      "mops": 0,
+      "cssc": 0,
+      "defined_dynamic_symbols": 233,
+      "bionic_collisions": 0,
+      "bionic_collision_symbols": [],
+      "pass": true
+    },
+    "checks": [
+      {
+        "id": "l1_macos_smoke",
+        "status": "PASS",
+        "owner_phase": "A",
+        "detail": "rc=0 pass_lines=86/86 summary=True",
+        "value": 86,
+        "threshold": 86
+      },
+      {
+        "id": "l1_android_elf_isa",
+        "status": "PASS",
+        "owner_phase": "A",
+        "detail": "target=gta4-recomp-y700.apk sve=0 mops=0 cssc=0 bionic=0"
+      },
+      {
+        "id": "tso_litmus",
+        "status": "PENDING",
+        "owner_phase": "B",
+        "detail": "PENDING(B): TSO litmus test"
+      },
+      {
+        "id": "unresolved_weak_L_syms",
+        "status": "PENDING",
+        "owner_phase": "B",
+        "detail": "PENDING(B): weak L_* symbol audit"
+      },
+      {
+        "id": "aot_orig_120",
+        "status": "PENDING",
+        "owner_phase": "B",
+        "detail": "PENDING(B): 120 _orig AOT symbol count"
+      },
+      {
+        "id": "fpcr_host_leak",
+        "status": "PENDING",
+        "owner_phase": "B",
+        "detail": "PENDING(B): FPCR host leak check"
+      }
+    ]
+  }
+}

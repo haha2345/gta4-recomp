@@ -1,0 +1,188 @@
+{
+  "schema_version": "2.1.0",
+  "total": 24,
+  "caught": 24,
+  "all_caught": true,
+  "positive_controls_total": 5,
+  "positive_controls_passed": 5,
+  "all_positive_controls_passed": true,
+  "pass": true,
+  "faults": [
+    {
+      "id": "L0_F1_SECRET_LITERAL",
+      "family": "L0",
+      "caught": true,
+      "detail": "rc=1"
+    },
+    {
+      "id": "L0_F2_TRACKED_JKS",
+      "family": "L0",
+      "caught": true,
+      "detail": "rc=1"
+    },
+    {
+      "id": "L0_F3_BASH4_SYNTAX",
+      "family": "L0",
+      "caught": true,
+      "detail": "rc=1"
+    },
+    {
+      "id": "L0_F4_DARWIN_LINUXISM",
+      "family": "L0",
+      "caught": true,
+      "detail": "rc=1"
+    },
+    {
+      "id": "L0_F5_HARDCODED_PASS",
+      "family": "L0",
+      "caught": true,
+      "detail": "rc=1"
+    },
+    {
+      "id": "L0_F6_SCHEMA_2_0_0",
+      "family": "L0",
+      "caught": true,
+      "detail": "rc=1"
+    },
+    {
+      "id": "L0_F7_MISSING_NOTICES",
+      "family": "L0",
+      "caught": true,
+      "detail": "rc=1"
+    },
+    {
+      "id": "L0_F8_FFMPEG_GPL_FLAG",
+      "family": "L0",
+      "caught": true,
+      "detail": "rc=1"
+    },
+    {
+      "id": "L1_F1_ALL_85_RC0",
+      "family": "L1",
+      "caught": true,
+      "detail": "rc=1"
+    },
+    {
+      "id": "L1_F2_ALL_86_RC1",
+      "family": "L1",
+      "caught": true,
+      "detail": "rc=1"
+    },
+    {
+      "id": "L1_F3_MISSING_SMOKE_LOG",
+      "family": "L1",
+      "caught": true,
+      "detail": "rc=1"
+    },
+    {
+      "id": "L1_F4_SVE_NONZERO",
+      "family": "L1",
+      "caught": true,
+      "detail": "rc=1"
+    },
+    {
+      "id": "L2_F1_CREATE_IMAGE_FAIL",
+      "family": "L2",
+      "caught": true,
+      "detail": "rc=1"
+    },
+    {
+      "id": "L2_F2_SIGSEGV",
+      "family": "L2",
+      "caught": true,
+      "detail": "rc=1"
+    },
+    {
+      "id": "L2_F3_SUBRECT_CLIP",
+      "family": "L2",
+      "caught": true,
+      "detail": "rc=1"
+    },
+    {
+      "id": "L2_F4_LOW_SSIM",
+      "family": "L2",
+      "caught": true,
+      "detail": "rc=1"
+    },
+    {
+      "id": "L2_F5_EST_WATTS",
+      "family": "L2",
+      "caught": true,
+      "detail": "rc=1"
+    },
+    {
+      "id": "L2_F6_TIMED_OUT",
+      "family": "L2",
+      "caught": true,
+      "detail": "rc=1"
+    },
+    {
+      "id": "L2_F7_NONZERO_RC",
+      "family": "L2",
+      "caught": true,
+      "detail": "rc=1"
+    },
+    {
+      "id": "TRILOGY_F1_EP_MISMATCH",
+      "family": "TRILOGY",
+      "caught": true,
+      "detail": "rc=1"
+    },
+    {
+      "id": "TRILOGY_F2_MISSING_SAVES",
+      "family": "TRILOGY",
+      "caught": true,
+      "detail": "rc=1"
+    },
+    {
+      "id": "VAULT_F1_HASH_MISMATCH",
+      "family": "VAULT",
+      "caught": true,
+      "detail": "rc=1"
+    },
+    {
+      "id": "VAULT_F2_MISSING_FILE",
+      "family": "VAULT",
+      "caught": true,
+      "detail": "rc=1"
+    },
+    {
+      "id": "VAULT_F3_ROTATE_DRYRUN_NO_EVIDENCE",
+      "family": "VAULT",
+      "caught": true,
+      "detail": "rc=1"
+    }
+  ],
+  "positive_controls": [
+    {
+      "id": "L0_POS_CLEAN",
+      "family": "L0",
+      "pass": true,
+      "detail": "rc=0"
+    },
+    {
+      "id": "L1_POS_CLEAN",
+      "family": "L1",
+      "pass": true,
+      "detail": "rc=0"
+    },
+    {
+      "id": "L2_POS_CLEAN",
+      "family": "L2",
+      "pass": true,
+      "detail": "rc=0"
+    },
+    {
+      "id": "TRILOGY_POS_CLEAN",
+      "family": "TRILOGY",
+      "pass": true,
+      "detail": "rc=0"
+    },
+    {
+      "id": "VAULT_POS_CLEAN",
+      "family": "VAULT",
+      "pass": true,
+      "detail": "rc=0"
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+[SHARD-DRYRUN] S00 timeout=240s SSIM>=0.92 PSNR>=28.0 profile=qa
+{
+  "mode": "dry-run",
+  "shard": "S00",
+  "episode": "iv",
+  "tier": "A",
+  "timeout_sec": 240,
+  "ssim_min": 0.92,
+  "psnr_min": 28.0,
+  "userdata_profile": "qa",
+  "qa_sandbox": "/sdcard/Download/GTAIV/_y700_userdata/qa_sandbox",
+  "save_fixtures": [
+    "CLEAN_NEW_GAME"
+  ]
+}

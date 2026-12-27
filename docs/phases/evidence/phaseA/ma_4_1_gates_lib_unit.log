@@ -1,0 +1,13 @@
+test_aggregate_current_pending_or_blocked_returns_exit_2 (tests.test_gates_lib.TestGatesLib.test_aggregate_current_pending_or_blocked_returns_exit_2) ... ok
+test_aggregate_fail_overrides_blocked_and_pending (tests.test_gates_lib.TestGatesLib.test_aggregate_fail_overrides_blocked_and_pending) ... ok
+test_aggregate_future_pending_allows_pass (tests.test_gates_lib.TestGatesLib.test_aggregate_future_pending_allows_pass) ... ok
+test_load_gates_rejects_wrong_schema (tests.test_gates_lib.TestGatesLib.test_load_gates_rejects_wrong_schema) ... ok
+test_load_real_gates_and_lookup (tests.test_gates_lib.TestGatesLib.test_load_real_gates_and_lookup) ... ok
+test_phase_ordering (tests.test_gates_lib.TestGatesLib.test_phase_ordering) ... ok
+test_status_to_exit_code (tests.test_gates_lib.TestGatesLib.test_status_to_exit_code) ... ok
+test_summarize_checks_shape (tests.test_gates_lib.TestGatesLib.test_summarize_checks_shape) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.001s
+
+OK

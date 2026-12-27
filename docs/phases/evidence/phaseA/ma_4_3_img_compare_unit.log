@@ -1,0 +1,12 @@
+test_1_identical_all_filters_and_rgba (tests.test_img_compare.TestImgCompare.test_1_identical_all_filters_and_rgba) ... ok
+test_2_light_noise_passes (tests.test_img_compare.TestImgCompare.test_2_light_noise_passes) ... ok
+test_3_heavy_distortion_fails (tests.test_img_compare.TestImgCompare.test_3_heavy_distortion_fails) ... ok
+test_4_subrect_clip_caught (tests.test_img_compare.TestImgCompare.test_4_subrect_clip_caught) ... ok
+test_5_symmetric_16_9_letterbox_exempt (tests.test_img_compare.TestImgCompare.test_5_symmetric_16_9_letterbox_exempt) ... ok
+test_6_dark_night_sky_low_variance_top_rows_exempt (tests.test_img_compare.TestImgCompare.test_6_dark_night_sky_low_variance_top_rows_exempt) ... ok
+test_7_unsupported_png_formats_rejected (tests.test_img_compare.TestImgCompare.test_7_unsupported_png_formats_rejected) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.047s
+
+OK
