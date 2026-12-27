@@ -25,11 +25,11 @@ flowchart LR
 | **`MB.1`** | `[MAC-HOST]` | `P0-04`, `P1-08..09`, `P2-05/06[README]`, `DRIFT-01..02/11`, `D-B1/5` | 2 | `✅ 2/2` |
 | **`MB.2`** | `[MAC-HOST]` | `P0-13`, `DEC-09`, `RC-23`, `D-B3`（x86-TSO → ARM64 强序与 Litmus） | 1 | `✅ 1/1` |
 | **`MB.3`** | `[MAC-HOST]` | `P0-05..06`, `P1-07/10`, `D-B4`（`mem.c` TSan / 原子存档锁 / 停机 UAF） | 2 | `✅ 2/2` |
-| **`MB.4`** | `[MAC-HOST]` | `P1-18`, `D-B6`（2s 卡死看门狗 + `>33ms` 掉帧黑匣子） | 1 | `⬜ 0/1` |
+| **`MB.4`** | `[MAC-HOST]` | `P1-18`, `D-B6`（2s 卡死看门狗 + `>33ms` 掉帧黑匣子） | 1 | `✅ 1/1` |
 | **`MB.5`** | `[MAC-HOST]` | `P0-03/14`, `D-B2/7`（android-35/强符号/双审 ELF / L1 与 `>=34` 故障注入） | 2 | `⬜ 0/2` |
 | **`MB.6`** | `[Y700-DEVICE]` | `P0-03..06/13`, `P1-18`, `D-B3/6/8`（真机 8核 TSO / 黑匣子注入 / `S00+R2+R5` 冒烟） | 3 | `⬜ 0/3` |
 | **`MB.7`** | `[EXIT-GATE]` | `DEC-10..11`, §9.2（封板日志 / `sha256sums` / `--strict` + `v2.1-phaseB-exit`） | 3 | `⬜ 0/3` |
-| **合计** | `ALL` | **Phase B 全量原子里程碑** | **15** | **`🔄 6/15`** |
+| **合计** | `ALL` | **Phase B 全量原子里程碑** | **15** | **`🔄 7/15`** |
 
 - **写集隔离**: **流A(`MB.1->2`)** `cpu.h/dispatch.c/rage_fixes.cpp/tls_seh.c`, `tools/lift/*`, `generated/chunks/*`, `tests/{cpu_fpcr_safeseh,lifter_diff,arm64_tso_litmus}_test.c`, `README.md`; **流B(`MB.3`)** `mem.{c,h}`, `kernel32_shim.c`, `CMakeLists.txt`(`-DGTA4_SANITIZER`), `mem_concurrency_test.c`, `stress_atomic_saves.py`; `MB.4` 汇合后 **`MB.5` 单次重编分块+APK**; `MB.6` 真机串行.
 
@@ -41,7 +41,7 @@ flowchart LR
 - [x] `MB.2.1` [MAC-HOST] `D-B3` TSO 扫描加固与 Mac Litmus: `python3 tools/lift/audit_tso_hazards.py --apply --verify --run-mac-litmus --json docs/phases/evidence/phaseB/mb_2_1.json`
 - [x] `MB.3.1` [MAC-HOST] `D-B4` `mem.c` TSan 并发/防泄漏/流式回收: `cc -O2 -g -fsanitize=thread -Wall -Werror -pthread -Iruntime -Iruntime/core tests/mem_concurrency_test.c runtime/core/mem.c -o /tmp/mem_tsan && /tmp/mem_tsan --json docs/phases/evidence/phaseB/mb_3_1.json`
 - [x] `MB.3.2` [MAC-HOST] `D-B4` 存档锁千次压测与停机 ASan: `python3 tools/qa/stress_atomic_saves.py --iterations 1000 --threads 6 --run-shutdown-asan --json docs/phases/evidence/phaseB/mb_3_2.json`
-- [ ] `MB.4.1` [MAC-HOST] `D-B6` 黑匣子看门狗与掉帧桶单测: `python3 -m unittest tests/test_flight_recorder_schema.py -v && python3 tools/qa/verify_flight_recorder.py --self-test --json docs/phases/evidence/phaseB/mb_4_1.json`
+- [x] `MB.4.1` [MAC-HOST] `D-B6` 黑匣子看门狗与掉帧桶单测: `python3 -m unittest tests/test_flight_recorder_schema.py -v && python3 tools/qa/verify_flight_recorder.py --self-test --json docs/phases/evidence/phaseB/mb_4_1.json`
 - [ ] `MB.5.1` [MAC-HOST] `D-B2` 强符号/`android-35`/双审 ELF: `bash tools/qa/audit_android_arm64_elf.sh --build-all --json docs/phases/evidence/phaseB/mb_5_1.json`
 - [ ] `MB.5.2` [MAC-HOST] `D-B7` L1 全绿与 `>=34` 故障注入: `bash tools/qa/run_l1_mac.sh --with-fault-injection --json docs/phases/evidence/phaseB/mb_5_2.json && python3 -m unittest tests/test_gates_fault_injection.py -v`
 - [ ] `MB.6.1` [Y700-DEVICE] `D-B3,8` 部署(`versionCode=3`)与 8核 TSO: `bash tools/android/run_y700_phaseB_verify.sh --step tso-litmus --json docs/phases/evidence/phaseB/mb_6_1.json`

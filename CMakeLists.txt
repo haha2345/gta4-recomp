@@ -113,6 +113,7 @@ endif()
 set(GTA4_RUNTIME_C_SOURCES
     runtime/core/mem.c
     runtime/core/dispatch.c
+    runtime/core/flight_recorder.c
     runtime/core/pe_loader.c
     runtime/core/tls_seh.c
     runtime/core/runtime_glue.c
@@ -343,9 +344,9 @@ if(_GTA4_DXVK_ACTIVE)
 endif()
 
 if(APPLE)
-    target_link_options(gta4_runtime INTERFACE "-Wl,-u,_gta4_wire_subsystem_hooks")
+    target_link_options(gta4_runtime INTERFACE "-Wl,-u,_gta4_wire_subsystem_hooks" "-Wl,-u,_gta4_fr_init")
 else()
-    target_link_options(gta4_runtime INTERFACE "-Wl,-u,gta4_wire_subsystem_hooks")
+    target_link_options(gta4_runtime INTERFACE "-Wl,-u,gta4_wire_subsystem_hooks" "-Wl,-u,gta4_fr_init")
 endif()
 if(_GTA4_PGO_LINK_FLAGS)
     target_link_options(gta4_runtime INTERFACE ${_GTA4_PGO_LINK_FLAGS})

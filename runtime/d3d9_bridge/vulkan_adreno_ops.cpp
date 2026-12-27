@@ -19,6 +19,7 @@
 #include "d3d9_api_telem.h"
 #include "dxvk_backend.h"
 #include "rp6_glyphs.h"
+#include "../core/flight_recorder.h"
 #include "../core/gta4_symbols.h"
 #include "../core/mem.h"
 
@@ -8238,6 +8239,7 @@ static uint32_t vk_dev_present_impl(uint32_t, uint32_t, uint32_t, uint32_t, uint
             ? g_ctx.sc.render_done_sems[g_sc_img_idx] : f.render_done_sem;
         {
             std::lock_guard<std::mutex> qlk(g_ctx.gfx_queue_mtx);
+            gta4_fr_breadcrumb("vk_queue_submit", cur_present_frame, g_diag_draws_ok);
             sub_vr = submit_gfx_slice_locked(f, f.image_acq_sem, wait_stage, rd_sem);
             auto pres0 = std::chrono::steady_clock::now();
             VkPresentInfoKHR pi{};
@@ -8247,8 +8249,11 @@ static uint32_t vk_dev_present_impl(uint32_t, uint32_t, uint32_t, uint32_t, uint
             pi.swapchainCount = 1u; pi.pSwapchains = &g_ctx.sc.swapchain;
             pi.pImageIndices = &g_sc_img_idx;
             pr = g_ctx.vk.QueuePresentKHR(g_ctx.gfx_queue, &pi);
-            g_frame_present_wait_ns += static_cast<uint64_t>(
+            const uint64_t pres_dt_ns = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - pres0).count());
+            g_frame_present_wait_ns += pres_dt_ns;
+            gta4_fr_add_gpu_present_ns(pres_dt_ns);
+            gta4_fr_breadcrumb("vk_queue_present", cur_present_frame, static_cast<uint32_t>(pr));
             if (dump_buf && dump_mem && !pending_dump_path.empty()) {
                 g_ctx.vk.QueueWaitIdle(g_ctx.gfx_queue);
                 void *mapped = nullptr;

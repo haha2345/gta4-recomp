@@ -12,6 +12,7 @@
 
 #include "win32_common.h"
 #include "../core/dispatch.h"
+#include "../core/flight_recorder.h"
 #include "../core/mem.h"
 #include "../core/tls_seh.h"
 #include "../vcomp/sched_rp6.h"
@@ -81,6 +82,34 @@ static inline void gta4_win32_maybe_unwind_worker(void) {
         longjmp(*jb, 1);
     }
 }
+
+#ifdef __APPLE__
+__attribute__((weak)) int gta4_fr_register_thread(const char *name, CPU *cpu_ptr) {
+    (void)name;
+    (void)cpu_ptr;
+    return -1;
+}
+__attribute__((weak)) void gta4_fr_unregister_thread(int slot_idx) {
+    (void)slot_idx;
+}
+static inline int k32_fr_register_worker(const char *name, CPU *cpu_ptr) {
+    return gta4_fr_register_thread(name, cpu_ptr);
+}
+static inline void k32_fr_unregister_worker(int slot_idx) {
+    gta4_fr_unregister_thread(slot_idx);
+}
+#else
+__attribute__((weak)) extern int  gta4_fr_register_thread(const char *name, CPU *cpu_ptr);
+__attribute__((weak)) extern void gta4_fr_unregister_thread(int slot_idx);
+static inline int k32_fr_register_worker(const char *name, CPU *cpu_ptr) {
+    return gta4_fr_register_thread ? gta4_fr_register_thread(name, cpu_ptr) : -1;
+}
+static inline void k32_fr_unregister_worker(int slot_idx) {
+    if (gta4_fr_unregister_thread) {
+        gta4_fr_unregister_thread(slot_idx);
+    }
+}
+#endif
 
 static int                    g_app_paused          = 0;
 static pthread_mutex_t        g_pause_lock          = PTHREAD_MUTEX_INITIALIZER;
@@ -3301,18 +3330,18 @@ static void *guest_thread_trampoline(void *arg) {
     g_tls_tid             = tid;
     g_tls_thread_obj      = obj;
     g_tls_thread_priority = init_prio;
+    char tname[24];
+    if (ded_role == 1) {
+        snprintf(tname, sizeof(tname), "GTA4_Render");
+    } else if (ded_role == 2) {
+        snprintf(tname, sizeof(tname), "GTA4_Aud_%u", tid);
+    } else if (ded_role == 3) {
+        snprintf(tname, sizeof(tname), "GTA4_Job_%u", tid);
+    } else {
+        snprintf(tname, sizeof(tname), "GTA4_Bg_%u", tid);
+    }
 #if defined(__linux__) || defined(__ANDROID__) || defined(__APPLE__)
     {
-        char tname[16];
-        if (ded_role == 1) {
-            snprintf(tname, sizeof(tname), "GTA4_Render");
-        } else if (ded_role == 2) {
-            snprintf(tname, sizeof(tname), "GTA4_Aud_%u", tid);
-        } else if (ded_role == 3) {
-            snprintf(tname, sizeof(tname), "GTA4_Job_%u", tid);
-        } else {
-            snprintf(tname, sizeof(tname), "GTA4_Bg_%u", tid);
-        }
 #ifdef __APPLE__
         (void)pthread_setname_np(tname);
 #else
@@ -3392,6 +3421,8 @@ static void *guest_thread_trampoline(void *arg) {
     memset(cpu, 0, sizeof(*cpu));
     cpu->esp     = stack_top;
     cpu->fs_base = tib_va;
+    cpu->eip     = start_va;
+    int fr_slot  = k32_fr_register_worker(tname, cpu);
     gta4_tls_set_current_cpu(cpu);
     gta4_tls_run_callbacks(cpu, GTA4_DLL_THREAD_ATTACH);
 
@@ -3414,6 +3445,7 @@ static void *guest_thread_trampoline(void *arg) {
         gta4_tls_run_callbacks(cpu, GTA4_DLL_THREAD_DETACH);
     }
     uint32_t exit_code = unwound_on_shutdown ? 0u : cpu->eax;
+    k32_fr_unregister_worker(fr_slot);
     guest_thread_release_resources();
     free(cpu);
     guest_thread_mark_exited(obj, exit_code);
@@ -4388,16 +4420,6 @@ static void k32_GetWindowsDirectoryA(CPU *c) {
 /* ============================================================================
  * Exceptions & SafeSEH Bridge
  * ============================================================================ */
-static int is_valid_guest_stack_ptr(const CPU *c, uint32_t va) {
-    if ((va & 3u) != 0u || va < 0x10000u) return 0;
-    if (c && c->fs_base >= GTA4_TIB_BASE && c->fs_base < GTA4_TIB_END) {
-        uint32_t top = FS_RD32(c, GTA4_TIB_OFF_STACK_BASE);
-        uint32_t bot = FS_RD32(c, GTA4_TIB_OFF_STACK_LIMIT);
-        if (top > bot && va >= bot && va + 8u <= top) return 1;
-    }
-    return (va >= GTA4_STACK_BASE && va + 8u <= GTA4_STACK_END);
-}
-
 static void k32_SetUnhandledExceptionFilter(CPU *c) {
     uint32_t prev = gta4_seh_get_unhandled_filter();
     gta4_seh_set_unhandled_filter(GTA4_ARG(c, 0));
@@ -4524,14 +4546,7 @@ static void k32_RaiseException(CPU *c) {
 }
 
 static void k32_RtlUnwind(CPU *c) {
-    uint32_t target_frame = GTA4_ARG(c, 0);
-    if (c && c->fs_base >= GTA4_TIB_BASE && c->fs_base < GTA4_TIB_END) {
-        if (target_frame == 0xFFFFFFFFu || target_frame == 0u) {
-            FS_WR32(c, GTA4_TIB_OFF_SEH, 0xFFFFFFFFu);
-        } else if (is_valid_guest_stack_ptr(c, target_frame)) {
-            FS_WR32(c, GTA4_TIB_OFF_SEH, target_frame);
-        }
-    }
+    gta4_seh_rtl_unwind(c, GTA4_ARG(c, 0), GTA4_ARG(c, 1), GTA4_ARG(c, 2), GTA4_ARG(c, 3));
     GTA4_RET_STDCALL_VOID(c, 4);
 }
 

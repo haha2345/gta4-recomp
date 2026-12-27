@@ -55,6 +55,7 @@
 #include "dispatch.h"
 #include "d3d9_backend.h"
 #include "dxvk_backend.h"
+#include "flight_recorder.h"
 #include "mem.h"
 #include "native_overrides.h"
 #include "pe_loader.h"
@@ -1670,6 +1671,7 @@ void StartTelemetryThread() {
         (void)pthread_setname_np(pthread_self(), "GTA4_Telemetry");
 #ifdef GTA4_LINK_RUNTIME
         gta4_sched_pin_role(GTA4_THREAD_BACKGROUND);
+        const int telem_fr_slot = gta4_fr_register_thread("GTA4_Telemetry", nullptr);
 #endif
         int therm_stage = 0; // 0=Cool, 1=Warm, 2=HotGuard
         bool stage2_af_clamped = false;
@@ -1800,6 +1802,7 @@ void StartTelemetryThread() {
             g_thermal_stage.store(therm_stage, std::memory_order_release);
             const int cur_tier = g_quality_tier.load(std::memory_order_acquire);
 #ifdef GTA4_LINK_RUNTIME
+            gta4_fr_set_therm_stage(therm_stage);
             gta4_d3d9_set_thermal_stage(therm_stage);
             {
                 const int want_pe = (cur_tier == 0 || power_mode == 0 || therm_stage >= 1) ? 1 : 0;
@@ -1979,11 +1982,18 @@ void StartTelemetryThread() {
                 FlushPgoProfileAtomic("max_run_secs");
                 g_power_sop_recorder.FlushAndSync();
                 FlushQaAndD3d9Telemetry();
+#ifdef GTA4_LINK_RUNTIME
+                gta4_fr_unregister_thread(telem_fr_slot);
+                gta4_fr_shutdown();
+#endif
                 GTA4_JNI_LOGW("[THERM_GUARD] Reached max_run_secs=%d (<=600s 10-min safety limit); auto-exiting process now.",
                               max_s);
                 _exit(0);
             }
         }
+#ifdef GTA4_LINK_RUNTIME
+        gta4_fr_unregister_thread(telem_fr_slot);
+#endif
         FlushPgoProfileAtomic("stop_telem");
         g_power_sop_recorder.FlushAndSync();
         if (thermal_mgr && g_adpf.thermal_release) {
@@ -2193,6 +2203,9 @@ void gta4_android_end_present(void) {
             g_surface_cv.notify_all();
         }
     }
+#ifdef GTA4_LINK_RUNTIME
+    gta4_fr_on_present();
+#endif
     const int64_t now = MonotonicNowNs();
     const int64_t prev_end = g_last_frame_end_ns.exchange(now, std::memory_order_acq_rel);
     if (prev_end > 0 && now > prev_end) {
@@ -2311,6 +2324,9 @@ void ApplyAllowListedDxvkEnvLocked(const std::string &env_spec) {
                 (k.rfind("GTA4_SKIP_", 0) == 0) ||
                 (k == "GTA4_LOAD_SAVE") ||
                 (k.rfind("GTA4_QA_", 0) == 0) ||
+                (k == "GTA4_STRICT_TSO") ||
+                (k == "GTA4_SHUTDOWN_GRACE_MS") ||
+                (k == "GTA4_TELEMETRY_DIR") ||
                 (k == "GTA4_D3D9_API_TELEM_JSON") ||
                 (k == "GTA4_D3D9_TELEM_FLUSH_EVERY_N_FRAMES") ||
                 (k == "GTA4_QA_AUTOPILOT") ||
@@ -2498,6 +2514,9 @@ Java_com_gta4recomp_MainActivity_nativeResumeSurface(
     std::unique_lock<std::mutex> surf_lk(g_surface_mutex);
     g_surface_alive.store(false, std::memory_order_release);
     g_surface_ready = false;
+#ifdef GTA4_LINK_RUNTIME
+    gta4_fr_set_surface_active(0);
+#endif
     g_surface_generation.fetch_add(1u, std::memory_order_acq_rel);
     g_surface_cv.notify_all();
     g_surface_waiting.fetch_add(1u, std::memory_order_seq_cst);
@@ -2542,6 +2561,7 @@ Java_com_gta4recomp_MainActivity_nativeResumeSurface(
     }
 
 #ifdef GTA4_LINK_RUNTIME
+    gta4_fr_set_surface_active(g_native_window ? 1 : 0);
     gta4_d3d9_notify_surface_changed(notify_gen);
 #endif
 #ifdef GTA4_LINK_RUNTIME
@@ -2566,6 +2586,9 @@ Java_com_gta4recomp_MainActivity_nativeSurfaceDestroyed(
     std::unique_lock<std::mutex> surf_lk(g_surface_mutex);
     g_surface_alive.store(false, std::memory_order_release);
     g_surface_ready = false;
+#ifdef GTA4_LINK_RUNTIME
+    gta4_fr_set_surface_active(0);
+#endif
     const uint32_t notify_gen = g_surface_generation.fetch_add(1u, std::memory_order_acq_rel) + 1u;
     g_surface_cv.notify_all();
 
@@ -2623,6 +2646,7 @@ Java_com_gta4recomp_MainActivity_nativePause(
                                       g_gpu_power_mode.load(std::memory_order_acquire) == 2);
 
 #ifdef GTA4_LINK_RUNTIME
+    gta4_fr_set_paused(paused ? 1 : 0);
     gta4_win32_set_app_paused(paused ? 1 : 0);
     gta4_fixes_set_paused(paused ? 1 : 0);
     gta4_audio_set_paused(paused ? 1 : 0);
@@ -3120,6 +3144,20 @@ Java_com_gta4recomp_MainActivity_nativeStartGame(
         SetStatus("Running: initializing 4 GiB LAA guest window...");
 
 #ifdef GTA4_LINK_RUNTIME
+        EnsureDir(JoinPath(game_dir, "_y700_userdata"));
+        const std::string default_telem_dir = JoinPath(game_dir, "_y700_userdata/telemetry");
+        EnsureDir(default_telem_dir);
+        const char *telem_dir_env = std::getenv("GTA4_TELEMETRY_DIR");
+        const std::string active_telem_dir =
+            (telem_dir_env && telem_dir_env[0]) ? telem_dir_env : default_telem_dir;
+        EnsureDir(active_telem_dir);
+        gta4_fr_init(active_telem_dir.c_str());
+        gta4_fr_set_surface_active(g_surface_alive.load(std::memory_order_acquire) ? 1 : 0);
+        gta4_fr_set_paused(g_app_paused.load(std::memory_order_acquire) ? 1 : 0);
+        gta4_fr_set_therm_stage(0);
+        int main_fr_slot = gta4_fr_register_thread("GTA4_Main", nullptr);
+        (void)gta4_fr_start_watchdog();
+
         gta4_sched_init();
         gta4_sched_pin_main_thread();
         StartTelemetryThread();
@@ -3128,6 +3166,8 @@ Java_com_gta4recomp_MainActivity_nativeStartGame(
             GTA4_JNI_LOGE("gta4_mem_init() failed");
             SetStatus("ERROR: Failed to reserve 4 GiB guest memory");
             StopTelemetryThread();
+            gta4_fr_unregister_thread(main_fr_slot);
+            gta4_fr_shutdown();
             gta4_sched_shutdown();
             gta4::android::SetGpuTurboEnabled(false);
             g_game_running.store(false, std::memory_order_release);
@@ -3140,8 +3180,6 @@ Java_com_gta4recomp_MainActivity_nativeStartGame(
         const std::string save_dir = JoinPath(docs_dir, "Rockstar Games/GTA IV/savegames");
         EnsureDir(writable_dir);
         EnsureDir(save_dir);
-        EnsureDir(JoinPath(game_dir, "_y700_userdata"));
-        EnsureDir(JoinPath(game_dir, "_y700_userdata/telemetry"));
 
         if ((preset == 0 || preset == 1 || preset == 2) && !std::getenv("GTA4_KEEP_SETTINGS_CFG")) {
             const std::string stale_local_cfg = JoinPath(
@@ -3310,6 +3348,8 @@ Java_com_gta4recomp_MainActivity_nativeStartGame(
             GTA4_JNI_LOGE("gta4_pe_load(%s) failed", exe_path.c_str());
             SetStatus("ERROR: Failed to load GTAIV.exe");
             StopTelemetryThread();
+            gta4_fr_unregister_thread(main_fr_slot);
+            gta4_fr_shutdown();
             gta4_rumble_stop_worker();
             gta4_dispatch_shutdown();
             gta4_tls_shutdown();
@@ -3334,6 +3374,8 @@ Java_com_gta4recomp_MainActivity_nativeStartGame(
             GTA4_JNI_LOGE("Failed to heap-allocate CPU struct (%zu bytes)", sizeof(CPU));
             SetStatus("ERROR: Failed to allocate CPU state");
             StopTelemetryThread();
+            gta4_fr_unregister_thread(main_fr_slot);
+            gta4_fr_shutdown();
             gta4_rumble_stop_worker();
             gta4_dispatch_shutdown();
             gta4_tls_shutdown();
@@ -3350,6 +3392,7 @@ Java_com_gta4recomp_MainActivity_nativeStartGame(
         cpu->fs_base = tib_va;
         cpu->eip = pe_info.entry_point_va;
         push32(cpu, 0x0EFFFFFEu);
+        main_fr_slot = gta4_fr_register_thread("GTA4_Main", cpu);
 
         gta4_tls_set_current_cpu(cpu);
         gta4_tls_run_callbacks(cpu, GTA4_DLL_PROCESS_ATTACH);
@@ -3364,6 +3407,7 @@ Java_com_gta4recomp_MainActivity_nativeStartGame(
         }
         gta4_win32_set_main_exit_jmpbuf(nullptr, 0);
 
+        gta4_fr_stop_watchdog();
         gta4_win32_request_process_exit(0);
         gta4_win32_shutdown();
         FlushQaAndD3d9Telemetry();
@@ -3390,6 +3434,8 @@ Java_com_gta4recomp_MainActivity_nativeStartGame(
         gta4_dispatch_shutdown();
         gta4_tls_set_current_cpu(nullptr);
         gta4_tls_shutdown();
+        gta4_fr_unregister_thread(main_fr_slot);
+        gta4_fr_shutdown();
         std::free(cpu);
         cpu = nullptr;
         gta4_mem_shutdown();

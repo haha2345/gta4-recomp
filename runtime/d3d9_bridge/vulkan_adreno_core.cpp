@@ -13,9 +13,11 @@
 
 #include "vulkan_adreno_backend.h"
 #include "sm3_ir.h"
+#include "../core/flight_recorder.h"
 #include "../vcomp/sched_rp6.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -2662,7 +2664,16 @@ VkPipeline VkAdrenoContext::build_pipeline_internal(const VkAdrenoPsoJob &job, b
     gpci.layout = pipeline_layout;
 
     VkPipeline pipe = VK_NULL_HANDLE;
+    const auto pso_t0 = std::chrono::steady_clock::now();
     VkResult vr = vk.CreateGraphicsPipelines(device, pipeline_cache, 1u, &gpci, nullptr, &pipe);
+    const uint64_t pso_dt_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - pso_t0).count());
+    gta4_fr_add_pso_compile_ns(pso_dt_ns);
+    if (!fail_on_compile_req || vr != VK_PIPELINE_COMPILE_REQUIRED) {
+        gta4_fr_breadcrumb("vk_pso_create",
+                           static_cast<uint32_t>(job.key.vs_hash),
+                           static_cast<uint32_t>(job.key.ps_hash));
+    }
     static std::atomic<uint32_t> s_pso_err_logs{0u};
     const bool benign_cache_miss = (fail_on_compile_req && vr == VK_PIPELINE_COMPILE_REQUIRED);
     if ((vr != VK_SUCCESS || !pipe) && !benign_cache_miss) {

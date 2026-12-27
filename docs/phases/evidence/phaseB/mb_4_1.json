@@ -1,0 +1,31 @@
+{
+  "schema_version": "2.1.0",
+  "milestone": "MB.4.1",
+  "pass": true,
+  "hang_dump_schema_ok": true,
+  "jank_spike_buckets_ok": true,
+  "sigusr2_async_signal_safe": true,
+  "static_scan": {
+    "handler_found": true,
+    "sa_siginfo_present": true,
+    "sa_restart_present": true,
+    "violations": []
+  },
+  "errors": [],
+  "native_selftest": {
+    "compiled": true,
+    "run_rc": 0,
+    "hang_dump_schema_ok": true,
+    "jank_spike_buckets_ok": true,
+    "startup_watchdog_verified": true,
+    "present_2s_watchdog_verified": true,
+    "lifted_thread_eip_verified": true,
+    "non_lifted_raw_x28_verified": true,
+    "in_module_pc_rel_verified": true,
+    "jank_records_validated": 3,
+    "present_stalled_duration_ms": 2030,
+    "present_sample_wait_us": 351,
+    "build_id": "e9b940384b8f393bbb9ce61e31db82bf",
+    "errors": []
+  }
+}

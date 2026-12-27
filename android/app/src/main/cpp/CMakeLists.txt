@@ -191,6 +191,7 @@ if(GTA4_LINK_RUNTIME)
     set(GTA4_RUNTIME_SOURCES
         "${GTA4_RUNTIME_DIR}/core/mem.c"
         "${GTA4_RUNTIME_DIR}/core/dispatch.c"
+        "${GTA4_RUNTIME_DIR}/core/flight_recorder.c"
         "${GTA4_RUNTIME_DIR}/core/pe_loader.c"
         "${GTA4_RUNTIME_DIR}/core/tls_seh.c"
         "${GTA4_RUNTIME_DIR}/core/runtime_glue.c"
@@ -349,6 +350,7 @@ target_link_options(gta4recomp PRIVATE
     "-Wl,--gc-sections"
     ${GTA4_PGO_LINK_FLAGS}
     "-Wl,--undefined=gta4_wire_subsystem_hooks"
+    "-Wl,--undefined=gta4_fr_init"
     "-Wl,--export-dynamic-symbol=gta4_android_get_vk_instance_proc_addr"
     "-Wl,--export-dynamic-symbol=gta4_android_get_vulkan_handle"
     "-Wl,--export-dynamic-symbol=gta4_android_is_using_turnip"
