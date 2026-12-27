@@ -47,37 +47,42 @@ android {
         }
     }
 
+    val ksPropsFile = rootProject.file("keystore.properties")
+    val ksProps = Properties()
+    if (ksPropsFile.exists()) {
+        ksPropsFile.inputStream().use { ksProps.load(it) }
+    }
+    val releaseKsPath = System.getenv("GTA4_KEYSTORE_PATH")
+        ?: ksProps.getProperty("storeFile")
+    val releaseKsPass = System.getenv("GTA4_KEYSTORE_PASS")
+        ?: ksProps.getProperty("storePassword")
+    val releaseKeyAlias = System.getenv("GTA4_KEY_ALIAS")
+        ?: ksProps.getProperty("keyAlias")
+    val releaseKeyPass = System.getenv("GTA4_KEY_PASS")
+        ?: ksProps.getProperty("keyPassword")
+        ?: releaseKsPass
+    val releaseKsFile = releaseKsPath?.takeIf { it.isNotBlank() }?.let { file(it) }
+    val hasReleaseSigning = releaseKsFile != null &&
+        releaseKsFile.exists() &&
+        !releaseKsPass.isNullOrBlank() &&
+        !releaseKeyAlias.isNullOrBlank() &&
+        !releaseKeyPass.isNullOrBlank()
+
     signingConfigs {
         create("release") {
-            val ksPropsFile = rootProject.file("keystore.properties")
-            val ksProps = Properties()
-            if (ksPropsFile.exists()) {
-                ksPropsFile.inputStream().use { ksProps.load(it) }
-            }
-            val ksPath = System.getenv("GTA4_KEYSTORE_PATH")
-                ?: ksProps.getProperty("storeFile")
-                ?: rootProject.file("keystore/gta4_rp6_release.jks").absolutePath
-            val ksFile = file(ksPath)
-            if (ksFile.exists()) {
-                storeFile = ksFile
-                storePassword = System.getenv("GTA4_KEYSTORE_PASS")
-                    ?: ksProps.getProperty("storePassword")
-                    ?: "gta4recomp_rp6_release"
-                keyAlias = System.getenv("GTA4_KEY_ALIAS")
-                    ?: ksProps.getProperty("keyAlias")
-                    ?: "gta4rp6"
-                keyPassword = System.getenv("GTA4_KEY_PASS")
-                    ?: ksProps.getProperty("keyPassword")
-                    ?: storePassword
+            if (hasReleaseSigning) {
+                storeFile = releaseKsFile
+                storePassword = releaseKsPass
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPass
             }
         }
     }
 
     buildTypes {
         release {
-            val relSign = signingConfigs.findByName("release")
-            if (relSign?.storeFile != null) {
-                signingConfig = relSign
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
             }
             isMinifyEnabled = false
             proguardFiles(
@@ -88,6 +93,15 @@ android {
         debug {
             isDebuggable = true
             isJniDebuggable = true
+        }
+    }
+
+    gradle.taskGraph.whenReady {
+        val wantsRelease = allTasks.any { it.name.contains("release", ignoreCase = true) }
+        if (wantsRelease && !hasReleaseSigning) {
+            throw org.gradle.api.GradleException(
+                "Release signing credentials missing. Provide GTA4_KEYSTORE_PATH, GTA4_KEYSTORE_PASS, GTA4_KEY_ALIAS (and optional GTA4_KEY_PASS) via env vars or keystore.properties."
+            )
         }
     }
 

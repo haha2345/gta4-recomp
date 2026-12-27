@@ -22,6 +22,7 @@ source "$SCRIPT_DIR/_env.sh"
 BUILD_TYPE="${GTA4_BUILD_TYPE:-release}"
 ENABLE_THINLTO="${GTA4_ENABLE_THINLTO:-ON}"
 GTA4_USE_TURNIP="${GTA4_USE_TURNIP:-0}"
+OUT_APK_OVERRIDE=""
 DO_DEPLOY=0
 DEPLOY_ARGS=()
 
@@ -32,6 +33,12 @@ while [[ $# -gt 0 ]]; do
         --release)   BUILD_TYPE="release"; shift ;;
         --turnip)    GTA4_USE_TURNIP=1; shift ;;
         --no-turnip) GTA4_USE_TURNIP=0; shift ;;
+        --out)
+            if [[ $# -lt 2 ]]; then
+                echo "[ERR] --out requires an APK output path argument" >&2
+                exit 2
+            fi
+            OUT_APK_OVERRIDE="$2"; shift 2 ;;
         --serial|-s)
             if [[ $# -lt 2 ]]; then
                 echo "[ERR] $1 requires a device serial argument" >&2
@@ -41,13 +48,45 @@ while [[ $# -gt 0 ]]; do
         --push-byog|--skip-launch|--no-tail|--tail)
             DEPLOY_ARGS+=("$1"); shift ;;
         -h|--help)
-            echo "Usage: $0 [--deploy] [--serial <id>] [--debug|--release] [--turnip|--no-turnip] [--push-byog] [--skip-launch] [--no-tail]"
+            echo "Usage: $0 [--deploy] [--serial <id>] [--debug|--release] [--out <apk_path>] [--turnip|--no-turnip] [--push-byog] [--skip-launch] [--no-tail]"
             exit 0 ;;
         *)
             echo "[ERR] Unknown argument: $1" >&2
             exit 2 ;;
     esac
 done
+
+KEYSTORE=""
+KEY_ALIAS=""
+if [[ "$BUILD_TYPE" == "release" ]]; then
+    KEYSTORE="${GTA4_KEYSTORE_PATH:-}"
+    if [[ -z "$KEYSTORE" || ! -f "$KEYSTORE" ]]; then
+        echo "[ERR] Release signing keystore missing or unset (set GTA4_KEYSTORE_PATH)." >&2
+        exit 4
+    fi
+    KEY_ALIAS="${GTA4_KEY_ALIAS:-}"
+    KEYSTORE_PASS="${GTA4_KEYSTORE_PASS:-}"
+    if [[ "${GTA4_DISABLE_KEYCHAIN:-0}" != "1" ]] && command -v security >/dev/null 2>&1; then
+        if [[ -z "$KEYSTORE_PASS" ]]; then
+            KEYSTORE_PASS="$(security find-generic-password -s "gta4recomp.y700.keystore" -w 2>/dev/null || true)"
+        fi
+        if [[ -z "$KEY_ALIAS" ]]; then
+            KC_INFO="$(security find-generic-password -s "gta4recomp.y700.keystore" 2>/dev/null || true)"
+            if [[ -n "$KC_INFO" ]]; then
+                KC_ACCT="$(printf '%s\n' "$KC_INFO" | awk -F'"' '/"acct"<blob>=/{print $4; exit}')"
+                KEY_ALIAS="${KC_ACCT:-gta4y700}"
+            fi
+        fi
+    fi
+    if [[ -z "$KEY_ALIAS" || -z "$KEYSTORE_PASS" ]]; then
+        echo "[ERR] Release signing credentials missing (set GTA4_KEY_ALIAS and GTA4_KEYSTORE_PASS, or populate Keychain service gta4recomp.y700.keystore)." >&2
+        exit 4
+    fi
+    export GTA4_KEYSTORE_PASS="$KEYSTORE_PASS"
+    export GTA4_KEY_PASS="${GTA4_KEY_PASS:-$GTA4_KEYSTORE_PASS}"
+else
+    echo "[WARN] DEBUG-SIGNED APK (not for release/player vault deployment)"
+fi
 
 BUILD_TOOLS="$SDK_HOME/build-tools/$GTA4_BUILD_TOOLS_VER"
 ANDROID_JAR="$SDK_HOME/platforms/android-$GTA4_ANDROID_API/android.jar"
@@ -76,6 +115,10 @@ else
     OUT_APK="$BUILD_ROOT/gta4-recomp-y700-debug.apk"
     CMAKE_BUILD_TYPE="RelWithDebInfo"
 fi
+if [[ -n "$OUT_APK_OVERRIDE" ]]; then
+    OUT_APK="$OUT_APK_OVERRIDE"
+fi
+mkdir -p "$(dirname "$OUT_APK")"
 JOBS="${GTA4_JOBS}"
 
 for req in "$AAPT2" "$D8" "$ZIPALIGN" "$APKSIGNER" "$ANDROID_JAR" "$READELF_BIN"; do
@@ -475,36 +518,18 @@ PY
 
 "$ZIPALIGN" -f -p 4 "$APK_WORK/unaligned.apk" "$APK_WORK/aligned.apk"
 
-if [[ "$BUILD_TYPE" == "release" ]]; then
-    KEYSTORE="${GTA4_KEYSTORE_PATH:-$REPO_ROOT/android/keystore/gta4_rp6_release.jks}"
-    KEY_ALIAS="${GTA4_KEY_ALIAS:-gta4rp6}"
-    KEYSTORE_PASS="${GTA4_KEYSTORE_PASS:-gta4recomp_rp6_release}"
-    KEY_PASS="${GTA4_KEY_PASS:-$KEYSTORE_PASS}"
-    mkdir -p "$(dirname "$KEYSTORE")"
-    if [[ ! -f "$KEYSTORE" ]]; then
-        echo "    Generating persistent release keystore at $KEYSTORE..."
-        "$JAVA_HOME/bin/keytool" -genkeypair -v \
-            -keystore "$KEYSTORE" \
-            -storepass "$KEYSTORE_PASS" \
-            -alias "$KEY_ALIAS" \
-            -keypass "$KEY_PASS" \
-            -keyalg RSA \
-            -keysize 2048 \
-            -validity 10000 \
-            -dname "CN=GTA4-Recomp Y700,O=GTA4Recomp,C=US"
-    fi
-else
+if [[ "$BUILD_TYPE" != "release" ]]; then
     KEYSTORE="$HOME/.android/debug.keystore"
     KEY_ALIAS="androiddebugkey"
-    KEYSTORE_PASS="android"
-    KEY_PASS="android"
+    export GTA4_KEYSTORE_PASS="android"
+    export GTA4_KEY_PASS="android"
     mkdir -p "$(dirname "$KEYSTORE")"
     if [[ ! -f "$KEYSTORE" ]]; then
         "$JAVA_HOME/bin/keytool" -genkeypair -v \
             -keystore "$KEYSTORE" \
-            -storepass "$KEYSTORE_PASS" \
+            -storepass:env GTA4_KEYSTORE_PASS \
             -alias "$KEY_ALIAS" \
-            -keypass "$KEY_PASS" \
+            -keypass:env GTA4_KEY_PASS \
             -keyalg RSA \
             -keysize 2048 \
             -validity 10000 \
@@ -515,8 +540,8 @@ fi
 "$APKSIGNER" sign \
     --ks "$KEYSTORE" \
     --ks-key-alias "$KEY_ALIAS" \
-    --ks-pass "pass:$KEYSTORE_PASS" \
-    --key-pass "pass:$KEY_PASS" \
+    --ks-pass env:GTA4_KEYSTORE_PASS \
+    --key-pass env:GTA4_KEY_PASS \
     --v1-signing-enabled true \
     --v2-signing-enabled true \
     --v3-signing-enabled true \

@@ -1,0 +1,2 @@
+PASS: build.gradle.kts static signing hygiene checks passed
+gradlew_present=false (no Gradle wrapper in repo; static check only)

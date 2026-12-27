@@ -42,10 +42,8 @@ done
 if [[ -z "$APK_PATH" ]]; then
     if [[ -f "$REPO_ROOT/build/android_arm64/gta4-recomp-y700.apk" ]]; then
         APK_PATH="$REPO_ROOT/build/android_arm64/gta4-recomp-y700.apk"
-    elif [[ -f "$REPO_ROOT/build/android_arm64/gta4-recomp-y700-debug.apk" ]]; then
-        APK_PATH="$REPO_ROOT/build/android_arm64/gta4-recomp-y700-debug.apk"
     else
-        APK_PATH="$REPO_ROOT/build/android_arm64/gta4-recomp-rp6.apk"
+        APK_PATH="$REPO_ROOT/build/android_arm64/gta4-recomp-y700-debug.apk"
     fi
 fi
 
@@ -78,10 +76,39 @@ echo "[OK] Target serial: $SERIAL ($(adb_cmd shell getprop ro.product.model | tr
 
 echo ""
 echo "=== [2/5] Installing APK ($APK_PATH) ==="
+APKSIGNER_BIN="$SDK_HOME/build-tools/$GTA4_BUILD_TOOLS_VER/apksigner"
+_read_cert_sha256() {
+    "$APKSIGNER_BIN" verify --print-certs "$1" 2>&1 \
+        | sed -n 's/.*SHA-256 digest:[[:space:]]*\([0-9A-Fa-f]\{64\}\).*/\1/p' \
+        | head -n 1 | tr '[:upper:]' '[:lower:]'
+}
+INSTALLED_APK_DEV="$(adb_cmd shell pm path "$PKG_NAME" 2>/dev/null | tr -d '\r' | sed -n 's/^package://p' | head -n 1 || true)"
+if [[ -n "$INSTALLED_APK_DEV" ]]; then
+    TMP_INSTALLED_APK="$(mktemp "${TMPDIR:-/tmp}/gta4_installed_base.XXXXXX.apk")"
+    trap 'rm -f "$TMP_INSTALLED_APK"' EXIT
+    adb_cmd pull "$INSTALLED_APK_DEV" "$TMP_INSTALLED_APK" >/dev/null
+    LOCAL_CERT="$(_read_cert_sha256 "$APK_PATH")"
+    INSTALLED_CERT="$(_read_cert_sha256 "$TMP_INSTALLED_APK")"
+    rm -f "$TMP_INSTALLED_APK"
+    if [[ -z "$LOCAL_CERT" || -z "$INSTALLED_CERT" ]]; then
+        echo "[ERR] Failed to inspect signing certificate SHA-256 before install." >&2
+        exit 5
+    fi
+    if [[ "$LOCAL_CERT" != "$INSTALLED_CERT" ]]; then
+        echo "[ERR] SIGNATURE_MISMATCH: local=$LOCAL_CERT installed=$INSTALLED_CERT (refusing silent uninstall; use migrate_y700_userdata.sh --rotate-signing)" >&2
+        exit 5
+    fi
+    echo "[OK] Signing certificate matches installed package ($LOCAL_CERT)."
+fi
 adb_cmd install -r "$APK_PATH"
-adb_cmd shell appops set --uid "$PKG_NAME" MANAGE_EXTERNAL_STORAGE allow 2>/dev/null || true
+adb_cmd shell appops set --uid "$PKG_NAME" MANAGE_EXTERNAL_STORAGE allow
+APPOPS_CHECK="$(adb_cmd shell appops get "$PKG_NAME" MANAGE_EXTERNAL_STORAGE 2>/dev/null | tr -d '\r')"
+if ! printf '%s\n' "$APPOPS_CHECK" | grep -q 'allow'; then
+    echo "[ERR] MANAGE_EXTERNAL_STORAGE not granted after install: $APPOPS_CHECK" >&2
+    exit 1
+fi
 adb_cmd shell cmd game mode performance "$PKG_NAME" >/dev/null 2>&1 || true
-echo "[OK] Installed $PKG_NAME and granted MANAGE_EXTERNAL_STORAGE."
+echo "[OK] Installed $PKG_NAME and verified MANAGE_EXTERNAL_STORAGE=allow."
 
 if [[ "$PUSH_BYOG" -eq 1 ]]; then
     echo ""

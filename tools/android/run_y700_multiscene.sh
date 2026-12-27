@@ -147,9 +147,17 @@ clear_shader_cache_if_requested() {
     if [[ "$CLEAR_CACHE" -ne 1 ]]; then
         return 0
     fi
+    echo "[INFO] Verifying player userdata vault before pm clear..."
+    bash "$SCRIPT_DIR/migrate_y700_userdata.sh" --verify --profile player --serial "$SERIAL" --game-dir "$DEVICE_DIR"
     echo "[INFO] Clearing app state & DXVK shader cache on $SERIAL..."
     adb_cmd shell pm clear "$PKG_NAME" >/dev/null
-    adb_cmd shell appops set --uid "$PKG_NAME" MANAGE_EXTERNAL_STORAGE allow 2>/dev/null || true
+    adb_cmd shell appops set --uid "$PKG_NAME" MANAGE_EXTERNAL_STORAGE allow
+    local appops_check
+    appops_check="$(adb_cmd shell appops get "$PKG_NAME" MANAGE_EXTERNAL_STORAGE 2>/dev/null | tr -d '\r')"
+    if ! printf '%s\n' "$appops_check" | grep -q 'allow'; then
+        echo "[ERR] MANAGE_EXTERNAL_STORAGE not granted after pm clear: $appops_check" >&2
+        exit 1
+    fi
 }
 
 resolve_scenes() {
