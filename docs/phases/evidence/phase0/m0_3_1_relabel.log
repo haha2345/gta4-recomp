@@ -1,0 +1,6 @@
+PASS M0.3.1: est_watts=%.3f + real_batt_w=%.3f + current_source/voltage_age_ms + SYSFS_ACL + qa_autopilot_clean_save present, 0 old watts=%.3f bypass=
+2309:                (k == "GTA4_D3D9_API_TELEM_JSON") ||
+2310:                (k == "GTA4_D3D9_TELEM_FLUSH_EVERY_N_FRAMES") ||
+2311:                (k == "GTA4_QA_AUTOPILOT") ||
+2312:                (k == "GTA4_QA_AUTOPILOT_JSON") ||
+3133:            const char *ap_mode = std::getenv("GTA4_QA_AUTOPILOT");

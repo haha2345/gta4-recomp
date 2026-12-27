@@ -16,6 +16,7 @@
 #ifdef GTA4_ENABLE_VULKAN_BACKEND
 
 #include "vulkan_adreno_backend.h"
+#include "d3d9_api_telem.h"
 #include "dxvk_backend.h"
 #include "rp6_glyphs.h"
 #include "../core/gta4_symbols.h"
@@ -10911,6 +10912,7 @@ static void run_rt_mip_selftest_if_requested() {
     }
 
     if (do_occ) {
+        gta4_d3d9_api_telem_enter_selftest();
         /* Save current guest pipeline/RT state with exact priv refcounts */
         const uint32_t sv_rt0  = g_rt_va[0];   if (sv_rt0)  add_priv_ref(sv_rt0);
         const uint32_t sv_ds   = g_cur_ds_va;  if (sv_ds)   add_priv_ref(sv_ds);
@@ -11032,6 +11034,7 @@ static void run_rt_mip_selftest_if_requested() {
         g_rs[RS_STENCILENABLE]    = sv_sten;
         g_rs[RS_COLORWRITEENABLE] = sv_cwe;
         g_rs[RS_SCISSORTESTENABLE]= sv_sct;
+        gta4_d3d9_api_telem_exit_selftest();
     }
 }
 

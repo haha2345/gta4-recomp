@@ -6,6 +6,7 @@
 // gta4-recomp on Retroid Pocket 6 (Snapdragon 8 Gen 2 / Adreno 740).
 
 #include "adreno_driver.h"
+#include "power_telemetry_classifier.h"
 
 #include <android/log.h>
 #include <android/native_window.h>
@@ -21,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <elf.h>
@@ -29,6 +31,7 @@
 #include <fstream>
 #include <jni.h>
 #include <link.h>
+#include <memory>
 #include <mutex>
 #include <pthread.h>
 #include <sched.h>
@@ -86,9 +89,24 @@ __attribute__((weak)) void __llvm_profile_set_filename(const char *);
 __attribute__((weak)) int  __llvm_profile_write_file(void);
 __attribute__((weak)) void __llvm_profile_reset_counters(void);
 __attribute__((weak)) int  gta4_qa_is_outdoor_steady(void);
+__attribute__((weak)) int  gta4_d3d9_api_telem_flush_env(void);
+__attribute__((weak)) int  gta4_qa_autopilot_flush_env(void);
+#ifdef GTA4_LINK_RUNTIME
+void gta4_qa_autopilot_init(void);
+void gta4_qa_autopilot_shutdown(void);
+#endif
 }
 
 namespace {
+
+void FlushQaAndD3d9Telemetry() {
+    if (gta4_d3d9_api_telem_flush_env) {
+        (void)gta4_d3d9_api_telem_flush_env();
+    }
+    if (gta4_qa_autopilot_flush_env) {
+        (void)gta4_qa_autopilot_flush_env();
+    }
+}
 
 std::atomic<int> g_max_run_secs{0};
 std::atomic<int> g_physical_mouse_attached{0};
@@ -226,12 +244,18 @@ std::atomic<int32_t> g_bm_current_ua{0};
 std::atomic<int32_t> g_bm_plugged{0};
 std::atomic<int32_t> g_bm_status{0};        // Android BatteryManager.BATTERY_STATUS_* (3=Discharging, 4=Not charging, 5=Full)
 std::atomic<int32_t> g_bm_temp_deci_c{0};   // Tenths of degree Celsius (e.g., 385 => 38.5C)
+std::atomic<int32_t> g_bm_current_source{0}; // 0=UNAVAILABLE, 1=CURRENT_NOW
+std::atomic<int64_t> g_bm_sample_monotonic_ns{0};
+std::atomic<int64_t> g_bm_voltage_age_ms{-1};
 std::atomic<int> g_telem_last_kgsl_busy{0};
 std::atomic<int> g_telem_last_bypass{0};
 std::atomic<int32_t> g_telem_last_board_mw{0};
 std::atomic<int32_t> g_telem_last_skin_dc{0};
 std::atomic<int32_t> g_telem_last_soc_dc{0};
 std::atomic<bool> g_telem_has_sample{false};
+
+std::mutex g_power_cls_mtx;
+gta4::power::PowerTelemetryClassifier g_power_classifier;
 
 // Sliding window of frame times (us) for live Micro-HUD FPS & P99 calculation (lock-free)
 constexpr size_t kFrameWindowCap = 128;
@@ -389,6 +413,22 @@ void RunAppSandboxDay1ProbeOnce() {
                       !!(hwcap2 & (1UL << 43)),
                       !!(hwcap2 & (1UL << 46)),
                       sysconf(_SC_PAGESIZE), mlock_cur, mlock_max, thp_rc, thp_err, exec_rc, exec_err, iouring_str);
+
+        const auto can_read = [](const char *path) -> int {
+            return (::access(path, R_OK) == 0) ? 1 : 0;
+        };
+        GTA4_JNI_LOGI(
+            "[SYSFS_ACL] batt_current_now=%d batt_voltage_now=%d batt_status=%d batt_temp=%d "
+            "usb_online=%d kgsl_gpubusy=%d kgsl_busy_pct=%d kgsl_clock_mhz=%d thermal_zone0=%d",
+            can_read("/sys/class/power_supply/battery/current_now"),
+            can_read("/sys/class/power_supply/battery/voltage_now"),
+            can_read("/sys/class/power_supply/battery/status"),
+            can_read("/sys/class/power_supply/battery/temp"),
+            can_read("/sys/class/power_supply/usb/online"),
+            can_read("/sys/class/kgsl/kgsl-3d0/gpubusy"),
+            can_read("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage"),
+            can_read("/sys/class/kgsl/kgsl-3d0/clock_mhz"),
+            can_read("/sys/class/thermal/thermal_zone0/temp"));
     });
 }
 
@@ -942,9 +982,22 @@ float ReadSkinTempCelsius() {
 
 struct BoardPowerReading {
     float board_w = 0.0f;
+    float est_w = 0.0f;
+    float real_batt_w = 0.0f;
     float usb_w = 0.0f;
     float batt_w = 0.0f;
-    bool  estimated_bypass = false;
+    double current_ma = 0.0;
+    double voltage_v = 0.0;
+    int64_t raw_current_ua = 0;
+    int64_t voltage_age_ms = -1;
+    bool voltage_stale_warn = false;
+    bool gate_valid = false;
+    bool estimated_bypass = false;
+    int plugged = 0;
+    int batt_status = 0;
+    gta4::power::CurrentSource current_source = gta4::power::CurrentSource::UNAVAILABLE;
+    gta4::power::PowerClass power_class = gta4::power::PowerClass::UNKNOWN_NO_CURRENT;
+    const char *watts_source = "UNAVAILABLE";
 };
 
 CachedSysfsNode g_node_usb_online     {"/sys/class/power_supply/usb/online"};
@@ -1096,50 +1149,94 @@ BoardPowerReading ReadBoardPowerDetailed(int kgsl_busy, float soc_c) {
 
     const int batt_status = ReadBatteryStatusCode(); // 3=Discharging, 4=Not charging, 5=Full
     const int32_t bm_mv = g_bm_voltage_mv.load(std::memory_order_relaxed);
-    const long bm_i_ua = NormalizeCurrentToMicroamps(g_bm_current_ua.load(std::memory_order_relaxed));
+    const int32_t bm_raw_i = g_bm_current_ua.load(std::memory_order_relaxed);
     const int32_t bm_plug = g_bm_plugged.load(std::memory_order_relaxed);
+    const int32_t bm_src_code = g_bm_current_source.load(std::memory_order_relaxed);
+    const int64_t bm_mono_ns = g_bm_sample_monotonic_ns.load(std::memory_order_relaxed);
+    const int64_t bm_v_age_ms = g_bm_voltage_age_ms.load(std::memory_order_relaxed);
+    const int64_t now_ns = MonotonicNowNs();
 
-    long eff_batt_i_ua = 0;
-    double eff_batt_v_v = 0.0;
-    bool have_batt_pair = false;
+    gta4::power::PowerSampleIn in{};
+    in.plugged = (usb_online == 1) ? 1 : bm_plug;
+    in.battery_status = batt_status;
+    in.vendor_bypass_on = false;
+    in.sample_monotonic_ns = (bm_mono_ns > 0) ? bm_mono_ns : now_ns;
+
     if (has_batt_i && has_batt_v && batt_v_uv > 0) {
-        eff_batt_i_ua = NormalizeCurrentToMicroamps(batt_i_ua);
-        eff_batt_v_v = static_cast<double>(batt_v_uv) * 1e-6;
-        have_batt_pair = true;
-    } else if (bm_mv > 0) {
-        eff_batt_i_ua = bm_i_ua;
-        eff_batt_v_v = static_cast<double>(bm_mv) * 1e-3;
-        have_batt_pair = (bm_i_ua != 0);
+        in.raw_current = batt_i_ua;
+        in.raw_voltage = batt_v_uv;
+        in.has_current = true;
+        in.has_voltage = true;
+        in.current_source = gta4::power::CurrentSource::SYSFS;
+        in.voltage_age_ms = 0;
+        in.sample_monotonic_ns = now_ns;
+    } else if (bm_mv > 0 && bm_src_code == static_cast<int32_t>(gta4::power::CurrentSource::CURRENT_NOW)) {
+        in.raw_current = bm_raw_i;
+        in.raw_voltage = bm_mv;
+        in.has_current = true;
+        in.has_voltage = true;
+        in.current_source = gta4::power::CurrentSource::CURRENT_NOW;
+        in.voltage_age_ms = bm_v_age_ms;
+    } else {
+        in.raw_current = 0;
+        in.raw_voltage = (bm_mv > 0) ? bm_mv : 0;
+        in.has_current = false;
+        in.has_voltage = (bm_mv > 0);
+        in.current_source = gta4::power::CurrentSource::UNAVAILABLE;
+        in.voltage_age_ms = bm_v_age_ms;
     }
 
-    const double batt_signed_w = have_batt_pair ? (eff_batt_v_v * static_cast<double>(eff_batt_i_ua) * 1e-6) : 0.0;
-    const double batt_abs_w = std::abs(batt_signed_w);
+    const bool have_usb_power = (usb_online == 1 && usb_v_uv > 0 && usb_i_ua > 0);
+    const bool need_synthetic_est = !have_usb_power &&
+        (!in.has_current || in.current_source == gta4::power::CurrentSource::UNAVAILABLE ||
+         !in.has_voltage || in.plugged != 0);
+    const float est_w = need_synthetic_est ? EstimateSm8850pBypassBoardWatts(kgsl_busy, soc_c) : 0.0f;
+    // Never mark real battery discharge as synthetic; only mark when board_w relies on EstimateSm8850pBypassBoardWatts.
+    in.using_synthetic_est = false;
 
-    if (usb_online == 1 && usb_v_uv > 0 && usb_i_ua > 0) {
+    gta4::power::PowerSampleOut cls_out{};
+    {
+        std::lock_guard<std::mutex> lk(g_power_cls_mtx);
+        cls_out = g_power_classifier.Classify(in);
+    }
+
+    r.raw_current_ua = in.raw_current;
+    r.current_ma = cls_out.current_ma;
+    r.voltage_v = cls_out.voltage_v;
+    r.real_batt_w = static_cast<float>(cls_out.real_batt_w);
+    r.est_w = est_w;
+    r.voltage_age_ms = cls_out.voltage_age_ms;
+    r.voltage_stale_warn = cls_out.voltage_stale_warn;
+    r.current_source = cls_out.current_source;
+    r.power_class = cls_out.power_class;
+    r.watts_source = cls_out.watts_source;
+    r.gate_valid = cls_out.gate_valid;
+    r.plugged = in.plugged;
+    r.batt_status = batt_status;
+    r.batt_w = static_cast<float>(cls_out.signed_batt_w);
+    // Only true when the 60s quiet-window classifier verifies BYPASS_ACTIVE.
+    r.estimated_bypass = (cls_out.power_class == gta4::power::PowerClass::BYPASS_ACTIVE);
+
+    if (have_usb_power) {
         const double usb_vsys_w = (static_cast<double>(usb_v_uv) * static_cast<double>(usb_i_ua) / 1e12) * 0.92;
-        const double board_w = std::max(0.1, usb_vsys_w - batt_signed_w);
+        const double board_w = std::max(0.1, usb_vsys_w - cls_out.signed_batt_w);
         r.usb_w = static_cast<float>(usb_vsys_w);
-        r.batt_w = static_cast<float>(batt_signed_w);
         r.board_w = static_cast<float>(board_w);
-        r.estimated_bypass = false;
-    } else if ((bm_plug == 0 || (batt_status == 3 && batt_abs_w >= 1.2)) && have_batt_pair && batt_abs_w > 0.05) {
+    } else if (in.plugged == 0 && cls_out.current_source != gta4::power::CurrentSource::UNAVAILABLE &&
+               cls_out.real_batt_w > 0.05) {
         r.usb_w = 0.0f;
-        r.batt_w = -static_cast<float>(batt_abs_w);
-        r.board_w = static_cast<float>(batt_abs_w);
-        r.estimated_bypass = false;
-    } else if (bm_plug != 0 || batt_status == 4 || batt_status == 5 || usb_online == 1) {
+        r.batt_w = -static_cast<float>(cls_out.real_batt_w);
+        r.board_w = static_cast<float>(cls_out.real_batt_w);
+    } else if (need_synthetic_est) {
         r.usb_w = 0.0f;
-        r.batt_w = static_cast<float>(batt_signed_w);
-        r.board_w = EstimateSm8850pBypassBoardWatts(kgsl_busy, soc_c);
-        r.estimated_bypass = true;
-    } else if (have_batt_pair) {
-        r.usb_w = 0.0f;
-        r.batt_w = static_cast<float>(batt_signed_w);
-        r.board_w = static_cast<float>(batt_abs_w);
-        r.estimated_bypass = false;
+        r.board_w = est_w;
+        if (cls_out.current_source == gta4::power::CurrentSource::UNAVAILABLE) {
+            r.watts_source = "EST_SYNTHETIC";
+            r.gate_valid = false;
+        }
     } else {
-        r.board_w = EstimateSm8850pBypassBoardWatts(kgsl_busy, soc_c);
-        r.estimated_bypass = true;
+        r.usb_w = 0.0f;
+        r.board_w = static_cast<float>(cls_out.real_batt_w);
     }
     return r;
 }
@@ -1295,6 +1392,257 @@ void ApplyPresetToFixes(int preset_mode, int aa_mode, int shadow_filter, bool ap
     (void)preset_mode; (void)aa_mode; (void)shadow_filter; (void)apply_guest_tables;
 #endif
 }
+
+// Lock-free 1 Hz SPSC JSONL ring recorder for Spike 1 unplugged power SOP (M0.3.4)
+class PowerSopRingRecorder {
+public:
+    static constexpr size_t kCap = 8192u;
+    static constexpr size_t kLineMax = 768u;
+    static constexpr int64_t kUnplugSteadyNs = 3'000'000'000LL;
+    static constexpr int64_t kFsyncIntervalNs = 10'000'000'000LL;
+
+    enum class Phase : int {
+        IDLE = 0,
+        ARMED_WAITING_UNPLUG = 1,
+        WARMUP = 2,
+        CAPTURE = 3,
+        DONE = 4,
+    };
+
+    static const char *PhaseName(Phase p) {
+        switch (p) {
+            case Phase::ARMED_WAITING_UNPLUG: return "ARMED_WAITING_UNPLUG";
+            case Phase::WARMUP:               return "WARMUP";
+            case Phase::CAPTURE:              return "CAPTURE";
+            case Phase::DONE:                 return "DONE";
+            case Phase::IDLE:
+            default:                          return "IDLE";
+        }
+    }
+
+    void Arm(const std::string &tag, int warmup_s, int capture_s, const std::string &game_dir) {
+        CloseFile();
+        std::lock_guard<std::mutex> lk(cfg_mtx_);
+        if (!slots_) {
+            slots_ = std::make_unique<LineSlot[]>(kCap);
+        }
+        std::string safe_tag = tag.empty() ? "sop" : tag;
+        for (char &ch : safe_tag) {
+            if (!std::isalnum(static_cast<unsigned char>(ch)) && ch != '_' && ch != '-') ch = '_';
+        }
+        const std::string base_dir = game_dir.empty() ? "/sdcard/Download/GTAIV" : game_dir;
+        const std::string telem_dir = JoinPath(base_dir, "_y700_userdata/telemetry");
+        (void)EnsureDir(telem_dir);
+        char utc_buf[32]{};
+        const time_t now_t = ::time(nullptr);
+        struct tm utc_tm{};
+        ::gmtime_r(&now_t, &utc_tm);
+        std::strftime(utc_buf, sizeof(utc_buf), "%Y%m%dT%H%M%SZ", &utc_tm);
+        file_path_ = JoinPath(telem_dir, "power_run_" + safe_tag + "_" + utc_buf + ".jsonl");
+        warmup_s_ = (warmup_s > 0) ? warmup_s : 900;
+        capture_s_ = (capture_s > 0) ? capture_s : 900;
+        deviations_.clear();
+        unplug_steady_active_ = false;
+        unplug_steady_start_ns_ = 0;
+        phase_start_ns_ = 0;
+        last_fsync_ns_ = 0;
+        head_.store(0u, std::memory_order_relaxed);
+        tail_.store(0u, std::memory_order_relaxed);
+        phase_.store(static_cast<int>(Phase::ARMED_WAITING_UNPLUG), std::memory_order_release);
+        GTA4_JNI_LOGI("[POWER_SOP] Armed: path=%s warmup_s=%d capture_s=%d phase=ARMED_WAITING_UNPLUG",
+                      file_path_.c_str(), warmup_s_, capture_s_);
+    }
+
+    bool IsArmedOrActive() const {
+        const Phase p = static_cast<Phase>(phase_.load(std::memory_order_acquire));
+        return p != Phase::IDLE && p != Phase::DONE;
+    }
+
+    void RecordTick(int64_t now_ns, uint32_t frame_num, float fps, float p99_ms,
+                    const BoardPowerReading &pwr, float soc_c, float skin_c,
+                    int kgsl_mhz, int kgsl_busy) {
+        Phase cur = static_cast<Phase>(phase_.load(std::memory_order_acquire));
+        if (cur == Phase::IDLE || cur == Phase::DONE) return;
+
+        std::lock_guard<std::mutex> lk(cfg_mtx_);
+        cur = static_cast<Phase>(phase_.load(std::memory_order_relaxed));
+        if (cur == Phase::IDLE || cur == Phase::DONE) return;
+
+        if (cur == Phase::ARMED_WAITING_UNPLUG) {
+            if (pwr.plugged == 0) {
+                if (!unplug_steady_active_) {
+                    unplug_steady_active_ = true;
+                    unplug_steady_start_ns_ = now_ns;
+                } else if (now_ns - unplug_steady_start_ns_ >= kUnplugSteadyNs) {
+                    cur = Phase::WARMUP;
+                    phase_start_ns_ = now_ns;
+                    phase_.store(static_cast<int>(cur), std::memory_order_release);
+                    EnsureFileOpenLocked();
+                    GTA4_JNI_LOGI("[POWER_SOP] Unplugged steady 3s -> WARMUP (%ds)", warmup_s_);
+                }
+            } else {
+                unplug_steady_active_ = false;
+                unplug_steady_start_ns_ = 0;
+            }
+        } else if (cur == Phase::WARMUP) {
+            if (pwr.plugged != 0) AddDeviationLocked("plugged_during_warmup");
+            if (now_ns - phase_start_ns_ >= static_cast<int64_t>(warmup_s_) * 1'000'000'000LL) {
+                cur = Phase::CAPTURE;
+                phase_start_ns_ = now_ns;
+                phase_.store(static_cast<int>(cur), std::memory_order_release);
+                GTA4_JNI_LOGI("[POWER_SOP] WARMUP done -> CAPTURE (%ds)", capture_s_);
+            }
+        } else if (cur == Phase::CAPTURE) {
+            if (pwr.plugged != 0) AddDeviationLocked("plugged_during_capture");
+            if (now_ns - phase_start_ns_ >= static_cast<int64_t>(capture_s_) * 1'000'000'000LL) {
+                cur = Phase::DONE;
+                phase_.store(static_cast<int>(cur), std::memory_order_release);
+                GTA4_JNI_LOGI("[POWER_SOP] CAPTURE done -> DONE");
+            }
+        }
+
+        if (!slots_) return;
+        std::string dev_json = "[";
+        for (size_t i = 0; i < deviations_.size(); ++i) {
+            if (i > 0) dev_json += ",";
+            dev_json += "\"";
+            dev_json += deviations_[i];
+            dev_json += "\"";
+        }
+        dev_json += "]";
+
+        char utc_buf[32]{};
+        const time_t now_t = ::time(nullptr);
+        struct tm utc_tm{};
+        ::gmtime_r(&now_t, &utc_tm);
+        std::strftime(utc_buf, sizeof(utc_buf), "%Y-%m-%dT%H:%M:%SZ", &utc_tm);
+
+        const float batt_c = static_cast<float>(g_bm_temp_deci_c.load(std::memory_order_relaxed)) / 10.0f;
+        const size_t head = head_.load(std::memory_order_relaxed);
+        const size_t tail = tail_.load(std::memory_order_acquire);
+        if (head - tail < kCap) {
+            LineSlot &slot = slots_[head % kCap];
+            const int n = std::snprintf(
+                slot.data, kLineMax,
+                "{\"ts_utc\":\"%s\",\"ts_mono_ns\":%lld,\"frame\":%u,\"fps\":%.2f,\"p99_ms\":%.2f,"
+                "\"sop_phase\":\"%s\",\"sop_deviations\":%s,\"plugged\":%d,\"batt_status\":%d,"
+                "\"raw_current_ua\":%lld,\"current_ma\":%.3f,\"voltage_v\":%.4f,\"voltage_age_ms\":%lld,"
+                "\"voltage_stale_warn\":%s,\"real_batt_w\":%.4f,\"est_watts\":%.4f,"
+                "\"watts_source\":\"%s\",\"current_source\":\"%s\",\"power_class\":\"%s\","
+                "\"gate_valid\":%s,\"soc_c\":%.1f,\"skin_c\":%.1f,\"batt_c\":%.1f,"
+                "\"kgsl_mhz\":%d,\"kgsl_busy\":%d}\n",
+                utc_buf,
+                static_cast<long long>(now_ns),
+                frame_num,
+                fps,
+                p99_ms,
+                PhaseName(cur),
+                dev_json.c_str(),
+                pwr.plugged,
+                pwr.batt_status,
+                static_cast<long long>(pwr.raw_current_ua),
+                pwr.current_ma,
+                pwr.voltage_v,
+                static_cast<long long>(pwr.voltage_age_ms),
+                pwr.voltage_stale_warn ? "true" : "false",
+                pwr.real_batt_w,
+                pwr.est_w,
+                pwr.watts_source,
+                gta4::power::CurrentSourceName(pwr.current_source),
+                gta4::power::PowerClassName(pwr.power_class),
+                pwr.gate_valid ? "true" : "false",
+                soc_c,
+                skin_c,
+                batt_c,
+                kgsl_mhz,
+                kgsl_busy);
+            if (n > 0) {
+                slot.len = std::min<size_t>(static_cast<size_t>(n), kLineMax - 1u);
+                head_.store(head + 1u, std::memory_order_release);
+            }
+        }
+        DrainLocked(now_ns, cur == Phase::DONE);
+    }
+
+    void FlushAndSync() {
+        std::lock_guard<std::mutex> lk(cfg_mtx_);
+        DrainLocked(MonotonicNowNs(), true);
+    }
+
+private:
+    struct LineSlot {
+        char data[kLineMax]{};
+        size_t len = 0;
+    };
+
+    void EnsureFileOpenLocked() {
+        if (fd_ >= 0 || file_path_.empty()) return;
+        fd_ = ::open(file_path_.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+        if (fd_ < 0) {
+            GTA4_JNI_LOGW("[POWER_SOP] open(%s) failed errno=%d", file_path_.c_str(), errno);
+        }
+    }
+
+    void AddDeviationLocked(const char *tag) {
+        for (const auto &d : deviations_) {
+            if (d == tag) return;
+        }
+        deviations_.emplace_back(tag);
+    }
+
+    void DrainLocked(int64_t now_ns, bool force_fsync) {
+        if (fd_ < 0) {
+            if (phase_.load(std::memory_order_relaxed) == static_cast<int>(Phase::WARMUP) ||
+                phase_.load(std::memory_order_relaxed) == static_cast<int>(Phase::CAPTURE) ||
+                phase_.load(std::memory_order_relaxed) == static_cast<int>(Phase::DONE)) {
+                EnsureFileOpenLocked();
+            }
+            if (fd_ < 0) return;
+        }
+        size_t tail = tail_.load(std::memory_order_relaxed);
+        const size_t head = head_.load(std::memory_order_acquire);
+        bool wrote_any = false;
+        while (tail < head) {
+            const LineSlot &slot = slots_[tail % kCap];
+            if (slot.len > 0) {
+                (void)::write(fd_, slot.data, slot.len);
+                wrote_any = true;
+            }
+            ++tail;
+        }
+        tail_.store(tail, std::memory_order_release);
+        if ((wrote_any && (last_fsync_ns_ == 0 || now_ns - last_fsync_ns_ >= kFsyncIntervalNs)) || force_fsync) {
+            (void)::fsync(fd_);
+            last_fsync_ns_ = now_ns;
+        }
+    }
+
+    void CloseFile() {
+        std::lock_guard<std::mutex> lk(cfg_mtx_);
+        if (fd_ >= 0) {
+            (void)::fsync(fd_);
+            ::close(fd_);
+            fd_ = -1;
+        }
+    }
+
+    std::mutex cfg_mtx_;
+    std::unique_ptr<LineSlot[]> slots_;
+    std::atomic<size_t> head_{0};
+    std::atomic<size_t> tail_{0};
+    std::atomic<int> phase_{0};
+    std::string file_path_;
+    std::vector<std::string> deviations_;
+    int warmup_s_ = 900;
+    int capture_s_ = 900;
+    int fd_ = -1;
+    bool unplug_steady_active_ = false;
+    int64_t unplug_steady_start_ns_ = 0;
+    int64_t phase_start_ns_ = 0;
+    int64_t last_fsync_ns_ = 0;
+};
+
+PowerSopRingRecorder g_power_sop_recorder;
 
 void StopTelemetryThread() {
     std::lock_guard<std::mutex> lk(g_telem_mtx);
@@ -1553,11 +1901,13 @@ void StartTelemetryThread() {
             }
 #endif
             GTA4_JNI_LOGI(
-                "[RP6_TELEM] frame=%u fps=%.2f p99_ms=%.2f watts=%.3f bypass=%d therm_stage=%d fps_cap=%d drs=%u%% "
+                "[RP6_TELEM] frame=%u fps=%.2f p99_ms=%.2f est_watts=%.3f real_batt_w=%.3f watts_source=%s power_class=%s bypass=%d therm_stage=%d fps_cap=%d drs=%u%% "
                 "usb_w=%.3f batt_w=%.3f soc_c=%.1f skin_c=%.1f cpu7_mhz=%d cpu6_mhz=%d cpu0_mhz=%d headroom=%.2f kgsl_mhz=%d kgsl_busy=%d "
                 "gpu_ms=%.2f gbuf_ms=%.2f p6_max=%d p6_min=%d adpf_rc=%d adpf_rate_us=%lld "
-                "cpu5_mhz=%d cpu4_mhz=%d p0_max=%d p0_min=%d oryon_mode=%d render_cpu_ms=%.2f",
-                frame_num, fps, p99_ms, pwr.board_w, pwr.estimated_bypass ? 1 : 0, therm_stage, eff_cap,
+                "cpu5_mhz=%d cpu4_mhz=%d p0_max=%d p0_min=%d oryon_mode=%d render_cpu_ms=%.2f "
+                "current_source=%s voltage_age_ms=%lld",
+                frame_num, fps, p99_ms, pwr.est_w, pwr.real_batt_w, pwr.watts_source,
+                gta4::power::PowerClassName(pwr.power_class), pwr.estimated_bypass ? 1 : 0, therm_stage, eff_cap,
 #ifdef GTA4_LINK_RUNTIME
                 gta4_d3d9_get_drs_pct(),
 #else
@@ -1567,7 +1917,14 @@ void StartTelemetryThread() {
                 gpu_ms, gbuf_ms, p6_max_mhz, p6_min_mhz, adpf_rc,
                 static_cast<long long>(g_adpf_pref_rate_ns.load(std::memory_order_relaxed) / 1000LL),
                 cpu5_mhz, cpu4_mhz, p0_max_mhz, p0_min_mhz, oryon_mode,
-                live_tel.avg_cpu_frame_ms);
+                live_tel.avg_cpu_frame_ms,
+                gta4::power::CurrentSourceName(pwr.current_source),
+                static_cast<long long>(pwr.voltage_age_ms));
+
+            if (g_power_sop_recorder.IsArmedOrActive()) {
+                g_power_sop_recorder.RecordTick(
+                    MonotonicNowNs(), frame_num, fps, p99_ms, pwr, soc_c, skin_c, kgsl_mhz, kgsl_busy);
+            }
 
 #ifdef GTA4_LINK_RUNTIME
             {
@@ -1619,12 +1976,15 @@ void StartTelemetryThread() {
             const int elapsed_run_s = static_cast<int>((MonotonicNowNs() - run_start_ns) / 1000000000LL);
             if (max_s > 0 && elapsed_run_s >= max_s) {
                 FlushPgoProfileAtomic("max_run_secs");
+                g_power_sop_recorder.FlushAndSync();
+                FlushQaAndD3d9Telemetry();
                 GTA4_JNI_LOGW("[THERM_GUARD] Reached max_run_secs=%d (<=600s 10-min safety limit); auto-exiting process now.",
                               max_s);
                 _exit(0);
             }
         }
         FlushPgoProfileAtomic("stop_telem");
+        g_power_sop_recorder.FlushAndSync();
         if (thermal_mgr && g_adpf.thermal_release) {
             g_adpf.thermal_release(thermal_mgr);
         }
@@ -1950,6 +2310,10 @@ void ApplyAllowListedDxvkEnvLocked(const std::string &env_spec) {
                 (k.rfind("GTA4_SKIP_", 0) == 0) ||
                 (k == "GTA4_LOAD_SAVE") ||
                 (k.rfind("GTA4_QA_", 0) == 0) ||
+                (k == "GTA4_D3D9_API_TELEM_JSON") ||
+                (k == "GTA4_D3D9_TELEM_FLUSH_EVERY_N_FRAMES") ||
+                (k == "GTA4_QA_AUTOPILOT") ||
+                (k == "GTA4_QA_AUTOPILOT_JSON") ||
                 (k == "GTA4_PREFER_VANILLA_SHADERS") ||
                 (k == "GTA4_BACKEND") ||
                 (k == "GTA4_PGO_SCENE_TAG") ||
@@ -2268,6 +2632,8 @@ Java_com_gta4recomp_MainActivity_nativePause(
     }
 #endif
     if (paused) {
+        FlushQaAndD3d9Telemetry();
+        g_power_sop_recorder.FlushAndSync();
         {
             std::unique_lock<std::mutex> surf_lk(g_surface_mutex);
             g_surface_cv.notify_all();
@@ -2505,8 +2871,7 @@ Java_com_gta4recomp_MainActivity_nativeStartGame(
     const std::string internal_dir = JStringToStd(env, jInternalDataDir);
     const int episode = std::clamp(static_cast<int>(jEpisode), 0, 2);
     int preset = std::clamp(static_cast<int>(jPresetMode), 0, 2);
-    const bool bypass_active_init = (ReadBatteryStatusCode() == 4 ||
-                                     g_telem_last_bypass.load(std::memory_order_relaxed) == 1);
+    const bool bypass_active_init = (g_telem_last_bypass.load(std::memory_order_relaxed) == 1);
     const char *auto_bypass_env = std::getenv("GTA4_AUTO_BYPASS_PRESET");
     if (preset == 0 && bypass_active_init && auto_bypass_env && auto_bypass_env[0] == '1') {
         preset = 2;
@@ -2746,6 +3111,8 @@ Java_com_gta4recomp_MainActivity_nativeStartGame(
         const std::string save_dir = JoinPath(docs_dir, "Rockstar Games/GTA IV/savegames");
         EnsureDir(writable_dir);
         EnsureDir(save_dir);
+        EnsureDir(JoinPath(game_dir, "_y700_userdata"));
+        EnsureDir(JoinPath(game_dir, "_y700_userdata/telemetry"));
 
         if ((preset == 0 || preset == 1 || preset == 2) && !std::getenv("GTA4_KEEP_SETTINGS_CFG")) {
             const std::string stale_local_cfg = JoinPath(
@@ -2766,6 +3133,30 @@ Java_com_gta4recomp_MainActivity_nativeStartGame(
         gta4_win32_set_game_dir(game_dir.c_str());
         gta4_win32_set_writable_base_dir(writable_dir.c_str());
         gta4_win32_set_docs_dir(docs_dir.c_str());
+        {
+            const char *ap_mode = std::getenv("GTA4_QA_AUTOPILOT");
+            if (ap_mode && ap_mode[0] != '\0' &&
+                std::strcmp(ap_mode, "off") != 0 &&
+                std::strcmp(ap_mode, "0") != 0) {
+                const std::string ap_clean_save = JoinPath(internal_dir, "qa_autopilot_clean_save");
+                EnsureDir(ap_clean_save);
+                DIR *d = ::opendir(ap_clean_save.c_str());
+                if (d) {
+                    struct dirent *ent = nullptr;
+                    while ((ent = ::readdir(d)) != nullptr) {
+                        if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) continue;
+                        const std::string fp = JoinPath(ap_clean_save, ent->d_name);
+                        (void)::unlink(fp.c_str());
+                    }
+                    ::closedir(d);
+                }
+                gta4_win32_set_save_override_dir(ap_clean_save.c_str());
+                GTA4_JNI_LOGI("[QA_AUTOPILOT] Isolated clean save override dir -> %s", ap_clean_save.c_str());
+            } else {
+                gta4_win32_set_save_override_dir("");
+            }
+        }
+        gta4_qa_autopilot_init();
         gta4_win32_set_exe_path("C:\\GTAIV\\GTAIV.exe");
         gta4_trilogy_set_episode(static_cast<gta4_episode_t>(episode));
         const char *ep_arg = (episode == 1) ? "--episode=tlad"
@@ -2943,6 +3334,9 @@ Java_com_gta4recomp_MainActivity_nativeStartGame(
 
         gta4_win32_request_process_exit(0);
         gta4_win32_shutdown();
+        FlushQaAndD3d9Telemetry();
+        gta4_qa_autopilot_shutdown();
+        g_power_sop_recorder.FlushAndSync();
         gta4_d3d9_print_stats();
         ExtractAndLogBenchmarkResults(docs_dir, game_dir);
         gta4_d3d9_set_pre_exit_hook(nullptr);
@@ -3134,12 +3528,25 @@ Java_com_gta4recomp_MainActivity_nativeOnKey(
 JNIEXPORT void JNICALL
 Java_com_gta4recomp_MainActivity_nativeUpdateBatteryTelemetry(
     JNIEnv * /*env*/, jobject /*thiz*/,
-    jint voltageMv, jint currentUa, jint plugged, jint status, jint tempDeciC) {
+    jint voltageMv, jint currentUa, jint plugged, jint status, jint tempDeciC,
+    jint currentSource, jlong sampleMonotonicNs, jlong voltageAgeMs) {
     if (voltageMv > 0) g_bm_voltage_mv.store(static_cast<int32_t>(voltageMv), std::memory_order_relaxed);
     g_bm_current_ua.store(static_cast<int32_t>(currentUa), std::memory_order_relaxed);
     if (plugged >= 0) g_bm_plugged.store(static_cast<int32_t>(plugged), std::memory_order_relaxed);
     if (status > 0) g_bm_status.store(static_cast<int32_t>(status), std::memory_order_relaxed);
     if (tempDeciC >= 50 && tempDeciC <= 650) g_bm_temp_deci_c.store(static_cast<int32_t>(tempDeciC), std::memory_order_relaxed);
+    g_bm_current_source.store(static_cast<int32_t>(currentSource), std::memory_order_relaxed);
+    g_bm_sample_monotonic_ns.store(static_cast<int64_t>(sampleMonotonicNs), std::memory_order_relaxed);
+    g_bm_voltage_age_ms.store(static_cast<int64_t>(voltageAgeMs), std::memory_order_relaxed);
+}
+
+JNIEXPORT void JNICALL
+Java_com_gta4recomp_MainActivity_nativeConfigurePowerSop(
+    JNIEnv *env, jobject /*thiz*/,
+    jstring jTag, jint warmupS, jint captureS, jstring jGameDir) {
+    const std::string tag = JStringToStd(env, jTag);
+    const std::string game_dir = JStringToStd(env, jGameDir);
+    g_power_sop_recorder.Arm(tag, static_cast<int>(warmupS), static_cast<int>(captureS), game_dir);
 }
 
 JNIEXPORT void JNICALL

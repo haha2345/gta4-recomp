@@ -1,0 +1,17 @@
+{
+  "schema_version": "2.1.0",
+  "input": "build/android_arm64/gta4-recomp-y700.apk",
+  "input_kind": "apk",
+  "so_member": "lib/arm64-v8a/libgta4recomp.so",
+  "so_bytes": 56734592,
+  "isa_script": "tools/qa/check_y700_arm64_isa.sh",
+  "isa_exit_code": 0,
+  "isa_output": "[PASS] libgta4recomp.so: SVE=0 MOPS=0 CSSC=0 (insns=12591619)",
+  "sve": 0,
+  "mops": 0,
+  "cssc": 0,
+  "defined_dynamic_symbols": 233,
+  "bionic_collisions": 0,
+  "bionic_collision_symbols": [],
+  "pass": true
+}

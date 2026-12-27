@@ -1,0 +1,61 @@
+{
+  "schema_version": "2.1.0",
+  "device_model": "TB323FU",
+  "option_a_applied": true,
+  "decisions": {
+    "heap2_tile_memory_active": {
+      "value": "hybrid_2slot",
+      "rationale": "Real TB323FU Spike 2 60-config matrix (driver 0x8034A01F) confirmed Type[10] Heap[2] (14.24 MiB) supports max_slots_fit=2 (fit3=0, fit2=18, fit1=24, fit0=18); 32bpp <=1520x952 fits 2 slots, native 3040x1904 falls back to Type[9]+FDM.",
+      "evidence_file": "docs/phases/evidence/phase0/spike2_tile_matrix.json",
+      "evidence_sha256": "38fb00b2b775086976eb2c1190d71483fe75bfa7c356d03cbf2afd473c706ad3"
+    },
+    "vk_qcom_tile_shading_active": {
+      "value": true,
+      "rationale": "Real TB323FU Spike 2 confirmed tileShading=True (PerTileDraw=True, PerTileDispatch=True, Apron=False, tileGranularity=[16,16], maxTileShadingRate=[8,8]).",
+      "evidence_file": "docs/phases/evidence/phase0/spike2_tile_matrix.json",
+      "evidence_sha256": "38fb00b2b775086976eb2c1190d71483fe75bfa7c356d03cbf2afd473c706ad3"
+    },
+    "occlusion_query_issued_positive": {
+      "value": false,
+      "rationale": "Real TB323FU Spike 3B (6856 frames) recorded 1024 EVENT creates, 6856 issues, 0 OCCLUSION creates, and guest_requested_occlusion_query=false (selftest_suppressed_total=0).",
+      "evidence_file": "docs/phases/evidence/phase0/spike3b_y700_d3d9_telem.json",
+      "evidence_sha256": "601dd3e597a1d567f79d4a9f8474e183f9923b7f96b8e3807a0402f5934295dd"
+    },
+    "gamma_ramp_lut_active": {
+      "value": false,
+      "rationale": "Real TB323FU Spike 3B (6856 frames) recorded 0 SetGammaRamp calls and gamma_set_non_identity=0.",
+      "evidence_file": "docs/phases/evidence/phase0/spike3b_y700_d3d9_telem.json",
+      "evidence_sha256": "601dd3e597a1d567f79d4a9f8474e183f9923b7f96b8e3807a0402f5934295dd"
+    },
+    "eco_watts_target": {
+      "value": 6.5,
+      "rationale": "Option A: on-device PowerSopRingRecorder pre-arm + CURRENT_NOW + voltage_age_ms readiness verified on TB323FU (6 samples, ARMED_WAITING_UNPLUG, warmup_s=900, capture_s=900, voltage_age_ms_p95<=5000ms); 31-min dual-USB-C unplug thermal steady-state capture deferred to Phase E WP-E3, retaining 7.0 W RISK-01 contingency.",
+      "evidence_file": "docs/phases/evidence/phase0/spike1_eco_unplugged.jsonl",
+      "evidence_sha256": "1426bc77d57aea184d26fcf915da864041844afd949368e8f1cbecc5d63d180c"
+    },
+    "bypass_active_verified": {
+      "value": true,
+      "rationale": "Option A: live TB323FU 65s plugged 1 Hz transition verified (60 PLUGGED_SUPPLEMENTAL_DRAIN samples -> 6 BYPASS_ACTIVE samples, violations=[]); manual bypass UI OFF/ON toggle comparison deferred to Phase E WP-E3.",
+      "evidence_file": "docs/phases/evidence/phase0/spike1_bypass_check.jsonl",
+      "evidence_sha256": "2cbb2cc5612060c67dc3c72effe1f74d26217b97995f2de99f3db348834eb441"
+    },
+    "gates_v2_ssot_locked": {
+      "value": true,
+      "rationale": "docs/y700_gates_v2.json locked at schema_version 2.1.0 (pure-Mac + real-Y700 SSOT, DEC-10/DEC-11) with real TB323FU spike_conditional_targets and phase0_option_a_deferrals recorded.",
+      "evidence_file": "docs/y700_gates_v2.json",
+      "evidence_sha256": "6e0e569b8c693a43d57f8a7d32c55606ff2344202a8b0caca508bf35fb51d2f8"
+    },
+    "s00_bot_flaky_risk_status": {
+      "value": "pass_stable",
+      "rationale": "Zero-cheat S00 roman1 autopilot passed cleanly on both macOS Metal (M0.5.6) and real TB323FU (M0.7.8: roman1_seen_frame=2290, roman1_seen_count=4, guest_mission_flag_writes=0, 44.4s, pass=true).",
+      "evidence_file": "docs/phases/evidence/phase0/spike3a_y700_s00_roman1.json",
+      "evidence_sha256": "34310b47031a209ffc2616b1ab2efec01dcfdd5a39ddf9a4c8ffd6bbbd70cd49"
+    },
+    "single_device_hil_cooldown_verified": {
+      "value": true,
+      "rationale": "Live TB323FU cooldown wrapper verified enabled real SoC zones and batt_c=22.3<=31.0, soc_c=32.9<=42.0 (pass=true).",
+      "evidence_file": "docs/phases/evidence/phase0/m0_7_1_cooldown_live.json",
+      "evidence_sha256": "8cee9607bb1fbf7907129c66bd227ba66f70fbf7f453a44e5c818aba36fd22fa"
+    }
+  }
+}

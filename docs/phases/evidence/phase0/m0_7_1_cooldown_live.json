@@ -1,0 +1,9 @@
+{
+  "schema_version": "2.1.0",
+  "model": "TB323FU",
+  "batt_c": 22.3,
+  "batt_c_max": 31.0,
+  "soc_c": 32.9,
+  "soc_c_max": 42.0,
+  "pass": true
+}

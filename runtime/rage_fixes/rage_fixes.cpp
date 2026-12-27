@@ -74,6 +74,7 @@ static atomic_int g_last_dt_bits(0); /* IEEE-754 float bits */
 #if !defined(_WIN32)
 extern "C" int gta4_d3d9_get_frame_pacer(void) __attribute__((weak));
 extern "C" void gta4_input_push_mouse_delta(float dx, float dy, uint8_t buttons_mask, float wheel_delta) __attribute__((weak));
+extern "C" void gta4_input_set_pad_connected(int pad_idx, int connected) __attribute__((weak));
 extern "C" void gta4_user32_get_display_size(uint32_t *out_w, uint32_t *out_h) __attribute__((weak));
 extern "C" {
 #pragma weak gta4_d3d9_set_drs_tier
@@ -2057,6 +2058,12 @@ static void update_touch_context_snapshot(void)
 static int parse_load_save_slot(const char *spec)
 {
     if (!spec || !spec[0]) return -2; /* disabled */
+    if (strcasecmp(spec, "off") == 0 ||
+        strcasecmp(spec, "none") == 0 ||
+        strcasecmp(spec, "false") == 0 ||
+        strcasecmp(spec, "disabled") == 0) {
+        return -2; /* explicitly disabled */
+    }
     if (strcasecmp(spec, "continue") == 0 ||
         strcasecmp(spec, "latest") == 0 ||
         strcasecmp(spec, "auto") == 0) {
@@ -2169,6 +2176,7 @@ static void maybe_advance_direct_save_autoload(uint32_t present_count)
     static uint32_t s_stage1_frames = 0u;
     static int s_frontend_exited = 0;
     static int s_slot_pinned = 0;
+    static int s_pad_ensured = 0;
     if (present_count == 1u) {
         s_stage = 0;
         s_ready_frames = 0u;
@@ -2176,6 +2184,7 @@ static void maybe_advance_direct_save_autoload(uint32_t present_count)
         s_stage1_frames = 0u;
         s_frontend_exited = 0;
         s_slot_pinned = 0;
+        s_pad_ensured = 0;
         g_autoload_transition_loading.store(0, std::memory_order_release);
     }
     if (s_stage >= 2 || !g_gta4_mem_base) {
@@ -2187,6 +2196,12 @@ static void maybe_advance_direct_save_autoload(uint32_t present_count)
         g_autoload_transition_loading.store(0, std::memory_order_release);
         return; /* normal manual launch -> stay on frontend menu */
     }
+    if (!s_pad_ensured) {
+        s_pad_ensured = 1;
+        if (gta4_input_set_pad_connected) {
+            gta4_input_set_pad_connected(0, 1);
+        }
+    }
 
     int prot = 0;
     const int rw = (GTA4_PROT_READ | GTA4_PROT_WRITE);
@@ -2196,13 +2211,16 @@ static void maybe_advance_direct_save_autoload(uint32_t present_count)
         return;
     }
 
-    uint8_t legal_done = 0u, pause_flag = 0u, load_d2 = 0u, load_d5 = 0u;
-    uint32_t pause_mode = 0u, ped_va = 0u;
+    uint8_t legal_done = 0u, pause_flag = 0u, load_d2 = 0u, load_d5 = 0u, fe_active = 0u;
+    uint32_t pause_mode = 0u, ped_va = 0u, enum_stage = 0u, autoload_substate = 0u;
     if (gta4_mem_query(GVA(0x02246F36u), NULL, NULL, &prot) == 1 && (prot & GTA4_PROT_READ)) {
         legal_done = rd8(GVA(0x02246F36u));
     }
     if (gta4_mem_query(GVA(0x01AF09F6u), NULL, NULL, &prot) == 1 && (prot & GTA4_PROT_READ)) {
         pause_flag = rd8(GVA(0x01AF09F6u));
+    }
+    if (gta4_mem_query(GVA(0x01B1DC61u), NULL, NULL, &prot) == 1 && (prot & GTA4_PROT_READ)) {
+        fe_active = rd8(GVA(0x01B1DC61u));
     }
     if (gta4_mem_query(GVA(0x01B066D2u), NULL, NULL, &prot) == 1 && (prot & GTA4_PROT_READ)) {
         load_d2 = rd8(GVA(0x01B066D2u));
@@ -2212,6 +2230,12 @@ static void maybe_advance_direct_save_autoload(uint32_t present_count)
     }
     if (gta4_mem_query(GVA(0x01AF0C24u), NULL, NULL, &prot) == 1 && (prot & rw) == rw) {
         pause_mode = rd32(GVA(0x01AF0C24u));
+    }
+    if (gta4_mem_query(GVA(0x01AFD28Cu), NULL, NULL, &prot) == 1 && (prot & GTA4_PROT_READ)) {
+        enum_stage = rd32(GVA(0x01AFD28Cu));
+    }
+    if (gta4_mem_query(GVA(0x01B03548u), NULL, NULL, &prot) == 1 && (prot & GTA4_PROT_READ)) {
+        autoload_substate = rd32(GVA(0x01B03548u));
     }
     if (gta4_mem_query(GVA(0x019C6F14u), NULL, NULL, &prot) == 1 && (prot & GTA4_PROT_READ)) {
         uint32_t pidx = rd32(GVA(0x019C6F14u));
@@ -2224,11 +2248,19 @@ static void maybe_advance_direct_save_autoload(uint32_t present_count)
     }
 
     auto try_pin_target_slot = [&]() -> bool {
+        if (autoload_substate < 4u || autoload_substate > 6u) {
+            return false;
+        }
         if (target_slot >= 0 && target_slot <= 14) {
-            const uint32_t slot_valid_va = 0x01AFD290u + (uint32_t)target_slot * 0x134u + 0x126u;
-            if (gta4_mem_query(GVA(slot_valid_va), NULL, NULL, &prot) == 1 &&
-                (prot & GTA4_PROT_READ) &&
-                rd8(GVA(slot_valid_va)) != 0u) {
+            const uint32_t slot_fname_va = 0x01AFD290u + (uint32_t)target_slot * 0x134u + 0x108u;
+            const uint32_t corrupt_va    = 0x01B02FD0u + (uint32_t)target_slot;
+            const bool fname_ok = (gta4_mem_query(GVA(slot_fname_va), NULL, NULL, &prot) == 1 &&
+                                   (prot & GTA4_PROT_READ) &&
+                                   rd8(GVA(slot_fname_va)) != 0u);
+            const bool not_corrupt = (gta4_mem_query(GVA(corrupt_va), NULL, NULL, &prot) == 1 &&
+                                      (prot & GTA4_PROT_READ) &&
+                                      rd8(GVA(corrupt_va)) == 0u);
+            if (fname_ok && not_corrupt) {
                 if (gta4_mem_query(GVA(0x01B03117u), NULL, NULL, &prot) == 1 && (prot & rw) == rw) {
                     wr8(GVA(0x01B03117u), 0u);
                 }
@@ -2259,10 +2291,15 @@ static void maybe_advance_direct_save_autoload(uint32_t present_count)
         }
         if (target_slot == -1) {
             for (uint32_t slot = 0u; slot <= 14u; ++slot) {
-                const uint32_t slot_valid_va = 0x01AFD290u + slot * 0x134u + 0x126u;
-                if (gta4_mem_query(GVA(slot_valid_va), NULL, NULL, &prot) == 1 &&
-                    (prot & GTA4_PROT_READ) &&
-                    rd8(GVA(slot_valid_va)) != 0u) {
+                const uint32_t slot_fname_va = 0x01AFD290u + slot * 0x134u + 0x108u;
+                const uint32_t corrupt_va    = 0x01B02FD0u + slot;
+                const bool fname_ok = (gta4_mem_query(GVA(slot_fname_va), NULL, NULL, &prot) == 1 &&
+                                       (prot & GTA4_PROT_READ) &&
+                                       rd8(GVA(slot_fname_va)) != 0u);
+                const bool not_corrupt = (gta4_mem_query(GVA(corrupt_va), NULL, NULL, &prot) == 1 &&
+                                          (prot & GTA4_PROT_READ) &&
+                                          rd8(GVA(corrupt_va)) == 0u);
+                if (fname_ok && not_corrupt) {
                     return true;
                 }
             }
@@ -2316,20 +2353,12 @@ static void maybe_advance_direct_save_autoload(uint32_t present_count)
         if (!s_slot_pinned) {
             (void)try_pin_target_slot();
         }
-        /* Latch frontend exit immediately once loading/gameplay begins so 0x01AF0C24 is NEVER touched again. */
-        if (pause_flag == 0u || load_d2 != 0u || load_d5 != 0u) {
+        /* Latch frontend exit only once L_00F51B70 actually exits (0x01B1DC61==0) or save-enum/loading begins. */
+        if (fe_active == 0u || load_d2 != 0u || load_d5 != 0u ||
+            enum_stage != 0u || autoload_substate != 0u) {
             s_frontend_exited = 1;
         }
         if (!s_frontend_exited && s_start_pushes < 30u) {
-            if (gta4_mem_query(GVA(0x01B03117u), NULL, NULL, &prot) == 1 && (prot & rw) == rw) {
-                wr8(GVA(0x01B03117u), 0u);
-            }
-            if (gta4_mem_query(GVA(0x019C1F28u), NULL, NULL, &prot) == 1 && (prot & rw) == rw) {
-                wr32(GVA(0x019C1F28u), 0xFFFFFFFFu);
-            }
-            if (gta4_mem_query(GVA(0x019C1BB1u), NULL, NULL, &prot) == 1 && (prot & rw) == rw) {
-                wr8(GVA(0x019C1BB1u), 1u);
-            }
             if (gta4_mem_query(GVA(0x01AF0C24u), NULL, NULL, &prot) == 1 && (prot & rw) == rw) {
                 wr32(GVA(0x01AF0C24u), 5u);
             }

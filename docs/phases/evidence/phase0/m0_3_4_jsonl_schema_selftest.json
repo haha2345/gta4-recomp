@@ -1,0 +1,57 @@
+{
+  "schema_version": "2.1.0",
+  "warmup_seconds": 900,
+  "steady_measurement_seconds": 900,
+  "cases": [
+    {
+      "name": "accept_valid_current_now",
+      "expect_valid": true,
+      "actual_valid": true,
+      "ok": true,
+      "errors": []
+    },
+    {
+      "name": "reject_missing_real_batt_w",
+      "expect_valid": false,
+      "actual_valid": false,
+      "ok": true,
+      "errors": [
+        "missing required fields: ['real_batt_w']"
+      ]
+    },
+    {
+      "name": "reject_est_watts_only",
+      "expect_valid": false,
+      "actual_valid": false,
+      "ok": true,
+      "errors": [
+        "missing required fields: ['real_batt_w']",
+        "synthetic est_watts (EST_SYNTHETIC) is forbidden for gates",
+        "watts_source must be in ['CURRENT_NOW', 'SYSFS'], got 'EST_SYNTHETIC'",
+        "current_source must be in ['CURRENT_NOW', 'SYSFS'], got 'UNAVAILABLE'",
+        "gate_valid must be true, got False"
+      ]
+    },
+    {
+      "name": "reject_missing_voltage_age_ms",
+      "expect_valid": false,
+      "actual_valid": false,
+      "ok": true,
+      "errors": [
+        "missing required fields: ['voltage_age_ms']"
+      ]
+    },
+    {
+      "name": "reject_unavailable_source",
+      "expect_valid": false,
+      "actual_valid": false,
+      "ok": true,
+      "errors": [
+        "watts_source must be in ['CURRENT_NOW', 'SYSFS'], got 'UNAVAILABLE'",
+        "current_source must be in ['CURRENT_NOW', 'SYSFS'], got 'UNAVAILABLE'",
+        "gate_valid must be true, got False"
+      ]
+    }
+  ],
+  "pass": true
+}

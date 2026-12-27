@@ -117,6 +117,7 @@ set(GTA4_RUNTIME_C_SOURCES
     runtime/video/binkw32_ffmpeg_shim.c
     runtime/input/sdl_rp6_input.c
     runtime/input/dinput8_xinput_shim.c
+    runtime/qa/qa_autopilot.c
 )
 
 set(GTA4_RUNTIME_CXX_SOURCES
@@ -186,6 +187,7 @@ target_include_directories(gta4_runtime PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/audio"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/video"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/input"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/qa"
     "${GTA4_DXMATH_INC}"
     "${GTA4_ZLIB_INC}"
     "${GTA4_OPENAL_INC}"
@@ -450,6 +452,7 @@ if(GTA4_BUILD_HOST_PC)
             "-Wl,-U,_L_01617F40"
             "-Wl,-U,_L_01789E88"
             "-Wl,-U,_L_0139D720"
+            "-Wl,-U,_L_01744F00"
             "-Wl,-U,_L_00DBEBE0"
             "-Wl,-U,_L_00DEDF60"
             "-Wl,-U,_L_0126DE00"
@@ -584,6 +587,21 @@ if(GTA4_BUILD_HOST_PC)
             ${_GTA4_MAC_WEAK_RAGE_FONT}
         )
         target_link_libraries(smoke_test PRIVATE gta4_runtime)
+
+        add_executable(d3d9_api_telem_test tests/d3d9_api_telem_test.c)
+        target_include_directories(d3d9_api_telem_test PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/runtime"
+        )
+        target_compile_options(d3d9_api_telem_test PRIVATE ${_GTA4_OPT_FLAGS} ${_GTA4_PGO_COMPILE_FLAGS})
+        target_link_options(d3d9_api_telem_test PRIVATE
+            ${_GTA4_HOST_LTO_LINK}
+            "-Wl,-dead_strip"
+            "-Wl,-export_dynamic"
+            "-Wl,-force_load,$<TARGET_FILE:gta4_runtime>"
+            ${_GTA4_MAC_RPATHS}
+            ${_GTA4_MAC_WEAK_RAGE_FONT}
+        )
+        target_link_libraries(d3d9_api_telem_test PRIVATE gta4_runtime)
 
         add_executable(gta4_metal_selftest tests/gta4_metal_selftest.cpp)
         target_include_directories(gta4_metal_selftest PRIVATE

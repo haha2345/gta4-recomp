@@ -1,0 +1,88 @@
+=== gta4-recomp 86-Check Dual-Arch Smoke Test ===
+[PASS] [01/86] 1.1 4 GiB flat guest memory window mapped
+[PASS] [02/86] 1.2 LAA >2 GiB address commit, query & R/W roundtrip
+[PASS] [03/86] 1.3 PAGE_NOACCESS <-> PAGE_READWRITE protection transitions tracked
+[PASS] [04/86] 1.4 Null guard (0..64 KiB) & high guard (>= 0xF0000000) uncommitted PROT_NONE
+[PASS] [05/86] 1.5 Main stack allocated in 0x02900000..0x0E000000 with 16B alignment
+[PASS] [06/86] 1.6 COM arena allocation inside 0x0E180000..0x0F000000
+[PASS] [07/86] 2.1 TLS/SafeSEH, SD8G2 scheduler & Fibonacci dispatcher initialized
+[PASS] [08/86] 2.2 GTAIV.exe v1.2.0.59 PE32 loaded into guest address space
+[PASS] [09/86] 2.3 ImageBase == 0x00D90000 and SizeOfImage == 0x01AEB000
+[PASS] [10/86] 2.4 CRT EntryPoint bound cleanly to __tmainCRTStartup (0x0178922B)
+[PASS] [11/86] 2.5 .text RVA ceiling (<= 0x00A72EFA) enforced & .reloc skipped
+[PASS] [12/86] 2.6 All 21 imported DLLs processed
+[PASS] [13/86] 2.7 ALL 329/329 static imports resolved (0 unresolved)
+[PASS] [14/86] 2.8 0x8F0 TLS directory & 3 SafeSEH handlers extracted from PE
+[PASS] [15/86] 3.1 Main 16 KiB TIB initialized (FS:[0]=-1, FS:[0x18]=self, FS:[0x2C]->TIB+0x1000)
+[PASS] [16/86] 3.2 0x8F0-byte PE .tls template copied byte-for-byte to main TIB+0x1000
+[PASS] [17/86] 3.3 Child thread fs:[0x2C] static & dynamic TLS isolated from parent
+[PASS] [18/86] 3.4 1,000-cycle TIB + stack alloc/free zero leak & O(1) recycle
+[PASS] [19/86] 3.5 TlsAlloc/Get/Set spans primary (0..63) & expansion slots (64..1087)
+[PASS] [20/86] 3.6 Generational TLS slot lazy zero-clear on free/realloc
+[PASS] [21/86] 3.7 SafeSEH validator rejects arbitrary addresses & accepts registered handlers
+[PASS] [22/86] 3.8 fs:[0] SafeSEH push/RaiseException/pop unwind restores exact ESP
+[PASS] [23/86] 4.1 Guest heap 16B-aligned alloc & exact size query
+[PASS] [24/86] 4.2 Guest heap realloc preserves payload & zero-inits tail
+[PASS] [25/86] 4.3 Heap realloc expands in-place into free right neighbor
+[PASS] [26/86] 4.4 O(1) boundary-tag coalescing merges left + right neighbors
+[PASS] [27/86] 4.5 Large coalesced free triggers madvise(MADV_DONTNEED) page release
+[PASS] [28/86] 4.6 Coalesced block split reuses base VA with zero cursor advance
+[PASS] [29/86] 4.7 Per-thread <=256B small-block magazine cache hit verified
+[PASS] [30/86] 4.8 4,096-op mixed-size fragmentation stress test (0 cursor drift)
+[PASS] [31/86] 4.9 Isolated 768 MiB RAGE streaming pool (0xC0000000..0xF0000000)
+[PASS] [32/86] 4.10 VirtualAlloc >=64KiB routes to 768 MiB streaming pool, <64KiB to heap
+[PASS] [33/86] 5.1 CPU::xmm[8] 16-byte aligned for NEON/SSE
+[PASS] [34/86] 5.2 sse_vec_minps/maxps preserve x86 second-operand-wins NaN semantics
+[PASS] [35/86] 5.3 sse_haddps & sse_addsubps produce exact packed lanes
+[PASS] [36/86] 5.4 sse_palignr, sse_pinsrb, sse_pmulld & sse_roundps verified
+[PASS] [37/86] 5.5 sse_pcmpistri located substring 'IV' at 6 & short match '_' at 3
+[PASS] [38/86] 5.6 sse_cvttpd2dq, sse_rcpss & sse_movhlps verified
+[PASS] [39/86] 5.7 x87 fpu_cw rounding mode (nearest=-3 vs trunc=-2)
+[PASS] [40/86] 5.8 rep_stos(4) filled 0x12345678 pattern & advanced EDI
+[PASS] [41/86] 5.9 rep_movs(1) forward-overlap RLE byte replication
+[PASS] [42/86] 5.10 rep_movs(1) left-shift overlap via memmove
+[PASS] [43/86] 5.11 64-bit atomic CAS (LOCK CMPXCHG8B semantics)
+[PASS] [44/86] 5.12 GTA4_CALL_IC 4096-slot inline cache hit & invalidation
+[PASS] [45/86] 6.1 Case-insensitive 2-way path cache resolved & hit on 2nd lookup
+[PASS] [46/86] 6.2 gta4_win32_invalidate_path_cache evicted stale generation in O(1)
+[PASS] [47/86] 6.3 OVERLAPPED async ReadFile + GetOverlappedResult exact offset read
+[PASS] [48/86] 6.4 CRITICAL_SECTION recursion & 64-bit ABA-free SLIST verified
+[PASS] [49/86] 6.5 Event & Semaphore WaitForSingleObject synchronization
+[PASS] [50/86] 6.6 GetModuleHandleA & GetProcAddress dynamic lookup
+[PASS] [51/86] 6.7 GlobalMemoryStatusEx reports 4 GiB LAA address space
+[PASS] [52/86] 6.8 VERSION.dll reports 1.2.0.59 & ole32 WbemLocator instantiates
+[PASS] [53/86] 6.9 sched_rp6 topology probed & 10-frame Prime affinity self-heal checked
+[PASS] [54/86] 6.10 sched_rp6 lock-free GTA4_Rumble ring queue & Silver worker verified
+[PASS] [55/86] 7.1 Direct3DCreate9 returned valid guest IDirect3D9 COM object
+[PASS] [56/86] 7.2 CheckDeviceFormat accepts FP16/FP32/ATI2/INTZ/DF24/NULL & masks RAWZ
+[PASS] [57/86] 7.3 IDirect3D9::CreateDevice returned IDirect3DDevice9 with exact ESP
+[PASS] [58/86] 7.4 IDirect3DSwapChain9::Present (slot 3) succeeded & advanced frame count
+[PASS] [59/86] 7.5 Deferred G-Buffer MRT(0..3) A16B16G16R16F + INTZ depth binding
+[PASS] [60/86] 7.6 Thread-owned lock-free L1 state cache filtered redundant SetRenderState
+[PASS] [61/86] 7.7 Global 16x AF hook upgraded sampler MAXANISOTROPY to 16
+[PASS] [62/86] 7.8 VS/PS shader constant dirty-bitmap coalescing & readback verified
+[PASS] [63/86] 7.9 D3DXGetShaderConstantTable parsed g_mWVP & uploaded 4x4 matrix
+[PASS] [64/86] 7.10 rp6_buttons.pak + swap=userSwap^hwRetroSwap rendered BGRA glyph
+[PASS] [65/86] 8.1 zlib-ng deflate/inflate roundtrip & ARMv8/SSE CRC32 verified
+[PASS] [66/86] 8.2 0x38-byte guest z_stream zero-copy bridge (0x00DAA380..A40) verified
+[PASS] [67/86] 8.3 Native CRT strlen/strcmp/qsort overrides verified
+[PASS] [68/86] 8.4 gta4_native_atStringHash (0x00D9BA60) matches Jenkins OAT
+[PASS] [69/86] 8.5 RAGE Matrix34, Bullet NEON rsqrt & 6-plane frustum culling
+[PASS] [70/86] 8.6 rage_fixes 60FPS CTimer, 30FPS loading guard & Console+ defaults
+[PASS] [71/86] 8.7 MiSans CFont atlas (>= 3,600 glyphs) & WCAG AAA Pill contrast >= 7.0:1
+[PASS] [72/86] 8.8 VFS hud.dat RP6 Default (1.25x) non-destructive overlay verified
+[PASS] [73/86] 9.1 DSOUND.dll Ordinal_11 + OpenAL Soft secondary buffer & play
+[PASS] [74/86] 9.2 IDirectSound3DBuffer8 spatialization & OpenAL EAX ready
+[PASS] [75/86] 9.3 WINMM.dll waveOutOpen/Close & monotonic timeGetTime
+[PASS] [76/86] 9.4 WMVCore.DLL WMCreateSyncReader & NS_E_FILE_NOT_FOUND fallback
+[PASS] [77/86] 9.5 All 16/16 binkw32.dll __stdcall APIs registered in IAT
+[PASS] [78/86] 9.6 binkw32 FFmpeg zero-copy BINKFRAMEBUFFERS decode verified
+[PASS] [79/86] 9.7 DINPUT8!DirectInput8Create & XInputGetState verified
+[PASS] [80/86] 9.8 RP6 8% Hall deadzone, circle-to-square sprint & Retro/Xbox swap
+[PASS] [81/86] 9.9 CRYPT32 GTA4RP6C PC<->RP6 save encryption & raw fallback
+[PASS] [82/86] 9.10 4-step atomic save commit & .bak recovery verified
+[PASS] [83/86] 9.11 WS2_32 instant WSAHOST_NOT_FOUND & WINTRUST offline stub
+[PASS] [84/86] 9.12 Offline Trilogy HLE unlocks IV, TLAD & TBoGT
+[PASS] [85/86] 9.13 Offline RGSC profile, save dir, --save-dir & sidecar filter verified
+[PASS] [86/86] 9.14 Direct Metal D3D9 backend, SM3.0->MSL PSO & FrameRing zero-copy
+=== ALL 86 SMOKE TESTS PASSED ===

@@ -16,8 +16,10 @@
 #include "../runtime/core/tls_seh.h"
 #include "../runtime/vcomp/sched_rp6.h"
 #include "../runtime/d3d9_bridge/d3d9_backend.h"
+#include "../runtime/d3d9_bridge/d3d9_api_telem.h"
 #include "../runtime/d3d9_bridge/dxvk_backend.h"
 #include "../runtime/d3d9_bridge/rp6_glyphs.h"
+#include "../runtime/qa/qa_autopilot.h"
 #include "../runtime/native_overrides/native_overrides.h"
 #include "../runtime/rage_fixes/rage_fixes.h"
 #include "../runtime/win32/win32_common.h"
@@ -333,6 +335,8 @@ static uint32_t g_report_disp_hz = 60u;
 static int  g_report_written = 0;
 
 static void write_rp6_report_json(void) {
+    (void)gta4_d3d9_api_telem_flush_env();
+    (void)gta4_qa_autopilot_flush_env();
 #if defined(__x86_64__) && defined(__linux__) && !defined(__ANDROID__)
     gta4_prof_dump();
 #endif
@@ -573,6 +577,8 @@ static void *mac_guest_main_thread(void *arg) {
 #endif
 
 static void host_pre_exit_hook(void) {
+    (void)gta4_d3d9_api_telem_flush_env();
+    (void)gta4_qa_autopilot_flush_env();
     if (g_report_json_path[0]) {
         write_rp6_report_json();
     }
@@ -1169,6 +1175,7 @@ int main(int argc, char **argv) {
     if (save_dir_cli && save_dir_cli[0]) {
         gta4_win32_set_save_override_dir(save_dir_cli);
     }
+    gta4_qa_autopilot_init();
     {
         char active_save_dir[1024] = "";
         char active_prof_id[16] = "";
@@ -1459,6 +1466,8 @@ int main(int argc, char **argv) {
     gta4_prof_dump();
 #endif
     if (!boot_verify_only) {
+        gta4_qa_autopilot_shutdown();
+        (void)gta4_d3d9_api_telem_flush_env();
         gta4_audio_shutdown();
         fflush(stderr);
         fflush(stdout);

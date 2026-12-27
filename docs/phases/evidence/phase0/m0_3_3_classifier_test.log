@@ -1,0 +1,6 @@
+[PASS] plugged_supplemental_drain (0.317W, 3.940W)
+[PASS] bypass_active_60s_state_machine
+[PASS] est_and_unavailable_gate_rejection
+[PASS] voltage_staleness_flag
+[PASS] polarity_unit_normalization_and_sanity
+ALL POWER CLASSIFIER TESTS PASSED

@@ -1,0 +1,18 @@
+{
+  "env": "macos_metal",
+  "episodes": {
+    "iv": {
+      "pinned": true,
+      "fatal": false
+    },
+    "tlad": {
+      "pinned": true,
+      "fatal": false
+    },
+    "tbogt": {
+      "pinned": true,
+      "fatal": false
+    }
+  },
+  "pass": true
+}

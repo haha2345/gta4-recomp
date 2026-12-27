@@ -1,0 +1,247 @@
+{
+  "schema_version": "2.1.0",
+  "target_build": "GTA IV v1.2.0.59 (non-ASLR ImageBase 0x00D90000)",
+  "slice": "S00",
+  "mission_script": "roman1",
+  "access_policy": "READ_ONLY_FOR_SPIKE3A_AUTOPILOT",
+  "verified": [
+    {
+      "va": "0x01933688",
+      "symbol": "GTA4_VA_EXE_SENTINEL",
+      "expected_value": "0x61A90B24",
+      "access": "READ_ONLY",
+      "source_file": "runtime/core/gta4_symbols.h",
+      "line": 18,
+      "notes": "Executable identity sentinel checked before reading any guest state"
+    },
+    {
+      "va": "0x019C6F14",
+      "symbol": "CWorld::PlayerInFocus",
+      "access": "READ_ONLY",
+      "source_file": "runtime/rage_fixes/rage_fixes.cpp",
+      "line": 1899,
+      "notes": "Active player index (<32); also used at runtime/win32/offline_trilogy_shim.c:1057"
+    },
+    {
+      "va": "0x01B38808",
+      "symbol": "CWorld::Players",
+      "stride": "0x4",
+      "access": "READ_ONLY",
+      "source_file": "runtime/rage_fixes/rage_fixes.cpp",
+      "line": 1900,
+      "notes": "Array of CPlayerInfo*; player CPed* is at pinfo+0x598 (line 1901)"
+    },
+    {
+      "va": "0x02246F1C",
+      "symbol": "CPools::ms_pPedPool",
+      "access": "READ_ONLY",
+      "source_file": "runtime/win32/offline_trilogy_shim.c",
+      "line": 848,
+      "notes": "CPed pool pointer; ped position at ped+0x20->+0x30 or ped+0x10; vehicle flag ped+0x26C bit 0x04; veh* ped+0xB30"
+    },
+    {
+      "va": "0x025454DC",
+      "symbol": "CTheScripts::CurrentThread",
+      "access": "READ_ONLY",
+      "source_file": "runtime/native_overrides/rage_phys_aud_neon.cpp",
+      "line": 2868,
+      "notes": "Currently executing scrThread* (+0x0C state, +0x10 pc, +0x18 sp, +0x58 stack_base, +0x70 24B name)"
+    },
+    {
+      "va": "0x02249B3C",
+      "symbol": "CTheScripts::ScriptSpace_GlobalsBase",
+      "access": "READ_ONLY",
+      "source_file": "runtime/native_overrides/rage_phys_aud_neon.cpp",
+      "line": 2893,
+      "notes": "Script globals base pointer (paired with size 0x02249B38, ptr 0x02249B2C, error cb 0x02249B44)"
+    },
+    {
+      "va": "0x01B6923C",
+      "symbol": "CTheScripts::OnAMissionFlag",
+      "access": "READ_ONLY",
+      "source_file": "runtime/win32/offline_trilogy_shim.c",
+      "line": 688,
+      "notes": "STRICTLY READ-ONLY in Spike 3A autopilot; never written during QA verification"
+    },
+    {
+      "va": "0x01B066D2",
+      "symbol": "CLoadingScreens::bLoadingD2",
+      "access": "READ_ONLY",
+      "source_file": "runtime/rage_fixes/rage_fixes.cpp",
+      "line": 1839,
+      "notes": "Loading screen state byte D2; also read at runtime/win32/offline_trilogy_shim.c:1081"
+    },
+    {
+      "va": "0x01B066D5",
+      "symbol": "CLoadingScreens::bLoadingD5",
+      "access": "READ_ONLY",
+      "source_file": "runtime/rage_fixes/rage_fixes.cpp",
+      "line": 1841,
+      "notes": "Loading screen active byte D5; also read at runtime/win32/offline_trilogy_shim.c:1080"
+    },
+    {
+      "va": "0x01AFC252",
+      "symbol": "CLoadingScreens::bDrawSlideshowArtwork",
+      "access": "READ_ONLY",
+      "source_file": "runtime/rage_fixes/rage_fixes.cpp",
+      "line": 1840,
+      "notes": "Slideshow artwork byte (0 during post-frontend loading spinner)"
+    },
+    {
+      "va": "0x01C2475C",
+      "symbol": "CCutsceneMgr::pCutsceneState",
+      "access": "READ_ONLY",
+      "source_file": "runtime/rage_fixes/rage_fixes.cpp",
+      "line": 1842,
+      "notes": "Non-zero while cutscene is active; also checked at runtime/win32/offline_trilogy_shim.c:1083"
+    },
+    {
+      "va": "0x02246F36",
+      "symbol": "GTA4_VA_LEGAL_DONE",
+      "access": "READ_ONLY",
+      "source_file": "runtime/core/gta4_symbols.h",
+      "line": 93,
+      "notes": "Legal/intro screen completed flag; also read at runtime/rage_fixes/rage_fixes.cpp:2119"
+    },
+    {
+      "va": "0x02246EF8",
+      "symbol": "GTA4_VA_FRONTEND_EPISODE_SEL",
+      "access": "READ_ONLY",
+      "source_file": "runtime/core/gta4_symbols.h",
+      "line": 92,
+      "notes": "Frontend episode selector; also read at runtime/rage_fixes/rage_fixes.cpp:1868"
+    },
+    {
+      "va": "0x01AF09F6",
+      "symbol": "GTA4_VA_PAUSE_FLAG",
+      "access": "READ_ONLY",
+      "source_file": "runtime/core/gta4_symbols.h",
+      "line": 89,
+      "notes": "Pause/frontend active flag; also read at runtime/rage_fixes/rage_fixes.cpp:1864"
+    },
+    {
+      "va": "0x01AF0C24",
+      "symbol": "GTA4_VA_PAUSE_MODE",
+      "access": "READ_ONLY",
+      "source_file": "runtime/core/gta4_symbols.h",
+      "line": 90,
+      "notes": "Pause/frontend menu mode; also read at runtime/rage_fixes/rage_fixes.cpp:1865"
+    },
+    {
+      "va": "0x01AF0C40",
+      "symbol": "GTA4_VA_PAUSE_SCREEN",
+      "access": "READ_ONLY",
+      "source_file": "runtime/core/gta4_symbols.h",
+      "line": 91,
+      "notes": "Pause screen tab index (3 = Map tab on TB323FU v1.2.0.59); read at rage_fixes.cpp:1866"
+    },
+    {
+      "va": "0x02246EA4",
+      "symbol": "CPhoneMgr::Flags",
+      "access": "READ_ONLY",
+      "source_file": "runtime/rage_fixes/rage_fixes.cpp",
+      "line": 1886,
+      "notes": "Phone state flags (paired with 0x02246ED7 visible byte and 0x02246EDD phone cam byte)"
+    },
+    {
+      "va": "0x01AFD290",
+      "symbol": "CSaveMgr::SlotTableBase",
+      "stride": "0x134",
+      "valid_offset": "0x126",
+      "access": "READ_ONLY",
+      "source_file": "runtime/rage_fixes/rage_fixes.cpp",
+      "line": 2228,
+      "notes": "Save slot metadata table; slot+0x126 indicates populated slot"
+    },
+    {
+      "va": "0x01C6D738",
+      "symbol": "CSafehouseMgr::Count",
+      "access": "READ_ONLY",
+      "source_file": "runtime/win32/offline_trilogy_shim.c",
+      "line": 694,
+      "notes": "Safehouse entry count; paired with active flag at 0x01C6DB38 (line 706)"
+    },
+    {
+      "va": "0x01B035CC",
+      "symbol": "CTimer::ms_fTimeStep",
+      "access": "READ_ONLY",
+      "source_file": "runtime/rage_fixes/rage_fixes.cpp",
+      "line": 768,
+      "notes": "Frame delta time read site used by rage_fixes"
+    },
+    {
+      "va": "0x01AF0C4C",
+      "symbol": "GTA4_VA_PAUSE_WAYPOINT_HANDLE",
+      "access": "READ_ONLY",
+      "source_file": "runtime/core/gta4_symbols.h",
+      "line": 110,
+      "notes": "User map waypoint handle (NOT mission objective blip); paired with 0x01AF1824 (X) / 0x01AF1828 (Y)"
+    },
+    {
+      "va": "0x014934E0",
+      "symbol": "gta4_native_vis_occluder_hull_build",
+      "access": "READ_ONLY",
+      "source_file": "runtime/native_overrides/rage_vis_neon.cpp",
+      "line": 1989,
+      "notes": "CPU occluder convex hull test override; also at analysis/GTAIV_funcs.txt:28724 (FUN_014934E0)"
+    },
+    {
+      "va": "0x01493D30",
+      "symbol": "gta4_native_vis_occluder_quad_test",
+      "access": "READ_ONLY",
+      "source_file": "runtime/native_overrides/rage_vis_neon.cpp",
+      "line": 1908,
+      "notes": "CPU occluder quad/sphere test override; also at analysis/GTAIV_funcs.txt:28726 (FUN_01493D30)"
+    }
+  ],
+  "to_locate": [
+    {
+      "id": "TL-01",
+      "symbol": "CTheScripts::ms_aThreads",
+      "purpose": "Full active scrThread array for reliable roman1 detection between script ticks",
+      "status": "TO_LOCATE"
+    },
+    {
+      "id": "TL-02",
+      "symbol": "CRadar::ms_RadarTrace",
+      "purpose": "Mission objective radar blip coordinates (distinct from user map waypoint 0x01AF1824/0x01AF1828)",
+      "status": "TO_LOCATE"
+    },
+    {
+      "id": "TL-03",
+      "symbol": "CVehicle::forward_velocity_heading_offsets",
+      "purpose": "CVehicle forward vector, linear velocity, and heading offsets for closed-loop steering",
+      "status": "TO_LOCATE"
+    },
+    {
+      "id": "TL-04",
+      "symbol": "CPed::m_fHealth_m_fArmour_m_fCurrentHeading",
+      "purpose": "Player ped health, armour, and heading offsets for survivability & navigation",
+      "status": "TO_LOCATE"
+    },
+    {
+      "id": "TL-05",
+      "symbol": "CTimer::fixed_dt_write_contract",
+      "purpose": "Verified deterministic dt=1/60 write contract for reproducible Tier-A bot runs",
+      "status": "TO_LOCATE"
+    },
+    {
+      "id": "TL-06",
+      "symbol": "guest_prng_seed_va",
+      "purpose": "Guest PRNG state/seed VA for deterministic replay across shards",
+      "status": "TO_LOCATE"
+    },
+    {
+      "id": "TL-07",
+      "symbol": "frontend_new_game_menu_row_va",
+      "purpose": "Authoritative frontend New Game menu row/selection VA when save dir is empty",
+      "status": "TO_LOCATE"
+    },
+    {
+      "id": "TL-08",
+      "symbol": "roman1_exact_completion_predicate",
+      "purpose": "Exact read-only completion state predicate for mission roman1 (The Cousins Bellic)",
+      "status": "TO_LOCATE"
+    }
+  ]
+}

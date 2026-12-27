@@ -1,0 +1,4 @@
+[PASS] M0.5.4 build + anti-cheat grep clean
+000000010005921c T _gta4_qa_autopilot_flush_env
+000000010005926c T _gta4_qa_autopilot_flush_json
+0000000100059c08 T _gta4_qa_autopilot_on_present

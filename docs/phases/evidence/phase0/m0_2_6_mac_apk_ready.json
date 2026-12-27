@@ -1,0 +1,12 @@
+{
+  "ready": true,
+  "java_home": "/Applications/Android Studio.app/Contents/jbr/Contents/Home",
+  "tools": {
+    "aapt2": "/Users/mysterio/Library/Android/sdk/build-tools/36.1.0/aapt2",
+    "d8": "/Users/mysterio/Library/Android/sdk/build-tools/36.1.0/d8",
+    "zipalign": "/Users/mysterio/Library/Android/sdk/build-tools/36.1.0/zipalign",
+    "apksigner": "/Users/mysterio/Library/Android/sdk/build-tools/36.1.0/apksigner"
+  },
+  "android_jar": "/Users/mysterio/Library/Android/sdk/platforms/android-36/android.jar",
+  "missing": []
+}

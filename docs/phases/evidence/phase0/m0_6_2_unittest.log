@@ -1,0 +1,14 @@
+test_exit_0_non_strict_with_unchecked (tests.test_verify_phase0_completion.TestVerifyPhase0Completion.test_exit_0_non_strict_with_unchecked) ... ok
+test_exit_1_bad_gates_version (tests.test_verify_phase0_completion.TestVerifyPhase0Completion.test_exit_1_bad_gates_version) ... ok
+test_exit_1_bad_json_evidence (tests.test_verify_phase0_completion.TestVerifyPhase0Completion.test_exit_1_bad_json_evidence) ... ok
+test_exit_1_bijection_mismatch (tests.test_verify_phase0_completion.TestVerifyPhase0Completion.test_exit_1_bijection_mismatch) ... ok
+test_exit_1_missing_file_and_assertion_failure (tests.test_verify_phase0_completion.TestVerifyPhase0Completion.test_exit_1_missing_file_and_assertion_failure) ... ok
+test_exit_1_sha256_tampered_and_pass_with_self_exclusion (tests.test_verify_phase0_completion.TestVerifyPhase0Completion.test_exit_1_sha256_tampered_and_pass_with_self_exclusion) ... ok
+test_exit_2_strict_with_unchecked (tests.test_verify_phase0_completion.TestVerifyPhase0Completion.test_exit_2_strict_with_unchecked) ... ok
+test_exit_3_parse_error_and_missing_plan (tests.test_verify_phase0_completion.TestVerifyPhase0Completion.test_exit_3_parse_error_and_missing_plan) ... ok
+test_m083_self_referential_json_out_bootstrap (tests.test_verify_phase0_completion.TestVerifyPhase0Completion.test_m083_self_referential_json_out_bootstrap) ... ok
+
+----------------------------------------------------------------------
+Ran 9 tests in 0.327s
+
+OK

@@ -1,0 +1,120 @@
+{
+  "schema_version": "2.1.0",
+  "source_policy": "READ_ONLY_EXTRACTION_ZERO_SIMULATOR_CODE_COPY",
+  "device": {
+    "model": "TB323FU",
+    "name": "Lenovo Legion Y700 Gen 5",
+    "soc": "SM8850P (Snapdragon 8 Elite Gen 5)",
+    "gpu": "Adreno (TM) 840",
+    "vendor_id": "0x5143",
+    "device_id": "0x44050A31",
+    "driver_version": "0x8034A01F",
+    "driver_build": "2c410f6f5c, Ic498e7a96b, 1770922109",
+    "panel_resolution": "3040x1904",
+    "refresh_hz": 120,
+    "android_api": 36,
+    "ndk_version": "28.2.13676358",
+    "cpu_topology": "Oryon 2+6 (CPU 6-7 Prime 4608 MHz, CPU 0-5 Perf 3628 MHz)",
+    "heap2_bytes": 14929920,
+    "heap2_mib": 14.24,
+    "heap2_type_index": 10,
+    "lazy_type_index": 9
+  },
+  "sources": {
+    "tablet_pack_profile": "$Y700_TABLET_PACK/Y700_DEVICE_AND_DRIVER_PROFILE.md",
+    "tablet_pack_probe": "$Y700_TABLET_PACK/probes/y700_day1_probe_report.txt",
+    "tablet_pack_dec24_log": "$Y700_TABLET_PACK/logs/15_final_sj.log",
+    "sim_kit_dec26_dir": "$Y700_SIM_KIT/baselines/gta4_real_y700_7630def"
+  },
+  "dec24_25_heap2_probe": {
+    "resolution": "1920x1200",
+    "format": 58,
+    "memory_requirements_bytes": 9256960,
+    "memory_type_bits": "0x601",
+    "type_ok": 1,
+    "tile_memory_size_bytes": 9338880,
+    "tile_memory_alignment_bytes": 12288,
+    "heap2_utilization_pct": 62.55,
+    "hybrid_qcom_mask": "0x1",
+    "hybrid_lazy_mask": "0x12",
+    "vk_qcom_tile_memory_heap_exposed": true,
+    "vk_qcom_tile_shading_exposed": true,
+    "evidence_log": "$Y700_TABLET_PACK/logs/15_final_sj.log:269-273",
+    "probe_report": "$Y700_TABLET_PACK/probes/y700_day1_probe_report.txt:7,37,39,75,78"
+  },
+  "dec26_7630def_baseline": {
+    "commit": "7630def",
+    "resolution": "3040x1904",
+    "format": 58,
+    "memory_requirements_bytes": 23490560,
+    "memory_type_bits": "0x201",
+    "type_ok": 0,
+    "tile_memory_size_bytes": 0,
+    "tile_memory_alignment_bytes": 0,
+    "star_junction_day_batt_w": 3.94,
+    "star_junction_day_soc_c": 94.6,
+    "star_junction_day_skin_c": 40.0,
+    "star_junction_day_est_watts_legacy": 9.674,
+    "star_junction_day_usb_w_reported": 0.0,
+    "star_junction_day_frame": 3600,
+    "evidence_log": "$Y700_SIM_KIT/baselines/gta4_real_y700_7630def/y700_star_junction_day.log:5288-5290,14048",
+    "per_scene": {
+      "bench_iv": {
+        "avg_fps": 60.0,
+        "p99_ms": 18.23,
+        "gpu_ms": 13.04,
+        "gbuf_ms": 5.26,
+        "est_watts_avg": 7.158,
+        "soc_c_range": [50.8, 59.4],
+        "skin_c_range": [33.1, 33.8],
+        "therm_stage": 0
+      },
+      "r1_dock": {
+        "avg_fps": 60.0,
+        "p99_ms": 18.8,
+        "gpu_ms": 13.33,
+        "gbuf_ms": 2.57,
+        "est_watts_avg": 8.431,
+        "soc_c_range": [81.1, 88.8],
+        "skin_c_range": [37.7, 38.3],
+        "therm_stage": 2
+      },
+      "r2_rain": {
+        "avg_fps": 60.0,
+        "p99_ms": 16.77,
+        "gpu_ms": 12.72,
+        "gbuf_ms": 4.33,
+        "est_watts_avg": 8.156,
+        "soc_c_range": [81.1, 85.7],
+        "skin_c_range": [38.3, 38.7],
+        "therm_stage": 2
+      },
+      "r3_heli": {
+        "avg_fps": 60.0,
+        "p99_ms": 17.11,
+        "gpu_ms": 12.99,
+        "gbuf_ms": 3.56,
+        "est_watts_avg": 7.798,
+        "soc_c_range": [67.2, 72.6],
+        "skin_c_range": [36.5, 36.8],
+        "therm_stage": 0
+      },
+      "star_junction_day": {
+        "avg_fps": 60.0,
+        "gpu_ms": 14.5,
+        "est_watts_avg": 9.41,
+        "batt_w_at_f3600": 3.94,
+        "soc_c_at_f3600": 94.6,
+        "skin_c_at_f3600": 40.0,
+        "therm_stage": 2
+      }
+    }
+  },
+  "png_sha256": {
+    "y700_bench_iv": "5e9eaff0d2c8bc319ddd315fce20586e710f2b0856d8a008b01ad596a51fe52e",
+    "y700_r1_dock": "7436a27e08f19e976eb2e4e025c97d8b0ee6083fee7fc7331cd31f187948360a",
+    "y700_r2_rain": "832e5f9a98947b183d6f51f9c81b65bd1e229422a2f2520d7fdbfc4872763d7e",
+    "y700_r3_heli": "ea231273f118a72c4def7084eac0d04023827f26250cc4ddc27492bb7c6e1bb7",
+    "y700_star_junction_day": "40de0bf25e50f10a93802cd6b6315a1843fb54783cdc95c3f9a948d9646b283d"
+  }
+}

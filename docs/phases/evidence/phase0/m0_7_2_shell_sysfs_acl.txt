@@ -1,0 +1,8 @@
+OK /sys/class/power_supply/battery/current_now=0
+OK /sys/class/power_supply/battery/voltage_now=3992000
+OK /sys/class/power_supply/battery/status=Not charging
+OK /sys/class/power_supply/battery/temp=223
+DENIED /sys/class/power_supply/usb/online
+DENIED /sys/class/power_supply/usb/current_now
+DENIED /sys/class/power_supply/usb/voltage_now
+OK /sys/class/kgsl/kgsl-3d0/gpubusy=  99328 1004297

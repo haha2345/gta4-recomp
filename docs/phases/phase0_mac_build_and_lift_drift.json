@@ -1,0 +1,107 @@
+{
+  "schema_version": "2.1.0",
+  "audit_scope": "mac_build_and_lift_drift",
+  "host_os": "macOS (Darwin arm64, Bash 3.2, BSD userland)",
+  "target_device": "TB323FU (SM8850P / Adreno 840, ARM64 +nosve)",
+  "drift_items": [
+    {
+      "id": "DRIFT-01",
+      "category": "lift_symbol_gap",
+      "location": "tools/lift/gta4_lift.py",
+      "related": "runtime/native_overrides/rage_font.cpp:1186,1703,1751",
+      "description": "gta4_lift.py does not emit/register 0x012AC1E0 directly; rage_font.cpp imports L_012AC1E0_orig via GTA4_WEAK_LIFTED_IMPORT.",
+      "remediation_phase": "Phase A / Lift hygiene"
+    },
+    {
+      "id": "DRIFT-02",
+      "category": "ic_mask_mismatch",
+      "location": "tools/lift/gta4_lift.py:1282,1288",
+      "related": "runtime/core/cpu.h:7,137,208,213",
+      "description": "gta4_lift.py computes site_id with 12-bit mask (& 0xFFF = 4096 slots), matching stale comment in cpu.h:7 ('4096-slot'), whereas cpu.h:137 actually allocates GTA4_CPU_IC_SIZE=16384u (14-bit mask).",
+      "remediation_phase": "Phase A / CPU IC alignment"
+    },
+    {
+      "id": "DRIFT-03",
+      "category": "darwin_linuxism",
+      "location": "tools/lift/build_lifted.sh:104,109,130,152,162",
+      "description": "Uses Linux GNU sha256sum and stat -c '%s' directly instead of portable shasum -a 256 / stat -f '%z' helpers from tools/android/_env.sh.",
+      "remediation_phase": "Phase A (WP-A2)"
+    },
+    {
+      "id": "DRIFT-04",
+      "category": "isa_gate_and_mcpu_probe",
+      "location": "tools/android/build_android_arm64.sh:32-33,158",
+      "description": "Probes -mcpu=oryon-1 (falling back to armv9.2-a+rcpc3+nosve) and line 158 checks only SVE via llvm-objdump grep '\\bz[0-9]+\\.' without checking MOPS or scalar CSSC (superseded by tools/qa/check_y700_arm64_isa.sh).",
+      "remediation_phase": "Phase A (WP-A2)"
+    },
+    {
+      "id": "DRIFT-05",
+      "category": "isa_gate_incomplete",
+      "location": "tools/android/build_apk.sh:290",
+      "description": "Final libgta4recomp.so ISA check only counts '\\bz[0-9]+\\.' (SVE) and omits MOPS and scalar CSSC checks.",
+      "remediation_phase": "Phase A (WP-A2)"
+    },
+    {
+      "id": "DRIFT-06",
+      "category": "hardcoded_keystore_secret",
+      "location": "tools/android/build_apk.sh:480-482",
+      "related": "android/app/build.gradle.kts:63-69",
+      "description": "RC-17: Hardcoded fallback release keystore path (android/keystore/gta4_rp6_release.jks), alias, and password (gta4recomp_rp6_release). Must migrate saves first before rotating/removing.",
+      "remediation_phase": "Phase A (WP-A1 / DEC-01)"
+    },
+    {
+      "id": "DRIFT-07",
+      "category": "bash4_syntax",
+      "location": "tools/android/run_y700_multiscene.sh:123",
+      "description": "Uses Bash 4+ lowercase parameter expansion ${1,,} which fails with bad substitution on macOS default /bin/bash 3.2.",
+      "remediation_phase": "Phase A (WP-A2)"
+    },
+    {
+      "id": "DRIFT-08",
+      "category": "bash4_syntax",
+      "location": "tools/android/build_openal_soft.sh:32,67,152-165",
+      "description": "Uses Bash 4+ lowercase parameter expansion ${libtype,,} (L32, L67) and GNU readlink -f (L152-165), incompatible with macOS Bash 3.2 and BSD userland.",
+      "remediation_phase": "Phase A (WP-A2)"
+    },
+    {
+      "id": "DRIFT-09",
+      "category": "missing_ndk_vvl",
+      "location": "$ANDROID_NDK_HOME (ndk/28.2.13676358)",
+      "description": "Android NDK 28.2.13676358 does not ship libVkLayer_khronos_validation.so; external official Khronos Vulkan-ValidationLayers Android arm64-v8a release fetch required via tools/android/fetch_khronos_vvl_android.sh (offline dry-run in Phase 0).",
+      "remediation_phase": "Phase B / Validation bring-up"
+    },
+    {
+      "id": "DRIFT-10",
+      "category": "darwin_linuxism_and_smoke_link",
+      "location": "tools/android/build_sdl2_dxvk.sh:27,776-778; tools/android/fetch_turnip_drivers.sh:35,45,49,64,69; tools/qa/run_official_benchmark.sh:137",
+      "description": "Multiple scripts still invoke GNU nproc, readlink -f, sha256sum, or stat -c directly instead of tools/android/_env.sh portable wrappers. Additionally, host smoke_test Mach-O link misses -Wl,-U,_L_01744F00 (referenced weakly from rage_hotspots_neon.cpp:149).",
+      "remediation_phase": "Phase 0/A"
+    },
+    {
+      "id": "DRIFT-11",
+      "category": "cpu_h_stale_comment",
+      "location": "runtime/core/cpu.h:7",
+      "related": "runtime/core/cpu.h:137",
+      "description": "Header comment at line 7 states '4096-slot per-thread Inline Cache' while GTA4_CPU_IC_SIZE at line 137 is 16384u.",
+      "remediation_phase": "Phase A"
+    }
+  ],
+  "retired_scripts": [
+    {
+      "path": "tools/android/setup_wsl_rtx4090_vulkan.sh",
+      "reason": "WSL2/RTX 4090 Linux simulator environment retired under pure-Mac + real-Y700 v2.1 SSOT (DEC-11)."
+    },
+    {
+      "path": "tools/android/run_arm64_qemu_test.sh",
+      "reason": "QEMU user-mode ARM64 runner retired; ARM64 validation runs directly on real TB323FU Y700 + static NDK ELF/ISA checks on Mac."
+    },
+    {
+      "path": "tools/qa/rp6_hw_bench.py",
+      "reason": "Legacy Retroid Pocket 6 (Adreno 740) benchmark harness retired; replaced by Y700 (TB323FU / Adreno 840) SOP capture."
+    },
+    {
+      "path": "tools/android/fetch_turnip_drivers.sh",
+      "reason": "Optional Turnip driver fetcher retired from Y700 default path because TB323FU does not support updatable production drivers and uses system libvulkan.so (Adreno 840)."
+    }
+  ]
+}

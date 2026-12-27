@@ -1,0 +1,20 @@
+usage: verify_phase0_completion.py [-h] --plan PLAN --gates GATES
+                                   [--evidence-dir EVIDENCE_DIR]
+                                   [--repo-root REPO_ROOT]
+                                   [--scope {MAC-HOST,Y700-DEVICE,EXIT-GATE,ALL}]
+                                   [--strict] [--json-out JSON_OUT]
+
+Verify GTA IV Recomp Y700 Phase 0 completion
+
+options:
+  -h, --help            show this help message and exit
+  --plan PLAN           Path to PHASE0_实施方案与里程碑清单.md
+  --gates GATES         Path to docs/y700_gates_v2.json
+  --evidence-dir EVIDENCE_DIR
+                        Path to Phase 0 evidence directory
+  --repo-root REPO_ROOT
+                        Repository root directory for resolving required_files
+                        paths
+  --scope {MAC-HOST,Y700-DEVICE,EXIT-GATE,ALL}
+  --strict              Fail (exit 2) if any in-scope item is unchecked
+  --json-out JSON_OUT   Write audit JSON report to this path

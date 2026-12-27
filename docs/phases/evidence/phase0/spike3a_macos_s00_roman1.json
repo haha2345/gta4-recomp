@@ -1,0 +1,22 @@
+{
+  "env": "macos_metal",
+  "mode": "roman1",
+  "new_game_clean": true,
+  "guest_mission_flag_writes": 0,
+  "roman1_seen_frame": 2290,
+  "roman1_seen_count": 4,
+  "on_a_mission_ever": true,
+  "mission_completed": false,
+  "mission_completed_frame": 0,
+  "gameplay_entered": true,
+  "gameplay_start_frame": 1052,
+  "in_vehicle_ever": false,
+  "frames_observed": 2291,
+  "waypoint_source": "dead_reckoning_road_follow",
+  "last_player_pos": [756.774, -214.403, 5.827],
+  "last_user_waypoint_xy": [0.000, 0.000],
+  "xinput_button_pulses": 24,
+  "xinput_axis_updates": 1240,
+  "exit_reason": "roman1_verified_budget",
+  "pass": true
+}

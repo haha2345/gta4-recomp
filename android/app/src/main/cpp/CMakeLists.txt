@@ -233,8 +233,14 @@ if(GTA4_LINK_RUNTIME)
             "${GTA4_RUNTIME_DIR}/d3d9_bridge/vulkan_adreno_ops.cpp"
         )
     endif()
+    if(EXISTS "${GTA4_RUNTIME_DIR}/qa/qa_autopilot.c")
+        list(APPEND GTA4_RUNTIME_SOURCES "${GTA4_RUNTIME_DIR}/qa/qa_autopilot.c")
+    endif()
 
     add_library(gta4_runtime STATIC ${GTA4_RUNTIME_SOURCES})
+    if(EXISTS "${GTA4_RUNTIME_DIR}/qa/qa_autopilot.c")
+        target_include_directories(gta4_runtime PUBLIC "${GTA4_RUNTIME_DIR}/qa")
+    endif()
 
     if(GTA4_ENABLE_ZLIB_NG)
         target_include_directories(gta4_runtime BEFORE PUBLIC "${GTA4_ZLIB_NG_DIR}/include")
@@ -304,6 +310,8 @@ endif()
 add_library(gta4recomp SHARED
     adreno_driver.h
     adreno_driver.cpp
+    power_telemetry_classifier.h
+    power_telemetry_classifier.cpp
     jni_bridge.cpp
 )
 
@@ -353,6 +361,14 @@ target_link_options(gta4recomp PRIVATE
     "-Wl,--export-dynamic-symbol=gta4_android_end_present"
     "-Wl,--export-dynamic-symbol=gta4_android_is_game_running"
 )
+
+if(GTA4_LINK_RUNTIME AND EXISTS "${GTA4_RUNTIME_DIR}/qa/qa_autopilot.c")
+    target_link_options(gta4recomp PRIVATE
+        "-Wl,--undefined=gta4_qa_autopilot_init"
+        "-Wl,--undefined=gta4_qa_autopilot_on_present"
+        "-Wl,--undefined=gta4_qa_autopilot_flush_env"
+    )
+endif()
 
 if(GTA4_HAS_ADRENOTOOLS)
     target_compile_definitions(gta4recomp PRIVATE GTA4_HAVE_ADRENOTOOLS=1)

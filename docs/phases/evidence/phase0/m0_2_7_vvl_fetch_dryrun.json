@@ -1,0 +1,13 @@
+{
+  "schema_version": "2.1.0",
+  "component": "KhronosGroup/Vulkan-ValidationLayers",
+  "abi": "arm64-v8a",
+  "target_so": "libVkLayer_khronos_validation.so",
+  "ndk_version": "28.2.13676358",
+  "release_tag": "vulkan-sdk-1.4.309.0",
+  "asset": "android-binaries-vulkan-sdk-1.4.309.0.zip",
+  "url": "https://github.com/KhronosGroup/Vulkan-ValidationLayers/releases/download/vulkan-sdk-1.4.309.0/android-binaries-vulkan-sdk-1.4.309.0.zip",
+  "sha256_expected": "PENDING_NETWORK_PIN",
+  "dry_run": true,
+  "downloaded": false
+}

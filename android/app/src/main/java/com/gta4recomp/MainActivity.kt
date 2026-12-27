@@ -251,7 +251,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         currentUa: Int,
         plugged: Int,
         status: Int,
-        tempDeciC: Int
+        tempDeciC: Int,
+        currentSource: Int,
+        sampleMonotonicNs: Long,
+        voltageAgeMs: Long
+    )
+    private external fun nativeConfigurePowerSop(
+        tag: String,
+        warmupS: Int,
+        captureS: Int,
+        gameDir: String
     )
     private external fun nativeSetActualDisplayHz(hz: Int)
     private external fun nativeGetEffectiveTargetFps(): Int
@@ -366,11 +375,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
     private var lowBatterySaveTriggered = false
     private val heldDikKeys = mutableSetOf<Int>()
     private var lastBattVoltMv = 0
+    private var lastBattVoltUpdateMonotonicNs = 0L
     private var lastBattPlugged = 0
     private var lastBattStatus = 0
     private var lastBattTempDeciC = 0
     private var lastBattStickyPollMs = 0L
     private var lastGovernorEffCap = -1
+    private var launchPowerSopTag = ""
+    private var launchPowerSopWarmupS = -1
+    private var launchPowerSopCaptureS = -1
 
     private var activeSurface: Surface? = null
     private var activeSurfaceW = 0
@@ -487,7 +500,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
 
         launchButton.requestFocus()
         if (autoLaunch) {
-            surfaceView.post {
+            if (launchPowerSopTag.isNotEmpty() || launchPowerSopWarmupS > 0 || launchPowerSopCaptureS > 0) {
+            val warmupS = if (launchPowerSopWarmupS > 0) launchPowerSopWarmupS else 900
+            val captureS = if (launchPowerSopCaptureS > 0) launchPowerSopCaptureS else 900
+            val tag = if (launchPowerSopTag.isNotEmpty()) launchPowerSopTag else "sop"
+            nativeConfigurePowerSop(tag, warmupS, captureS, currentGameDir)
+        }
+        surfaceView.post {
                 if (!gameRunning && !stoppingInProgress) onLaunchClicked()
             }
         }
@@ -501,7 +520,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         updateStoragePermissionBanner()
         runAssetVerification()
         if (autoLaunch && !gameRunning && !stoppingInProgress) {
-            surfaceView.post {
+            if (launchPowerSopTag.isNotEmpty() || launchPowerSopWarmupS > 0 || launchPowerSopCaptureS > 0) {
+            val warmupS = if (launchPowerSopWarmupS > 0) launchPowerSopWarmupS else 900
+            val captureS = if (launchPowerSopCaptureS > 0) launchPowerSopCaptureS else 900
+            val tag = if (launchPowerSopTag.isNotEmpty()) launchPowerSopTag else "sop"
+            nativeConfigurePowerSop(tag, warmupS, captureS, currentGameDir)
+        }
+        surfaceView.post {
                 if (!gameRunning && !stoppingInProgress) onLaunchClicked()
             }
         }
@@ -1121,14 +1146,36 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         microHudView.visibility = if (gameRunning && !launcherOverlayVisible && mode > 0) View.VISIBLE else View.GONE
     }
 
-    private fun readBatteryCurrentUa(): Int {
-        val bm = getSystemService(Context.BATTERY_SERVICE) as? BatteryManager ?: return 0
-        var curUa = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
-        if (curUa == 0 || curUa == Int.MIN_VALUE) {
-            val avg = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE)
-            if (avg != Int.MIN_VALUE) curUa = avg
+    // Returns Pair(currentUa, currentSource) where currentSource: 0=UNAVAILABLE, 1=CURRENT_NOW.
+    // Never silently falls back to CURRENT_AVERAGE.
+    private fun readBatteryCurrentWithSource(): Pair<Int, Int> {
+        val bm = getSystemService(Context.BATTERY_SERVICE) as? BatteryManager ?: return 0 to 0
+        val curUa = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
+        return if (curUa == Int.MIN_VALUE) {
+            0 to 0
+        } else {
+            curUa to 1
         }
-        return if (curUa == Int.MIN_VALUE) 0 else curUa
+    }
+
+    private fun pushBatteryTelemetrySnapshot() {
+        val sampleMonotonicNs = SystemClock.elapsedRealtimeNanos()
+        val voltageAgeMs = if (lastBattVoltUpdateMonotonicNs > 0L && sampleMonotonicNs >= lastBattVoltUpdateMonotonicNs) {
+            (sampleMonotonicNs - lastBattVoltUpdateMonotonicNs) / 1_000_000L
+        } else {
+            -1L
+        }
+        val (curUa, currentSource) = readBatteryCurrentWithSource()
+        nativeUpdateBatteryTelemetry(
+            lastBattVoltMv,
+            curUa,
+            lastBattPlugged,
+            lastBattStatus,
+            lastBattTempDeciC,
+            currentSource,
+            sampleMonotonicNs,
+            voltageAgeMs
+        )
     }
 
     private fun updateBatteryFromIntent(intent: Intent, triggerEmergencySave: Boolean) {
@@ -1138,12 +1185,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         val voltMv = intent.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0)
         val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, 0)
         val tempDeciC = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0)
-        if (voltMv > 0) lastBattVoltMv = voltMv
+        if (voltMv > 0) {
+            lastBattVoltMv = voltMv
+            lastBattVoltUpdateMonotonicNs = SystemClock.elapsedRealtimeNanos()
+        }
         lastBattPlugged = plugged
         if (status > 0) lastBattStatus = status
         if (tempDeciC in 50..650) lastBattTempDeciC = tempDeciC
-        val curUa = readBatteryCurrentUa()
-        nativeUpdateBatteryTelemetry(lastBattVoltMv, curUa, lastBattPlugged, lastBattStatus, lastBattTempDeciC)
+        pushBatteryTelemetrySnapshot()
         updateBypassStatusBadge(plugged, status, tempDeciC)
         if (triggerEmergencySave) {
             val pct = (level * 100) / scale
@@ -1171,8 +1220,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         if (sticky != null) {
             updateBatteryFromIntent(sticky, triggerEmergencySave)
         } else {
-            val curUa = readBatteryCurrentUa()
-            nativeUpdateBatteryTelemetry(lastBattVoltMv, curUa, lastBattPlugged, lastBattStatus, lastBattTempDeciC)
+            pushBatteryTelemetrySnapshot()
         }
     }
 
@@ -1189,10 +1237,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
     private fun updateBypassStatusBadge(plugged: Int, status: Int, tempDeciC: Int) {
         if (!::bypassStatusText.isInitialized) return
         val tempStr = if (tempDeciC in 50..650) String.format("%.1f°C", tempDeciC / 10.0f) else "--°C"
-        val isBypass = (plugged != 0 && status == BatteryManager.BATTERY_STATUS_NOT_CHARGING)
+        val isBypassCandidate = (plugged != 0 && status == BatteryManager.BATTERY_STATUS_NOT_CHARGING)
         when {
-            isBypass -> {
-                bypassStatusText.text = "供电状态：双 C 口旁路供电已激活 (Bypass Charging) · 电池温度 $tempStr · 推荐均衡/满血高画质"
+            isBypassCandidate -> {
+                bypassStatusText.text = "供电状态：外接非充电态（待 60s 电流校验以确认旁路） · 电池温度 $tempStr"
                 bypassStatusText.setTextColor(Color.parseColor("#81C784"))
             }
             plugged != 0 -> {
@@ -1214,14 +1262,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                     if (nowMs - lastBattStickyPollMs >= 2000L) {
                         pollStickyBatteryBroadcast(triggerEmergencySave = false)
                     } else if (gameRunning) {
-                        val curUa = readBatteryCurrentUa()
-                        nativeUpdateBatteryTelemetry(
-                            lastBattVoltMv,
-                            curUa,
-                            lastBattPlugged,
-                            lastBattStatus,
-                            lastBattTempDeciC
-                        )
+                        pushBatteryTelemetrySnapshot()
                     }
                 }
                 if (gameRunning) {
@@ -2434,6 +2475,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         launcherOverlayVisible = false
         releaseHeldControls()
         setGameFullscreenMode(true)
+        if (launchPowerSopTag.isNotEmpty() || launchPowerSopWarmupS > 0 || launchPowerSopCaptureS > 0) {
+            val warmupS = if (launchPowerSopWarmupS > 0) launchPowerSopWarmupS else 900
+            val captureS = if (launchPowerSopCaptureS > 0) launchPowerSopCaptureS else 900
+            val tag = if (launchPowerSopTag.isNotEmpty()) launchPowerSopTag else "sop"
+            nativeConfigurePowerSop(tag, warmupS, captureS, currentGameDir)
+        }
         surfaceView.post {
             pushDisplayAndUpscalerConfig()
             nativeSetDxvkConfigOverride(launchDxvkOverride)
@@ -2878,6 +2925,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             launchBackendOverride = -1
             launchScalePresetOverride = -1
             launchUpscalerOverride = -1
+            launchPowerSopTag = ""
+            launchPowerSopWarmupS = -1
+            launchPowerSopCaptureS = -1
             return false
         }
         if (launchIntent.hasExtra("gameDir")) {
@@ -2990,6 +3040,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                     selectEpisode(TEST_SCENE_EPISODES[idx])
                 }
             }
+        }
+        launchPowerSopTag = launchIntent.getStringExtra("power_sop_tag")?.trim().orEmpty()
+        launchPowerSopWarmupS = launchIntent.getIntExtra("power_sop_warmup_s", -1)
+        launchPowerSopCaptureS = launchIntent.getIntExtra("power_sop_capture_s", -1)
+        if (launchPowerSopTag.isNotEmpty() || launchPowerSopWarmupS > 0 || launchPowerSopCaptureS > 0) {
+            val warmupS = if (launchPowerSopWarmupS > 0) launchPowerSopWarmupS else 900
+            val captureS = if (launchPowerSopCaptureS > 0) launchPowerSopCaptureS else 900
+            val tag = if (launchPowerSopTag.isNotEmpty()) launchPowerSopTag else "sop"
+            nativeConfigurePowerSop(tag, warmupS, captureS, currentGameDir)
         }
         return launchIntent.getBooleanExtra("autoLaunch", false) ||
             launchIntent.getBooleanExtra("auto_launch", false)

@@ -1,0 +1,9 @@
+[host] Offline Savegame Dir: /Users/mysterio/Library/Application Support/gta4-recomp/Rockstar Games/GTA IV/Profiles/F0000001 (profile=F0000001, cross-platform SGTA400..15 ready)
+[rage_font] Loaded whm_table.dat: 5254 entries
+[rage_font] Loaded custom_translations.json: 45 entries
+[host] Graphics Backend: Native Apple Metal (MetalFX 1920x1080 -> 1920x1080, Native HUD=on)
+[host] M4 Retina Ultra ACTIVE: 1920x1080@60Hz, pacer=on, episode=iv, UI=1.00x, fonts=1, buttons=1
+[rage_fixes] Registered 18/18 60+ FPS physics/QTE/camera/cursor/16:10/prompt hooks
+[host] Loaded GTAIV.exe: ImageBase=0x00D90000 Entry=0x0178922B Sections=6 (skipped=1) DLLs=21 Imports=329/329 resolved (unresolved=0) TLS=0x8F0 SafeSEH=3
+[host] Main thread ready: ESP=0x0DFFF000 FS_BASE=0x00010000 TLS_ARR0=0x00011000 Entry=0x0178922B (lifted=47333)
+[host] Boot verification complete (--boot-verify-only)

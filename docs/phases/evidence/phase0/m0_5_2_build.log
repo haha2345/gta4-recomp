@@ -1,0 +1,35 @@
+[1/23] Building CXX object CMakeFiles/gta4_runtime.dir/runtime/d3d9_bridge/d3dx9_c_bridge.cpp.o
+[2/23] Building C object CMakeFiles/gta4_runtime.dir/runtime/qa/qa_autopilot.c.o
+[3/23] Building C object CMakeFiles/gta4_runtime.dir/runtime/input/dinput8_xinput_shim.c.o
+[4/23] Building CXX object CMakeFiles/gta4_runtime.dir/runtime/d3d9_bridge/d3dx9_math.cpp.o
+[5/23] Building C object CMakeFiles/gta4_runtime.dir/runtime/input/sdl_rp6_input.c.o
+[6/23] Building CXX object CMakeFiles/gta4_runtime.dir/runtime/native_overrides/rage_hash_math.cpp.o
+[7/23] Building C object CMakeFiles/d3d9_api_telem_test.dir/tests/d3d9_api_telem_test.c.o
+[8/23] Building CXX object CMakeFiles/gta4_runtime.dir/runtime/native_overrides/rage_vis_neon.cpp.o
+[9/23] Building C object CMakeFiles/gta4_host.dir/host_pc/main.c.o
+[10/23] Building C object CMakeFiles/gta4_runtime.dir/runtime/d3d9_bridge/d3d9_shim.c.o
+/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/d3d9_bridge/d3d9_shim.c:2512:20: warning: unused variable 'period_ns' [-Wunused-variable]
+ 2512 |     const uint64_t period_ns = (target_fps > 0) ? (1000000000ull / (uint64_t)target_fps) : 0ull;
+      |                    ^~~~~~~~~
+1 warning generated.
+[11/23] Building C object CMakeFiles/smoke_test.dir/host_pc/smoke_test.c.o
+[12/23] Building CXX object CMakeFiles/gta4_runtime.dir/runtime/native_overrides/rage_hotspots_neon.cpp.o
+[13/23] Building CXX object CMakeFiles/gta4_runtime.dir/runtime/rage_fixes/rage_fixes.cpp.o
+[14/23] Building CXX object CMakeFiles/gta4_runtime.dir/runtime/native_overrides/rage_font.cpp.o
+[15/23] Building CXX object CMakeFiles/gta4_runtime.dir/runtime/native_overrides/rage_phys_aud_neon.cpp.o
+[16/23] Building CXX object CMakeFiles/gta4_runtime.dir/runtime/rage_fixes/vfs_hud_scaler.cpp.o
+[17/23] Building CXX object CMakeFiles/gta4_runtime.dir/runtime/d3d9_bridge/dxvk_backend.cpp.o
+[18/23] Building CXX object CMakeFiles/gta4_runtime.dir/runtime/d3d9_bridge/metal_shader.cpp.o
+[19/23] Building OBJCXX object CMakeFiles/gta4_runtime.dir/runtime/d3d9_bridge/metal_backend.mm.o
+[20/23] Linking CXX static library libgta4_runtime.a
+[21/23] Linking CXX executable d3d9_api_telem_test
+ld: warning: duplicate -rpath '/opt/homebrew/lib' ignored
+ld: warning: duplicate -rpath '/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/build/deps_mac/dxvk/lib' ignored
+[22/23] Linking CXX executable smoke_test
+ld: warning: duplicate -rpath '/opt/homebrew/lib' ignored
+ld: warning: duplicate -rpath '/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/build/deps_mac/dxvk/lib' ignored
+[23/23] Linking CXX executable gta4_host
+ld: warning: duplicate -rpath '/opt/homebrew/lib' ignored
+ld: warning: duplicate -rpath '/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/build/deps_mac/dxvk/lib' ignored
+0000000100020890 T _gta4_d3d9_api_telem_dump_json
+2290:                (k == "GTA4_D3D9_API_TELEM_JSON") ||

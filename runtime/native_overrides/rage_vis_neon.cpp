@@ -23,6 +23,7 @@
 #include "../core/cpu.h"
 #include "../core/mem.h"
 #include "../core/dispatch.h"
+#include "../d3d9_bridge/d3d9_api_telem.h"
 #include "native_overrides.h"
 
 #include <atomic>
@@ -1909,6 +1910,7 @@ extern "C" void gta4_native_vis_lod_hierarchy_select(CPU *c) {
  *     Sphere inside any occluder convex hull (all planes dot(n, c) - d <= -r)
  * ============================================================================ */
 extern "C" void gta4_native_vis_occluder_quad_test(CPU *c) {
+    gta4_d3d9_api_telem_record_cpu_occ_quad();
     if ((__builtin_expect(!gta4_override_allowed_by_bisect(0x01493D30u), 0) ||
          __builtin_expect(vis_cull_disabled(), 0)) && L_01493D30_orig) {
         gta4_call_lifted_x28(L_01493D30_orig, c);
@@ -1990,6 +1992,7 @@ extern "C" void gta4_native_vis_occluder_quad_test(CPU *c) {
  *     OBB intersection vs occluder convex hulls (NEON 8-corner SoA)
  * ============================================================================ */
 extern "C" void gta4_native_vis_occluder_hull_build(CPU *c) {
+    gta4_d3d9_api_telem_record_cpu_occ_hull();
     if ((__builtin_expect(!gta4_override_allowed_by_bisect(0x014934E0u), 0) ||
          __builtin_expect(vis_cull_disabled(), 0)) && L_014934E0_orig) {
         gta4_call_lifted_x28(L_014934E0_orig, c);

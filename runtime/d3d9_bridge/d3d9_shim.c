@@ -15,6 +15,7 @@
  */
 #define _POSIX_C_SOURCE 200809L
 #include "d3d9_ctab.h"
+#include "d3d9_api_telem.h"
 #include "d3d9_backend.h"
 #include "dxvk_backend.h"
 #include "rp6_glyphs.h"
@@ -63,6 +64,483 @@
 #define GTA4_D3DTEXF_POINT         1u
 #define GTA4_D3DTEXF_LINEAR        2u
 #define GTA4_D3DTEXF_ANISOTROPIC   3u
+
+/* Optional weak hooks for runtime/qa/qa_autopilot.c (overridden when linked) */
+__attribute__((weak)) void gta4_qa_autopilot_on_present(uint32_t frame) { (void)frame; }
+__attribute__((weak)) int  gta4_qa_autopilot_flush_env(void) { return 0; }
+__attribute__((weak)) int  gta4_qa_autopilot_flush_json(const char *path) { (void)path; return 0; }
+
+/* ============================================================================
+ * Lock-free D3D9 API Telemetry (Phase 0 Spike 3B)
+ * ============================================================================ */
+gta4_d3d9_api_telem_t g_gta4_d3d9_api_telem;
+
+#define GTA4_TELEM_QMAP_SLOTS 1024u
+#define GTA4_TELEM_QMAP_MASK  (GTA4_TELEM_QMAP_SLOTS - 1u)
+static _Atomic uint64_t g_telem_qmap[GTA4_TELEM_QMAP_SLOTS]; /* hi32=va, lo32=type+1 */
+
+static const char *const k_sb_cat_names[GTA4_D3D9_TELEM_SB_CAT_COUNT] = {
+    "rs", "ss", "tss", "vs", "ps", "vdecl", "fvf", "tex",
+    "vs_const_f", "ps_const_f", "vs_const_i", "ps_const_i",
+    "vs_const_b", "ps_const_b", "stream", "stream_freq",
+    "ib", "viewport", "scissor", "clip_plane", "transform"
+};
+
+static inline uint32_t telem_clamp_qtype(uint32_t type) {
+    return (type < 20u) ? type : 20u;
+}
+
+const char *gta4_d3d9_api_telem_env_name(void) {
+#if defined(__ANDROID__)
+    return "y700_device";
+#elif defined(__APPLE__)
+    return "macos_metal";
+#else
+    return "host";
+#endif
+}
+
+void gta4_d3d9_api_telem_reset(void) {
+    atomic_store_explicit(&g_gta4_d3d9_api_telem.frames, 0ull, memory_order_relaxed);
+    atomic_store_explicit(&g_gta4_d3d9_api_telem.sb_begin_calls, 0ull, memory_order_relaxed);
+    atomic_store_explicit(&g_gta4_d3d9_api_telem.sb_end_calls, 0ull, memory_order_relaxed);
+    atomic_store_explicit(&g_gta4_d3d9_api_telem.sb_end_user_ok, 0ull, memory_order_relaxed);
+    atomic_store_explicit(&g_gta4_d3d9_api_telem.sb_end_fallback, 0ull, memory_order_relaxed);
+    atomic_store_explicit(&g_gta4_d3d9_api_telem.sb_create_all, 0ull, memory_order_relaxed);
+    atomic_store_explicit(&g_gta4_d3d9_api_telem.sb_create_pixel, 0ull, memory_order_relaxed);
+    atomic_store_explicit(&g_gta4_d3d9_api_telem.sb_create_vertex, 0ull, memory_order_relaxed);
+    atomic_store_explicit(&g_gta4_d3d9_api_telem.sb_create_other, 0ull, memory_order_relaxed);
+    atomic_store_explicit(&g_gta4_d3d9_api_telem.sb_capture_user, 0ull, memory_order_relaxed);
+    atomic_store_explicit(&g_gta4_d3d9_api_telem.sb_capture_backend, 0ull, memory_order_relaxed);
+    atomic_store_explicit(&g_gta4_d3d9_api_telem.sb_apply_user, 0ull, memory_order_relaxed);
+    atomic_store_explicit(&g_gta4_d3d9_api_telem.sb_apply_backend, 0ull, memory_order_relaxed);
+    for (uint32_t i = 0u; i < GTA4_D3D9_TELEM_SB_CAT_COUNT; ++i) {
+        atomic_store_explicit(&g_gta4_d3d9_api_telem.sb_dirty_cat[i], 0ull, memory_order_relaxed);
+    }
+    atomic_store_explicit(&g_gta4_d3d9_api_telem.gamma_set_calls, 0ull, memory_order_relaxed);
+    atomic_store_explicit(&g_gta4_d3d9_api_telem.gamma_get_calls, 0ull, memory_order_relaxed);
+    atomic_store_explicit(&g_gta4_d3d9_api_telem.gamma_set_flag_none, 0ull, memory_order_relaxed);
+    atomic_store_explicit(&g_gta4_d3d9_api_telem.gamma_set_flag_calibrate, 0ull, memory_order_relaxed);
+    atomic_store_explicit(&g_gta4_d3d9_api_telem.gamma_set_identity, 0ull, memory_order_relaxed);
+    atomic_store_explicit(&g_gta4_d3d9_api_telem.gamma_set_non_identity, 0ull, memory_order_relaxed);
+    for (uint32_t i = 0u; i < GTA4_D3D9_TELEM_QUERY_MAX_TYPES; ++i) {
+        atomic_store_explicit(&g_gta4_d3d9_api_telem.q_cap_probe[i], 0ull, memory_order_relaxed);
+        atomic_store_explicit(&g_gta4_d3d9_api_telem.q_create[i], 0ull, memory_order_relaxed);
+        atomic_store_explicit(&g_gta4_d3d9_api_telem.q_issue[i], 0ull, memory_order_relaxed);
+        atomic_store_explicit(&g_gta4_d3d9_api_telem.q_get_data[i], 0ull, memory_order_relaxed);
+    }
+    atomic_store_explicit(&g_gta4_d3d9_api_telem.q_selftest_suppressed, 0ull, memory_order_relaxed);
+    atomic_store_explicit(&g_gta4_d3d9_api_telem.cpu_occ_quad_test, 0ull, memory_order_relaxed);
+    atomic_store_explicit(&g_gta4_d3d9_api_telem.cpu_occ_hull_test, 0ull, memory_order_relaxed);
+    atomic_store_explicit(&g_gta4_d3d9_api_telem.in_backend_selftest, 0, memory_order_relaxed);
+    for (uint32_t i = 0u; i < GTA4_TELEM_QMAP_SLOTS; ++i) {
+        atomic_store_explicit(&g_telem_qmap[i], 0ull, memory_order_relaxed);
+    }
+}
+
+void gta4_d3d9_api_telem_enter_selftest(void) {
+    atomic_fetch_add_explicit(&g_gta4_d3d9_api_telem.in_backend_selftest, 1, memory_order_relaxed);
+}
+
+void gta4_d3d9_api_telem_exit_selftest(void) {
+    int32_t prev = atomic_fetch_sub_explicit(&g_gta4_d3d9_api_telem.in_backend_selftest, 1, memory_order_relaxed);
+    if (prev <= 0) {
+        atomic_store_explicit(&g_gta4_d3d9_api_telem.in_backend_selftest, 0, memory_order_relaxed);
+    }
+}
+
+int gta4_d3d9_api_telem_in_selftest(void) {
+    return atomic_load_explicit(&g_gta4_d3d9_api_telem.in_backend_selftest, memory_order_relaxed) > 0 ? 1 : 0;
+}
+
+void gta4_d3d9_api_telem_record_frame(uint64_t frame_num) {
+    uint64_t cur = atomic_load_explicit(&g_gta4_d3d9_api_telem.frames, memory_order_relaxed);
+    while (frame_num > cur) {
+        if (atomic_compare_exchange_weak_explicit(&g_gta4_d3d9_api_telem.frames, &cur, frame_num,
+                                                  memory_order_relaxed, memory_order_relaxed)) {
+            break;
+        }
+    }
+}
+
+void gta4_d3d9_api_telem_record_sb_create(uint32_t type) {
+    if (type == GTA4_D3DSBT_ALL) {
+        atomic_fetch_add_explicit(&g_gta4_d3d9_api_telem.sb_create_all, 1ull, memory_order_relaxed);
+    } else if (type == GTA4_D3DSBT_PIXELSTATE) {
+        atomic_fetch_add_explicit(&g_gta4_d3d9_api_telem.sb_create_pixel, 1ull, memory_order_relaxed);
+    } else if (type == GTA4_D3DSBT_VERTEXSTATE) {
+        atomic_fetch_add_explicit(&g_gta4_d3d9_api_telem.sb_create_vertex, 1ull, memory_order_relaxed);
+    } else {
+        atomic_fetch_add_explicit(&g_gta4_d3d9_api_telem.sb_create_other, 1ull, memory_order_relaxed);
+    }
+}
+
+void gta4_d3d9_api_telem_record_sb_begin(void) {
+    atomic_fetch_add_explicit(&g_gta4_d3d9_api_telem.sb_begin_calls, 1ull, memory_order_relaxed);
+}
+
+void gta4_d3d9_api_telem_record_sb_end(int user_ok, int fallback) {
+    atomic_fetch_add_explicit(&g_gta4_d3d9_api_telem.sb_end_calls, 1ull, memory_order_relaxed);
+    if (user_ok) {
+        atomic_fetch_add_explicit(&g_gta4_d3d9_api_telem.sb_end_user_ok, 1ull, memory_order_relaxed);
+    }
+    if (fallback) {
+        atomic_fetch_add_explicit(&g_gta4_d3d9_api_telem.sb_end_fallback, 1ull, memory_order_relaxed);
+    }
+}
+
+void gta4_d3d9_api_telem_record_sb_capture(int is_user) {
+    if (is_user) {
+        atomic_fetch_add_explicit(&g_gta4_d3d9_api_telem.sb_capture_user, 1ull, memory_order_relaxed);
+    } else {
+        atomic_fetch_add_explicit(&g_gta4_d3d9_api_telem.sb_capture_backend, 1ull, memory_order_relaxed);
+    }
+}
+
+void gta4_d3d9_api_telem_record_sb_apply(int is_user) {
+    if (is_user) {
+        atomic_fetch_add_explicit(&g_gta4_d3d9_api_telem.sb_apply_user, 1ull, memory_order_relaxed);
+    } else {
+        atomic_fetch_add_explicit(&g_gta4_d3d9_api_telem.sb_apply_backend, 1ull, memory_order_relaxed);
+    }
+}
+
+void gta4_d3d9_api_telem_record_sb_dirty(uint32_t op_kind) {
+    if (op_kind >= 1u && op_kind <= GTA4_D3D9_TELEM_SB_CAT_COUNT) {
+        atomic_fetch_add_explicit(&g_gta4_d3d9_api_telem.sb_dirty_cat[op_kind - 1u], 1ull, memory_order_relaxed);
+    }
+}
+
+static int telem_is_identity_gamma_ramp(const uint16_t *ramp_rgb768) {
+    if (!ramp_rgb768) return 1;
+    for (uint32_t c = 0u; c < 3u; ++c) {
+        const uint16_t *ch = ramp_rgb768 + c * 256u;
+        for (uint32_t i = 0u; i < 256u; ++i) {
+            uint16_t expected_hi = (uint16_t)(i << 8);
+            uint16_t expected_full = (uint16_t)((i << 8) | i);
+            uint16_t v = ch[i];
+            int32_t d1 = (int32_t)v - (int32_t)expected_hi;
+            int32_t d2 = (int32_t)v - (int32_t)expected_full;
+            if (d1 < -1 || d1 > 1) {
+                if (d2 < -1 || d2 > 1) {
+                    return 0;
+                }
+            }
+        }
+    }
+    return 1;
+}
+
+void gta4_d3d9_api_telem_record_gamma_set(uint32_t flags, const uint16_t *ramp_rgb768) {
+    atomic_fetch_add_explicit(&g_gta4_d3d9_api_telem.gamma_set_calls, 1ull, memory_order_relaxed);
+    if ((flags & GTA4_D3DSGR_CALIBRATE) != 0u) {
+        atomic_fetch_add_explicit(&g_gta4_d3d9_api_telem.gamma_set_flag_calibrate, 1ull, memory_order_relaxed);
+    } else {
+        atomic_fetch_add_explicit(&g_gta4_d3d9_api_telem.gamma_set_flag_none, 1ull, memory_order_relaxed);
+    }
+    if (telem_is_identity_gamma_ramp(ramp_rgb768)) {
+        atomic_fetch_add_explicit(&g_gta4_d3d9_api_telem.gamma_set_identity, 1ull, memory_order_relaxed);
+    } else {
+        atomic_fetch_add_explicit(&g_gta4_d3d9_api_telem.gamma_set_non_identity, 1ull, memory_order_relaxed);
+    }
+}
+
+void gta4_d3d9_api_telem_record_gamma_get(void) {
+    atomic_fetch_add_explicit(&g_gta4_d3d9_api_telem.gamma_get_calls, 1ull, memory_order_relaxed);
+}
+
+static inline uint32_t telem_qhash(uint32_t q_va) {
+    return ((q_va * 2654435761u) >> 22) & GTA4_TELEM_QMAP_MASK;
+}
+
+void gta4_d3d9_api_telem_register_query(uint32_t q_va, uint32_t type) {
+    if (!q_va) return;
+    uint32_t slot_t = telem_clamp_qtype(type);
+    uint64_t packed = ((uint64_t)q_va << 32) | (uint64_t)(slot_t + 1u);
+    uint32_t h = telem_qhash(q_va);
+    for (uint32_t probe = 0u; probe < 8u; ++probe) {
+        uint32_t idx = (h + probe) & GTA4_TELEM_QMAP_MASK;
+        uint64_t cur = atomic_load_explicit(&g_telem_qmap[idx], memory_order_relaxed);
+        if (cur == 0ull || (uint32_t)(cur >> 32) == q_va) {
+            atomic_store_explicit(&g_telem_qmap[idx], packed, memory_order_relaxed);
+            return;
+        }
+    }
+    atomic_store_explicit(&g_telem_qmap[h], packed, memory_order_relaxed);
+}
+
+void gta4_d3d9_api_telem_unregister_query(uint32_t q_va) {
+    if (!q_va) return;
+    uint32_t h = telem_qhash(q_va);
+    for (uint32_t probe = 0u; probe < 8u; ++probe) {
+        uint32_t idx = (h + probe) & GTA4_TELEM_QMAP_MASK;
+        uint64_t cur = atomic_load_explicit(&g_telem_qmap[idx], memory_order_relaxed);
+        if ((uint32_t)(cur >> 32) == q_va) {
+            atomic_store_explicit(&g_telem_qmap[idx], 0ull, memory_order_relaxed);
+            return;
+        }
+    }
+}
+
+static uint32_t telem_lookup_query_type(uint32_t q_va, uint32_t fallback_type) {
+    if (q_va) {
+        uint32_t h = telem_qhash(q_va);
+        for (uint32_t probe = 0u; probe < 8u; ++probe) {
+            uint32_t idx = (h + probe) & GTA4_TELEM_QMAP_MASK;
+            uint64_t cur = atomic_load_explicit(&g_telem_qmap[idx], memory_order_relaxed);
+            if ((uint32_t)(cur >> 32) == q_va) {
+                uint32_t enc = (uint32_t)(cur & 0xFFFFFFFFull);
+                if (enc > 0u) return telem_clamp_qtype(enc - 1u);
+            }
+        }
+    }
+    return telem_clamp_qtype(fallback_type);
+}
+
+void gta4_d3d9_api_telem_record_query_create(uint32_t type, int is_cap_probe, uint32_t q_va) {
+    if (gta4_d3d9_api_telem_in_selftest()) {
+        atomic_fetch_add_explicit(&g_gta4_d3d9_api_telem.q_selftest_suppressed, 1ull, memory_order_relaxed);
+        return;
+    }
+    uint32_t slot_t = telem_clamp_qtype(type);
+    if (is_cap_probe) {
+        atomic_fetch_add_explicit(&g_gta4_d3d9_api_telem.q_cap_probe[slot_t], 1ull, memory_order_relaxed);
+    } else {
+        atomic_fetch_add_explicit(&g_gta4_d3d9_api_telem.q_create[slot_t], 1ull, memory_order_relaxed);
+        if (q_va) {
+            gta4_d3d9_api_telem_register_query(q_va, slot_t);
+        }
+    }
+}
+
+void gta4_d3d9_api_telem_record_query_issue(uint32_t q_va, uint32_t fallback_type) {
+    if (gta4_d3d9_api_telem_in_selftest()) {
+        atomic_fetch_add_explicit(&g_gta4_d3d9_api_telem.q_selftest_suppressed, 1ull, memory_order_relaxed);
+        return;
+    }
+    uint32_t slot_t = telem_lookup_query_type(q_va, fallback_type);
+    atomic_fetch_add_explicit(&g_gta4_d3d9_api_telem.q_issue[slot_t], 1ull, memory_order_relaxed);
+}
+
+void gta4_d3d9_api_telem_record_query_get_data(uint32_t q_va, uint32_t fallback_type) {
+    if (gta4_d3d9_api_telem_in_selftest()) {
+        atomic_fetch_add_explicit(&g_gta4_d3d9_api_telem.q_selftest_suppressed, 1ull, memory_order_relaxed);
+        return;
+    }
+    uint32_t slot_t = telem_lookup_query_type(q_va, fallback_type);
+    atomic_fetch_add_explicit(&g_gta4_d3d9_api_telem.q_get_data[slot_t], 1ull, memory_order_relaxed);
+}
+
+void gta4_d3d9_api_telem_record_cpu_occ_quad(void) {
+    atomic_fetch_add_explicit(&g_gta4_d3d9_api_telem.cpu_occ_quad_test, 1ull, memory_order_relaxed);
+}
+
+void gta4_d3d9_api_telem_record_cpu_occ_hull(void) {
+    atomic_fetch_add_explicit(&g_gta4_d3d9_api_telem.cpu_occ_hull_test, 1ull, memory_order_relaxed);
+}
+
+void gta4_d3d9_api_telem_get_snapshot(gta4_d3d9_api_telem_snapshot_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->frames = atomic_load_explicit(&g_gta4_d3d9_api_telem.frames, memory_order_relaxed);
+
+    out->sb_begin_calls     = atomic_load_explicit(&g_gta4_d3d9_api_telem.sb_begin_calls, memory_order_relaxed);
+    out->sb_end_calls       = atomic_load_explicit(&g_gta4_d3d9_api_telem.sb_end_calls, memory_order_relaxed);
+    out->sb_end_user_ok     = atomic_load_explicit(&g_gta4_d3d9_api_telem.sb_end_user_ok, memory_order_relaxed);
+    out->sb_end_fallback    = atomic_load_explicit(&g_gta4_d3d9_api_telem.sb_end_fallback, memory_order_relaxed);
+    out->sb_create_all      = atomic_load_explicit(&g_gta4_d3d9_api_telem.sb_create_all, memory_order_relaxed);
+    out->sb_create_pixel    = atomic_load_explicit(&g_gta4_d3d9_api_telem.sb_create_pixel, memory_order_relaxed);
+    out->sb_create_vertex   = atomic_load_explicit(&g_gta4_d3d9_api_telem.sb_create_vertex, memory_order_relaxed);
+    out->sb_create_other    = atomic_load_explicit(&g_gta4_d3d9_api_telem.sb_create_other, memory_order_relaxed);
+    out->sb_capture_user    = atomic_load_explicit(&g_gta4_d3d9_api_telem.sb_capture_user, memory_order_relaxed);
+    out->sb_capture_backend = atomic_load_explicit(&g_gta4_d3d9_api_telem.sb_capture_backend, memory_order_relaxed);
+    out->sb_apply_user      = atomic_load_explicit(&g_gta4_d3d9_api_telem.sb_apply_user, memory_order_relaxed);
+    out->sb_apply_backend   = atomic_load_explicit(&g_gta4_d3d9_api_telem.sb_apply_backend, memory_order_relaxed);
+    for (uint32_t i = 0u; i < GTA4_D3D9_TELEM_SB_CAT_COUNT; ++i) {
+        out->sb_dirty_cat[i] = atomic_load_explicit(&g_gta4_d3d9_api_telem.sb_dirty_cat[i], memory_order_relaxed);
+    }
+
+    out->gamma_set_calls          = atomic_load_explicit(&g_gta4_d3d9_api_telem.gamma_set_calls, memory_order_relaxed);
+    out->gamma_get_calls          = atomic_load_explicit(&g_gta4_d3d9_api_telem.gamma_get_calls, memory_order_relaxed);
+    out->gamma_set_flag_none      = atomic_load_explicit(&g_gta4_d3d9_api_telem.gamma_set_flag_none, memory_order_relaxed);
+    out->gamma_set_flag_calibrate = atomic_load_explicit(&g_gta4_d3d9_api_telem.gamma_set_flag_calibrate, memory_order_relaxed);
+    out->gamma_set_identity       = atomic_load_explicit(&g_gta4_d3d9_api_telem.gamma_set_identity, memory_order_relaxed);
+    out->gamma_set_non_identity   = atomic_load_explicit(&g_gta4_d3d9_api_telem.gamma_set_non_identity, memory_order_relaxed);
+
+    uint64_t cp_tot = 0ull, cr_tot = 0ull, is_tot = 0ull, gd_tot = 0ull;
+    for (uint32_t i = 0u; i < GTA4_D3D9_TELEM_QUERY_MAX_TYPES; ++i) {
+        out->q_cap_probe[i] = atomic_load_explicit(&g_gta4_d3d9_api_telem.q_cap_probe[i], memory_order_relaxed);
+        out->q_create[i]    = atomic_load_explicit(&g_gta4_d3d9_api_telem.q_create[i], memory_order_relaxed);
+        out->q_issue[i]     = atomic_load_explicit(&g_gta4_d3d9_api_telem.q_issue[i], memory_order_relaxed);
+        out->q_get_data[i]  = atomic_load_explicit(&g_gta4_d3d9_api_telem.q_get_data[i], memory_order_relaxed);
+        cp_tot += out->q_cap_probe[i];
+        cr_tot += out->q_create[i];
+        is_tot += out->q_issue[i];
+        gd_tot += out->q_get_data[i];
+    }
+    out->q_cap_probe_total = cp_tot;
+    out->q_create_total    = cr_tot;
+    out->q_issue_total     = is_tot;
+    out->q_get_data_total  = gd_tot;
+    out->q_selftest_suppressed = atomic_load_explicit(&g_gta4_d3d9_api_telem.q_selftest_suppressed, memory_order_relaxed);
+    out->guest_requested_occlusion_query =
+        (out->q_create[GTA4_D3D9_TELEM_OCCLUSION_TYPE] > 0ull ||
+         out->q_issue[GTA4_D3D9_TELEM_OCCLUSION_TYPE] > 0ull ||
+         out->q_get_data[GTA4_D3D9_TELEM_OCCLUSION_TYPE] > 0ull) ? 1 : 0;
+
+    out->cpu_occ_quad_test = atomic_load_explicit(&g_gta4_d3d9_api_telem.cpu_occ_quad_test, memory_order_relaxed);
+    out->cpu_occ_hull_test = atomic_load_explicit(&g_gta4_d3d9_api_telem.cpu_occ_hull_test, memory_order_relaxed);
+}
+
+static void telem_write_u64_array(FILE *fp, const uint64_t *arr, uint32_t count) {
+    fputc('[', fp);
+    for (uint32_t i = 0u; i < count; ++i) {
+        fprintf(fp, "%s%llu", (i > 0u) ? ", " : "", (unsigned long long)arr[i]);
+    }
+    fputc(']', fp);
+}
+
+int gta4_d3d9_api_telem_dump_json(const char *path) {
+    if (!path || !path[0]) return -1;
+    char tmp_path[1100];
+    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    if (n <= 0 || (size_t)n >= sizeof(tmp_path)) return -1;
+
+    FILE *fp = fopen(tmp_path, "w");
+    if (!fp) return -1;
+
+    gta4_d3d9_api_telem_snapshot_t s;
+    gta4_d3d9_api_telem_get_snapshot(&s);
+
+    fprintf(fp,
+            "{\n"
+            "  \"env\": \"%s\",\n"
+            "  \"frames\": %llu,\n"
+            "  \"stateblock\": {\n"
+            "    \"begin_calls\": %llu,\n"
+            "    \"end_calls\": %llu,\n"
+            "    \"end_user_ok\": %llu,\n"
+            "    \"end_fallback\": %llu,\n"
+            "    \"create_all\": %llu,\n"
+            "    \"create_pixel\": %llu,\n"
+            "    \"create_vertex\": %llu,\n"
+            "    \"create_other\": %llu,\n"
+            "    \"capture_user\": %llu,\n"
+            "    \"capture_backend\": %llu,\n"
+            "    \"apply_user\": %llu,\n"
+            "    \"apply_backend\": %llu,\n"
+            "    \"dirty_categories\": {\n",
+            gta4_d3d9_api_telem_env_name(),
+            (unsigned long long)s.frames,
+            (unsigned long long)s.sb_begin_calls,
+            (unsigned long long)s.sb_end_calls,
+            (unsigned long long)s.sb_end_user_ok,
+            (unsigned long long)s.sb_end_fallback,
+            (unsigned long long)s.sb_create_all,
+            (unsigned long long)s.sb_create_pixel,
+            (unsigned long long)s.sb_create_vertex,
+            (unsigned long long)s.sb_create_other,
+            (unsigned long long)s.sb_capture_user,
+            (unsigned long long)s.sb_capture_backend,
+            (unsigned long long)s.sb_apply_user,
+            (unsigned long long)s.sb_apply_backend);
+    for (uint32_t i = 0u; i < GTA4_D3D9_TELEM_SB_CAT_COUNT; ++i) {
+        fprintf(fp, "      \"%s\": %llu%s\n",
+                k_sb_cat_names[i],
+                (unsigned long long)s.sb_dirty_cat[i],
+                (i + 1u < GTA4_D3D9_TELEM_SB_CAT_COUNT) ? "," : "");
+    }
+    fprintf(fp,
+            "    }\n"
+            "  },\n"
+            "  \"gamma\": {\n"
+            "    \"set_calls\": %llu,\n"
+            "    \"get_calls\": %llu,\n"
+            "    \"set_flag_none\": %llu,\n"
+            "    \"set_flag_calibrate\": %llu,\n"
+            "    \"set_identity\": %llu,\n"
+            "    \"set_non_identity\": %llu\n"
+            "  },\n"
+            "  \"queries\": {\n"
+            "    \"cap_probe_total\": %llu,\n"
+            "    \"create_total\": %llu,\n"
+            "    \"issue_total\": %llu,\n"
+            "    \"get_data_total\": %llu,\n"
+            "    \"selftest_suppressed_total\": %llu,\n"
+            "    \"guest_occlusion_create\": %llu,\n"
+            "    \"guest_occlusion_issue\": %llu,\n"
+            "    \"guest_occlusion_get_data\": %llu,\n"
+            "    \"guest_requested_occlusion_query\": %s,\n"
+            "    \"cap_probe_by_type\": ",
+            (unsigned long long)s.gamma_set_calls,
+            (unsigned long long)s.gamma_get_calls,
+            (unsigned long long)s.gamma_set_flag_none,
+            (unsigned long long)s.gamma_set_flag_calibrate,
+            (unsigned long long)s.gamma_set_identity,
+            (unsigned long long)s.gamma_set_non_identity,
+            (unsigned long long)s.q_cap_probe_total,
+            (unsigned long long)s.q_create_total,
+            (unsigned long long)s.q_issue_total,
+            (unsigned long long)s.q_get_data_total,
+            (unsigned long long)s.q_selftest_suppressed,
+            (unsigned long long)s.q_create[GTA4_D3D9_TELEM_OCCLUSION_TYPE],
+            (unsigned long long)s.q_issue[GTA4_D3D9_TELEM_OCCLUSION_TYPE],
+            (unsigned long long)s.q_get_data[GTA4_D3D9_TELEM_OCCLUSION_TYPE],
+            s.guest_requested_occlusion_query ? "true" : "false");
+    telem_write_u64_array(fp, s.q_cap_probe, GTA4_D3D9_TELEM_QUERY_MAX_TYPES);
+    fprintf(fp, ",\n    \"create_by_type\": ");
+    telem_write_u64_array(fp, s.q_create, GTA4_D3D9_TELEM_QUERY_MAX_TYPES);
+    fprintf(fp, ",\n    \"issue_by_type\": ");
+    telem_write_u64_array(fp, s.q_issue, GTA4_D3D9_TELEM_QUERY_MAX_TYPES);
+    fprintf(fp, ",\n    \"get_data_by_type\": ");
+    telem_write_u64_array(fp, s.q_get_data, GTA4_D3D9_TELEM_QUERY_MAX_TYPES);
+    fprintf(fp,
+            "\n  },\n"
+            "  \"cpu_occluders\": {\n"
+            "    \"quad_test_calls\": %llu,\n"
+            "    \"hull_test_calls\": %llu\n"
+            "  }\n"
+            "}\n",
+            (unsigned long long)s.cpu_occ_quad_test,
+            (unsigned long long)s.cpu_occ_hull_test);
+
+    if (fflush(fp) != 0) {
+        fclose(fp);
+        unlink(tmp_path);
+        return -1;
+    }
+    fclose(fp);
+    if (rename(tmp_path, path) != 0) {
+        unlink(tmp_path);
+        return -1;
+    }
+    return 0;
+}
+
+int gta4_d3d9_api_telem_flush_env(void) {
+    const char *path = getenv("GTA4_D3D9_API_TELEM_JSON");
+    if (!path || !path[0]) return 0;
+    return gta4_d3d9_api_telem_dump_json(path);
+}
+
+void gta4_d3d9_api_telem_maybe_periodic_flush(uint64_t frame_num) {
+    const char *path = getenv("GTA4_D3D9_API_TELEM_JSON");
+    if (!path || !path[0]) return;
+    static _Atomic uint64_t s_every = 0ull;
+    uint64_t every = atomic_load_explicit(&s_every, memory_order_relaxed);
+    if (every == 0ull) {
+        every = 300ull;
+        const char *env = getenv("GTA4_D3D9_TELEM_FLUSH_EVERY_N_FRAMES");
+        if (env && env[0]) {
+            long v = strtol(env, NULL, 10);
+            if (v >= 1L && v <= 1000000L) every = (uint64_t)v;
+        }
+        atomic_store_explicit(&s_every, every, memory_order_relaxed);
+    }
+    if (frame_num == 1ull || (frame_num % every) == 0ull) {
+        (void)gta4_d3d9_api_telem_dump_json(path);
+    }
+}
 
 /* Optional weak external hooks (overridable by runtime/rage_fixes, rage_font, sched_rp6) */
 #ifdef __APPLE__
@@ -2115,6 +2593,9 @@ static void d3d9_present_post_hook(uint32_t frame, uint32_t fdraws,
         fprintf(stderr, "[d3d9] Present() frame #%u (fdraws=%u total_draws=%u tex=%u vb=%u ib=%u vs=%u ps=%u)\n",
                 frame, fdraws, g_stat_draws, g_stat_tex, g_stat_vb, g_stat_ib, g_stat_vs, g_stat_ps);
     }
+    gta4_d3d9_api_telem_record_frame((uint64_t)frame);
+    gta4_d3d9_api_telem_maybe_periodic_flush((uint64_t)frame);
+    gta4_qa_autopilot_on_present(frame);
     if (__builtin_expect(frame >= 4450u && work_ns > 22000000ull, 0)) {
         static uint32_t s_stutter_logs = 0u;
         if (s_stutter_logs < 25u) {
@@ -2137,6 +2618,8 @@ static void d3d9_present_post_hook(uint32_t frame, uint32_t fdraws,
         if (g_benchmark_post_frames >= g_benchmark_auto_exit_frames) {
             gta4_frame_csv_close();
             gta4_d3d9_print_stats();
+            (void)gta4_d3d9_api_telem_flush_env();
+            (void)gta4_qa_autopilot_flush_env();
             if (g_pre_exit_hook) g_pre_exit_hook();
             fprintf(stderr, "[host] Official benchmark completed (Benchmark*.txt written + %u post frames); exiting cleanly.\n",
                     g_benchmark_post_frames);
@@ -2149,6 +2632,8 @@ static void d3d9_present_post_hook(uint32_t frame, uint32_t fdraws,
     if (g_d3d9_max_frames > 0 && frame >= g_d3d9_max_frames) {
         gta4_frame_csv_close();
         gta4_d3d9_print_stats();
+        (void)gta4_d3d9_api_telem_flush_env();
+        (void)gta4_qa_autopilot_flush_env();
         if (g_pre_exit_hook) g_pre_exit_hook();
         fprintf(stderr, "[host] Reached --max-frames %u cleanly; exiting with code 0.\n", g_d3d9_max_frames);
         fflush(stderr);
@@ -3020,6 +3505,7 @@ static inline int d3d9_sb_record_op(uint32_t dev_va, gta4_sb_op_kind_t kind,
         d3d9_sb_fallback_to_dxvk(dev_va);
         return 0;
     }
+    gta4_d3d9_api_telem_record_sb_dirty((uint32_t)kind);
     gta4_sb_op_t *op = &g_sb_rec.ops[g_sb_rec.op_count++];
     op->kind = (uint8_t)kind;
     op->a = a;
@@ -3037,6 +3523,7 @@ static inline int d3d9_sb_record_const(gta4_sb_op_kind_t kind, uint32_t start_re
         d3d9_sb_fallback_to_dxvk(g_sb_rec.dev_va);
         return 0;
     }
+    gta4_d3d9_api_telem_record_sb_dirty((uint32_t)kind);
     uint32_t off = g_sb_rec.const_used;
     memcpy(g_sb_rec.const_buf + off, data, bytes);
     g_sb_rec.const_used += bytes;
@@ -3136,6 +3623,7 @@ static void user_sb_GetDevice(CPU *c) {
 
 static void user_sb_Capture(CPU *c) {
     uint32_t self = GTA4_ARG(c, 0);
+    gta4_d3d9_api_telem_record_sb_capture(1);
     uint32_t slot = rd32(self + 0x18u);
     gta4_user_sb_t *usb = (slot > 0u && slot < GTA4_USER_SB_MAX_SLOTS)
                           ? __atomic_load_n(&g_user_sb_slots[slot], __ATOMIC_ACQUIRE)
@@ -3274,6 +3762,7 @@ static void user_sb_Capture(CPU *c) {
 static void user_sb_Apply(CPU *c) {
     uint32_t self = GTA4_ARG(c, 0);
     g_stat_sb_user_apply++;
+    gta4_d3d9_api_telem_record_sb_apply(1);
     uint32_t slot = rd32(self + 0x18u);
     gta4_user_sb_t *usb = (slot > 0u && slot < GTA4_USER_SB_MAX_SLOTS)
                           ? __atomic_load_n(&g_user_sb_slots[slot], __ATOMIC_ACQUIRE)
@@ -3377,6 +3866,7 @@ static int d3d9_sb_try_record_const(int kind, uint32_t start_reg,
 
 static void sb_Capture(CPU *c) {
     uint32_t self = GTA4_ARG(c, 0);
+    gta4_d3d9_api_telem_record_sb_capture(0);
     gta4_flush_dirty_shader_consts();
     const gta4_d3d9_backend_ops_t *be = gta4_be_active_fast();
     if (be) { GTA4_RET_STDCALL(c, 1, be->sb_capture(self)); return; }
@@ -3386,6 +3876,7 @@ static void sb_Capture(CPU *c) {
 static void sb_Apply(CPU *c) {
     uint32_t self = GTA4_ARG(c, 0);
     g_stat_sb_dxvk_apply++;
+    gta4_d3d9_api_telem_record_sb_apply(0);
     if (is_sc_render_thread()) {
         d3d9_sc_invalidate_all_owner(g_sc.dev_va);
     }
@@ -3421,6 +3912,7 @@ static uint32_t get_stateblock_vtbl(void) {
 }
 static void query_Issue(CPU *c) {
     uint32_t self = GTA4_ARG(c, 0), flags = GTA4_ARG(c, 1);
+    gta4_d3d9_api_telem_record_query_issue(self, 0u);
     const gta4_d3d9_backend_ops_t *be = gta4_be_active_fast();
     if (be) { GTA4_RET_STDCALL(c, 2, be->query_issue(self, flags)); return; }
     (void)self; (void)flags;
@@ -3428,6 +3920,7 @@ static void query_Issue(CPU *c) {
 }
 static void query_GetData(CPU *c) {
     uint32_t self = GTA4_ARG(c, 0), data = GTA4_ARG(c, 1), sz = GTA4_ARG(c, 2), flags = GTA4_ARG(c, 3);
+    gta4_d3d9_api_telem_record_query_get_data(self, 0u);
     const gta4_d3d9_backend_ops_t *be = gta4_be_active_fast();
     if (be) { GTA4_RET_STDCALL(c, 4, be->query_get_data(self, data, sz, flags)); return; }
     (void)self; (void)flags;
@@ -3768,6 +4261,8 @@ static void dev_Reset(CPU *c) {
 }
 static void dev_SetGammaRamp(CPU *c) {
     uint32_t self = GTA4_ARG(c, 0), swapchain = GTA4_ARG(c, 1), flags = GTA4_ARG(c, 2), ramp = GTA4_ARG(c, 3);
+    const uint16_t *ramp_host = (ramp != 0u) ? (const uint16_t *)GTA4_PTR(ramp) : NULL;
+    gta4_d3d9_api_telem_record_gamma_set(flags, ramp_host);
     if (swapchain == 0u && ramp != 0u) memcpy(g_stub_gamma_ramp, GTA4_PTR(ramp), sizeof(g_stub_gamma_ramp));
     const gta4_d3d9_backend_ops_t *be = gta4_be_active_fast();
     if (be) { be->dev_set_gamma_ramp(self, swapchain, flags, ramp); GTA4_RET_STDCALL_VOID(c, 4); return; }
@@ -3776,6 +4271,7 @@ static void dev_SetGammaRamp(CPU *c) {
 }
 static void dev_GetGammaRamp(CPU *c) {
     uint32_t self = GTA4_ARG(c, 0), swapchain = GTA4_ARG(c, 1), ramp = GTA4_ARG(c, 2);
+    gta4_d3d9_api_telem_record_gamma_get();
     const gta4_d3d9_backend_ops_t *be = gta4_be_active_fast();
     if (be) { be->dev_get_gamma_ramp(self, swapchain, ramp); GTA4_RET_STDCALL_VOID(c, 3); return; }
     (void)self; (void)swapchain;
@@ -4277,6 +4773,7 @@ static void dev_GetRenderState(CPU *c) {
 static void dev_CreateStateBlock(CPU *c) {
     uint32_t self = GTA4_ARG(c, 0), type = GTA4_ARG(c, 1), out = GTA4_ARG(c, 2);
     g_stat_sb_create++;
+    gta4_d3d9_api_telem_record_sb_create(type);
     gta4_flush_dirty_shader_consts();
     const gta4_d3d9_backend_ops_t *be = gta4_be_active_fast();
     if (be) {
@@ -4293,6 +4790,7 @@ static void dev_CreateStateBlock(CPU *c) {
 static void dev_BeginStateBlock(CPU *c) {
     uint32_t self = GTA4_ARG(c, 0);
     g_stat_sb_begin++;
+    gta4_d3d9_api_telem_record_sb_begin();
     if (is_sc_render_thread()) {
         g_sb_rec.active     = 1;
         g_sb_rec.fallback   = 0;
@@ -4361,6 +4859,7 @@ static void dev_EndStateBlock(CPU *c) {
             }
             uint32_t sb_va = alloc_d3d_res(get_user_stateblock_vtbl(), 0u, self, 1u, 0u);
             wr32(sb_va + 0x18u, slot);
+            gta4_d3d9_api_telem_record_sb_end(1, 0);
             g_sb_rec.active   = 0;
             g_sb_rec.fallback = 0;
             __atomic_store_n(&g_sc.in_sb_recording, 0, __ATOMIC_RELEASE);
@@ -4376,6 +4875,7 @@ static void dev_EndStateBlock(CPU *c) {
         d3d9_sb_fallback_to_dxvk(self);
         was_fallback = 1;
     }
+    gta4_d3d9_api_telem_record_sb_end(0, was_fallback);
     g_sb_rec.active   = 0;
     g_sb_rec.fallback = 0;
     __atomic_store_n(&g_sc.in_sb_recording, 0, __ATOMIC_RELEASE);
@@ -5070,12 +5570,19 @@ static void dev_CreateQuery(CPU *c) {
     if (be) {
         uint32_t q_va = 0;
         uint32_t hr = be->dev_create_query(self, type, out ? &q_va : NULL);
+        gta4_d3d9_api_telem_record_query_create(type, out == 0u, (hr == GTA4_S_OK) ? q_va : 0u);
         if (out) wr32(out, q_va);
         GTA4_RET_STDCALL(c, 3, hr);
         return;
     }
-    (void)self; (void)type;
-    if (out) wr32(out, alloc_d3d_res(get_query_vtbl(), 0, 0, 0, 0));
+    (void)self;
+    if (out) {
+        uint32_t q_va = alloc_d3d_res(get_query_vtbl(), 0, 0, 0, 0);
+        gta4_d3d9_api_telem_record_query_create(type, 0, q_va);
+        wr32(out, q_va);
+    } else {
+        gta4_d3d9_api_telem_record_query_create(type, 1, 0u);
+    }
     GTA4_RET_STDCALL(c, 3, GTA4_S_OK);
 }
 
@@ -5867,6 +6374,8 @@ void gta4_register_d3d9_shims(void) {
 }
 
 void gta4_d3d9_shutdown(void) {
+    (void)gta4_d3d9_api_telem_flush_env();
+    (void)gta4_qa_autopilot_flush_env();
     rp6_glyph_release_cache();
     d3d9_user_sb_reset_all();
     {

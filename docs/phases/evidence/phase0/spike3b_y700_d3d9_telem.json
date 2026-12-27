@@ -1,0 +1,68 @@
+{
+  "env": "y700_device",
+  "frames": 6856,
+  "stateblock": {
+    "begin_calls": 0,
+    "end_calls": 0,
+    "end_user_ok": 0,
+    "end_fallback": 0,
+    "create_all": 0,
+    "create_pixel": 0,
+    "create_vertex": 0,
+    "create_other": 0,
+    "capture_user": 0,
+    "capture_backend": 0,
+    "apply_user": 0,
+    "apply_backend": 0,
+    "dirty_categories": {
+      "rs": 0,
+      "ss": 0,
+      "tss": 0,
+      "vs": 0,
+      "ps": 0,
+      "vdecl": 0,
+      "fvf": 0,
+      "tex": 0,
+      "vs_const_f": 0,
+      "ps_const_f": 0,
+      "vs_const_i": 0,
+      "ps_const_i": 0,
+      "vs_const_b": 0,
+      "ps_const_b": 0,
+      "stream": 0,
+      "stream_freq": 0,
+      "ib": 0,
+      "viewport": 0,
+      "scissor": 0,
+      "clip_plane": 0,
+      "transform": 0
+    }
+  },
+  "gamma": {
+    "set_calls": 0,
+    "get_calls": 0,
+    "set_flag_none": 0,
+    "set_flag_calibrate": 0,
+    "set_identity": 0,
+    "set_non_identity": 0
+  },
+  "queries": {
+    "cap_probe_total": 0,
+    "create_total": 1024,
+    "issue_total": 6856,
+    "get_data_total": 6854,
+    "selftest_suppressed_total": 0,
+    "guest_occlusion_create": 0,
+    "guest_occlusion_issue": 0,
+    "guest_occlusion_get_data": 0,
+    "guest_requested_occlusion_query": false,
+    "cap_probe_by_type": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    "create_by_type": [0, 0, 0, 0, 0, 0, 0, 0, 1024, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    "issue_by_type": [0, 0, 0, 0, 0, 0, 0, 0, 6856, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    "get_data_by_type": [0, 0, 0, 0, 0, 0, 0, 0, 6854, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  },
+  "cpu_occluders": {
+    "quad_test_calls": 0,
+    "hull_test_calls": 0
+  }
+}

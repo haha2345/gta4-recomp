@@ -1,0 +1,18 @@
+{
+  "schema_version": "2.1.0",
+  "scope": "MAC-HOST",
+  "strict": true,
+  "gates_file_valid": true,
+  "total_checkboxes": 46,
+  "registry_entries": 46,
+  "registry_bijection_ok": true,
+  "in_scope_total": 34,
+  "checked_count": 34,
+  "unchecked_count": 0,
+  "unchecked_ids": [],
+  "invalid_checked_count": 0,
+  "invalid_checked": [],
+  "sha256_mismatches": [],
+  "errors": [],
+  "exit_code": 0
+}
