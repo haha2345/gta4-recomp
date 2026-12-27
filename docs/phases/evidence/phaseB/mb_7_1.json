@@ -1,0 +1,27 @@
+{
+  "schema_version": "2.1.0",
+  "milestone": "MB.7.1",
+  "phase": "B",
+  "clean_clone_l0_pass": true,
+  "clean_clone_l0": {
+    "step": "run_l0_ci",
+    "rc": 0,
+    "pass": true,
+    "stdout": "[L0-Mac] phase=B gates_valid=True secrets=0 bash4=0 linuxism=0 hardcoded_pass=0 notices=True ffmpeg_gpl_flags=0 env_adb=True forbidden=0",
+    "stderr": ""
+  },
+  "cleanroom_violations": 0,
+  "cleanroom_audit": {
+    "rc": 0,
+    "files_scanned": 1607,
+    "tracked_count": 329,
+    "cleanroom_violations": 0,
+    "passed": true
+  },
+  "evidence_files_hashed": 13,
+  "missing_evidence_files": [],
+  "roadmap_updated": true,
+  "roadmap_changed": true,
+  "decision_log_path": "docs/phases/evidence/phaseB/phaseB_decision_log.json",
+  "pass": true
+}

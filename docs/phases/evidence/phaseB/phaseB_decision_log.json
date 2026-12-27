@@ -1,0 +1,106 @@
+{
+  "schema_version": "2.1.0",
+  "phase": "B",
+  "exit_tag": "v2.1-phaseB-exit",
+  "readiness_after_phaseB": 0.3548,
+  "closed_p0_after_phaseB": 7,
+  "open_p0_after_phaseB": 5,
+  "open_p0_gaps": [
+    "GAP-P0-01",
+    "GAP-P0-08",
+    "GAP-P0-09",
+    "GAP-P0-10",
+    "GAP-P0-12"
+  ],
+  "closed_p1_after_phaseB": 4,
+  "verified_shards_after_phaseB": 0,
+  "overall_status": "BLOCKED",
+  "closed_gaps": [
+    "GAP-P0-03",
+    "GAP-P0-04",
+    "GAP-P0-05",
+    "GAP-P0-06",
+    "GAP-P0-13",
+    "GAP-P0-14",
+    "GAP-P1-07",
+    "GAP-P1-08",
+    "GAP-P1-09",
+    "GAP-P1-10",
+    "GAP-P2-05"
+  ],
+  "partial_gaps": [
+    "GAP-P1-18",
+    "GAP-P2-06"
+  ],
+  "evidence_digests": {
+    "docs/phases/evidence/phaseB/mb_0_1_l0.json": "e81a61253e316ba8160d494419ec5c5dab09b0c861e93fd49196a51c84f89310",
+    "docs/phases/evidence/phaseB/mb_0_1.json": "31c14fd5c6fb3c02923a1ba7aca294c52bc03b0984473c9a3bc46f6c294b1ecc",
+    "docs/phases/evidence/phaseB/mb_1_1.json": "030dcd26a491c0a356035d728fbbeb3b5d08424f5f8243e3ef8435191da66033",
+    "docs/phases/evidence/phaseB/mb_1_2.json": "194c811ec1125b7a1ba7781eb2e9746e2a29140ddd04ff199e42c6a161a5ae77",
+    "docs/phases/evidence/phaseB/mb_2_1.json": "0a9e7166d8895e58d270bda6a46b010c6d8e9c7c7cacfe14da039e8bf70b587c",
+    "docs/phases/evidence/phaseB/mb_3_1.json": "fee4066dbad27bd288abecf4b7b899d132cc1de707dde7324ad905807e07842a",
+    "docs/phases/evidence/phaseB/mb_3_2.json": "e9d5207de4908bcd47120320d6842661d1969f2a3c54ba88bb3449cba9b2cbf8",
+    "docs/phases/evidence/phaseB/mb_4_1.json": "29316da6b0952585faee7723acb73359d5e51eb5e5e22e61b9f685a09fbc71fa",
+    "docs/phases/evidence/phaseB/mb_5_1.json": "10871c2792ff28d8f8fa890916cb43c6034e110fe95ec3b4cc67f92bc612ee2d",
+    "docs/phases/evidence/phaseB/mb_5_2.json": "61f8accedfb06a522b0213c950762ff58feaa67a94d2b6053f04be2ad8a55a5e",
+    "docs/phases/evidence/phaseB/mb_6_1.json": "7a5f6a5c5b88fdb55205dec0b5788a444882126d104c485336f325afa6f57a21",
+    "docs/phases/evidence/phaseB/mb_6_2.json": "90b2510f0da0e8a3076f5a64a34f67d3341b1afdd1d892faced79b126aaa4c72",
+    "docs/phases/evidence/phaseB/mb_6_3.json": "368f9b5dd0ccb2070e87d37fcb5f8b15a2b506a30e68a2edb00b2c3595b29775"
+  },
+  "decisions": {
+    "D-B1": {
+      "decision_id": "D-B1",
+      "summary": "gta4_lift.py 120 direct overrides, 16384-slot IC, 12 real mxcsr sites, Top-200 diff test, README Y700 refresh",
+      "evidence_file": "docs/phases/evidence/phaseB/mb_1_2.json",
+      "evidence_sha256": "194c811ec1125b7a1ba7781eb2e9746e2a29140ddd04ff199e42c6a161a5ae77"
+    },
+    "D-B2": {
+      "decision_id": "D-B2",
+      "summary": "android-35 unified toolchain, Y700 ARM64 ISA (+nosve -ffixed-x28), versionCode=3, strong 120 _orig symbol anchoring, dual ELF audit + matching build-id symbols",
+      "evidence_file": "docs/phases/evidence/phaseB/mb_5_1.json",
+      "evidence_sha256": "10871c2792ff28d8f8fa890916cb43c6034e110fe95ec3b4cc67f92bc612ee2d"
+    },
+    "D-B3": {
+      "decision_id": "D-B3",
+      "summary": "Layered ARM64 TSO (default rcpc3 LDAPR/STLR + compiler barriers, GTA4_STRICT_TSO=1 seq_cst) verified on Mac and 8-core Oryon TB323FU",
+      "evidence_file": "docs/phases/evidence/phaseB/mb_2_1.json",
+      "evidence_sha256": "0a9e7166d8895e58d270bda6a46b010c6d8e9c7c7cacfe14da039e8bf70b587c",
+      "device_evidence_file": "docs/phases/evidence/phaseB/mb_6_1.json",
+      "device_evidence_sha256": "7a5f6a5c5b88fdb55205dec0b5788a444882126d104c485336f325afa6f57a21"
+    },
+    "D-B4": {
+      "decision_id": "D-B4",
+      "summary": "mem.c TSan freelist/CAS/MADV_DONTNEED reclamation, atomic save staging/recovery, and safe shutdown UAF fix",
+      "evidence_file": "docs/phases/evidence/phaseB/mb_3_1.json",
+      "evidence_sha256": "fee4066dbad27bd288abecf4b7b899d132cc1de707dde7324ad905807e07842a",
+      "secondary_evidence_file": "docs/phases/evidence/phaseB/mb_3_2.json",
+      "secondary_evidence_sha256": "e9d5207de4908bcd47120320d6842661d1969f2a3c54ba88bb3449cba9b2cbf8"
+    },
+    "D-B5": {
+      "decision_id": "D-B5",
+      "summary": "Shared scoped FPCR (zero host leak, AFP disabled), fcw-aware wri*_c rounding, real tls_seh.c XMM/x87 CONTEXT, Phase-2 RtlUnwind, strict SafeSEH rejection",
+      "evidence_file": "docs/phases/evidence/phaseB/mb_1_1.json",
+      "evidence_sha256": "030dcd26a491c0a356035d728fbbeb3b5d08424f5f8243e3ef8435191da66033"
+    },
+    "D-B6": {
+      "decision_id": "D-B6",
+      "summary": "Lock-free async-signal-safe SIGUSR2 flight recorder with 2s present / 30s startup watchdog, >33ms 5-bucket jank JSONL, verified via llvm-addr2line on TB323FU",
+      "evidence_file": "docs/phases/evidence/phaseB/mb_4_1.json",
+      "evidence_sha256": "29316da6b0952585faee7723acb73359d5e51eb5e5e22e61b9f685a09fbc71fa",
+      "device_evidence_file": "docs/phases/evidence/phaseB/mb_6_2.json",
+      "device_evidence_sha256": "90b2510f0da0e8a3076f5a64a34f67d3341b1afdd1d892faced79b126aaa4c72"
+    },
+    "D-B7": {
+      "decision_id": "D-B7",
+      "summary": "L1-Mac Phase B gates promoted (pending_b_count=0), run_l1_mac.sh wrapper, 36 fault-injection cases + 7 positive controls",
+      "evidence_file": "docs/phases/evidence/phaseB/mb_5_2.json",
+      "evidence_sha256": "61f8accedfb06a522b0213c950762ff58feaa67a94d2b6053f04be2ad8a55a5e"
+    },
+    "D-B8": {
+      "decision_id": "D-B8",
+      "summary": "On-device qa_sandbox playable smoke across S00 (IV clean new game), R2 (TLAD), and R5 (TBoGT) with 42/42 player vault files untouched",
+      "evidence_file": "docs/phases/evidence/phaseB/mb_6_3.json",
+      "evidence_sha256": "368f9b5dd0ccb2070e87d37fcb5f8b15a2b506a30e68a2edb00b2c3595b29775"
+    }
+  }
+}

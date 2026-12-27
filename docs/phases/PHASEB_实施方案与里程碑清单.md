@@ -28,8 +28,8 @@ flowchart LR
 | **`MB.4`** | `[MAC-HOST]` | `P1-18`, `D-B6`（2s 卡死看门狗 + `>33ms` 掉帧黑匣子） | 1 | `✅ 1/1` |
 | **`MB.5`** | `[MAC-HOST]` | `P0-03/14`, `D-B2/7`（android-35/强符号/双审 ELF / L1 与 `>=34` 故障注入） | 2 | `✅ 2/2` |
 | **`MB.6`** | `[Y700-DEVICE]` | `P0-03..06/13`, `P1-18`, `D-B3/6/8`（真机 8核 TSO / 黑匣子注入 / `S00+R2+R5` 冒烟） | 3 | `✅ 3/3` |
-| **`MB.7`** | `[EXIT-GATE]` | `DEC-10..11`, §9.2（封板日志 / `sha256sums` / `--strict` + `v2.1-phaseB-exit`） | 3 | `⬜ 0/3` |
-| **合计** | `ALL` | **Phase B 全量原子里程碑** | **15** | **`🔄 12/15`** |
+| **`MB.7`** | `[EXIT-GATE]` | `DEC-10..11`, §9.2（封板日志 / `sha256sums` / `--strict` + `v2.1-phaseB-exit`） | 3 | `✅ 3/3` |
+| **合计** | `ALL` | **Phase B 全量原子里程碑** | **15** | **`✅ 15/15`** |
 
 - **写集隔离**: **流A(`MB.1->2`)** `cpu.h/dispatch.c/rage_fixes.cpp/tls_seh.c`, `tools/lift/*`, `generated/chunks/*`, `tests/{cpu_fpcr_safeseh,lifter_diff,arm64_tso_litmus}_test.c`, `README.md`; **流B(`MB.3`)** `mem.{c,h}`, `kernel32_shim.c`, `CMakeLists.txt`(`-DGTA4_SANITIZER`), `mem_concurrency_test.c`, `stress_atomic_saves.py`; `MB.4` 汇合后 **`MB.5` 单次重编分块+APK**; `MB.6` 真机串行.
 
@@ -47,9 +47,9 @@ flowchart LR
 - [x] `MB.6.1` [Y700-DEVICE] `D-B3,8` 部署(`versionCode=3`)与 8核 TSO: `bash tools/android/run_y700_phaseB_verify.sh --step tso-litmus --json docs/phases/evidence/phaseB/mb_6_1.json`
 - [x] `MB.6.2` [Y700-DEVICE] `D-B6,8` 黑匣子注入与 `addr2line`: `bash tools/android/run_y700_phaseB_verify.sh --step blackbox-inject --json docs/phases/evidence/phaseB/mb_6_2.json`
 - [x] `MB.6.3` [Y700-DEVICE] `D-B8` `S00`+`R2,R5` 正向可玩冒烟: `bash tools/android/run_y700_phaseB_verify.sh --step playable-smoke --baseline-json docs/phases/evidence/phaseB/mb_6_1.json --json docs/phases/evidence/phaseB/mb_6_3.json`
-- [ ] `MB.7.1` [EXIT-GATE] `finalize_phaseB.py` 冻结决策与更新进度看板: `python3 tools/qa/finalize_phaseB.py --out docs/phases/evidence/phaseB/mb_7_1.json --decision-log docs/phases/evidence/phaseB/phaseB_decision_log.json`
-- [ ] `MB.7.2` [EXIT-GATE] `sha256sums.txt`: `(cd docs/phases/evidence/phaseB && find . -type f ! -name 'sha256sums.txt' ! -name 'phaseB_audit_final.json' | LC_ALL=C sort | xargs shasum -a 256 > sha256sums.txt && shasum -a 256 -c sha256sums.txt >/dev/null)`
-- [ ] `MB.7.3` [EXIT-GATE] `--strict` 与 `v2.1-phaseB-exit`: `python3 tools/qa/verify_phase_completion.py --phase B --plan docs/phases/PHASEB_实施方案与里程碑清单.md --gates docs/y700_gates_v2.json --scope ALL --strict --json-out docs/phases/evidence/phaseB/phaseB_audit_final.json && git rev-parse --verify refs/tags/v2.1-phaseB-exit >/dev/null`
+- [x] `MB.7.1` [EXIT-GATE] `finalize_phaseB.py` 冻结决策与更新进度看板: `python3 tools/qa/finalize_phaseB.py --out docs/phases/evidence/phaseB/mb_7_1.json --decision-log docs/phases/evidence/phaseB/phaseB_decision_log.json`
+- [x] `MB.7.2` [EXIT-GATE] `sha256sums.txt`: `(cd docs/phases/evidence/phaseB && find . -type f ! -name 'sha256sums.txt' ! -name 'phaseB_audit_final.json' | LC_ALL=C sort | xargs shasum -a 256 > sha256sums.txt && shasum -a 256 -c sha256sums.txt >/dev/null)`
+- [x] `MB.7.3` [EXIT-GATE] `--strict` 与 `v2.1-phaseB-exit`: `python3 tools/qa/verify_phase_completion.py --phase B --plan docs/phases/PHASEB_实施方案与里程碑清单.md --gates docs/y700_gates_v2.json --scope ALL --strict --json-out docs/phases/evidence/phaseB/phaseB_audit_final.json && git rev-parse --verify refs/tags/v2.1-phaseB-exit >/dev/null`
 
 ## 1. 锁定架构决策 (`D-B1..D-B8`)
 
