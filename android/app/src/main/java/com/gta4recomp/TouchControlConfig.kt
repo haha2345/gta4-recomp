@@ -858,13 +858,16 @@ object TouchPresetFactory {
 }
 
 object TouchProfileStore {
-    private const val DIR_NAME = "touch_profiles"
     private const val ACTIVE_FILE = "active_config.json"
 
-    fun profilesDir(ctx: Context): File = File(ctx.filesDir, DIR_NAME).apply { mkdirs() }
+    fun profilesDir(ctx: Context): File = UserDataVault.resolveTouchProfilesDir(ctx)
+
+    private fun profilesDirOrNull(ctx: Context): File? = UserDataVault.resolveTouchProfilesDirOrNull(ctx)
 
     fun loadActive(ctx: Context): TouchControlProfile {
-        val f = File(profilesDir(ctx), ACTIVE_FILE)
+        val dir = profilesDirOrNull(ctx)
+            ?: return TouchPresetFactory.buildPreset(TouchPresetFactory.PRESET_SA_2FINGER)
+        val f = File(dir, ACTIVE_FILE)
         if (!f.exists()) return TouchPresetFactory.buildPreset(TouchPresetFactory.PRESET_SA_2FINGER)
         return try {
             val loaded = TouchControlProfile.fromJson(JSONObject(f.readText()))
@@ -973,22 +976,18 @@ object TouchProfileStore {
 
     fun saveActive(ctx: Context, profile: TouchControlProfile) {
         try {
-            val dir = profilesDir(ctx)
-            val tmp = File(dir, "$ACTIVE_FILE.tmp")
-            val dst = File(dir, ACTIVE_FILE)
-            tmp.writeText(profile.toJson().toString(2))
-            if (!tmp.renameTo(dst)) {
-                tmp.copyTo(dst, overwrite = true)
-                tmp.delete()
-            }
+            val dir = profilesDirOrNull(ctx) ?: return
+            val payload = profile.toJson().toString(2)
+            UserDataVault.atomicWriteText(File(dir, ACTIVE_FILE), payload)
             val named = File(dir, "${sanitizeId(profile.activeProfileId)}.json")
-            named.writeText(profile.toJson().toString(2))
+            UserDataVault.atomicWriteText(named, payload)
         } catch (_: Exception) {}
     }
 
     fun listSavedProfiles(ctx: Context): List<Pair<String, String>> {
         val out = mutableListOf<Pair<String, String>>()
-        val files = profilesDir(ctx).listFiles { f ->
+        val dir = profilesDirOrNull(ctx) ?: return out
+        val files = dir.listFiles { f ->
             f.isFile && f.name.endsWith(".json") && f.name != ACTIVE_FILE
         } ?: emptyArray()
         for (f in files.sortedBy { it.name }) {
@@ -1003,7 +1002,8 @@ object TouchProfileStore {
     }
 
     fun loadById(ctx: Context, id: String): TouchControlProfile? {
-        val f = File(profilesDir(ctx), "${sanitizeId(id)}.json")
+        val dir = profilesDirOrNull(ctx) ?: return null
+        val f = File(dir, "${sanitizeId(id)}.json")
         if (!f.exists()) return null
         return try {
             TouchControlProfile.fromJson(JSONObject(f.readText()))

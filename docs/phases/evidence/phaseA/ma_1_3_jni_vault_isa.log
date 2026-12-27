@@ -1,0 +1,95 @@
+[PASS] python static assertions on jni_bridge.cpp
+-- The C compiler identification is Clang 19.0.1
+-- The CXX compiler identification is Clang 19.0.1
+-- Detecting C compiler ABI info
+-- Detecting C compiler ABI info - done
+-- Check for working C compiler: /Users/mysterio/Library/Android/sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/darwin-x86_64/bin/clang - skipped
+-- Detecting C compile features
+-- Detecting C compile features - done
+-- Detecting CXX compiler ABI info
+-- Detecting CXX compiler ABI info - done
+-- Check for working CXX compiler: /Users/mysterio/Library/Android/sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/darwin-x86_64/bin/clang++ - skipped
+-- Detecting CXX compile features
+-- Detecting CXX compile features - done
+-- === gta4-recomp Android ARM64 Backend Configuration ===
+--   GTA4_LINK_RUNTIME        = ON
+--   GTA4_LINK_LIFTED_ARCHIVE = ON
+--   GTA4_ENABLE_DXVK_NATIVE  = ON (/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/build/android_arm64/deps/dxvk)
+--   GTA4_ENABLE_OPENAL       = ON (/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/build/android_arm64/deps/openal-soft)
+--   GTA4_ENABLE_SDL2         = ON (/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/build/android_arm64/deps/sdl2)
+--   GTA4_ENABLE_FFMPEG       = ON (/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/build/android_arm64/deps/ffmpeg)
+--   GTA4_ENABLE_ZLIB_NG      = ON (/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/build/android_arm64/deps/zlib-ng)
+--   GTA4_ENABLE_THINLTO      = OFF
+-- Building for stock Android libvulkan.so (GTA4_ENABLE_ADRENOTOOLS=OFF)
+-- Linking prebuilt lifted ARM64 archive: /Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/build/android_arm64/libgta4_lifted_arm64.a
+-- Configuring done (0.5s)
+-- Generating done (0.0s)
+-- Build files have been written to: /tmp/gta4_pa_so_build
+[1/42] Building C object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/core/runtime_glue.c.o
+[2/42] Building C object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/core/pe_loader.c.o
+[3/42] Building C object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/native_overrides/zlib_ng_bridge.c.o
+[4/42] Building C object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/core/tls_seh.c.o
+[5/42] Building C object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/core/dispatch.c.o
+[6/42] Building C object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/core/mem.c.o
+[7/42] Building C object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/native_overrides/crt_overrides.c.o
+[8/42] Building CXX object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/d3d9_bridge/d3dx9_c_bridge.cpp.o
+[9/42] Building C object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/d3d9_bridge/d3d9_ctab.c.o
+[10/42] Building CXX object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/d3d9_bridge/d3dx9_math.cpp.o
+[11/42] Building C object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/vcomp/sched_rp6.c.o
+[12/42] Building C object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/d3d9_bridge/rp6_glyphs.c.o
+[13/42] Building CXX object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/native_overrides/rage_hash_math.cpp.o
+[14/42] Building C object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/win32/user32_gdi32_shim.c.o
+[15/42] Building CXX object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/native_overrides/rage_vis_neon.cpp.o
+[16/42] Building C object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/win32/misc_win32_shim.c.o
+[17/42] Building C object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/win32/crypt_wintrust_ws2_shim.c.o
+[18/42] Building C object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/audio/winmm_audio_shim.c.o
+[19/42] Building C object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/win32/offline_trilogy_shim.c.o
+[20/42] Building CXX object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/native_overrides/rage_hotspots_neon.cpp.o
+[21/42] Building C object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/audio/wmvcore_ffmpeg_shim.c.o
+[22/42] Building CXX object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/rage_fixes/vfs_hud_scaler.cpp.o
+[23/42] Building CXX object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/native_overrides/rage_font.cpp.o
+[24/42] Building C object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/video/binkw32_ffmpeg_shim.c.o
+[25/42] Building C object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/input/dinput8_xinput_shim.c.o
+[26/42] Building C object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/input/sdl_rp6_input.c.o
+[27/42] Building C object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/qa/qa_autopilot.c.o
+[28/42] Building C object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/audio/dsound_openal_shim.c.o
+[29/42] Building C object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/d3d9_bridge/d3d9_shim.c.o
+[30/42] Building CXX object CMakeFiles/gta4recomp.dir/power_telemetry_classifier.cpp.o
+[31/42] Building CXX object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/rage_fixes/rage_fixes.cpp.o
+[32/42] Building CXX object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/native_overrides/rage_phys_aud_neon.cpp.o
+[33/42] Building C object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/win32/kernel32_shim.c.o
+[34/42] Building CXX object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/d3d9_bridge/sm3_ir.cpp.o
+[35/42] Building CXX object CMakeFiles/gta4recomp.dir/adreno_driver.cpp.o
+[36/42] Building CXX object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/d3d9_bridge/vulkan_shader_spv.cpp.o
+[37/42] Building CXX object CMakeFiles/gta4recomp.dir/jni_bridge.cpp.o
+/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/android/app/src/main/cpp/jni_bridge.cpp:1932:43: warning: address of function 'gta4_fixes_is_loading_active' will always evaluate to 'true' [-Wpointer-bool-conversion]
+ 1932 |                 const bool loading_now = (gta4_fixes_is_loading_active && gta4_fixes_is_loading_active() != 0);
+      |                                           ^~~~~~~~~~~~~~~~~~~~~~~~~~~~ ~~
+/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/android/app/src/main/cpp/jni_bridge.cpp:1932:43: note: prefix with the address-of operator to silence this warning
+ 1932 |                 const bool loading_now = (gta4_fixes_is_loading_active && gta4_fixes_is_loading_active() != 0);
+      |                                           ^
+      |                                           &
+/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/android/app/src/main/cpp/jni_bridge.cpp:1933:42: warning: address of function 'gta4_fixes_is_paused' will always evaluate to 'true' [-Wpointer-bool-conversion]
+ 1933 |                 const bool paused_now = (gta4_fixes_is_paused && gta4_fixes_is_paused() != 0) ||
+      |                                          ^~~~~~~~~~~~~~~~~~~~ ~~
+/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/android/app/src/main/cpp/jni_bridge.cpp:1933:42: note: prefix with the address-of operator to silence this warning
+ 1933 |                 const bool paused_now = (gta4_fixes_is_paused && gta4_fixes_is_paused() != 0) ||
+      |                                          ^
+      |                                          &
+/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/android/app/src/main/cpp/jni_bridge.cpp:3778:9: warning: address of function 'gta4_fixes_on_direct_touch_cursor' will always evaluate to 'true' [-Wpointer-bool-conversion]
+ 3778 |     if (gta4_fixes_on_direct_touch_cursor) {
+      |     ~~  ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/android/app/src/main/cpp/jni_bridge.cpp:3778:9: note: prefix with the address-of operator to silence this warning
+ 3778 |     if (gta4_fixes_on_direct_touch_cursor) {
+      |         ^
+      |         &
+/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/android/app/src/main/cpp/jni_bridge.cpp:1028:6: warning: unused function 'NormalizeCurrentToMicroamps' [-Wunused-function]
+ 1028 | long NormalizeCurrentToMicroamps(long raw_i) {
+      |      ^~~~~~~~~~~~~~~~~~~~~~~~~~~
+4 warnings generated.
+[38/42] Building CXX object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/d3d9_bridge/vulkan_adreno_core.cpp.o
+[39/42] Building CXX object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/d3d9_bridge/dxvk_backend.cpp.o
+[40/42] Building CXX object CMakeFiles/gta4_runtime.dir/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/d3d9_bridge/vulkan_adreno_ops.cpp.o
+[41/42] Linking CXX static library libgta4_runtime.a
+[42/42] Linking CXX shared library libgta4recomp.so; Staging /Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/build/android_arm64/deps/sdl2/lib/libSDL2.so into /tmp/gta4_pa_so_build; Staging /Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/build/android_arm64/deps/dxvk/lib/libdxvk_d3d9.so into /tmp/gta4_pa_so_build; Staging /Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/build/android_arm64/deps/openal-soft/lib/libopenal.so into /tmp/gta4_pa_so_build
+[PASS] libgta4recomp.so: SVE=0 MOPS=0 CSSC=0 (insns=13792280)

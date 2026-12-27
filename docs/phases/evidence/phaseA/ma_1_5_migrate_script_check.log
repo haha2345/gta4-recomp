@@ -1,0 +1,11 @@
+[DRY-RUN] migrate_y700_userdata.sh
+  action=plan
+  profile=player
+  device_game_dir=/sdcard/Download/GTAIV
+  vault_root=/sdcard/Download/GTAIV/_y700_userdata/saves
+  backup_dir_env=$GTA4_USERDATA_BACKUP_DIR
+  adb=/Users/mysterio/Library/Android/sdk/platform-tools/adb
+  note=pure macOS Bash 3.2; on-device checks use toybox; no destructive actions run in --dry-run
+[CHECK] grep portability OK
+[CHECK] repo-internal backup dir rejected OK
+[CHECK] rotate-signing dry-run missing evidence rejected OK

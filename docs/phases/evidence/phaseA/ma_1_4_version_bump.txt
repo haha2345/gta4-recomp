@@ -1,0 +1,1 @@
+PASS: versionCode=2, versionName=2.1-phaseA-vault in both build_apk.sh and build.gradle.kts

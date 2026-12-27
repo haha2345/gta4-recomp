@@ -1,0 +1,2 @@
+PASS: MA.1.2 static check (0 hardcoded filesDir save/touch paths, all 7 wiring tokens present)
+KOTLIN_COMPILE_OK: all 6 files in com/gta4recomp/*.kt

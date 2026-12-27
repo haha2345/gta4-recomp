@@ -277,6 +277,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
 
     private external fun nativeSetDisplayConfig(width: Int, height: Int, targetFps: Int, scalePreset: Int, upscalerMode: Int)
     private external fun nativeSetQualityTier(tier: Int)
+    private external fun nativeSetUserDataRoot(rootPath: String)
     private external fun nativeGetTouchContextState(): Long
     private external fun nativeGetActiveSaveDir(): String
     private external fun nativeSetTouchActive(active: Boolean)
@@ -360,6 +361,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
 
     private var selectedEpisode = 0
     private var currentGameDir = DEFAULT_DIR_DOWNLOAD
+    private var userdataProfile = UserDataVault.PROFILE_PLAYER
+    private var allowPlayerStaging = false
+    private var launchLoadSlotOverride = -1
     private var launchBenchmarkMode = false
     private var launchMaxFpsOverride = -1
     private var launchDxvkOverride = ""
@@ -460,10 +464,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (handleVaultIntentAndSetup(intent, isNewIntent = false)) return
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         ensureBundledAssetsExtracted()
         touchProfile = TouchProfileStore.loadActive(this)
-        currentGameDir = detectDefaultByogDir()
         buildHandheldUi()
         loadPrefs()
         val autoLaunch = applyIntentOverrides(intent)
@@ -515,6 +519,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (handleVaultIntentAndSetup(intent, isNewIntent = true)) return
+        if (!gameRunning) {
+            touchProfile = TouchProfileStore.loadActive(this)
+            if (::touchOverlayView.isInitialized) touchOverlayView.profile = touchProfile
+            if (::gameDirText.isInitialized) gameDirText.text = currentGameDir
+        }
         val autoLaunch = applyIntentOverrides(intent)
         pushLiveUiConfig()
         updateStoragePermissionBanner()
@@ -580,10 +590,62 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         super.onPause()
     }
 
+    private fun handleVaultIntentAndSetup(launchIntent: Intent?, isNewIntent: Boolean): Boolean {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val resolvedGameDir = launchIntent?.getStringExtra("gameDir")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: prefs.getString("gameDir", "")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: detectDefaultByogDir()
+        currentGameDir = resolvedGameDir
+        userdataProfile = UserDataVault.normalizeProfile(launchIntent?.getStringExtra("userdata_profile"))
+        allowPlayerStaging = launchIntent?.getBooleanExtra("allow_player_staging", false) ?: false
+        val action = launchIntent?.getStringExtra("userdata_action")?.trim()?.lowercase().orEmpty()
+
+        if (action == "migrate_export" || action == "verify") {
+            val res = if (action == "migrate_export") {
+                UserDataVault.exportSnapshot(this, resolvedGameDir, userdataProfile, PREFS_NAME)
+            } else {
+                UserDataVault.verify(this, resolvedGameDir, userdataProfile)
+            }
+            android.util.Log.i(
+                UserDataVault.TAG,
+                "${UserDataVault.LOG_PREFIX} ACTION_DONE action=$action profile=$userdataProfile ok=${res.ok} status=${res.status} isNewIntent=$isNewIntent"
+            )
+            finish()
+            return true
+        }
+
+        syncVaultRootForCurrentGameDir(reloadTouch = false)
+        return false
+    }
+
+    private fun syncVaultRootForCurrentGameDir(reloadTouch: Boolean) {
+        if (!needsAllFilesAccess(currentGameDir)) {
+            val vaultRoot = UserDataVault.rootForProfile(currentGameDir, userdataProfile)
+            if (userdataProfile == UserDataVault.PROFILE_PLAYER) {
+                UserDataVault.migrateLegacyIfNeeded(this, currentGameDir, PREFS_NAME)
+                UserDataVault.restorePrefsIfNeeded(this, PREFS_NAME, vaultRoot)
+            }
+            UserDataVault.setActiveRoot(vaultRoot)
+            nativeSetUserDataRoot(vaultRoot.absolutePath)
+        } else {
+            UserDataVault.setActiveRoot(null)
+            nativeSetUserDataRoot("")
+        }
+        if (reloadTouch) {
+            touchProfile = TouchProfileStore.loadActive(this)
+            if (::touchOverlayView.isInitialized) {
+                touchOverlayView.profile = touchProfile
+            }
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         mainHandler.removeCallbacks(suspendGuardRunnable)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (UserDataVault.getActiveRoot() == null && !needsAllFilesAccess(currentGameDir)) {
+            syncVaultRootForCurrentGameDir(reloadTouch = !gameRunning)
+        }
         nativePause(false)
         updateStoragePermissionBanner()
         refreshConnectedPads()
@@ -2438,6 +2500,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             statusText.text = "请先授予「所有文件访问权限」后再开始游戏"
             return
         }
+        if (UserDataVault.getActiveRoot() == null) {
+            syncVaultRootForCurrentGameDir(reloadTouch = true)
+        }
+        if (UserDataVault.getActiveRoot() == null) {
+            statusText.text = "错误：用户数据保险库未就绪 (BLOCKED_NO_ALL_FILES_ACCESS)"
+            return
+        }
         val assetCheck = runAssetVerification()
         if (!assetCheck.startsWith("OK:")) return
 
@@ -2577,6 +2646,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
     }
 
     private fun stageTestSceneSaveIfNeeded(): Pair<String, String> {
+        if (launchLoadSlotOverride in 0..14) {
+            return "direct load_slot=$launchLoadSlotOverride" to "$launchLoadSlotOverride"
+        }
+
         val spinnerIdx = if (::testSceneSpinner.isInitialized) testSceneSpinner.selectedItemPosition else 0
         val saveSpec = when {
             launchLoadSaveOverride.isNotEmpty() -> launchLoadSaveOverride
@@ -2591,6 +2664,23 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             return "autoload continue" to "continue"
         }
 
+        if (userdataProfile == UserDataVault.PROFILE_PLAYER && !allowPlayerStaging) {
+            android.util.Log.w(
+                UserDataVault.TAG,
+                "${UserDataVault.LOG_PREFIX} REFUSED_PLAYER_STAGING save=$saveSpec (pass allow_player_staging=true or userdata_profile=qa)"
+            )
+            return "refused player staging" to ""
+        }
+
+        val vaultRoot = UserDataVault.getActiveRoot()
+        if (vaultRoot == null) {
+            android.util.Log.e(
+                UserDataVault.TAG,
+                "${UserDataVault.LOG_PREFIX} BLOCKED_NO_ALL_FILES_ACCESS stageTestSceneSaveIfNeeded"
+            )
+            return "ERROR: userdata root unset" to ""
+        }
+
         val specFile = File(saveSpec)
         val srcFile = if (specFile.isAbsolute) {
             specFile
@@ -2602,14 +2692,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             return "scene save missing: ${srcFile.name}" to ""
         }
 
+        val docsBase = File(vaultRoot, UserDataVault.GTA4_DOCS_DIR)
+        val writableBase = File(vaultRoot, UserDataVault.GTA4_WRITABLE_DIR)
         val targetDirs = linkedMapOf<String, File>()
         val candidates = listOf(
             getInternalSaveDir(),
-            File(filesDir, "gta4_docs/Rockstar Games/GTA IV/Profiles/F0000001"),
-            File(filesDir, "gta4_docs/Rockstar Games/GTA IV/savegames/Profiles/F0000001"),
-            File(filesDir, "gta4_docs/Rockstar Games/GTA IV/savegames/user_e000000000000001"),
-            File(filesDir, "gta4_writable/LocalAppData/Rockstar Games/GTA IV/savegames/user_e000000000000001"),
-            File(filesDir, "gta4_docs/Rockstar Games/GTA IV/savegames")
+            File(docsBase, "Rockstar Games/GTA IV/Profiles/F0000001"),
+            File(docsBase, "Rockstar Games/GTA IV/savegames/Profiles/F0000001"),
+            File(docsBase, "Rockstar Games/GTA IV/savegames/user_e000000000000001"),
+            File(writableBase, "LocalAppData/Rockstar Games/GTA IV/savegames/user_e000000000000001"),
+            File(docsBase, "Rockstar Games/GTA IV/savegames")
         )
         for (dir in candidates) {
             if (!dir.mkdirs() && !dir.isDirectory) continue
@@ -2650,11 +2742,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         return "staged ${srcFile.name}->$dstSlotName" to dstSlotName
     }
 
-    private fun needsAllFilesAccess(path: String): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
-        if (Environment.isExternalStorageManager()) return false
-        return path.startsWith("/storage/") || path.startsWith("/sdcard")
-    }
+    private fun needsAllFilesAccess(path: String): Boolean = UserDataVault.needsAllFilesAccess(path)
 
     private fun updateStoragePermissionBanner() {
         if (!::grantStorageButton.isInitialized) return
@@ -2710,7 +2798,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
 
     @Suppress("DEPRECATION")
     private fun launchExportSavePicker() {
-        val saveDir = getInternalSaveDir()
+        val saveDir = try {
+            getInternalSaveDir()
+        } catch (e: Exception) {
+            statusText.text = "请先授予「所有文件访问权限」后再导出存档"
+            return
+        }
         val slots = saveDir.listFiles { f ->
             f.isFile && Regex("^SGTA4(0[0-9]|1[0-5])$").matches(f.name)
         }?.sortedByDescending { it.lastModified() } ?: emptyList()
@@ -2749,6 +2842,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                 if (resolved != null) {
                     currentGameDir = resolved
                     gameDirText.text = resolved
+                    syncVaultRootForCurrentGameDir(reloadTouch = !gameRunning)
                     persistPrefs()
                     updateStoragePermissionBanner()
                     runAssetVerification()
@@ -2767,7 +2861,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             val f = File(active)
             if (f.isAbsolute) return f
         }
-        return File(filesDir, "gta4_docs/Rockstar Games/GTA IV/Profiles/F0000001")
+        val vaultRoot = UserDataVault.getActiveRoot()
+            ?: throw IllegalStateException("${UserDataVault.LOG_PREFIX} BLOCKED_NO_ALL_FILES_ACCESS: userdata root unset")
+        return File(vaultRoot, "${UserDataVault.GTA4_DOCS_DIR}/Rockstar Games/GTA IV/Profiles/F0000001")
     }
 
     private fun queryUriDisplayName(uri: Uri): String? {
@@ -2906,6 +3002,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             .setPositiveButton("Verify") { _, _ ->
                 currentGameDir = input.text.toString().trim().ifEmpty { DEFAULT_DIR_DOWNLOAD }
                 gameDirText.text = currentGameDir
+                syncVaultRootForCurrentGameDir(reloadTouch = !gameRunning)
                 persistPrefs()
                 updateStoragePermissionBanner()
                 runAssetVerification()
@@ -2921,6 +3018,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             launchDxvkOverride = ""
             launchDxvkEnvOverride = ""
             launchLoadSaveOverride = ""
+            launchLoadSlotOverride = -1
             launchSkipIntroOverride = null
             launchBackendOverride = -1
             launchScalePresetOverride = -1
@@ -2930,10 +3028,20 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             launchPowerSopCaptureS = -1
             return false
         }
+        if (launchIntent.hasExtra("userdata_profile")) {
+            userdataProfile = UserDataVault.normalizeProfile(launchIntent.getStringExtra("userdata_profile"))
+        }
+        if (launchIntent.hasExtra("allow_player_staging")) {
+            allowPlayerStaging = launchIntent.getBooleanExtra("allow_player_staging", false)
+        }
         if (launchIntent.hasExtra("gameDir")) {
             val dir = launchIntent.getStringExtra("gameDir")?.trim().orEmpty()
             if (dir.isNotEmpty()) {
+                val changed = (dir != currentGameDir)
                 currentGameDir = dir
+                if (changed) {
+                    syncVaultRootForCurrentGameDir(reloadTouch = !gameRunning)
+                }
                 if (::gameDirText.isInitialized) {
                     gameDirText.text = currentGameDir
                 }
@@ -3026,6 +3134,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         }
         launchDxvkEnvOverride = launchIntent.getStringExtra("dxvk_env")?.trim().orEmpty()
         launchLoadSaveOverride = launchIntent.getStringExtra("load_save")?.trim().orEmpty()
+        launchLoadSlotOverride = if (launchIntent.hasExtra("load_slot")) {
+            launchIntent.getIntExtra("load_slot", -1)
+        } else {
+            -1
+        }
         launchSkipIntroOverride = when {
             launchIntent.hasExtra("skip_intro") -> launchIntent.getBooleanExtra("skip_intro", true)
             launchIntent.hasExtra("skipIntro") -> launchIntent.getBooleanExtra("skipIntro", true)
@@ -3077,6 +3190,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             putInt("backendMode", backendSpinner.selectedItemPosition)
             putInt("gpuPowerMode", gpuPowerSpinner.selectedItemPosition)
             apply()
+        }
+        if (userdataProfile == UserDataVault.PROFILE_PLAYER && !needsAllFilesAccess(currentGameDir)) {
+            UserDataVault.exportPrefsToVault(
+                this,
+                PREFS_NAME,
+                UserDataVault.rootForProfile(currentGameDir, UserDataVault.PROFILE_PLAYER),
+                currentGameDir
+            )
         }
     }
 

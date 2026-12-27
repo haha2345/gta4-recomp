@@ -214,8 +214,8 @@ PY
     --manifest "$APK_WORK/AndroidManifest.xml" \
     --min-sdk-version 29 \
     --target-sdk-version "$GTA4_ANDROID_API" \
-    --version-code 1 \
-    --version-name "1.0.0-y700" \
+    --version-code 2 \
+    --version-name "2.1-phaseA-vault" \
     --java "$APK_WORK/gen_java" \
     --auto-add-overlay \
     -o "$APK_WORK/base.apk" \

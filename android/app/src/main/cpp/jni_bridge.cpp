@@ -179,6 +179,7 @@ ANativeWindow *g_native_window = nullptr;
 std::string g_last_status = "Idle (ready to configure)";
 std::string g_game_data_dir;
 std::string g_internal_data_dir;
+std::string g_userdata_root;
 std::string g_active_docs_dir;
 std::string g_dxvk_config_override;
 std::string g_dxvk_env_override;
@@ -2666,15 +2667,18 @@ Java_com_gta4recomp_MainActivity_nativeLowBatteryEmergencySave(
     char save_dir[1024] = "";
     gta4_win32_get_save_dir(save_dir, sizeof(save_dir));
     if (!save_dir[0]) {
-        std::string fallback_dir;
+        std::string userdata_root;
         {
             std::lock_guard<std::mutex> lk(g_state_mutex);
-            fallback_dir = g_internal_data_dir;
+            userdata_root = g_userdata_root;
         }
-        if (!fallback_dir.empty()) {
-            std::snprintf(save_dir, sizeof(save_dir), "%s/gta4_docs/Rockstar Games/GTA IV/savegames",
-                          fallback_dir.c_str());
+        if (userdata_root.empty()) {
+            GTA4_JNI_LOGE("[USERDATA_VAULT] Suspend Guard refused: userdata root unset");
+            return env->NewStringUTF("ERROR: userdata root unset");
         }
+        const std::string fallback_docs = JoinPath(userdata_root, "gta4_docs");
+        const std::string fallback_save = JoinPath(fallback_docs, "Rockstar Games/GTA IV");
+        std::snprintf(save_dir, sizeof(save_dir), "%s", fallback_save.c_str());
     }
     if (!save_dir[0]) {
         return env->NewStringUTF("ERR: save directory unavailable");
@@ -2846,7 +2850,21 @@ void OnPreExitExtractBenchmark(void) {
 }
 #endif
 
-// 7. Launch native ARM64 recompiled GTA IV / TLAD / TBoGT game thread.
+// 7. Set external userdata vault root (must be called before nativeStartGame).
+JNIEXPORT void JNICALL
+Java_com_gta4recomp_MainActivity_nativeSetUserDataRoot(
+    JNIEnv *env,
+    jobject /*thiz*/,
+    jstring jRootPath) {
+    const std::string root = JStringToStd(env, jRootPath);
+    {
+        std::lock_guard<std::mutex> lk(g_state_mutex);
+        g_userdata_root = root;
+    }
+    GTA4_JNI_LOGI("[USERDATA_VAULT] nativeSetUserDataRoot -> '%s'", root.c_str());
+}
+
+// 8. Launch native ARM64 recompiled GTA IV / TLAD / TBoGT game thread.
 JNIEXPORT jboolean JNICALL
 Java_com_gta4recomp_MainActivity_nativeStartGame(
     JNIEnv *env,
@@ -2863,6 +2881,17 @@ Java_com_gta4recomp_MainActivity_nativeStartGame(
 
     if (g_game_running.exchange(true)) {
         GTA4_JNI_LOGW("nativeStartGame ignored: game thread already running");
+        return JNI_FALSE;
+    }
+    std::string userdata_root;
+    {
+        std::lock_guard<std::mutex> lk(g_state_mutex);
+        userdata_root = g_userdata_root;
+    }
+    if (userdata_root.empty()) {
+        GTA4_JNI_LOGE("[USERDATA_VAULT] nativeStartGame refused: userdata root unset");
+        SetStatus("ERROR: userdata root unset");
+        g_game_running.store(false, std::memory_order_release);
         return JNI_FALSE;
     }
     StartStderrLogcatForwarder();
@@ -2933,7 +2962,7 @@ Java_com_gta4recomp_MainActivity_nativeStartGame(
     const char *up_env = std::getenv("GTA4_UPSCALER");
     const std::string final_upscaler = (up_env && up_env[0]) ? up_env : default_upscaler_str;
     const char *upscaler_str = final_upscaler.c_str();
-    const std::string docs_dir = JoinPath(internal_dir, "gta4_docs");
+    const std::string docs_dir = JoinPath(userdata_root, "gta4_docs");
 
     {
         std::lock_guard<std::mutex> lk(g_state_mutex);
@@ -3079,7 +3108,7 @@ Java_com_gta4recomp_MainActivity_nativeStartGame(
     gta4_d3d9_set_frame_pacer(use_dxvk_p ? 1 : 0);
 #endif
 
-    g_game_thread = std::thread([game_dir, internal_dir, docs_dir, episode, preset, jMaxFrames, benchmark_mode, effective_fps, disp_w, disp_h, guest_w, guest_h]() {
+    g_game_thread = std::thread([game_dir, internal_dir, userdata_root, docs_dir, episode, preset, jMaxFrames, benchmark_mode, effective_fps, disp_w, disp_h, guest_w, guest_h]() {
         (void)pthread_setname_np(pthread_self(), "GTA4_Main");
         (void)setpriority(PRIO_PROCESS, 0, -4);
         g_main_thread_tid.store(static_cast<int32_t>(syscall(SYS_gettid)), std::memory_order_release);
@@ -3107,7 +3136,7 @@ Java_com_gta4recomp_MainActivity_nativeStartGame(
         }
         gta4_tls_init();
 
-        const std::string writable_dir = JoinPath(internal_dir, "gta4_writable");
+        const std::string writable_dir = JoinPath(userdata_root, "gta4_writable");
         const std::string save_dir = JoinPath(docs_dir, "Rockstar Games/GTA IV/savegames");
         EnsureDir(writable_dir);
         EnsureDir(save_dir);
@@ -3138,7 +3167,10 @@ Java_com_gta4recomp_MainActivity_nativeStartGame(
             if (ap_mode && ap_mode[0] != '\0' &&
                 std::strcmp(ap_mode, "off") != 0 &&
                 std::strcmp(ap_mode, "0") != 0) {
-                const std::string ap_clean_save = JoinPath(internal_dir, "qa_autopilot_clean_save");
+                const std::string ap_clean_save =
+                    (userdata_root.find("/_y700_userdata/qa_sandbox") != std::string::npos)
+                        ? JoinPath(userdata_root, "qa_autopilot_clean_save")
+                        : JoinPath(game_dir, "_y700_userdata/qa_sandbox/qa_autopilot_clean_save");
                 EnsureDir(ap_clean_save);
                 DIR *d = ::opendir(ap_clean_save.c_str());
                 if (d) {
@@ -3668,14 +3700,17 @@ Java_com_gta4recomp_MainActivity_nativeGetTouchContextState(
 JNIEXPORT jstring JNICALL
 Java_com_gta4recomp_MainActivity_nativeGetActiveSaveDir(
     JNIEnv *env, jobject /*thiz*/) {
-    std::string fallback_dir;
+    std::string userdata_root;
     {
         std::lock_guard<std::mutex> lk(g_state_mutex);
-        fallback_dir = g_internal_data_dir;
+        userdata_root = g_userdata_root;
+    }
+    if (userdata_root.empty()) {
+        return env->NewStringUTF("");
     }
 #ifdef GTA4_LINK_RUNTIME
-    if (!g_game_running.load(std::memory_order_acquire) && !fallback_dir.empty()) {
-        const std::string docs_dir = JoinPath(fallback_dir, "gta4_docs");
+    if (!g_game_running.load(std::memory_order_acquire)) {
+        const std::string docs_dir = JoinPath(userdata_root, "gta4_docs");
         EnsureDir(docs_dir);
         gta4_win32_set_docs_dir(docs_dir.c_str());
     }
@@ -3690,12 +3725,9 @@ Java_com_gta4recomp_MainActivity_nativeGetActiveSaveDir(
         return env->NewStringUTF(save_dir);
     }
 #endif
-    if (!fallback_dir.empty()) {
-        const std::string p = JoinPath(fallback_dir, "gta4_docs/Rockstar Games/GTA IV/Profiles/F0000001");
-        EnsureDir(p);
-        return env->NewStringUTF(p.c_str());
-    }
-    return env->NewStringUTF("");
+    const std::string p = JoinPath(JoinPath(userdata_root, "gta4_docs"), "Rockstar Games/GTA IV/Profiles/F0000001");
+    EnsureDir(p);
+    return env->NewStringUTF(p.c_str());
 }
 
 JNIEXPORT void JNICALL
