@@ -27,9 +27,9 @@ flowchart LR
 | **`MB.3`** | `[MAC-HOST]` | `P0-05..06`, `P1-07/10`, `D-B4`（`mem.c` TSan / 原子存档锁 / 停机 UAF） | 2 | `✅ 2/2` |
 | **`MB.4`** | `[MAC-HOST]` | `P1-18`, `D-B6`（2s 卡死看门狗 + `>33ms` 掉帧黑匣子） | 1 | `✅ 1/1` |
 | **`MB.5`** | `[MAC-HOST]` | `P0-03/14`, `D-B2/7`（android-35/强符号/双审 ELF / L1 与 `>=34` 故障注入） | 2 | `✅ 2/2` |
-| **`MB.6`** | `[Y700-DEVICE]` | `P0-03..06/13`, `P1-18`, `D-B3/6/8`（真机 8核 TSO / 黑匣子注入 / `S00+R2+R5` 冒烟） | 3 | `⬜ 0/3` |
+| **`MB.6`** | `[Y700-DEVICE]` | `P0-03..06/13`, `P1-18`, `D-B3/6/8`（真机 8核 TSO / 黑匣子注入 / `S00+R2+R5` 冒烟） | 3 | `✅ 3/3` |
 | **`MB.7`** | `[EXIT-GATE]` | `DEC-10..11`, §9.2（封板日志 / `sha256sums` / `--strict` + `v2.1-phaseB-exit`） | 3 | `⬜ 0/3` |
-| **合计** | `ALL` | **Phase B 全量原子里程碑** | **15** | **`🔄 9/15`** |
+| **合计** | `ALL` | **Phase B 全量原子里程碑** | **15** | **`🔄 12/15`** |
 
 - **写集隔离**: **流A(`MB.1->2`)** `cpu.h/dispatch.c/rage_fixes.cpp/tls_seh.c`, `tools/lift/*`, `generated/chunks/*`, `tests/{cpu_fpcr_safeseh,lifter_diff,arm64_tso_litmus}_test.c`, `README.md`; **流B(`MB.3`)** `mem.{c,h}`, `kernel32_shim.c`, `CMakeLists.txt`(`-DGTA4_SANITIZER`), `mem_concurrency_test.c`, `stress_atomic_saves.py`; `MB.4` 汇合后 **`MB.5` 单次重编分块+APK**; `MB.6` 真机串行.
 
@@ -44,9 +44,9 @@ flowchart LR
 - [x] `MB.4.1` [MAC-HOST] `D-B6` 黑匣子看门狗与掉帧桶单测: `python3 -m unittest tests/test_flight_recorder_schema.py -v && python3 tools/qa/verify_flight_recorder.py --self-test --json docs/phases/evidence/phaseB/mb_4_1.json`
 - [x] `MB.5.1` [MAC-HOST] `D-B2` 强符号/`android-35`/双审 ELF: `bash tools/qa/audit_android_arm64_elf.sh --build-all --json docs/phases/evidence/phaseB/mb_5_1.json`
 - [x] `MB.5.2` [MAC-HOST] `D-B7` L1 全绿与 `>=34` 故障注入: `bash tools/qa/run_l1_mac.sh --with-fault-injection --json docs/phases/evidence/phaseB/mb_5_2.json && python3 -m unittest tests/test_gates_fault_injection.py -v`
-- [ ] `MB.6.1` [Y700-DEVICE] `D-B3,8` 部署(`versionCode=3`)与 8核 TSO: `bash tools/android/run_y700_phaseB_verify.sh --step tso-litmus --json docs/phases/evidence/phaseB/mb_6_1.json`
-- [ ] `MB.6.2` [Y700-DEVICE] `D-B6,8` 黑匣子注入与 `addr2line`: `bash tools/android/run_y700_phaseB_verify.sh --step blackbox-inject --json docs/phases/evidence/phaseB/mb_6_2.json`
-- [ ] `MB.6.3` [Y700-DEVICE] `D-B8` `S00`+`R2,R5` 正向可玩冒烟: `bash tools/android/run_y700_phaseB_verify.sh --step playable-smoke --baseline-json docs/phases/evidence/phaseB/mb_6_1.json --json docs/phases/evidence/phaseB/mb_6_3.json`
+- [x] `MB.6.1` [Y700-DEVICE] `D-B3,8` 部署(`versionCode=3`)与 8核 TSO: `bash tools/android/run_y700_phaseB_verify.sh --step tso-litmus --json docs/phases/evidence/phaseB/mb_6_1.json`
+- [x] `MB.6.2` [Y700-DEVICE] `D-B6,8` 黑匣子注入与 `addr2line`: `bash tools/android/run_y700_phaseB_verify.sh --step blackbox-inject --json docs/phases/evidence/phaseB/mb_6_2.json`
+- [x] `MB.6.3` [Y700-DEVICE] `D-B8` `S00`+`R2,R5` 正向可玩冒烟: `bash tools/android/run_y700_phaseB_verify.sh --step playable-smoke --baseline-json docs/phases/evidence/phaseB/mb_6_1.json --json docs/phases/evidence/phaseB/mb_6_3.json`
 - [ ] `MB.7.1` [EXIT-GATE] `finalize_phaseB.py` 冻结决策与更新进度看板: `python3 tools/qa/finalize_phaseB.py --out docs/phases/evidence/phaseB/mb_7_1.json --decision-log docs/phases/evidence/phaseB/phaseB_decision_log.json`
 - [ ] `MB.7.2` [EXIT-GATE] `sha256sums.txt`: `(cd docs/phases/evidence/phaseB && find . -type f ! -name 'sha256sums.txt' ! -name 'phaseB_audit_final.json' | LC_ALL=C sort | xargs shasum -a 256 > sha256sums.txt && shasum -a 256 -c sha256sums.txt >/dev/null)`
 - [ ] `MB.7.3` [EXIT-GATE] `--strict` 与 `v2.1-phaseB-exit`: `python3 tools/qa/verify_phase_completion.py --phase B --plan docs/phases/PHASEB_实施方案与里程碑清单.md --gates docs/y700_gates_v2.json --scope ALL --strict --json-out docs/phases/evidence/phaseB/phaseB_audit_final.json && git rev-parse --verify refs/tags/v2.1-phaseB-exit >/dev/null`

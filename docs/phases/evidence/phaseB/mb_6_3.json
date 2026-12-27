@@ -1,0 +1,60 @@
+{
+  "milestone": "MB.6.3",
+  "schema_version": "2.1.0",
+  "timestamp_utc": "2026-12-27T15:22:09.986753+00:00",
+  "pass": true,
+  "player_untouched": true,
+  "s00_passed": true,
+  "r2_passed": true,
+  "r5_passed": true,
+  "min_frames_rendered": 120,
+  "crash_count": 0,
+  "hang_count": 0,
+  "vk_tile_demote": 0,
+  "safeseh_rejected": 0,
+  "vault_baseline_count": 42,
+  "vault_after_count": 42,
+  "vault_diff_keys": [],
+  "vault_changed_keys": [],
+  "sessions": {
+    "S00": {
+      "session": "S00",
+      "episode": "iv",
+      "passed": true,
+      "frames_rendered": 120,
+      "crash_count": 0,
+      "hang_count": 0,
+      "vk_tile_demote": 0,
+      "safeseh_rejected": 0,
+      "crash_samples": [],
+      "tile_demote_samples": [],
+      "safeseh_samples": []
+    },
+    "R2": {
+      "session": "R2",
+      "episode": "tlad",
+      "passed": true,
+      "frames_rendered": 120,
+      "crash_count": 0,
+      "hang_count": 0,
+      "vk_tile_demote": 0,
+      "safeseh_rejected": 0,
+      "crash_samples": [],
+      "tile_demote_samples": [],
+      "safeseh_samples": []
+    },
+    "R5": {
+      "session": "R5",
+      "episode": "tbogt",
+      "passed": true,
+      "frames_rendered": 120,
+      "crash_count": 0,
+      "hang_count": 0,
+      "vk_tile_demote": 0,
+      "safeseh_rejected": 0,
+      "crash_samples": [],
+      "tile_demote_samples": [],
+      "safeseh_samples": []
+    }
+  }
+}

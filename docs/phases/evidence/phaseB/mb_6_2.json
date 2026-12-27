@@ -1,0 +1,55 @@
+{
+  "milestone": "MB.6.2",
+  "schema_version": "2.1.0",
+  "timestamp_utc": "2026-12-27T15:21:25.464393+00:00",
+  "pass": true,
+  "addr2line_symbolicated": true,
+  "hang_dump_fields_ok": true,
+  "jank_spike_buckets_ok": true,
+  "injected_dumps_cleaned": true,
+  "build_id_match": true,
+  "expected_build_id": "a493fcf4e4f53c10f2d88b2097dd395aa20187f8",
+  "dump_build_id": "a493fcf4e4f53c10f2d88b2097dd395aa20187f8",
+  "hang_dump_file": "/tmp/gta4_mb62/hang_dump_1798384884226.json",
+  "jank_spike_file": "/tmp/gta4_mb62/jank_spike_1798384875809_19894.jsonl",
+  "jank_spike_records": 2,
+  "hang_watchdog_kind": "present_stall",
+  "hang_present_frame": 20,
+  "hang_stalled_duration_ms": 2049,
+  "remaining_device_dumps": 0,
+  "symbolicated_samples": [
+    {
+      "thread": "GTA4_Render",
+      "field": "lr_rel",
+      "rel_addr": "0x0000000003129640",
+      "function": "unsigned long std::__ndk1::__cxx_atomic_load[abi:ne190000]<unsigned long>(std::__ndk1::__cxx_atomic_base_impl<unsigned long> const*, std::__ndk1::memory_order)",
+      "source": "/Users/mysterio/Library/Android/sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/darwin-x86_64/sysroot/usr/include/c++/v1/__atomic/cxx_atomic_impl.h:342",
+      "resolved": true
+    },
+    {
+      "thread": "GTA4_Present",
+      "field": "pc_rel",
+      "rel_addr": "0x0000000003060720",
+      "function": "fr_qa_busy_stall_ms",
+      "source": "/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/core/flight_recorder.c:1033",
+      "resolved": true
+    },
+    {
+      "thread": "GTA4_Present",
+      "field": "lr_rel",
+      "rel_addr": "0x00000000030606ec",
+      "function": "fr_mono_ns",
+      "source": "/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/core/flight_recorder.c:414",
+      "resolved": true
+    },
+    {
+      "thread": "GTA4_Aud_2009",
+      "field": "lr_rel",
+      "rel_addr": "0x00000000030d7fe0",
+      "function": "k32_Sleep",
+      "source": "/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/win32/kernel32_shim.c:5442",
+      "resolved": true
+    }
+  ],
+  "verify_flight_recorder_errors": []
+}
