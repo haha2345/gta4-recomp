@@ -1,0 +1,36 @@
+{
+  "schema_version": "2.1.0",
+  "phase": "B",
+  "gates_file_schema_version": "2.1.0",
+  "gates_valid": true,
+  "tracked_secret_hits": 0,
+  "tracked_secret_details": [],
+  "tracked_new_secret_hits": 0,
+  "bash4_syntax_hits": 0,
+  "bash4_details": [],
+  "bash4_new_hits": 0,
+  "darwin_linuxism_hits": 0,
+  "linuxism_details": [],
+  "new_darwin_linuxism_hits": 0,
+  "hardcoded_pass_hits": 0,
+  "hardcoded_pass_details": [],
+  "third_party_notices_present": true,
+  "ffmpeg_gpl_flags": 0,
+  "env_sh_adb_alias_present": true,
+  "forbidden_tracked_corpus_files": [],
+  "pending_items": [
+    {
+      "id": "S00..S35_shards",
+      "status": "PENDING owner=F"
+    },
+    {
+      "id": "TBoGT_ge7_shards",
+      "status": "PENDING owner=F"
+    },
+    {
+      "id": "golden_baselines",
+      "status": "PENDING owner=F"
+    }
+  ],
+  "pass": true
+}

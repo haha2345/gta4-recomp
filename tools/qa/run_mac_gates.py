@@ -73,7 +73,7 @@ def run_l0_section(
     with tempfile.TemporaryDirectory(prefix="gta4_l0_") as td:
         out_p = pathlib.Path(td) / "l0.json"
         proc = subprocess.run(
-            ["bash", str(l0_script), "--repo-root", str(repo_root), "--phase", phase if phase in ("0", "A") else "A", "--json", str(out_p)],
+            ["bash", str(l0_script), "--repo-root", str(repo_root), "--phase", phase if phase in ("0", "A", "B") else "A", "--json", str(out_p)],
             capture_output=True,
             text=True,
         )

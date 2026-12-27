@@ -2,11 +2,11 @@
 """
 tests/test_verify_phase_completion.py
 
-Unit tests for tools/qa/verify_phase_completion.py covering --phase A
-positive/negative cases, MA.7.5 sha256sums.txt tampering (exit 1) and self-
-exclusion, MA.7.6 --json-out self-assertion bootstrap (exit 0), bijection
-mismatch (exit 1), --strict unchecked (exit 2), parse error (exit 3), and
-real docs/phases/PHASEA_实施方案与里程碑清单.md structural validation.
+Unit tests for tools/qa/verify_phase_completion.py covering --phase A and
+--phase B positive/negative cases, MA.7.5 / MB.7.2 sha256sums.txt tampering
+(exit 1) and self-exclusion, MA.7.6 / MB.7.3 --json-out self-assertion
+bootstrap (exit 0), bijection mismatch (exit 1), --strict unchecked (exit 2),
+parse error (exit 3), and real Phase A/B plan structural validation.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ import unittest
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "tools" / "qa" / "verify_phase_completion.py"
 REAL_PHASE_A_PLAN = REPO_ROOT / "docs" / "phases" / "PHASEA_实施方案与里程碑清单.md"
+REAL_PHASE_B_PLAN = REPO_ROOT / "docs" / "phases" / "PHASEB_实施方案与里程碑清单.md"
 REAL_GATES = REPO_ROOT / "docs" / "y700_gates_v2.json"
 
 
@@ -49,6 +50,18 @@ def _write_phase_a_plan(root: pathlib.Path, lines: list[str], registry: dict) ->
     content = (
         "\n".join(lines)
         + "\n\n```json phaseA-registry\n"
+        + json.dumps(registry, indent=2)
+        + "\n```\n"
+    )
+    p.write_text(content, encoding="utf-8")
+    return p
+
+
+def _write_phase_b_plan(root: pathlib.Path, lines: list[str], registry: dict) -> pathlib.Path:
+    p = root / "PHASEB.md"
+    content = (
+        "\n".join(lines)
+        + "\n\n```json phaseB-registry\n"
         + json.dumps(registry, indent=2)
         + "\n```\n"
     )
@@ -406,6 +419,316 @@ class TestVerifyPhaseACompletion(unittest.TestCase):
         self.assertEqual(report["registry_entries"], 42)
         self.assertTrue(report["registry_bijection_ok"])
         self.assertEqual(report["invalid_checked_count"], 0)
+
+
+class TestVerifyPhaseBCompletion(unittest.TestCase):
+    def test_phase_b_exit_0_non_strict_with_unchecked(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            ev = root / "ev"
+            ev.mkdir()
+            (ev / "mb_0_1_l0.json").write_text(json.dumps({"pass": True}), encoding="utf-8")
+            (ev / "mb_0_1.json").write_text(json.dumps({"total_checkboxes": 15}), encoding="utf-8")
+            gates = _write_valid_gates(root)
+            plan = _write_phase_b_plan(
+                root,
+                [
+                    "- [x] `MB.0.1` [MAC-HOST] register phase B gates",
+                    "- [ ] `MB.6.1` [Y700-DEVICE] pending device TSO check",
+                ],
+                {
+                    "MB.0.1": {
+                        "tag": "MAC-HOST",
+                        "required_files": ["ev/mb_0_1_l0.json", "ev/mb_0_1.json"],
+                        "json_assertions": [
+                            {"file": "ev/mb_0_1_l0.json", "path": "pass", "op": "==", "value": True},
+                            {"file": "ev/mb_0_1.json", "path": "total_checkboxes", "op": "==", "value": 15},
+                        ],
+                    },
+                    "MB.6.1": {"tag": "Y700-DEVICE", "required_files": [], "json_assertions": []},
+                },
+            )
+            rc, report, _ = _run(
+                [
+                    "--phase", "B",
+                    "--plan", str(plan),
+                    "--gates", str(gates),
+                    "--evidence-dir", str(ev),
+                    "--repo-root", str(root),
+                    "--scope", "ALL",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(report["phase"], "B")
+            self.assertTrue(report["registry_bijection_ok"])
+            self.assertEqual(report["checked_count"], 1)
+            self.assertEqual(report["unchecked_count"], 1)
+            self.assertEqual(report["invalid_checked_count"], 0)
+
+    def test_phase_b_exit_2_strict_with_unchecked(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            ev = root / "ev"
+            ev.mkdir()
+            gates = _write_valid_gates(root)
+            plan = _write_phase_b_plan(
+                root,
+                ["- [ ] `MB.1.1` [MAC-HOST] not done"],
+                {"MB.1.1": {"tag": "MAC-HOST", "required_files": [], "json_assertions": []}},
+            )
+            rc, report, _ = _run(
+                [
+                    "--phase", "B",
+                    "--plan", str(plan),
+                    "--gates", str(gates),
+                    "--evidence-dir", str(ev),
+                    "--repo-root", str(root),
+                    "--scope", "MAC-HOST",
+                    "--strict",
+                ]
+            )
+            self.assertEqual(rc, 2)
+            self.assertEqual(report["phase"], "B")
+            self.assertEqual(report["unchecked_count"], 1)
+
+    def test_phase_b_exit_1_bijection_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            ev = root / "ev"
+            ev.mkdir()
+            gates = _write_valid_gates(root)
+            plan = _write_phase_b_plan(
+                root,
+                ["- [ ] `MB.1.1` [MAC-HOST] item"],
+                {
+                    "MB.1.1": {"tag": "MAC-HOST", "required_files": [], "json_assertions": []},
+                    "MB.1.2": {"tag": "MAC-HOST", "required_files": [], "json_assertions": []},
+                },
+            )
+            rc, report, _ = _run(
+                [
+                    "--phase", "B",
+                    "--plan", str(plan),
+                    "--gates", str(gates),
+                    "--evidence-dir", str(ev),
+                    "--repo-root", str(root),
+                ]
+            )
+            self.assertEqual(rc, 1)
+            self.assertEqual(report["phase"], "B")
+            self.assertFalse(report["registry_bijection_ok"])
+
+    def test_phase_b_mb72_sha256_trigger_and_self_exclusion(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            ev = root / "ev"
+            ev.mkdir()
+            artifact = ev / "proof.txt"
+            artifact.write_text("clean-phaseB-evidence", encoding="utf-8")
+            good_sha = hashlib.sha256(b"clean-phaseB-evidence").hexdigest()
+            audit_out = ev / "phaseB_audit_final.json"
+            sums = ev / "sha256sums.txt"
+            sums.write_text(
+                f"{good_sha}  ev/proof.txt\n"
+                f"{'0'*64}  ev/sha256sums.txt\n"
+                f"{'f'*64}  ev/phaseB_audit_final.json\n",
+                encoding="utf-8",
+            )
+            gates = _write_valid_gates(root)
+            plan = _write_phase_b_plan(
+                root,
+                ["- [x] `MB.7.2` [EXIT-GATE] sums"],
+                {"MB.7.2": {"tag": "EXIT-GATE", "required_files": ["ev/sha256sums.txt"], "json_assertions": []}},
+            )
+            # Clean pass with --json-out
+            rc_ok, report_ok, _ = _run(
+                [
+                    "--phase", "B",
+                    "--plan", str(plan),
+                    "--gates", str(gates),
+                    "--evidence-dir", str(ev),
+                    "--repo-root", str(root),
+                    "--scope", "ALL",
+                    "--strict",
+                    "--json-out", str(audit_out),
+                ]
+            )
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(report_ok["sha256_mismatches"], [])
+
+            # phaseB_audit_final.json excluded even without --json-out
+            rc_no_out, report_no_out, _ = _run(
+                [
+                    "--phase", "B",
+                    "--plan", str(plan),
+                    "--gates", str(gates),
+                    "--evidence-dir", str(ev),
+                    "--repo-root", str(root),
+                    "--scope", "ALL",
+                    "--strict",
+                ]
+            )
+            self.assertEqual(rc_no_out, 0)
+            self.assertEqual(report_no_out["sha256_mismatches"], [])
+
+            # Tamper artifact -> MB.7.2 trigger must fail with exit 1
+            artifact.write_text("tampered-phaseB-evidence", encoding="utf-8")
+            rc_bad, report_bad, _ = _run(
+                [
+                    "--phase", "B",
+                    "--plan", str(plan),
+                    "--gates", str(gates),
+                    "--evidence-dir", str(ev),
+                    "--repo-root", str(root),
+                    "--scope", "ALL",
+                    "--strict",
+                    "--json-out", str(audit_out),
+                ]
+            )
+            self.assertEqual(rc_bad, 1)
+            self.assertEqual(len(report_bad["sha256_mismatches"]), 1)
+
+            # Unchecked MB.7.2 does NOT trigger sha256 verification (non-strict exits 0)
+            plan_unchecked = _write_phase_b_plan(
+                root,
+                ["- [ ] `MB.7.2` [EXIT-GATE] sums"],
+                {"MB.7.2": {"tag": "EXIT-GATE", "required_files": ["ev/sha256sums.txt"], "json_assertions": []}},
+            )
+            rc_skip, report_skip, _ = _run(
+                [
+                    "--phase", "B",
+                    "--plan", str(plan_unchecked),
+                    "--gates", str(gates),
+                    "--evidence-dir", str(ev),
+                    "--repo-root", str(root),
+                    "--scope", "ALL",
+                ]
+            )
+            self.assertEqual(rc_skip, 0)
+            self.assertEqual(report_skip["sha256_mismatches"], [])
+
+    def test_phase_b_mb73_self_assertion_bootstrap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            ev = root / "ev"
+            ev.mkdir()
+            audit_out = ev / "phaseB_audit_final.json"
+            gates = _write_valid_gates(root)
+            registry = {
+                "MB.7.3": {
+                    "tag": "EXIT-GATE",
+                    "required_files": ["ev/phaseB_audit_final.json"],
+                    "json_assertions": [
+                        {"file": "ev/phaseB_audit_final.json", "path": "exit_code", "op": "==", "value": 0},
+                    ],
+                }
+            }
+            plan_checked = _write_phase_b_plan(root, ["- [x] `MB.7.3` [EXIT-GATE] final audit"], registry)
+            rc_ok, report_ok, _ = _run(
+                [
+                    "--phase", "B",
+                    "--plan", str(plan_checked),
+                    "--gates", str(gates),
+                    "--evidence-dir", str(ev),
+                    "--repo-root", str(root),
+                    "--scope", "ALL",
+                    "--strict",
+                    "--json-out", str(audit_out),
+                ]
+            )
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(report_ok["phase"], "B")
+            self.assertEqual(report_ok["exit_code"], 0)
+            self.assertEqual(report_ok["invalid_checked_count"], 0)
+            self.assertTrue(audit_out.is_file())
+
+            # Unchecked MB.7.3 under --strict -> exit 2
+            plan_unchecked = _write_phase_b_plan(root, ["- [ ] `MB.7.3` [EXIT-GATE] final audit"], registry)
+            rc_un, report_un, _ = _run(
+                [
+                    "--phase", "B",
+                    "--plan", str(plan_unchecked),
+                    "--gates", str(gates),
+                    "--evidence-dir", str(ev),
+                    "--repo-root", str(root),
+                    "--scope", "ALL",
+                    "--strict",
+                    "--json-out", str(audit_out),
+                ]
+            )
+            self.assertEqual(rc_un, 2)
+            self.assertEqual(report_un["unchecked_count"], 1)
+
+            # Checked MB.7.3 + broken item -> exit 1
+            reg_fail = dict(registry)
+            reg_fail["MB.0.1"] = {
+                "tag": "MAC-HOST",
+                "required_files": ["ev/missing.txt"],
+                "json_assertions": [],
+            }
+            plan_fail = _write_phase_b_plan(
+                root,
+                [
+                    "- [x] `MB.0.1` [MAC-HOST] broken",
+                    "- [x] `MB.7.3` [EXIT-GATE] final audit",
+                ],
+                reg_fail,
+            )
+            rc_fail, report_fail, _ = _run(
+                [
+                    "--phase", "B",
+                    "--plan", str(plan_fail),
+                    "--gates", str(gates),
+                    "--evidence-dir", str(ev),
+                    "--repo-root", str(root),
+                    "--scope", "ALL",
+                    "--strict",
+                    "--json-out", str(audit_out),
+                ]
+            )
+            self.assertEqual(rc_fail, 1)
+            self.assertEqual(report_fail["invalid_checked_count"], 2)
+
+    def test_phase_b_exit_3_wrong_registry_block(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            ev = root / "ev"
+            ev.mkdir()
+            gates = _write_valid_gates(root)
+            bad_plan = root / "bad_phaseB.md"
+            bad_plan.write_text(
+                "- [ ] `MB.0.1` [MAC-HOST] item\n\n```json phaseA-registry\n{}\n```\n",
+                encoding="utf-8",
+            )
+            rc, _, _ = _run(
+                [
+                    "--phase", "B",
+                    "--plan", str(bad_plan),
+                    "--gates", str(gates),
+                    "--evidence-dir", str(ev),
+                ]
+            )
+            self.assertEqual(rc, 3)
+
+    def test_real_phase_b_plan_structure(self) -> None:
+        rc, report, _ = _run(
+            [
+                "--phase", "B",
+                "--plan", str(REAL_PHASE_B_PLAN),
+                "--gates", str(REAL_GATES),
+                "--evidence-dir", str(REPO_ROOT / "docs" / "phases" / "evidence" / "phaseB"),
+                "--repo-root", str(REPO_ROOT),
+                "--scope", "ALL",
+            ]
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(report["phase"], "B")
+        self.assertTrue(report["gates_file_valid"])
+        self.assertEqual(report["total_checkboxes"], 15)
+        self.assertEqual(report["registry_entries"], 15)
+        self.assertTrue(report["registry_bijection_ok"])
+        self.assertEqual(report["invalid_checked_count"], 0)
+        self.assertEqual(report["exit_code"], 0)
 
 
 if __name__ == "__main__":
