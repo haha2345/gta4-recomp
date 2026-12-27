@@ -608,6 +608,14 @@ const char *gta4_win32_get_save_override_dir(void) {
     return (env && env[0]) ? env : NULL;
 }
 
+static int is_atomic_tmp_seq_suffix(const char *s) {
+    if (!s || !s[0]) return 0;
+    for (const char *p = s; *p; ++p) {
+        if (!isdigit((unsigned char)*p) && *p != '.') return 0;
+    }
+    return 1;
+}
+
 static int is_atomic_sidecar_name(const char *name) {
     if (!name || !name[0]) return 0;
     if (strcmp(name, ".DS_Store") == 0) return 1;
@@ -616,6 +624,11 @@ static int is_atomic_sidecar_name(const char *name) {
     if (len >= 8u && strcasecmp(name + len - 8u, ".bak.tmp") == 0) return 1;
     if (len >= 4u && (strcasecmp(name + len - 4u, ".tmp") == 0 ||
                       strcasecmp(name + len - 4u, ".bak") == 0)) return 1;
+    for (const char *p = name; *p; ++p) {
+        if (strncasecmp(p, ".tmp.", 5) == 0 && is_atomic_tmp_seq_suffix(p + 5)) {
+            return 1;
+        }
+    }
     return 0;
 }
 
@@ -1214,8 +1227,189 @@ int gta4_win32_resolve_path(const char *win_path, char *out_host, size_t cap, in
 }
 
 /* ============================================================================
- * 4-Step Atomic Save Commit (.tmp -> fflush+fsync -> .bak -> rename) & Recovery
+ * 4-Step Atomic Save Commit (.tmp.<pid>.<tid>.<seq> -> fsync -> .bak -> rename)
+ * + 64-Shard Path RWLock + Active-Writer Registry & Safe Crash Recovery
  * ============================================================================ */
+#define GTA4_ATOMIC_PATH_SHARDS      64u
+#define GTA4_ATOMIC_STALE_ORPHAN_SEC 60
+
+typedef struct {
+    int      in_use;
+    uint64_t token;
+    uint64_t tid;
+    char     target_canon[1024];
+    char     tmp_canon[1120];
+} atomic_active_writer_t;
+
+static pthread_once_t          g_atomic_rwlocks_once = PTHREAD_ONCE_INIT;
+static pthread_rwlock_t        g_atomic_path_rwlocks[GTA4_ATOMIC_PATH_SHARDS];
+static pthread_mutex_t         g_active_writers_lock = PTHREAD_MUTEX_INITIALIZER;
+static atomic_active_writer_t *g_active_writers      = NULL;
+static uint32_t                g_active_writers_cap  = 0u;
+static uint64_t                g_active_writer_tok   = 0ull;
+static uint64_t                g_atomic_tmp_seq      = 0ull;
+
+static void init_atomic_path_rwlocks_once(void) {
+    for (uint32_t i = 0u; i < GTA4_ATOMIC_PATH_SHARDS; ++i) {
+        pthread_rwlock_init(&g_atomic_path_rwlocks[i], NULL);
+    }
+}
+
+static inline void ensure_atomic_path_rwlocks(void) {
+    pthread_once(&g_atomic_rwlocks_once, init_atomic_path_rwlocks_once);
+}
+
+static void canonicalize_atomic_path(const char *in_path, char *out, size_t cap) {
+    if (!out || cap == 0u) return;
+    if (!in_path || !in_path[0]) {
+        out[0] = '\0';
+        return;
+    }
+    const char *p = in_path;
+    while (p[0] == '.' && (p[1] == '/' || p[1] == '\\')) {
+        p += 2;
+    }
+    size_t k = 0u;
+    int prev_slash = 0;
+    for (; *p && k + 1u < cap; ++p) {
+        char ch = (*p == '\\') ? '/' : *p;
+        if (ch == '/') {
+            if (prev_slash) continue;
+            if (p[1] == '.' && (p[2] == '/' || p[2] == '\\' || p[2] == '\0')) {
+                p += 1;
+                continue;
+            }
+            prev_slash = 1;
+        } else {
+            prev_slash = 0;
+        }
+        out[k++] = ch;
+    }
+    while (k > 1u && out[k - 1u] == '/') {
+        k--;
+    }
+    out[k] = '\0';
+}
+
+static uint32_t atomic_path_shard(const char *path) {
+    ensure_atomic_path_rwlocks();
+    char canon[1120];
+    canonicalize_atomic_path(path, canon, sizeof(canon));
+    uint32_t h = 2166136261u;
+    for (size_t i = 0u; canon[i] != '\0'; ++i) {
+        unsigned char ch = (unsigned char)tolower((unsigned char)canon[i]);
+        h ^= (uint32_t)ch;
+        h *= 16777619u;
+    }
+    return h & (GTA4_ATOMIC_PATH_SHARDS - 1u);
+}
+
+static uint64_t atomic_current_host_tid(void) {
+#ifdef __APPLE__
+    uint64_t htid = 0ull;
+    if (pthread_threadid_np(NULL, &htid) == 0 && htid != 0ull) {
+        return htid;
+    }
+#elif defined(SYS_gettid)
+    long ktid = syscall(SYS_gettid);
+    if (ktid > 0) return (uint64_t)ktid;
+#endif
+    if (g_tls_tid != 0u) return (uint64_t)g_tls_tid;
+    return (uint64_t)(uintptr_t)pthread_self();
+}
+
+static void make_unique_atomic_tmp_path(const char *base_path, char *out_tmp, size_t cap,
+                                        uint64_t *out_tid) {
+    uint64_t htid = atomic_current_host_tid();
+    uint64_t seq  = __atomic_add_fetch(&g_atomic_tmp_seq, 1ull, __ATOMIC_RELAXED);
+    if (out_tid) *out_tid = htid;
+    snprintf(out_tmp, cap, "%s.tmp.%u.%llu.%llu",
+             base_path,
+             (unsigned int)getpid(),
+             (unsigned long long)htid,
+             (unsigned long long)seq);
+}
+
+static uint64_t atomic_writer_register(const char *target_path, const char *tmp_path, uint64_t tid) {
+    char t_canon[1024];
+    char tmp_canon[1120];
+    canonicalize_atomic_path(target_path, t_canon, sizeof(t_canon));
+    canonicalize_atomic_path(tmp_path, tmp_canon, sizeof(tmp_canon));
+
+    pthread_mutex_lock(&g_active_writers_lock);
+    uint32_t slot = UINT32_MAX;
+    for (uint32_t i = 0u; i < g_active_writers_cap; ++i) {
+        if (!g_active_writers[i].in_use) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == UINT32_MAX) {
+        uint32_t new_cap = g_active_writers_cap ? (g_active_writers_cap * 2u) : 64u;
+        atomic_active_writer_t *grown = (atomic_active_writer_t *)realloc(
+            g_active_writers, (size_t)new_cap * sizeof(atomic_active_writer_t));
+        if (!grown) {
+            pthread_mutex_unlock(&g_active_writers_lock);
+            return 0ull;
+        }
+        memset(grown + g_active_writers_cap, 0,
+               (size_t)(new_cap - g_active_writers_cap) * sizeof(atomic_active_writer_t));
+        slot = g_active_writers_cap;
+        g_active_writers     = grown;
+        g_active_writers_cap = new_cap;
+    }
+    uint64_t tok = ++g_active_writer_tok;
+    if (tok == 0ull) tok = ++g_active_writer_tok;
+    g_active_writers[slot].in_use = 1;
+    g_active_writers[slot].token  = tok;
+    g_active_writers[slot].tid    = tid;
+    snprintf(g_active_writers[slot].target_canon, sizeof(g_active_writers[slot].target_canon),
+             "%s", t_canon);
+    snprintf(g_active_writers[slot].tmp_canon, sizeof(g_active_writers[slot].tmp_canon),
+             "%s", tmp_canon);
+    pthread_mutex_unlock(&g_active_writers_lock);
+    return tok;
+}
+
+static void atomic_writer_unregister(uint64_t token) {
+    if (token == 0ull) return;
+    pthread_mutex_lock(&g_active_writers_lock);
+    for (uint32_t i = 0u; i < g_active_writers_cap; ++i) {
+        if (g_active_writers[i].in_use && g_active_writers[i].token == token) {
+            g_active_writers[i].in_use          = 0;
+            g_active_writers[i].token           = 0ull;
+            g_active_writers[i].tid             = 0ull;
+            g_active_writers[i].target_canon[0] = '\0';
+            g_active_writers[i].tmp_canon[0]    = '\0';
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_active_writers_lock);
+}
+
+static int atomic_writer_is_active_tmp(const char *cand_tmp_path) {
+    char tmp_canon[1120];
+    canonicalize_atomic_path(cand_tmp_path, tmp_canon, sizeof(tmp_canon));
+    int active = 0;
+    pthread_mutex_lock(&g_active_writers_lock);
+    for (uint32_t i = 0u; i < g_active_writers_cap; ++i) {
+        if (!g_active_writers[i].in_use) continue;
+#ifdef __APPLE__
+        if (strcasecmp(g_active_writers[i].tmp_canon, tmp_canon) == 0) {
+            active = 1;
+            break;
+        }
+#else
+        if (strcmp(g_active_writers[i].tmp_canon, tmp_canon) == 0) {
+            active = 1;
+            break;
+        }
+#endif
+    }
+    pthread_mutex_unlock(&g_active_writers_lock);
+    return active;
+}
+
 static int fsync_parent_dir(const char *path) {
     char dir[1024];
     snprintf(dir, sizeof(dir), "%s", path);
@@ -1257,15 +1451,21 @@ static int copy_fd_exact(int src_fd, int dst_fd) {
     return 0;
 }
 
-static int copy_file_atomic(const char *src_path, const char *dst_path) {
-    char tmp_dst[1060];
-    snprintf(tmp_dst, sizeof(tmp_dst), "%s.tmp", dst_path);
+static int copy_file_atomic_impl(const char *src_path, const char *dst_path, int lock_dst_shard) {
+    char tmp_dst[1120];
+    uint64_t tid = 0ull;
+    make_unique_atomic_tmp_path(dst_path, tmp_dst, sizeof(tmp_dst), &tid);
+    uint64_t w_tok = atomic_writer_register(dst_path, tmp_dst, tid);
 
     int sfd = open(src_path, O_RDONLY);
-    if (sfd < 0) return -1;
+    if (sfd < 0) {
+        atomic_writer_unregister(w_tok);
+        return -1;
+    }
     int dfd = open(tmp_dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (dfd < 0) {
         close(sfd);
+        atomic_writer_unregister(w_tok);
         return -1;
     }
     int rc = copy_fd_exact(sfd, dfd);
@@ -1274,14 +1474,40 @@ static int copy_file_atomic(const char *src_path, const char *dst_path) {
     close(sfd);
     if (rc != 0) {
         unlink(tmp_dst);
+        atomic_writer_unregister(w_tok);
         return -1;
     }
-    if (rename(tmp_dst, dst_path) != 0) {
+
+    int ren_ok = 0;
+    if (lock_dst_shard) {
+        uint32_t shard = atomic_path_shard(dst_path);
+        pthread_rwlock_wrlock(&g_atomic_path_rwlocks[shard]);
+        if (rename(tmp_dst, dst_path) == 0) {
+            (void)fsync_parent_dir(dst_path);
+            ren_ok = 1;
+        }
+        pthread_rwlock_unlock(&g_atomic_path_rwlocks[shard]);
+    } else {
+        if (rename(tmp_dst, dst_path) == 0) {
+            (void)fsync_parent_dir(dst_path);
+            ren_ok = 1;
+        }
+    }
+    if (!ren_ok) {
         unlink(tmp_dst);
+        atomic_writer_unregister(w_tok);
         return -1;
     }
-    (void)fsync_parent_dir(dst_path);
+    atomic_writer_unregister(w_tok);
     return 0;
+}
+
+static int copy_file_atomic(const char *src_path, const char *dst_path) {
+    return copy_file_atomic_impl(src_path, dst_path, 1);
+}
+
+static int copy_file_atomic_under_wrlock(const char *src_path, const char *dst_path) {
+    return copy_file_atomic_impl(src_path, dst_path, 0);
 }
 
 int gta4_atomic_write_file(const char *target_path, const void *data, size_t size) {
@@ -1295,94 +1521,189 @@ int gta4_atomic_write_file(const char *target_path, const void *data, size_t siz
         mkdir_p(parent);
     }
 
-    char tmp_path[1060];
+    char tmp_path[1120];
     char bak_path[1060];
-    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", target_path);
+    uint64_t tid = 0ull;
+    make_unique_atomic_tmp_path(target_path, tmp_path, sizeof(tmp_path), &tid);
     snprintf(bak_path, sizeof(bak_path), "%s.bak", target_path);
 
-    /* Step 1: write to .tmp */
+    uint64_t w_tok = atomic_writer_register(target_path, tmp_path, tid);
+
+    /* Step 1: write to unique .tmp.<pid>.<tid>.<seq> outside path_rwlock */
     FILE *fp = fopen(tmp_path, "wb");
-    if (!fp) return -1;
+    if (!fp) {
+        atomic_writer_unregister(w_tok);
+        return -1;
+    }
     if (size > 0u && fwrite(data, 1u, size, fp) != size) {
         fclose(fp);
         unlink(tmp_path);
+        atomic_writer_unregister(w_tok);
         return -1;
     }
 
-    /* Step 2: fflush + fsync */
+    /* Step 2: fflush + fsync outside path_rwlock */
     if (fflush(fp) != 0) {
         fclose(fp);
         unlink(tmp_path);
+        atomic_writer_unregister(w_tok);
         return -1;
     }
     int fd = fileno(fp);
     if (fd >= 0 && fsync(fd) != 0 && errno != EINVAL) {
         fclose(fp);
         unlink(tmp_path);
+        atomic_writer_unregister(w_tok);
         return -1;
     }
     if (fclose(fp) != 0) {
         unlink(tmp_path);
+        atomic_writer_unregister(w_tok);
         return -1;
     }
 
-    /* Step 3: rotate existing healthy target to .bak */
+    /* Steps 3 & 4: short path_rwlock write-lock ONLY around .bak rotation + rename + dir fsync */
+    uint32_t shard = atomic_path_shard(target_path);
+    pthread_rwlock_wrlock(&g_atomic_path_rwlocks[shard]);
     struct stat st;
     if (stat(target_path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
-        (void)copy_file_atomic(target_path, bak_path);
+        (void)copy_file_atomic_under_wrlock(target_path, bak_path);
     }
+    int ren_rc = rename(tmp_path, target_path);
+    if (ren_rc == 0) {
+        (void)fsync_parent_dir(target_path);
+    }
+    pthread_rwlock_unlock(&g_atomic_path_rwlocks[shard]);
 
-    /* Step 4: atomic rename .tmp -> target + dir fsync */
-    if (rename(tmp_path, target_path) != 0) {
+    if (ren_rc != 0) {
         unlink(tmp_path);
+        atomic_writer_unregister(w_tok);
         return -1;
     }
-    (void)fsync_parent_dir(target_path);
+    atomic_writer_unregister(w_tok);
+    return 0;
+}
+
+static int is_matching_target_tmp_entry(const char *d_name, const char *base_name, size_t base_len) {
+    if (strncmp(d_name, base_name, base_len) != 0) {
+        if (strncasecmp(d_name, base_name, base_len) != 0) return 0;
+    }
+    const char *tail = d_name + base_len;
+    if (strcasecmp(tail, ".tmp") == 0 || strcasecmp(tail, ".bak.tmp") == 0) {
+        return 1;
+    }
+    if (strncasecmp(tail, ".tmp.", 5) == 0 && is_atomic_tmp_seq_suffix(tail + 5)) {
+        return 1;
+    }
+    if (strncasecmp(tail, ".bak.tmp.", 9) == 0 && is_atomic_tmp_seq_suffix(tail + 9)) {
+        return 1;
+    }
     return 0;
 }
 
 int gta4_atomic_recover_file(const char *target_path) {
     if (!target_path || !target_path[0]) return -1;
 
-    char tmp_path[1060];
-    char bak_path[1060];
-    char bak_tmp_path[1072];
-    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", target_path);
-    snprintf(bak_path, sizeof(bak_path), "%s.bak", target_path);
-    snprintf(bak_tmp_path, sizeof(bak_tmp_path), "%s.bak.tmp", target_path);
-
-    struct stat st_tmp;
-    if (stat(tmp_path, &st_tmp) == 0) {
-        unlink(tmp_path);
-    }
-    if (stat(bak_tmp_path, &st_tmp) == 0) {
-        unlink(bak_tmp_path);
-    }
-
-    struct stat st_target, st_bak;
-    int has_target = (stat(target_path, &st_target) == 0 && S_ISREG(st_target.st_mode) && st_target.st_size > 0);
-    int has_bak    = (stat(bak_path, &st_bak) == 0 && S_ISREG(st_bak.st_mode) && st_bak.st_size > 0);
-    if (!has_target && has_bak) {
-        if (copy_file_atomic(bak_path, target_path) == 0) {
-            return 1; /* recovered from .bak */
+    char dir_path[1024];
+    const char *slash = strrchr(target_path, '/');
+    const char *base_name = target_path;
+    if (slash) {
+        base_name = slash + 1;
+        if (slash == target_path) {
+            snprintf(dir_path, sizeof(dir_path), "/");
+        } else {
+            size_t dlen = (size_t)(slash - target_path);
+            if (dlen >= sizeof(dir_path)) dlen = sizeof(dir_path) - 1u;
+            memcpy(dir_path, target_path, dlen);
+            dir_path[dlen] = '\0';
         }
-        return -1;
+    } else {
+        snprintf(dir_path, sizeof(dir_path), ".");
     }
-    return 0;
+    if (!base_name[0]) return -1;
+
+    /* 1. Scan <base>.tmp.* / <base>.bak.tmp.* via opendir/readdir; NEVER unlink active or <=60s entries */
+    size_t base_len = strlen(base_name);
+    DIR *d = opendir(dir_path);
+    if (d) {
+        time_t now = time(NULL);
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL) {
+            if (!is_matching_target_tmp_entry(ent->d_name, base_name, base_len)) continue;
+            char cand_full[1280];
+            if (strcmp(dir_path, "/") == 0) {
+                snprintf(cand_full, sizeof(cand_full), "/%s", ent->d_name);
+            } else {
+                snprintf(cand_full, sizeof(cand_full), "%s/%s", dir_path, ent->d_name);
+            }
+            if (atomic_writer_is_active_tmp(cand_full)) {
+                continue;
+            }
+            struct stat st_cand;
+            if (stat(cand_full, &st_cand) == 0 && S_ISREG(st_cand.st_mode)) {
+                if (now > st_cand.st_mtime &&
+                    (now - st_cand.st_mtime) > (time_t)GTA4_ATOMIC_STALE_ORPHAN_SEC) {
+                    (void)unlink(cand_full);
+                }
+            }
+        }
+        closedir(d);
+    }
+
+    /* 2. Fast check: if primary target exists and is non-empty, no .bak recovery needed */
+    struct stat st_target;
+    if (stat(target_path, &st_target) == 0 && S_ISREG(st_target.st_mode) && st_target.st_size > 0) {
+        return 0;
+    }
+
+    /* 3. Under path_rwlock write-lock, re-verify primary missing/empty and restore from .bak */
+    char bak_path[1060];
+    snprintf(bak_path, sizeof(bak_path), "%s.bak", target_path);
+
+    uint32_t shard = atomic_path_shard(target_path);
+    pthread_rwlock_wrlock(&g_atomic_path_rwlocks[shard]);
+    int has_target = (stat(target_path, &st_target) == 0 &&
+                      S_ISREG(st_target.st_mode) && st_target.st_size > 0);
+    int rc = 0;
+    if (!has_target) {
+        struct stat st_bak;
+        int has_bak = (stat(bak_path, &st_bak) == 0 &&
+                       S_ISREG(st_bak.st_mode) && st_bak.st_size > 0);
+        if (has_bak) {
+            rc = (copy_file_atomic_under_wrlock(bak_path, target_path) == 0) ? 1 : -1;
+        }
+    }
+    pthread_rwlock_unlock(&g_atomic_path_rwlocks[shard]);
+    return rc;
 }
 
 static int is_critical_save_path(const char *host_path) {
+    if (!host_path || !host_path[0]) return 0;
     const char *base = strrchr(host_path, '/');
     base = base ? (base + 1) : host_path;
-    if (strncasecmp(base, "SGTA4", 5) == 0 ||
+    const char *bslash = strrchr(base, '\\');
+    if (bslash) base = bslash + 1;
+    if (!base[0] || is_atomic_sidecar_name(base)) return 0;
+
+    if (strcasecmp(base, "ProfileSettings") == 0 ||
+        strcasecmp(base, "ControlMap.dat") == 0 ||
+        strncasecmp(base, "SGTA4", 5) == 0 ||
         strncasecmp(base, "control", 7) == 0 ||
         strncasecmp(base, "pc_settings", 11) == 0 ||
         strncasecmp(base, "offline_profile", 15) == 0) {
         return 1;
     }
     size_t len = strlen(base);
-    if (len >= 4u && strcasecmp(base + len - 4u, ".sav") == 0) return 1;
-    if (strstr(host_path, "savegames") != NULL || strstr(host_path, "Rockstar Games") != NULL) return 1;
+    if (len >= 4u && (strcasecmp(base + len - 4u, ".sav") == 0 ||
+                      strcasecmp(base + len - 4u, ".ini") == 0 ||
+                      strcasecmp(base + len - 4u, ".dat") == 0 ||
+                      strcasecmp(base + len - 4u, ".cfg") == 0)) {
+        return 1;
+    }
+    if (strcasestr(host_path, "savegames") != NULL ||
+        strcasestr(host_path, "Rockstar Games") != NULL) {
+        return 1;
+    }
     return 0;
 }
 
@@ -1428,8 +1749,9 @@ typedef struct {
             int      is_atomic_save;
             int      is_benchmark_txt;
             int      write_err;
+            uint64_t writer_token;
             char     save_target[1024];
-            char     save_tmp[1060];
+            char     save_tmp[1120];
         } file;
         struct {
             int      fd;
@@ -1676,32 +1998,56 @@ static void normalize_benchmark_txt_file(const char *path) {
     fclose(out);
 }
 
-static void file_finalize_before_close_locked(kobj_t *obj) {
-    if (!obj || obj->kind != HOBJ_FILE) return;
-    if (!obj->u.file.is_atomic_save) return;
+typedef struct {
+    int      valid;
+    int      fd;
+    int      is_atomic_save;
+    int      is_benchmark_txt;
+    int      write_err;
+    uint64_t writer_token;
+    char     save_target[1024];
+    char     save_tmp[1120];
+} pending_file_close_t;
 
-    int fd = obj->u.file.fd;
-    int ok = (obj->u.file.write_err == 0);
-    if (fd >= 0) {
-        if (ok && fsync(fd) != 0 && errno != EINVAL) ok = 0;
-        if (close(fd) != 0) ok = 0;
-        obj->u.file.fd = -1;
-    }
-    if (ok) {
-        char bak_path[1060];
-        snprintf(bak_path, sizeof(bak_path), "%s.bak", obj->u.file.save_target);
-        struct stat st;
-        if (stat(obj->u.file.save_target, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
-            (void)copy_file_atomic(obj->u.file.save_target, bak_path);
+/* Must ALWAYS be called AFTER releasing g_htbl_lock (0 AB-BA deadlock). */
+static void file_finalize_before_close(pending_file_close_t *fc) {
+    if (!fc || !fc->valid) return;
+    if (fc->is_atomic_save) {
+        int fd = fc->fd;
+        int ok = (fc->write_err == 0);
+        if (fd >= 0) {
+            if (ok && fsync(fd) != 0 && errno != EINVAL) ok = 0;
+            if (close(fd) != 0) ok = 0;
+            fc->fd = -1;
         }
-        if (rename(obj->u.file.save_tmp, obj->u.file.save_target) == 0) {
-            (void)fsync_parent_dir(obj->u.file.save_target);
+        if (ok) {
+            char bak_path[1060];
+            snprintf(bak_path, sizeof(bak_path), "%s.bak", fc->save_target);
+            uint32_t shard = atomic_path_shard(fc->save_target);
+            pthread_rwlock_wrlock(&g_atomic_path_rwlocks[shard]);
+            struct stat st;
+            if (stat(fc->save_target, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+                (void)copy_file_atomic_under_wrlock(fc->save_target, bak_path);
+            }
+            if (rename(fc->save_tmp, fc->save_target) == 0) {
+                (void)fsync_parent_dir(fc->save_target);
+            } else {
+                unlink(fc->save_tmp);
+            }
+            pthread_rwlock_unlock(&g_atomic_path_rwlocks[shard]);
         } else {
-            unlink(obj->u.file.save_tmp);
+            unlink(fc->save_tmp);
         }
-    } else {
-        unlink(obj->u.file.save_tmp);
+        atomic_writer_unregister(fc->writer_token);
+    } else if (fc->fd >= 0) {
+        close(fc->fd);
+        fc->fd = -1;
     }
+    if (fc->is_benchmark_txt) {
+        normalize_benchmark_txt_file(fc->save_target);
+        __atomic_store_n(&g_benchmark_txt_written, 1, __ATOMIC_RELEASE);
+    }
+    fc->valid = 0;
 }
 
 static uint32_t htbl_alloc(hobj_kind_t kind, kobj_t **out_obj) {
@@ -1730,22 +2076,29 @@ static uint32_t htbl_alloc(hobj_kind_t kind, kobj_t **out_obj) {
     return 0u;
 }
 
-static void kobj_destroy_locked(kobj_t *obj) {
+static void kobj_detach_locked(kobj_t *obj, pending_file_close_t *out_fc) {
+    if (out_fc) out_fc->valid = 0;
     if (!obj || !obj->in_use) return;
     if (obj->kind == HOBJ_FILE) {
         if (obj->u.file.is_mem_vfs) {
             if (obj->u.file.mem_need_free) free(obj->u.file.mem_buf);
             obj->u.file.mem_buf = NULL;
         } else if (!obj->u.file.is_std && obj->u.file.fd >= 0) {
-            file_finalize_before_close_locked(obj);
-            if (obj->u.file.fd >= 0) {
+            if (out_fc) {
+                out_fc->valid            = 1;
+                out_fc->fd               = obj->u.file.fd;
+                out_fc->is_atomic_save   = obj->u.file.is_atomic_save;
+                out_fc->is_benchmark_txt = obj->u.file.is_benchmark_txt;
+                out_fc->write_err        = __atomic_load_n(&obj->u.file.write_err, __ATOMIC_ACQUIRE);
+                out_fc->writer_token     = obj->u.file.writer_token;
+                snprintf(out_fc->save_target, sizeof(out_fc->save_target), "%s", obj->u.file.save_target);
+                snprintf(out_fc->save_tmp, sizeof(out_fc->save_tmp), "%s", obj->u.file.save_tmp);
+            } else {
                 close(obj->u.file.fd);
-                obj->u.file.fd = -1;
+                atomic_writer_unregister(obj->u.file.writer_token);
             }
-            if (obj->u.file.is_benchmark_txt) {
-                normalize_benchmark_txt_file(obj->u.file.save_target);
-                __atomic_store_n(&g_benchmark_txt_written, 1, __ATOMIC_RELEASE);
-            }
+            obj->u.file.fd           = -1;
+            obj->u.file.writer_token = 0ull;
         }
     } else if (obj->kind == HOBJ_MAPPING) {
         if (obj->u.mapping.fd >= 0) {
@@ -1776,6 +2129,10 @@ static void kobj_destroy_locked(kobj_t *obj) {
     __atomic_store_n(&obj->state_ref, 0u, __ATOMIC_RELEASE);
 }
 
+static void kobj_destroy_locked(kobj_t *obj) {
+    kobj_detach_locked(obj, NULL);
+}
+
 static inline kobj_t *htbl_acquire(uint32_t h) {
     if (__builtin_expect(h < GTA4_HANDLE_BASE, 0)) return NULL;
     uint32_t idx = h - GTA4_HANDLE_BASE;
@@ -1799,14 +2156,19 @@ static inline void htbl_release(kobj_t *obj) {
     if (__builtin_expect((prev & KOBJ_STATE_CLOSING) == 0u || (prev & KOBJ_REF_MASK) != 1u, 1)) {
         return;
     }
+    pending_file_close_t fc;
+    fc.valid = 0;
     pthread_mutex_lock(&g_htbl_lock);
     uint32_t cur = __atomic_load_n(&obj->state_ref, __ATOMIC_ACQUIRE);
     if (obj->in_use && obj->closed && (cur & KOBJ_REF_MASK) == 0u) {
         if (obj->kind != HOBJ_THREAD || obj->u.thread.cleanup_ready) {
-            kobj_destroy_locked(obj);
+            kobj_detach_locked(obj, &fc);
         }
     }
     pthread_mutex_unlock(&g_htbl_lock);
+    if (fc.valid) {
+        file_finalize_before_close(&fc);
+    }
 }
 
 static void win32_wake_all_waiters(void) {
@@ -3048,7 +3410,7 @@ static void *guest_thread_trampoline(void *arg) {
         unwound_on_shutdown = 1;
     }
 
-    if (!unwound_on_shutdown) {
+    if (!unwound_on_shutdown && !gta4_win32_is_shutting_down()) {
         gta4_tls_run_callbacks(cpu, GTA4_DLL_THREAD_DETACH);
     }
     uint32_t exit_code = unwound_on_shutdown ? 0u : cpu->eax;
@@ -3481,9 +3843,19 @@ void gta4_win32_shutdown(void) {
     __atomic_store_n(&g_has_main_exit_jmpbuf, 0, __ATOMIC_RELEASE);
     win32_wake_all_waiters();
 
+    uint32_t grace_ms = 3000u;
+    const char *grace_env = getenv("GTA4_SHUTDOWN_GRACE_MS");
+    if (grace_env && grace_env[0]) {
+        char *endp = NULL;
+        unsigned long parsed = strtoul(grace_env, &endp, 10);
+        if (endp != grace_env && parsed <= 600000ul) {
+            grace_ms = (uint32_t)parsed;
+        }
+    }
+
     active_threads_ensure_cv_init();
     struct timespec deadline;
-    make_abs_timeout(&deadline, 1500u);
+    make_abs_timeout(&deadline, grace_ms);
     pthread_mutex_lock(&g_active_threads_lock);
     while (g_active_guest_threads > 0u) {
         if (cond_timedwait_monotonic_abs(&g_active_threads_cv, &g_active_threads_lock, &deadline) == ETIMEDOUT) {
@@ -3493,23 +3865,60 @@ void gta4_win32_shutdown(void) {
     uint32_t remaining = g_active_guest_threads;
     pthread_mutex_unlock(&g_active_threads_lock);
 
-    pthread_mutex_lock(&g_htbl_lock);
-    for (uint32_t i = 1; i < GTA4_MAX_HANDLES; ++i) {
-        if (!g_htbl[i].in_use) continue;
-        if (remaining > 0u && g_htbl[i].kind == HOBJ_THREAD && !g_htbl[i].u.thread.cleanup_ready) {
-            g_htbl[i].closed = 1;
-            __atomic_or_fetch(&g_htbl[i].state_ref, KOBJ_STATE_CLOSING, __ATOMIC_ACQ_REL);
-            continue;
+    if (remaining > 0u) {
+        fprintf(stderr,
+                "[win32/shutdown] WARNING: %u guest thread(s) still active after %u ms grace; "
+                "keeping g_shutting_down=1 and detaching zombie threads (0 destructive teardown)\n",
+                remaining, grace_ms);
+        gta4_win32_dump_thread_waits(0u, grace_ms / 1000u);
+
+        pthread_mutex_lock(&g_htbl_lock);
+        for (uint32_t i = 1u; i < GTA4_MAX_HANDLES; ++i) {
+            if (!g_htbl[i].in_use || g_htbl[i].kind != HOBJ_THREAD) continue;
+            if (!g_htbl[i].u.thread.cleanup_ready) {
+                fprintf(stderr,
+                        "[win32/shutdown] zombie guest thread: tid=%u ktid=%d start_va=0x%08X "
+                        "real_start_va=0x%08X role=%d prio=%d\n",
+                        g_htbl[i].u.thread.tid,
+                        (int)g_htbl[i].u.thread.ktid,
+                        g_htbl[i].u.thread.start_va,
+                        g_htbl[i].u.thread.real_start_va,
+                        g_htbl[i].u.thread.dedicated_role,
+                        g_htbl[i].u.thread.priority);
+                g_htbl[i].closed = 1;
+                __atomic_or_fetch(&g_htbl[i].state_ref, KOBJ_STATE_CLOSING, __ATOMIC_ACQ_REL);
+            }
         }
-        kobj_destroy_locked(&g_htbl[i]);
+        pthread_mutex_unlock(&g_htbl_lock);
+        fflush(stderr);
+        win32_wake_all_waiters();
+        return;
     }
-    if (remaining == 0u) {
-        memset(g_htbl, 0, sizeof(g_htbl));
-        g_htbl_roving = 1u;
-    }
-    pthread_mutex_unlock(&g_htbl_lock);
 
     if (remaining == 0u) {
+        for (;;) {
+            pending_file_close_t fc;
+            fc.valid = 0;
+            int any_left = 0;
+            pthread_mutex_lock(&g_htbl_lock);
+            for (uint32_t i = 1u; i < GTA4_MAX_HANDLES; ++i) {
+                if (!g_htbl[i].in_use) continue;
+                any_left = 1;
+                kobj_detach_locked(&g_htbl[i], &fc);
+                if (fc.valid) break;
+            }
+            if (!fc.valid && !any_left) {
+                memset(g_htbl, 0, sizeof(g_htbl));
+                g_htbl_roving = 1u;
+            }
+            pthread_mutex_unlock(&g_htbl_lock);
+            if (fc.valid) {
+                file_finalize_before_close(&fc);
+                continue;
+            }
+            break;
+        }
+
         pthread_mutex_lock(&g_cs_lock);
         for (uint32_t i = 0; i < GTA4_MAX_CS; ++i) {
             if (g_cs_tbl[i].sync_inited) {
@@ -3522,52 +3931,52 @@ void gta4_win32_shutdown(void) {
         g_cs_hwm = 0u;
         g_cs_overflow_logs = 0u;
         pthread_mutex_unlock(&g_cs_lock);
+
+        pthread_mutex_lock(&g_valloc_lock);
+        if (g_vallocs) {
+            free(g_vallocs);
+            g_vallocs = NULL;
+        }
+        g_vallocs_cap = 0;
+        pthread_mutex_unlock(&g_valloc_lock);
+
+        pthread_mutex_lock(&g_mapview_lock);
+        for (int i = 0; i < GTA4_MAX_MAP_VIEWS; ++i) {
+            if (g_mapviews[i].used && g_mapviews[i].fd >= 0) close(g_mapviews[i].fd);
+        }
+        memset(g_mapviews, 0, sizeof(g_mapviews));
+        pthread_mutex_unlock(&g_mapview_lock);
+
+        pthread_mutex_lock(&g_mod_lock);
+        g_mod_count = g_mod_base_count;
+        pthread_mutex_unlock(&g_mod_lock);
+
+        gta4_vfs_clear_virtual_files();
+        invalidate_dir_cache();
+        gta4_win32_invalidate_path_cache();
+        g_cmdline_a_va        = 0u;
+        g_cmdline_w_va        = 0u;
+        g_env_w_va            = 0u;
+        g_std_handles[0]      = 0xFFFFFF01u;
+        g_std_handles[1]      = 0xFFFFFF02u;
+        g_std_handles[2]      = 0xFFFFFF03u;
+        g_next_tid            = 2000u;
+        g_tls_last_error      = 0u;
+        g_tls_tid             = 0u;
+        g_tls_thread_priority = 0;
+        g_tls_tib_va          = 0u;
+        g_tls_stack_bottom    = 0u;
+        g_tls_stack_size      = 0u;
+        g_tls_thread_obj      = NULL;
+
+        gta4_user32_reset();
+        gta4_misc_win32_reset();
+        gta4_crypt_ws2_reset();
+        gta4_offline_trilogy_reset();
+
+        __atomic_store_n(&g_exit_code, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_shutting_down, 0, __ATOMIC_SEQ_CST);
     }
-
-    pthread_mutex_lock(&g_valloc_lock);
-    if (g_vallocs) {
-        free(g_vallocs);
-        g_vallocs = NULL;
-    }
-    g_vallocs_cap = 0;
-    pthread_mutex_unlock(&g_valloc_lock);
-
-    pthread_mutex_lock(&g_mapview_lock);
-    for (int i = 0; i < GTA4_MAX_MAP_VIEWS; ++i) {
-        if (g_mapviews[i].used && g_mapviews[i].fd >= 0) close(g_mapviews[i].fd);
-    }
-    memset(g_mapviews, 0, sizeof(g_mapviews));
-    pthread_mutex_unlock(&g_mapview_lock);
-
-    pthread_mutex_lock(&g_mod_lock);
-    g_mod_count = g_mod_base_count;
-    pthread_mutex_unlock(&g_mod_lock);
-
-    gta4_vfs_clear_virtual_files();
-    invalidate_dir_cache();
-    gta4_win32_invalidate_path_cache();
-    g_cmdline_a_va        = 0u;
-    g_cmdline_w_va        = 0u;
-    g_env_w_va            = 0u;
-    g_std_handles[0]      = 0xFFFFFF01u;
-    g_std_handles[1]      = 0xFFFFFF02u;
-    g_std_handles[2]      = 0xFFFFFF03u;
-    g_next_tid            = 2000u;
-    g_tls_last_error      = 0u;
-    g_tls_tid             = 0u;
-    g_tls_thread_priority = 0;
-    g_tls_tib_va          = 0u;
-    g_tls_stack_bottom    = 0u;
-    g_tls_stack_size      = 0u;
-    g_tls_thread_obj      = NULL;
-
-    gta4_user32_reset();
-    gta4_misc_win32_reset();
-    gta4_crypt_ws2_reset();
-    gta4_offline_trilogy_reset();
-
-    __atomic_store_n(&g_exit_code, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_shutting_down, 0, __ATOMIC_SEQ_CST);
 }
 
 /* ============================================================================
@@ -5301,6 +5710,8 @@ static void k32_CloseHandle(CPU *c) {
         GTA4_RET_STDCALL(c, 1, 0u);
         return;
     }
+    pending_file_close_t fc;
+    fc.valid = 0;
     pthread_mutex_lock(&g_htbl_lock);
     kobj_t *obj = &g_htbl[idx];
     if (!obj->in_use || obj->closed) {
@@ -5316,7 +5727,7 @@ static void k32_CloseHandle(CPU *c) {
             obj->closed = 1;
             uint32_t cur = __atomic_or_fetch(&obj->state_ref, KOBJ_STATE_CLOSING, __ATOMIC_ACQ_REL);
             if ((cur & KOBJ_REF_MASK) == 0u && obj->u.thread.cleanup_ready) {
-                kobj_destroy_locked(obj);
+                kobj_detach_locked(obj, &fc);
             } else if ((cur & KOBJ_REF_MASK) != 0u) {
                 need_wake = 1;
                 __atomic_fetch_add(&obj->state_ref, 1u, __ATOMIC_ACQ_REL);
@@ -5326,13 +5737,16 @@ static void k32_CloseHandle(CPU *c) {
         obj->closed = 1;
         uint32_t cur = __atomic_or_fetch(&obj->state_ref, KOBJ_STATE_CLOSING, __ATOMIC_ACQ_REL);
         if ((cur & KOBJ_REF_MASK) == 0u) {
-            kobj_destroy_locked(obj);
+            kobj_detach_locked(obj, &fc);
         } else if (obj->kind == HOBJ_EVENT || obj->kind == HOBJ_MUTEX || obj->kind == HOBJ_SEMAPHORE) {
             need_wake = 1;
             __atomic_fetch_add(&obj->state_ref, 1u, __ATOMIC_ACQ_REL);
         }
     }
     pthread_mutex_unlock(&g_htbl_lock);
+    if (fc.valid) {
+        file_finalize_before_close(&fc);
+    }
     if (need_wake) {
         if (obj->kind == HOBJ_EVENT) {
             pthread_mutex_lock(&obj->u.event.mtx);
@@ -5394,7 +5808,9 @@ static uint32_t open_win32_file(CPU *c, const char *win_path, uint32_t access,
 
     int is_writable_open = ((flags & O_ACCMODE) != O_RDONLY);
     if (!is_writable_open) {
-        (void)gta4_atomic_recover_file(host_path);
+        if (is_critical_save_path(host_path)) {
+            (void)gta4_atomic_recover_file(host_path);
+        }
 
         uint8_t *vbuf = NULL;
         size_t vsz = 0u;
@@ -5431,16 +5847,35 @@ static uint32_t open_win32_file(CPU *c, const char *win_path, uint32_t access,
 
     int atomic_save = is_writable_open && is_critical_save_path(host_path);
     int fd = -1;
-    char tmp_save[1060] = "";
+    uint64_t w_tok = 0ull;
+    char tmp_save[1120] = "";
     if (atomic_save) {
-        snprintf(tmp_save, sizeof(tmp_save), "%s.tmp", host_path);
+        uint64_t w_tid = 0ull;
+        make_unique_atomic_tmp_path(host_path, tmp_save, sizeof(tmp_save), &w_tid);
+        w_tok = atomic_writer_register(host_path, tmp_save, w_tid);
         int tmp_flags = (flags & O_ACCMODE) | O_CREAT | O_TRUNC;
         fd = open(tmp_save, tmp_flags, 0644);
-        if (fd >= 0 && !(flags & O_TRUNC)) {
+        if (fd < 0) {
+            atomic_writer_unregister(w_tok);
+            w_tok = 0ull;
+        } else if (!(flags & O_TRUNC)) {
+            (void)gta4_atomic_recover_file(host_path);
+            uint32_t shard = atomic_path_shard(host_path);
+            pthread_rwlock_rdlock(&g_atomic_path_rwlocks[shard]);
             int orig_fd = open(host_path, O_RDONLY);
+            int cp_ok = 1;
             if (orig_fd >= 0) {
-                (void)copy_fd_exact(orig_fd, fd);
+                if (copy_fd_exact(orig_fd, fd) != 0) cp_ok = 0;
                 close(orig_fd);
+            }
+            pthread_rwlock_unlock(&g_atomic_path_rwlocks[shard]);
+            if (!cp_ok || lseek(fd, 0, SEEK_SET) == (off_t)-1) {
+                close(fd);
+                unlink(tmp_save);
+                atomic_writer_unregister(w_tok);
+                w_tok = 0ull;
+                fd = -1;
+                errno = EIO;
             }
         }
     } else {
@@ -5461,7 +5896,10 @@ static uint32_t open_win32_file(CPU *c, const char *win_path, uint32_t access,
     uint32_t h = htbl_alloc(HOBJ_FILE, &obj);
     if (!h) {
         close(fd);
-        if (atomic_save) unlink(tmp_save);
+        if (atomic_save) {
+            unlink(tmp_save);
+            atomic_writer_unregister(w_tok);
+        }
         gta4_set_last_error(c, GTA4_ERROR_NOT_ENOUGH_MEMORY);
         return 0xFFFFFFFFu;
     }
@@ -5487,6 +5925,7 @@ static uint32_t open_win32_file(CPU *c, const char *win_path, uint32_t access,
     }
     if (atomic_save) {
         obj->u.file.is_atomic_save = 1;
+        obj->u.file.writer_token   = w_tok;
         snprintf(obj->u.file.save_target, sizeof(obj->u.file.save_target), "%s", host_path);
         snprintf(obj->u.file.save_tmp, sizeof(obj->u.file.save_tmp), "%s", tmp_save);
     }
@@ -6203,7 +6642,9 @@ static uint32_t query_file_attributes_common(CPU *c, const char *wp) {
     if (getenv("GTA4_TRACE_FILES")) {
         fprintf(stderr, "[VFS] GetFileAttributes('%s') -> '%s'\n", wp, hp);
     }
-    (void)gta4_atomic_recover_file(hp);
+    if (is_critical_save_path(hp)) {
+        (void)gta4_atomic_recover_file(hp);
+    }
 
     uint8_t *vbuf = NULL;
     size_t vsz = 0u;
@@ -6245,7 +6686,9 @@ static void k32_GetFileAttributesExW(CPU *c) {
     if (getenv("GTA4_TRACE_FILES")) {
         fprintf(stderr, "[VFS] GetFileAttributes('%s') -> '%s'\n", wp, hp);
     }
-    (void)gta4_atomic_recover_file(hp);
+    if (is_critical_save_path(hp)) {
+        (void)gta4_atomic_recover_file(hp);
+    }
 
     uint8_t *vbuf = NULL;
     size_t vsz = 0u;

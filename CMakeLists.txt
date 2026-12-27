@@ -18,6 +18,22 @@ option(GTA4_ENABLE_VK_ADRENO_HOST "Enable Y700 Adreno 840 Vulkan 1.4 backend on 
 set(GTA4_PGO_MODE "OFF" CACHE STRING "LLVM PGO mode: OFF, GEN, or USE")
 set(GTA4_PGO_PROFILE_DIR "/tmp/gta4_pgo_raw" CACHE PATH "Directory for PGO .profraw outputs (GEN mode)")
 set(GTA4_PGO_PROFDATA "${CMAKE_CURRENT_SOURCE_DIR}/build/pgo/gta4_m4.profdata" CACHE FILEPATH "Merged .profdata path (USE mode)")
+set(GTA4_SANITIZER "" CACHE STRING "Optional Clang sanitizer: OFF, thread, or address")
+
+string(TOLOWER "${GTA4_SANITIZER}" _GTA4_SANITIZER_LOWER)
+set(_GTA4_SAN_COMPILE_FLAGS "")
+set(_GTA4_SAN_LINK_FLAGS "")
+if(_GTA4_SANITIZER_LOWER STREQUAL "" OR _GTA4_SANITIZER_LOWER STREQUAL "off" OR _GTA4_SANITIZER_LOWER STREQUAL "none")
+    # Default: no sanitizer instrumentation
+elseif(_GTA4_SANITIZER_LOWER STREQUAL "thread")
+    set(_GTA4_SAN_COMPILE_FLAGS "-fsanitize=thread" "-fno-omit-frame-pointer")
+    set(_GTA4_SAN_LINK_FLAGS "-fsanitize=thread")
+elseif(_GTA4_SANITIZER_LOWER STREQUAL "address")
+    set(_GTA4_SAN_COMPILE_FLAGS "-fsanitize=address" "-fno-omit-frame-pointer")
+    set(_GTA4_SAN_LINK_FLAGS "-fsanitize=address")
+else()
+    message(FATAL_ERROR "Invalid GTA4_SANITIZER='${GTA4_SANITIZER}' (expected OFF, thread, or address)")
+endif()
 
 string(TOUPPER "${GTA4_PGO_MODE}" _GTA4_PGO_MODE_UPPER)
 set(_GTA4_PGO_COMPILE_FLAGS "")
@@ -214,8 +230,13 @@ endif()
 target_compile_definitions(gta4_runtime PRIVATE GTA4_D3D9_CONST_STATS=1)
 
 if(APPLE)
-    set(_GTA4_HOST_LTO_FLAG -flto=thin)
-    set(_GTA4_HOST_LTO_LINK -flto=thin)
+    if(_GTA4_SAN_COMPILE_FLAGS)
+        set(_GTA4_HOST_LTO_FLAG "")
+        set(_GTA4_HOST_LTO_LINK "")
+    else()
+        set(_GTA4_HOST_LTO_FLAG -flto=thin)
+        set(_GTA4_HOST_LTO_LINK -flto=thin)
+    endif()
     set(_GTA4_OPT_FLAGS
         -O3
         -g
@@ -228,6 +249,7 @@ if(APPLE)
         -ffunction-sections
         -fdata-sections
         ${_GTA4_HOST_LTO_FLAG}
+        ${_GTA4_SAN_COMPILE_FLAGS}
         -Wall
         -Wextra
         -Wno-unused-parameter
@@ -247,8 +269,12 @@ else()
             set(CMAKE_C_COMPILER_RANLIB "${GTA4_LLVM_RANLIB}")
             set(CMAKE_CXX_COMPILER_RANLIB "${GTA4_LLVM_RANLIB}")
         endif()
-        set(_GTA4_HOST_LTO_FLAG -flto=thin)
-        set(_GTA4_HOST_LTO_LINK "-flto=thin" "-fuse-ld=lld")
+        if(NOT _GTA4_SAN_COMPILE_FLAGS)
+            set(_GTA4_HOST_LTO_FLAG -flto=thin)
+            set(_GTA4_HOST_LTO_LINK "-flto=thin" "-fuse-ld=lld")
+        else()
+            set(_GTA4_HOST_LTO_LINK "-fuse-ld=lld")
+        endif()
     endif()
 
     set(_GTA4_OPT_FLAGS
@@ -262,6 +288,7 @@ else()
         -ffunction-sections
         -fdata-sections
         ${_GTA4_HOST_LTO_FLAG}
+        ${_GTA4_SAN_COMPILE_FLAGS}
         -Wall
         -Wextra
         -Wno-unused-parameter
@@ -322,6 +349,9 @@ else()
 endif()
 if(_GTA4_PGO_LINK_FLAGS)
     target_link_options(gta4_runtime INTERFACE ${_GTA4_PGO_LINK_FLAGS})
+endif()
+if(_GTA4_SAN_LINK_FLAGS)
+    target_link_options(gta4_runtime INTERFACE ${_GTA4_SAN_LINK_FLAGS})
 endif()
 
 set(_GTA4_RPATH "${GTA4_DXVK_DIR}:${GTA4_OPENAL_DIR}")
@@ -630,6 +660,7 @@ if(GTA4_BUILD_HOST_PC)
         target_compile_options(precompile_metal_shaders PRIVATE ${_GTA4_OPT_FLAGS})
         target_link_options(precompile_metal_shaders PRIVATE
             ${_GTA4_HOST_LTO_LINK}
+            ${_GTA4_SAN_LINK_FLAGS}
             "-Wl,-dead_strip"
             ${_GTA4_MAC_RPATHS}
         )

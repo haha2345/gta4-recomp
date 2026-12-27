@@ -120,6 +120,7 @@ uint32_t gta4_stream_realloc(uint32_t ptr, uint32_t new_size, int zero_init);
 int      gta4_stream_free(uint32_t ptr);
 uint32_t gta4_stream_size(uint32_t ptr);
 void     gta4_stream_get_stats(gta4_stream_stats_t *out);
+uint64_t gta4_stream_trim_free_pages(void);
 
 /* Guest string helpers */
 uint32_t gta4_guest_strdup(const char *s);

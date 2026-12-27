@@ -1,0 +1,16 @@
+{
+  "milestone": "MB.3.1",
+  "pass": true,
+  "tsan_compiled": true,
+  "tsan_clean": true,
+  "threads": 8,
+  "freelist_corruptions": 0,
+  "double_free_attempts": 32768,
+  "double_free_wins": 4096,
+  "double_free_rejects": 28672,
+  "stack_oscillation_cycles": 1600,
+  "stack_leaks": 0,
+  "stream_trim_rounds": 50,
+  "stream_trim_dontneed_calls": 225,
+  "stream_trim_reclaimed_bytes": 43008000
+}

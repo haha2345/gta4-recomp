@@ -1,0 +1,14 @@
+{
+  "milestone": "MB.3.2",
+  "pass": true,
+  "iterations": 1000,
+  "threads": 6,
+  "corrupt_or_lost": 0,
+  "commits_ok": 1000,
+  "reads_verified": 1000,
+  "non_trunc_offset0_ok": true,
+  "sigkill_and_tmp_age_ok": true,
+  "run_shutdown_asan": true,
+  "shutdown_zombie_logged": true,
+  "shutdown_asan_uaf": 0
+}
