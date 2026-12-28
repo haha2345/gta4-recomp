@@ -1,0 +1,80 @@
+{
+  "schema_version": "2.1.0",
+  "milestone": "MC.2.1",
+  "decisions": [
+    "D-C2",
+    "D-C3"
+  ],
+  "hybrid_2slot_bucket_ok": true,
+  "tile_properties_dep_ok": true,
+  "fdm_inflight_safe_pool": true,
+  "fdm_pso_bit3_invariant_ok": true,
+  "self_test_negative_mutations_caught": true,
+  "ndk_arm64_syntax_ok": true,
+  "ndk_arm64_syntax_detail": "PASS",
+  "spike2_budget": {
+    "tile_heap_bytes": 14929920,
+    "1520x952_2slot_bytes": 11796480,
+    "1520x952_3slot_bytes": 17694720,
+    "2128x1332_1slot_bytes": 11870208,
+    "2128x1332_2slot_bytes": 23740416,
+    "3040x1904_1slot_bytes": 0,
+    "cross_bucket_sum_exceeds_heap2": true
+  },
+  "bucket_contract": {
+    "has_buckets": true,
+    "zero_upsize_hysteresis": true,
+    "downsize_only_hysteresis": true,
+    "no_queue_wait_idle": true,
+    "cross_bucket_safe": true,
+    "fused_uses_bucket": true,
+    "copy_uses_ra": true,
+    "scale_override_wired": true,
+    "demote_log_sites": 6,
+    "demote_counter_sites": 6,
+    "create_img_fail_sites": 10,
+    "audit_summary_wired": true
+  },
+  "tile_properties_contract": {
+    "header_definitions_present": true,
+    "gates_tile_shading_on_tile_properties": true,
+    "forbidden_advanced_bits_zeroed": true
+  },
+  "fdm_pool_contract": {
+    "legacy_global_refs": 0,
+    "preserves_95x60_grid": true,
+    "center_aligned_active": true,
+    "independent_layout_ptr": true,
+    "deferred_eviction_only": true,
+    "unfused_blockers_lifted": true,
+    "cross_size_fused_excluded": true
+  },
+  "fdm_pso_bit3_contract": {
+    "fdm_flag_statement_count": 2,
+    "exact_bit3_in_all_sites": true,
+    "core_consumes_bit3": true
+  },
+  "negative_self_tests": [
+    {
+      "case": "reintroduce_queue_wait_idle",
+      "caught": true
+    },
+    {
+      "case": "drop_tile_properties_ext",
+      "caught": true
+    },
+    {
+      "case": "unzeroed_tile_shading_apron",
+      "caught": true
+    },
+    {
+      "case": "reintroduce_global_g_fdm_layout",
+      "caught": true
+    },
+    {
+      "case": "conditional_pso_bit3_mismatch",
+      "caught": true
+    }
+  ],
+  "status": "PASS"
+}

@@ -77,6 +77,71 @@ static bool has_ext(const std::vector<VkExtensionProperties> &exts, const char *
     return false;
 }
 
+static bool has_layer(const std::vector<VkLayerProperties> &layers, const char *name) {
+    for (const auto &l : layers) {
+        if (std::strcmp(l.layerName, name) == 0) return true;
+    }
+    return false;
+}
+
+static constexpr const char *kVvlLayerName      = "VK_LAYER_KHRONOS_validation";
+static constexpr const char *kVvlHandshakeId    = "GTA4_VVL_HANDSHAKE_PROBE";
+static constexpr const char *kVvlHandshakeToken = "GTA4_VVL_HANDSHAKE_PROBE_OK";
+
+static VKAPI_ATTR VkBool32 VKAPI_CALL vvl_debug_utils_cb(
+    VkDebugUtilsMessageSeverityFlagBitsEXT      severity,
+    VkDebugUtilsMessageTypeFlagsEXT             types,
+    const VkDebugUtilsMessengerCallbackDataEXT *cb_data,
+    void                                       *user_data) {
+    auto *ctx = static_cast<VkAdrenoContext *>(user_data);
+    if (!ctx) return VK_FALSE;
+    const uint64_t cb_n = ctx->stat_vvl_cb_count.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    const char *id_name = (cb_data && cb_data->pMessageIdName) ? cb_data->pMessageIdName : "";
+    const char *msg     = (cb_data && cb_data->pMessage)       ? cb_data->pMessage       : "";
+
+    /* Handshake probe proves callback plumbing is live without incrementing error/sync counts. */
+    if (std::strcmp(id_name, kVvlHandshakeId) == 0 ||
+        std::strstr(msg, kVvlHandshakeToken) != nullptr) {
+        VK_LOGI("[VK_VVL_HANDSHAKE] probe delivered cb_cnt=%llu", static_cast<unsigned long long>(cb_n));
+        return VK_FALSE;
+    }
+
+    if (std::strstr(msg, "unknown VkStructureType") != nullptr ||
+        std::strstr(msg, "Unrecognized sType") != nullptr ||
+        std::strstr(msg, "unknown structure") != nullptr) {
+        ctx->stat_vvl_unknown_structs.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    const bool is_warn_or_err =
+        (severity & (VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT |
+                     VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT)) != 0u;
+    if (!is_warn_or_err || (types & VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT) == 0u) {
+        return VK_FALSE;
+    }
+
+    const bool is_sync = (std::strncmp(id_name, "SYNC-", 5) == 0) ||
+                         (std::strstr(msg, "SYNC-HAZARD-") != nullptr);
+    if (is_sync) {
+        const uint64_t sc = ctx->stat_vvl_sync_hazards.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (sc <= 32u) {
+            VK_LOGE("[VK_VVL_SYNC] #%llu id=%s msg=%s", static_cast<unsigned long long>(sc), id_name, msg);
+        }
+        return VK_FALSE;
+    }
+
+    const bool is_vuid_or_err =
+        (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) != 0u ||
+        std::strncmp(id_name, "VUID-", 5) == 0 ||
+        std::strncmp(id_name, "UNASSIGNED-", 11) == 0;
+    if (is_vuid_or_err) {
+        const uint64_t ec = ctx->stat_vvl_errors.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (ec <= 32u) {
+            VK_LOGE("[VK_VVL_ERR] #%llu id=%s msg=%s", static_cast<unsigned long long>(ec), id_name, msg);
+        }
+    }
+    return VK_FALSE;
+}
+
 } /* namespace */
 
 /* ============================================================================
@@ -351,6 +416,8 @@ bool VkAdrenoContext::load_vulkan_symbols() {
         return false;
     }
     vk.CreateInstance = reinterpret_cast<PFN_vkCreateInstance>(vk.gipa(VK_NULL_HANDLE, "vkCreateInstance"));
+    vk.EnumerateInstanceLayerProperties = reinterpret_cast<PFN_vkEnumerateInstanceLayerProperties>(
+        vk.gipa(VK_NULL_HANDLE, "vkEnumerateInstanceLayerProperties"));
     vk.EnumerateInstanceExtensionProperties = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
         vk.gipa(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties"));
     return vk.CreateInstance != nullptr;
@@ -365,38 +432,128 @@ bool VkAdrenoContext::create_instance() {
     app.engineVersion = VK_MAKE_VERSION(1, 0, 0);
     app.apiVersion = VK_MAKE_VERSION(1, 3, 0);
 
+    vvl_requested    = env_flag("GTA4_VK_ENABLE_VVL") || env_flag("GTA4_QA_INJECT_VVL_ERROR");
+    vvl_layer_active = false;
+    vvl_sync_active  = false;
+    vvl_inject_done  = false;
+    stat_vvl_cb_count.store(0u, std::memory_order_relaxed);
+    stat_vvl_errors.store(0u, std::memory_order_relaxed);
+    stat_vvl_sync_hazards.store(0u, std::memory_order_relaxed);
+    stat_vvl_unknown_structs.store(0u, std::memory_order_relaxed);
+
+    std::vector<VkLayerProperties> ilayers;
+    if (vk.EnumerateInstanceLayerProperties) {
+        uint32_t lcnt = 0u;
+        vk.EnumerateInstanceLayerProperties(&lcnt, nullptr);
+        if (lcnt > 0u) {
+            ilayers.resize(lcnt);
+            vk.EnumerateInstanceLayerProperties(&lcnt, ilayers.data());
+        }
+    }
+    const bool has_vvl_layer = !env_flag("GTA4_VK_DISABLE_VVL") && has_layer(ilayers, kVvlLayerName);
+
+    std::vector<VkExtensionProperties> iexts;
+    std::vector<VkExtensionProperties> vvl_layer_exts;
+    if (vk.EnumerateInstanceExtensionProperties) {
+        uint32_t icnt = 0u;
+        vk.EnumerateInstanceExtensionProperties(nullptr, &icnt, nullptr);
+        if (icnt > 0u) {
+            iexts.resize(icnt);
+            vk.EnumerateInstanceExtensionProperties(nullptr, &icnt, iexts.data());
+        }
+        if (has_vvl_layer) {
+            uint32_t lcnt = 0u;
+            vk.EnumerateInstanceExtensionProperties(kVvlLayerName, &lcnt, nullptr);
+            if (lcnt > 0u) {
+                vvl_layer_exts.resize(lcnt);
+                vk.EnumerateInstanceExtensionProperties(kVvlLayerName, &lcnt, vvl_layer_exts.data());
+            }
+        }
+    }
+    auto has_inst_or_vvl_ext = [&](const char *ext_name) -> bool {
+        return has_ext(iexts, ext_name) || (has_vvl_layer && has_ext(vvl_layer_exts, ext_name));
+    };
+
+    std::vector<const char *> layers;
     std::vector<const char *> exts;
     exts.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
 #ifdef __ANDROID__
     exts.push_back(VK_KHR_ANDROID_SURFACE_EXTENSION_NAME);
 #else
-    if (vk.EnumerateInstanceExtensionProperties) {
-        uint32_t icnt = 0;
-        vk.EnumerateInstanceExtensionProperties(nullptr, &icnt, nullptr);
-        std::vector<VkExtensionProperties> iexts(icnt);
-        if (icnt > 0) vk.EnumerateInstanceExtensionProperties(nullptr, &icnt, iexts.data());
+    {
         const char *wsi_cands[] = {
             "VK_KHR_xlib_surface",
             "VK_KHR_xcb_surface",
             "VK_KHR_wayland_surface",
             "VK_EXT_metal_surface",
-            "VK_EXT_debug_utils",
         };
         for (const char *cand : wsi_cands) {
             if (has_ext(iexts, cand)) exts.push_back(cand);
         }
     }
 #endif
+
+    bool want_debug_utils  = false;
+    bool want_sync_feature = false;
+    if (has_vvl_layer) {
+        layers.push_back(kVvlLayerName);
+        if (has_inst_or_vvl_ext(VK_EXT_DEBUG_UTILS_EXTENSION_NAME)) {
+            exts.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+            want_debug_utils = true;
+        }
+        if (!env_flag("GTA4_VK_DISABLE_SYNC_VAL") &&
+            has_inst_or_vvl_ext(VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME)) {
+            exts.push_back(VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
+            want_sync_feature = true;
+        }
+    }
+
+    VkDebugUtilsMessengerCreateInfoEXT dbg_ci{};
+    dbg_ci.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
+    dbg_ci.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT |
+                             VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
+                             VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+    dbg_ci.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
+                         VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
+                         VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
+    dbg_ci.pfnUserCallback = vvl_debug_utils_cb;
+    dbg_ci.pUserData = this;
+
+    const VkValidationFeatureEnableEXT kEnableSyncFeatures[1] = {
+        VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT,
+    };
+    VkValidationFeaturesEXT val_feats{};
+    val_feats.sType = VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT;
+    val_feats.enabledValidationFeatureCount = 1u;
+    val_feats.pEnabledValidationFeatures = kEnableSyncFeatures;
+
     VkInstanceCreateInfo ci{};
     ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     ci.pApplicationInfo = &app;
+    ci.enabledLayerCount = static_cast<uint32_t>(layers.size());
+    ci.ppEnabledLayerNames = layers.empty() ? nullptr : layers.data();
     ci.enabledExtensionCount = static_cast<uint32_t>(exts.size());
     ci.ppEnabledExtensionNames = exts.data();
 
+    const void *pnext_head = nullptr;
+    if (want_debug_utils) {
+        dbg_ci.pNext = pnext_head;
+        pnext_head = &dbg_ci;
+    }
+    if (want_sync_feature) {
+        val_feats.pNext = pnext_head;
+        pnext_head = &val_feats;
+    }
+    ci.pNext = pnext_head;
+
     if (vk.CreateInstance(&ci, nullptr, &instance) != VK_SUCCESS) {
-        VK_LOGE("vkCreateInstance failed");
+        VK_LOGE("vkCreateInstance failed (vvl_layer=%d sync_feat=%d)",
+                has_vvl_layer ? 1 : 0, want_sync_feature ? 1 : 0);
         return false;
     }
+    vvl_layer_active = has_vvl_layer;
+    vvl_sync_active  = has_vvl_layer && want_sync_feature;
+
 #define LOAD_I(fn) vk.fn = reinterpret_cast<PFN_vk##fn>(vk.gipa(instance, "vk" #fn))
     LOAD_I(DestroyInstance);
     LOAD_I(EnumeratePhysicalDevices);
@@ -416,7 +573,28 @@ bool VkAdrenoContext::create_instance() {
 #ifdef __ANDROID__
     LOAD_I(CreateAndroidSurfaceKHR);
 #endif
+    if (want_debug_utils) {
+        LOAD_I(CreateDebugUtilsMessengerEXT);
+        LOAD_I(DestroyDebugUtilsMessengerEXT);
+        LOAD_I(SubmitDebugUtilsMessageEXT);
+    }
 #undef LOAD_I
+
+    if (vvl_layer_active && want_debug_utils && vk.CreateDebugUtilsMessengerEXT) {
+        dbg_ci.pNext = nullptr;
+        if (vk.CreateDebugUtilsMessengerEXT(instance, &dbg_ci, nullptr, &debug_messenger) == VK_SUCCESS &&
+            debug_messenger != VK_NULL_HANDLE && vk.SubmitDebugUtilsMessageEXT) {
+            VkDebugUtilsMessengerCallbackDataEXT probe{};
+            probe.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CALLBACK_DATA_EXT;
+            probe.pMessageIdName = kVvlHandshakeId;
+            probe.messageIdNumber = 0;
+            probe.pMessage = kVvlHandshakeToken;
+            vk.SubmitDebugUtilsMessageEXT(instance,
+                                          VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT,
+                                          VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT,
+                                          &probe);
+        }
+    }
     return vk.EnumeratePhysicalDevices && vk.CreateDevice;
 }
 
@@ -483,6 +661,9 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
     if (ext_eds_ext) en_exts.push_back("VK_EXT_extended_dynamic_state");
     const bool ext_lr   = has_ext(avail_exts, VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME);
     const bool ext_tmh  = !caps.disable_tile_mem_env && has_ext(avail_exts, VK_QCOM_TILE_MEMORY_HEAP_EXTENSION_NAME);
+    const bool avail_tp = !caps.disable_tile_mem_env && has_ext(avail_exts, VK_QCOM_TILE_PROPERTIES_EXTENSION_NAME);
+    const bool avail_ts = avail_tp && !env_flag("GTA4_VK_DISABLE_TILE_SHADING") &&
+                          has_ext(avail_exts, VK_QCOM_TILE_SHADING_EXTENSION_NAME);
     const bool ext_fdm  = has_ext(avail_exts, VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME);
     const bool ext_fdmo = has_ext(avail_exts, VK_QCOM_FRAGMENT_DENSITY_MAP_OFFSET_EXTENSION_NAME);
     const bool ext_m5   = has_ext(avail_exts, VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
@@ -494,13 +675,7 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
     if (ext_m5)   en_exts.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
     if (ext_dt)   en_exts.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
 
-#if !defined(__ANDROID__) && defined(GTA4_HAVE_Y700_SIM_KIT)
-    if (y700_sim_is_enabled()) {
-        (void)y700_sim_check_device_extensions(static_cast<uint32_t>(en_exts.size()), en_exts.data());
-    }
-#endif
-
-    /* Feature chain (supports both Vulkan 1.3+ core and Vulkan 1.2 WSL2 Dozen KHR/EXT fallback) */
+    /* Feature chain (supports both Vulkan 1.3+ core and Vulkan 1.2 KHR/EXT fallback) */
     VkPhysicalDeviceVulkan13Features f13{}; f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
     VkPhysicalDeviceVulkan12Features f12{}; f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
     VkPhysicalDeviceDynamicRenderingFeatures fdr_khr{};
@@ -513,6 +688,10 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
     flr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES;
     VkPhysicalDeviceTileMemoryHeapFeaturesQCOM ftmh{};
     ftmh.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_MEMORY_HEAP_FEATURES_QCOM;
+    VkPhysicalDeviceTilePropertiesFeaturesQCOM ftp{};
+    ftp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_PROPERTIES_FEATURES_QCOM;
+    VkPhysicalDeviceTileShadingFeaturesQCOM fts{};
+    fts.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_SHADING_FEATURES_QCOM;
     VkPhysicalDeviceMaintenance5FeaturesKHR fm5{};
     fm5.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR;
     VkPhysicalDeviceFragmentDensityMapFeaturesEXT ffdm{};
@@ -529,15 +708,74 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
         if (ext_eds_ext) { *tail = &feds_ext; tail = &feds_ext.pNext; }
     }
     *tail = &f12; tail = &f12.pNext;
-    if (ext_lr)  { *tail = &flr;  tail = &flr.pNext; }
-    if (ext_tmh) { *tail = &ftmh; tail = &ftmh.pNext; }
-    if (ext_m5)  { *tail = &fm5;  tail = &fm5.pNext; }
-    if (ext_fdm) { *tail = &ffdm; tail = &ffdm.pNext; }
+    if (ext_lr)   { *tail = &flr;  tail = &flr.pNext; }
+    if (ext_tmh)  { *tail = &ftmh; tail = &ftmh.pNext; }
+    if (ext_m5)   { *tail = &fm5;  tail = &fm5.pNext; }
+    if (ext_fdm)  { *tail = &ffdm; tail = &ffdm.pNext; }
+    void **qcom_ts_tail = tail;
+    if (avail_tp) { *tail = &ftp; tail = &ftp.pNext; }
+    if (avail_ts) { *tail = &fts; tail = &fts.pNext; }
 
     vk.GetPhysicalDeviceFeatures2(phys_dev, &f2);
+    *qcom_ts_tail = nullptr;
+    ftp.pNext = nullptr;
+    fts.pNext = nullptr;
 
     caps.has_local_read       = ext_lr  && flr.dynamicRenderingLocalRead;
     caps.has_tile_memory_heap = ext_tmh && ftmh.tileMemoryHeap;
+    /* VUID-vkCreateDevice-ppEnabledExtensionNames-01387: VK_QCOM_tile_shading strictly requires
+     * VK_QCOM_tile_properties to be supported and enabled alongside it, with only basic tile-shading
+     * bits whitelisted and Apron/AnisotropicApron/ImageProcessing/AtomicOps/DispatchTile zeroed. */
+    caps.has_tile_properties  = avail_tp && (ftp.tileProperties != VK_FALSE);
+    caps.has_tile_shading     = caps.has_tile_properties && avail_ts && (fts.tileShading != VK_FALSE);
+    if (caps.has_tile_properties) {
+        en_exts.push_back(VK_QCOM_TILE_PROPERTIES_EXTENSION_NAME);
+        ftp.tileProperties = VK_TRUE;
+        *qcom_ts_tail = &ftp;
+        qcom_ts_tail = &ftp.pNext;
+    }
+    if (caps.has_tile_shading) {
+        en_exts.push_back(VK_QCOM_TILE_SHADING_EXTENSION_NAME);
+        VkPhysicalDeviceTileShadingFeaturesQCOM fts_clean{};
+        fts_clean.sType                            = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_SHADING_FEATURES_QCOM;
+        fts_clean.tileShading                      = fts.tileShading ? VK_TRUE : VK_FALSE;
+        fts_clean.tileShadingFragmentStage         = fts.tileShadingFragmentStage ? VK_TRUE : VK_FALSE;
+        fts_clean.tileShadingColorAttachments      = fts.tileShadingColorAttachments ? VK_TRUE : VK_FALSE;
+        fts_clean.tileShadingDepthAttachments      = fts.tileShadingDepthAttachments ? VK_TRUE : VK_FALSE;
+        fts_clean.tileShadingStencilAttachments    = fts.tileShadingStencilAttachments ? VK_TRUE : VK_FALSE;
+        fts_clean.tileShadingInputAttachments      = fts.tileShadingInputAttachments ? VK_TRUE : VK_FALSE;
+        fts_clean.tileShadingSampledAttachments    = fts.tileShadingSampledAttachments ? VK_TRUE : VK_FALSE;
+        fts_clean.tileShadingPerTileDraw           = fts.tileShadingPerTileDraw ? VK_TRUE : VK_FALSE;
+        fts_clean.tileShadingPerTileDispatch       = fts.tileShadingPerTileDispatch ? VK_TRUE : VK_FALSE;
+        fts_clean.tileShadingDispatchTile          = VK_FALSE;
+        fts_clean.tileShadingApron                 = VK_FALSE;
+        fts_clean.tileShadingAnisotropicApron      = VK_FALSE;
+        fts_clean.tileShadingAtomicOps             = VK_FALSE;
+        fts_clean.tileShadingImageProcessing       = VK_FALSE;
+        fts = fts_clean;
+        *qcom_ts_tail = &fts;
+        qcom_ts_tail = &fts.pNext;
+        if (vk.GetPhysicalDeviceProperties2) {
+            VkPhysicalDeviceTileShadingPropertiesQCOM tsp{};
+            tsp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_SHADING_PROPERTIES_QCOM;
+            VkPhysicalDeviceProperties2 p2{};
+            p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            p2.pNext = &tsp;
+            vk.GetPhysicalDeviceProperties2(phys_dev, &p2);
+            caps.tile_shading_gran_w = tsp.tileGranularity.width;
+            caps.tile_shading_gran_h = tsp.tileGranularity.height;
+        }
+        VK_LOGI("[VK_TILE_SHADING] enabled=1 tile_properties=1 gran=%ux%u frag=%u color=%u depth=%u input=%u",
+                caps.tile_shading_gran_w, caps.tile_shading_gran_h,
+                fts.tileShadingFragmentStage, fts.tileShadingColorAttachments,
+                fts.tileShadingDepthAttachments, fts.tileShadingInputAttachments);
+    }
+
+#if !defined(__ANDROID__) && defined(GTA4_HAVE_Y700_SIM_KIT)
+    if (y700_sim_is_enabled()) {
+        (void)y700_sim_check_device_extensions(static_cast<uint32_t>(en_exts.size()), en_exts.data());
+    }
+#endif
     caps.has_maintenance5     = ext_m5  && fm5.maintenance5;
     caps.has_fdm              = ext_fdm && ffdm.fragmentDensityMap && ffdm.fragmentDensityMapNonSubsampledImages;
     if (ext_fdm && vk.GetPhysicalDeviceProperties2) {
@@ -1539,6 +1777,7 @@ bool VkAdrenoContext::init_layouts_and_helpers() {
     std::vector<uint8_t> cache_bytes;
     if (!pso_cache_path.empty()) {
         if (FILE *fp = std::fopen(pso_cache_path.c_str(), "rb")) {
+            bool remove_corrupt_pso_cache = false;
             std::fseek(fp, 0, SEEK_END);
             long sz = std::ftell(fp);
             std::fseek(fp, 0, SEEK_SET);
@@ -1547,6 +1786,7 @@ bool VkAdrenoContext::init_layouts_and_helpers() {
                 const size_t got = std::fread(cache_bytes.data(), 1u, cache_bytes.size(), fp);
                 if (got != cache_bytes.size()) {
                     cache_bytes.clear();
+                    remove_corrupt_pso_cache = true;
                 } else {
                     const uint32_t *hdr = reinterpret_cast<const uint32_t *>(cache_bytes.data());
                     const bool hdr_ok = (hdr[0] >= 32u) &&
@@ -1555,13 +1795,19 @@ bool VkAdrenoContext::init_layouts_and_helpers() {
                                         (hdr[3] == caps.device_id) &&
                                         (std::memcmp(cache_bytes.data() + 16u, caps.pipeline_cache_uuid, 16u) == 0);
                     if (!hdr_ok) {
-                        VK_LOGW("Discarding mismatched VkPipelineCache header (vendor=0x%x dev=0x%x)",
+                        VK_LOGW("Removing mismatched VkPipelineCache header (vendor=0x%x dev=0x%x)",
                                 hdr[2], hdr[3]);
                         cache_bytes.clear();
+                        remove_corrupt_pso_cache = true;
                     }
                 }
+            } else {
+                remove_corrupt_pso_cache = true;
             }
             std::fclose(fp);
+            if (remove_corrupt_pso_cache) {
+                std::remove(pso_cache_path.c_str());
+            }
         }
     }
     loaded_pso_cache_bytes = cache_bytes.size();
@@ -1670,7 +1916,7 @@ static constexpr uint32_t kG4SpvVer      = 1u;
 static constexpr uint32_t kG4SpvWalMagic = 0x4C415734u; /* '4WAL' */
 static constexpr uint32_t kG4VkMagic     = 0x4B563447u; /* 'G4VK' */
 static constexpr uint32_t kG4VkVer       = 1u;
-static constexpr uint32_t kTranslatorAbi = 7u;
+static constexpr uint32_t kTranslatorAbi = GTA4_VK_TRANSLATOR_ABI;
 
 struct G4SpvHeader {
     uint32_t magic          = kG4SpvMagic;
@@ -1996,7 +2242,13 @@ void VkAdrenoContext::load_spv_cache() {
         }
         std::fclose(fp);
 
-        if (valid_main) {
+        if (!valid_main) {
+            VK_LOGW("Removing truncated/unreadable shaders_v1.g4spv (%ld B)", sz);
+            std::remove(spv_cache_path.c_str());
+            if (!spv_wal_path.empty()) std::remove(spv_wal_path.c_str());
+            return;
+        }
+        {
             G4SpvHeader hdr{};
             std::memcpy(&hdr, raw.data(), sizeof(hdr));
             if (hdr.magic != kG4SpvMagic || hdr.version != kG4SpvVer ||
@@ -2005,37 +2257,60 @@ void VkAdrenoContext::load_spv_cache() {
                 hdr.driver_version != caps.driver_version ||
                 (hdr.flags & 7u) != want_flags ||
                 std::memcmp(hdr.cache_uuid, caps.pipeline_cache_uuid, 16u) != 0) {
-                VK_LOGW("Discarding stale shaders_v1.g4spv header");
+                VK_LOGW("Removing stale shaders_v1.g4spv header (abi=%u want=%u)",
+                        hdr.translator_abi, kTranslatorAbi);
+                std::remove(spv_cache_path.c_str());
                 if (!spv_wal_path.empty()) std::remove(spv_wal_path.c_str());
                 return;
             }
             const size_t pay_off = sizeof(hdr);
             const size_t pay_sz = raw.size() - pay_off;
             if (fnv1a64(raw.data() + pay_off, pay_sz) != hdr.payload_fnv1a64) {
-                VK_LOGW("Discarding corrupt shaders_v1.g4spv checksum mismatch");
+                VK_LOGW("Removing corrupt shaders_v1.g4spv checksum mismatch");
+                std::remove(spv_cache_path.c_str());
                 if (!spv_wal_path.empty()) std::remove(spv_wal_path.c_str());
                 return;
             }
             size_t pos = pay_off;
-            std::lock_guard<std::mutex> lk(spv_cache_mtx);
-            for (uint32_t i = 0u; i < hdr.entry_count; ++i) {
-                if (pos + sizeof(G4SpvKey) + sizeof(G4SpvMeta) + 4u > raw.size()) break;
-                G4SpvKey gk{};
-                G4SpvMeta meta{};
-                uint32_t wc = 0u;
-                std::memcpy(&gk, raw.data() + pos, sizeof(gk)); pos += sizeof(gk);
-                std::memcpy(&meta, raw.data() + pos, sizeof(meta)); pos += sizeof(meta);
-                std::memcpy(&wc, raw.data() + pos, 4u); pos += 4u;
-                const size_t wb = static_cast<size_t>(wc) * 4u;
-                if (wc == 0u || pos + wb > raw.size()) break;
-                G4SpvDiskEntry de{};
-                de.meta = meta;
-                de.spv_words.resize(wc);
-                std::memcpy(de.spv_words.data(), raw.data() + pos, wb);
-                pos += wb;
-                spv_disk_map.emplace(gk, std::move(de));
-                spv_appended_keys.insert(gk);
-                ++loaded;
+            bool truncated_entries = false;
+            {
+                std::lock_guard<std::mutex> lk(spv_cache_mtx);
+                for (uint32_t i = 0u; i < hdr.entry_count; ++i) {
+                    if (pos + sizeof(G4SpvKey) + sizeof(G4SpvMeta) + 4u > raw.size()) {
+                        truncated_entries = true;
+                        break;
+                    }
+                    G4SpvKey gk{};
+                    G4SpvMeta meta{};
+                    uint32_t wc = 0u;
+                    std::memcpy(&gk, raw.data() + pos, sizeof(gk)); pos += sizeof(gk);
+                    std::memcpy(&meta, raw.data() + pos, sizeof(meta)); pos += sizeof(meta);
+                    std::memcpy(&wc, raw.data() + pos, 4u); pos += 4u;
+                    const size_t wb = static_cast<size_t>(wc) * 4u;
+                    if (wc == 0u || pos + wb > raw.size()) {
+                        truncated_entries = true;
+                        break;
+                    }
+                    G4SpvDiskEntry de{};
+                    de.meta = meta;
+                    de.spv_words.resize(wc);
+                    std::memcpy(de.spv_words.data(), raw.data() + pos, wb);
+                    pos += wb;
+                    spv_disk_map.emplace(gk, std::move(de));
+                    spv_appended_keys.insert(gk);
+                    ++loaded;
+                }
+                if (truncated_entries) {
+                    spv_disk_map.clear();
+                    spv_appended_keys.clear();
+                    loaded = 0u;
+                }
+            }
+            if (truncated_entries) {
+                VK_LOGW("Removing corrupt shaders_v1.g4spv with truncated entry stream");
+                std::remove(spv_cache_path.c_str());
+                if (!spv_wal_path.empty()) std::remove(spv_wal_path.c_str());
+                return;
             }
             scan_done_flag = (hdr.flags & 8u) != 0u;
             if (scan_done_flag) spv_scan_done.store(true, std::memory_order_release);
@@ -2284,12 +2559,16 @@ void VkAdrenoContext::load_pso_recipes() {
     std::fseek(fp, 0, SEEK_SET);
     if (sz < static_cast<long>(sizeof(G4VkHeader)) || sz > 64L * 1024L * 1024L) {
         std::fclose(fp);
+        std::remove(pso_recipes_path.c_str());
         return;
     }
     std::vector<uint8_t> raw(static_cast<size_t>(sz));
     const size_t got = std::fread(raw.data(), 1u, raw.size(), fp);
     std::fclose(fp);
-    if (got != raw.size()) return;
+    if (got != raw.size()) {
+        std::remove(pso_recipes_path.c_str());
+        return;
+    }
     G4VkHeader hdr{};
     std::memcpy(&hdr, raw.data(), sizeof(hdr));
     const uint32_t want_flags = (caps.enable_tile_fusion_env ? 1u : 0u) |
@@ -2300,12 +2579,18 @@ void VkAdrenoContext::load_pso_recipes() {
         hdr.driver_version != caps.driver_version ||
         hdr.flags != want_flags ||
         std::memcmp(hdr.cache_uuid, caps.pipeline_cache_uuid, 16u) != 0) {
-        VK_LOGW("Discarding stale gta4_vk_recipes_v1.g4vk header");
+        VK_LOGW("Removing stale gta4_vk_recipes_v1.g4vk header (abi=%u want=%u)",
+                hdr.translator_abi, kTranslatorAbi);
+        std::remove(pso_recipes_path.c_str());
         return;
     }
     const size_t expect_sz = sizeof(hdr) + static_cast<size_t>(hdr.num_recipes) * sizeof(G4VkRecipeEntry);
-    if (expect_sz != raw.size()) return;
-    if (fnv1a64(raw.data() + sizeof(hdr), raw.size() - sizeof(hdr)) != hdr.payload_fnv1a64) return;
+    if (expect_sz != raw.size() ||
+        fnv1a64(raw.data() + sizeof(hdr), raw.size() - sizeof(hdr)) != hdr.payload_fnv1a64) {
+        VK_LOGW("Removing corrupt gta4_vk_recipes_v1.g4vk payload");
+        std::remove(pso_recipes_path.c_str());
+        return;
+    }
     std::lock_guard<std::mutex> lk(recipes_mtx);
     for (uint32_t i = 0u; i < hdr.num_recipes; ++i) {
         G4VkRecipeEntry rec{};
@@ -3179,6 +3464,122 @@ void VkAdrenoContext::destroy_swapchain() {
     recreate_frame_acquire_semaphores();
 }
 
+void VkAdrenoContext::log_vvl_audit_summary(const char *phase) const {
+    if (!vvl_layer_active && !vvl_requested) return;
+    VK_LOGI("[VK_VVL_AUDIT] phase=%s VVL_LAYER_ACTIVE=%d VVL_SYNC_ACTIVE=%d DEBUG_UTILS_CALLBACK_COUNT=%llu VVL_ERRORS=%llu VVL_SYNC_HAZARDS=%llu VVL_UNKNOWN_STRUCTS=%llu",
+            phase ? phase : "run",
+            vvl_layer_active ? 1 : 0,
+            vvl_sync_active ? 1 : 0,
+            static_cast<unsigned long long>(stat_vvl_cb_count.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(stat_vvl_errors.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(stat_vvl_sync_hazards.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(stat_vvl_unknown_structs.load(std::memory_order_relaxed)));
+}
+
+void VkAdrenoContext::run_vvl_fault_injection_if_requested() {
+    if (vvl_inject_done || !env_flag("GTA4_QA_INJECT_VVL_ERROR") || !device) return;
+    vvl_inject_done = true;
+
+    VkCommandPool tmp_pool = VK_NULL_HANDLE;
+    VkCommandBuffer tmp_cmd = VK_NULL_HANDLE;
+    VkImage tmp_img = VK_NULL_HANDLE;
+    VkDeviceMemory tmp_img_mem = VK_NULL_HANDLE;
+    VkBuffer src_buf = VK_NULL_HANDLE;
+    VkBuffer dst_buf = VK_NULL_HANDLE;
+    VkDeviceMemory src_mem = VK_NULL_HANDLE;
+    VkDeviceMemory dst_mem = VK_NULL_HANDLE;
+
+    VkCommandPoolCreateInfo cpci{};
+    cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    cpci.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+    cpci.queueFamilyIndex = caps.qf_graphics;
+    if (vk.CreateCommandPool(device, &cpci, nullptr, &tmp_pool) == VK_SUCCESS && tmp_pool) {
+        VkCommandBufferAllocateInfo cbai{};
+        cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cbai.commandPool = tmp_pool;
+        cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cbai.commandBufferCount = 1u;
+        if (vk.AllocateCommandBuffers(device, &cbai, &tmp_cmd) == VK_SUCCESS && tmp_cmd) {
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            if (vk.BeginCommandBuffer(tmp_cmd, &bi) == VK_SUCCESS) {
+                /* 1. Core VUID fault: transition non-depth-attachment image to DEPTH_STENCIL_READ_ONLY_OPTIMAL (VUID-01210). */
+                VkImageCreateInfo ici{};
+                ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+                ici.imageType = VK_IMAGE_TYPE_2D;
+                ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+                ici.extent = {16u, 16u, 1u};
+                ici.mipLevels = 1u;
+                ici.arrayLayers = 1u;
+                ici.samples = VK_SAMPLE_COUNT_1_BIT;
+                ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+                ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+                if (vk.CreateImage(device, &ici, nullptr, &tmp_img) == VK_SUCCESS && tmp_img) {
+                    VkMemoryRequirements imr{};
+                    vk.GetImageMemoryRequirements(device, tmp_img, &imr);
+                    if (alloc_memory(imr, caps.mem_type_device_local, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &tmp_img_mem)) {
+                        vk.BindImageMemory(device, tmp_img, tmp_img_mem, 0u);
+                        if (vk.CmdPipelineBarrier2) {
+                            VkImageMemoryBarrier2 imb{};
+                            imb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                            imb.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+                            imb.srcAccessMask = 0ull;
+                            imb.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+                            imb.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                            imb.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                            imb.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+                            imb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                            imb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                            imb.image = tmp_img;
+                            imb.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+                            VkDependencyInfo dep{};
+                            dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                            dep.imageMemoryBarrierCount = 1u;
+                            dep.pImageMemoryBarriers = &imb;
+                            vk.CmdPipelineBarrier2(tmp_cmd, &dep);
+                        }
+                    }
+                }
+
+                /* 2. SyncVal SYNC-* fault: back-to-back vkCmdCopyBuffer to overlapping dst range without barrier (SYNC-HAZARD-WRITE-AFTER-WRITE). */
+                VkBufferCreateInfo sbci{};
+                sbci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+                sbci.size = 64u;
+                sbci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+                VkBufferCreateInfo dbci = sbci;
+                dbci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                if (vk.CreateBuffer(device, &sbci, nullptr, &src_buf) == VK_SUCCESS &&
+                    vk.CreateBuffer(device, &dbci, nullptr, &dst_buf) == VK_SUCCESS) {
+                    VkMemoryRequirements smr{}, dmr{};
+                    vk.GetBufferMemoryRequirements(device, src_buf, &smr);
+                    vk.GetBufferMemoryRequirements(device, dst_buf, &dmr);
+                    if (alloc_memory(smr, caps.mem_type_device_local, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &src_mem) &&
+                        alloc_memory(dmr, caps.mem_type_device_local, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &dst_mem)) {
+                        vk.BindBufferMemory(device, src_buf, src_mem, 0u);
+                        vk.BindBufferMemory(device, dst_buf, dst_mem, 0u);
+                        VkBufferCopy cpy{0u, 0u, 16u};
+                        vk.CmdCopyBuffer(tmp_cmd, src_buf, dst_buf, 1u, &cpy);
+                        vk.CmdCopyBuffer(tmp_cmd, src_buf, dst_buf, 1u, &cpy);
+                    }
+                }
+                /* Never submit tmp_cmd to hardware queue: zero GPU fault risk while VVL validates synchronously. */
+                (void)vk.EndCommandBuffer(tmp_cmd);
+            }
+        }
+    }
+
+    if (dst_buf) vk.DestroyBuffer(device, dst_buf, nullptr);
+    if (src_buf) vk.DestroyBuffer(device, src_buf, nullptr);
+    if (dst_mem) vk.FreeMemory(device, dst_mem, nullptr);
+    if (src_mem) vk.FreeMemory(device, src_mem, nullptr);
+    if (tmp_img) vk.DestroyImage(device, tmp_img, nullptr);
+    if (tmp_img_mem) vk.FreeMemory(device, tmp_img_mem, nullptr);
+    if (tmp_pool) vk.DestroyCommandPool(device, tmp_pool, nullptr);
+
+    log_vvl_audit_summary("inject");
+}
+
 bool VkAdrenoContext::init(const char *cache_dir) {
     if (cache_dir && cache_dir[0]) {
         pso_cache_path   = std::string(cache_dir) + "/gta4_vk_pso_v7.cache";
@@ -3192,6 +3593,8 @@ bool VkAdrenoContext::init(const char *cache_dir) {
         shutdown();
         return false;
     }
+    run_vvl_fault_injection_if_requested();
+    log_vvl_audit_summary("init");
     load_spv_cache();
     load_pso_recipes();
     start_pso_workers();
@@ -3259,6 +3662,12 @@ void VkAdrenoContext::shutdown() {
         if (dsl_ubo_set0) vk.DestroyDescriptorSetLayout(device, dsl_ubo_set0, nullptr);
         vk.DestroyDevice(device, nullptr);
         device = VK_NULL_HANDLE;
+    }
+    log_vvl_audit_summary("shutdown");
+    /* Destroy VkDebugUtilsMessengerEXT strictly BEFORE vkDestroyInstance (prevents VUID-00629). */
+    if (debug_messenger && instance && vk.DestroyDebugUtilsMessengerEXT) {
+        vk.DestroyDebugUtilsMessengerEXT(instance, debug_messenger, nullptr);
+        debug_messenger = VK_NULL_HANDLE;
     }
     if (instance) { vk.DestroyInstance(instance, nullptr); instance = VK_NULL_HANDLE; }
     if (vk.vulkan_so) { dlclose(vk.vulkan_so); vk.vulkan_so = nullptr; }

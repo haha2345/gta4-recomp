@@ -132,6 +132,62 @@ typedef void (VKAPI_PTR *PFN_vkCmdBindTileMemoryQCOM)(
     VkCommandBuffer, const VkTileMemoryBindInfoQCOM *);
 #endif
 
+#ifndef VK_QCOM_tile_properties
+#define VK_QCOM_tile_properties 1
+#define VK_QCOM_TILE_PROPERTIES_EXTENSION_NAME "VK_QCOM_tile_properties"
+typedef struct VkPhysicalDeviceTilePropertiesFeaturesQCOM {
+    VkStructureType sType;
+    void           *pNext;
+    VkBool32        tileProperties;
+} VkPhysicalDeviceTilePropertiesFeaturesQCOM;
+typedef struct VkTilePropertiesQCOM {
+    VkStructureType sType;
+    void           *pNext;
+    VkExtent3D      tileSize;
+    VkExtent2D      apronSize;
+    VkOffset2D      origin;
+} VkTilePropertiesQCOM;
+#endif
+#ifndef VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_PROPERTIES_FEATURES_QCOM
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_PROPERTIES_FEATURES_QCOM (static_cast<VkStructureType>(1000484000))
+#endif
+#ifndef VK_STRUCTURE_TYPE_TILE_PROPERTIES_QCOM
+#define VK_STRUCTURE_TYPE_TILE_PROPERTIES_QCOM                          (static_cast<VkStructureType>(1000484001))
+#endif
+
+#ifndef VK_QCOM_tile_shading
+#define VK_QCOM_tile_shading 1
+#define VK_QCOM_TILE_SHADING_EXTENSION_NAME "VK_QCOM_tile_shading"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_SHADING_FEATURES_QCOM   (static_cast<VkStructureType>(1000309000))
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_SHADING_PROPERTIES_QCOM (static_cast<VkStructureType>(1000309001))
+typedef struct VkPhysicalDeviceTileShadingFeaturesQCOM {
+    VkStructureType sType;
+    void           *pNext;
+    VkBool32        tileShading;
+    VkBool32        tileShadingFragmentStage;
+    VkBool32        tileShadingColorAttachments;
+    VkBool32        tileShadingDepthAttachments;
+    VkBool32        tileShadingStencilAttachments;
+    VkBool32        tileShadingInputAttachments;
+    VkBool32        tileShadingSampledAttachments;
+    VkBool32        tileShadingPerTileDraw;
+    VkBool32        tileShadingPerTileDispatch;
+    VkBool32        tileShadingDispatchTile;
+    VkBool32        tileShadingApron;
+    VkBool32        tileShadingAnisotropicApron;
+    VkBool32        tileShadingAtomicOps;
+    VkBool32        tileShadingImageProcessing;
+} VkPhysicalDeviceTileShadingFeaturesQCOM;
+typedef struct VkPhysicalDeviceTileShadingPropertiesQCOM {
+    VkStructureType sType;
+    void           *pNext;
+    uint32_t        maxApronSize;
+    VkBool32        preferNonCoherent;
+    VkExtent2D      tileGranularity;
+    VkExtent2D      maxTileShadingRate;
+} VkPhysicalDeviceTileShadingPropertiesQCOM;
+#endif
+
 #ifndef VK_KHR_maintenance5
 #define VK_KHR_maintenance5 1
 #define VK_KHR_MAINTENANCE_5_EXTENSION_NAME "VK_KHR_maintenance5"
@@ -141,6 +197,30 @@ typedef struct VkPhysicalDeviceMaintenance5FeaturesKHR {
     void           *pNext;
     VkBool32        maintenance5;
 } VkPhysicalDeviceMaintenance5FeaturesKHR;
+#endif
+
+#ifndef VK_EXT_validation_features
+#define VK_EXT_validation_features 1
+#define VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME "VK_EXT_validation_features"
+#define VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT (static_cast<VkStructureType>(1000247000))
+typedef enum VkValidationFeatureEnableEXT {
+    VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_EXT = 0,
+    VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_RESERVE_BINDING_SLOT_EXT = 1,
+    VK_VALIDATION_FEATURE_ENABLE_BEST_PRACTICES_EXT = 2,
+    VK_VALIDATION_FEATURE_ENABLE_DEBUG_PRINTF_EXT = 3,
+    VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT = 4,
+} VkValidationFeatureEnableEXT;
+typedef enum VkValidationFeatureDisableEXT {
+    VK_VALIDATION_FEATURE_DISABLE_ALL_EXT = 0,
+} VkValidationFeatureDisableEXT;
+typedef struct VkValidationFeaturesEXT {
+    VkStructureType                      sType;
+    const void                          *pNext;
+    uint32_t                             enabledValidationFeatureCount;
+    const VkValidationFeatureEnableEXT  *pEnabledValidationFeatures;
+    uint32_t                             disabledValidationFeatureCount;
+    const VkValidationFeatureDisableEXT *pDisabledValidationFeatures;
+} VkValidationFeaturesEXT;
 #endif
 
 namespace gta4::vk {
@@ -161,11 +241,15 @@ struct VkAdrenoDispatch {
     PFN_vkGetDeviceProcAddr   gdpa = nullptr;
 
     /* Global */
-    PFN_vkCreateInstance                 CreateInstance = nullptr;
+    PFN_vkCreateInstance                       CreateInstance = nullptr;
+    PFN_vkEnumerateInstanceLayerProperties     EnumerateInstanceLayerProperties = nullptr;
     PFN_vkEnumerateInstanceExtensionProperties EnumerateInstanceExtensionProperties = nullptr;
 
     /* Instance */
-    PFN_vkDestroyInstance                DestroyInstance = nullptr;
+    PFN_vkDestroyInstance                      DestroyInstance = nullptr;
+    PFN_vkCreateDebugUtilsMessengerEXT         CreateDebugUtilsMessengerEXT = nullptr;
+    PFN_vkDestroyDebugUtilsMessengerEXT        DestroyDebugUtilsMessengerEXT = nullptr;
+    PFN_vkSubmitDebugUtilsMessageEXT           SubmitDebugUtilsMessageEXT = nullptr;
     PFN_vkEnumeratePhysicalDevices       EnumeratePhysicalDevices = nullptr;
     PFN_vkGetPhysicalDeviceProperties    GetPhysicalDeviceProperties = nullptr;
     PFN_vkGetPhysicalDeviceProperties2   GetPhysicalDeviceProperties2 = nullptr;
@@ -516,6 +600,10 @@ struct VkAdrenoCaps {
     uint8_t  pipeline_cache_uuid[16]{};
     bool     has_local_read          = false;
     bool     has_tile_memory_heap    = false;
+    bool     has_tile_properties     = false;
+    bool     has_tile_shading        = false;
+    uint32_t tile_shading_gran_w     = 0u;
+    uint32_t tile_shading_gran_h     = 0u;
     bool     has_fdm                 = false;
     bool     has_fdm_offset          = false;
     bool     has_float16             = false;
@@ -556,8 +644,17 @@ class VkAdrenoContext {
 public:
     VkAdrenoDispatch  vk;
     VkAdrenoCaps      caps;
-    VkInstance        instance       = VK_NULL_HANDLE;
-    VkPhysicalDevice  phys_dev       = VK_NULL_HANDLE;
+    VkInstance        instance        = VK_NULL_HANDLE;
+    VkDebugUtilsMessengerEXT debug_messenger = VK_NULL_HANDLE;
+    bool              vvl_requested   = false;
+    bool              vvl_layer_active = false;
+    bool              vvl_sync_active = false;
+    bool              vvl_inject_done = false;
+    std::atomic<uint64_t> stat_vvl_cb_count{0};
+    std::atomic<uint64_t> stat_vvl_errors{0};
+    std::atomic<uint64_t> stat_vvl_sync_hazards{0};
+    std::atomic<uint64_t> stat_vvl_unknown_structs{0};
+    VkPhysicalDevice  phys_dev        = VK_NULL_HANDLE;
     VkDevice          device         = VK_NULL_HANDLE;
     VkQueue           gfx_queue      = VK_NULL_HANDLE;
     VkQueue           dma_queue      = VK_NULL_HANDLE;
@@ -653,6 +750,8 @@ public:
 
     bool init(const char *cache_dir);
     void shutdown();
+    void log_vvl_audit_summary(const char *phase) const;
+    void run_vvl_fault_injection_if_requested();
 
     bool alloc_memory(const VkMemoryRequirements &reqs, uint32_t preferred_type,
                       VkMemoryPropertyFlags fallback_flags, VkDeviceMemory *out_mem,

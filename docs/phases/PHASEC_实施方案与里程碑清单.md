@@ -27,7 +27,7 @@ flowchart LR
 - [x] `MC.1.1` [MAC-HOST] `D-C1` `01210` 与 VVL+Sync 解析自检: `python3 tools/qa/verify_vvl_audit_plumbing.py --self-test --json docs/phases/evidence/phaseC/c11.json`
 - [x] `MC.1.2` [MAC-HOST] `D-C1` 拉 VVL(`>=1.4.313.0`) `.so` 接 `y700VvlAudit`(`vc=4`): `bash tools/android/fetch_khronos_vvl_android.sh --fetch --json docs/phases/evidence/phaseC/c12.json`
 - [x] `MC.2.1` [MAC-HOST] `D-C2,3` `Heap[2]`/`tile_shading`/`FDM` 池+bit3: `python3 tools/qa/audit_tbdr_fdm_contract.py --self-test --json docs/phases/evidence/phaseC/c21.json`
-- [ ] `MC.2.2` [MAC-HOST] `D-C5,6` `MV` 缩容+退役与双路 `StateBlock`: `python3 tools/qa/audit_g4vk_cache.py --verify-mv-budget --json docs/phases/evidence/phaseC/c22.json`
+- [x] `MC.2.2` [MAC-HOST] `D-C5,6` `MV` 缩容+退役与双路 `StateBlock`: `python3 tools/qa/audit_g4vk_cache.py --verify-mv-budget --json docs/phases/evidence/phaseC/c22.json`
 - [x] `MC.3.1` [MAC-HOST] `D-C4,6,7` 5阴影/R32F极性/`mv_uv_max`/`2,354` SPIR-V: `python3 tools/qa/audit_shadow_striping.py --run-spv-suite --self-test --spv-json docs/phases/evidence/phaseC/c31.json --json docs/phases/evidence/phaseC/c31s.json`
 - [x] `MC.3.2` [MAC-HOST] `D-C4,5` `StateBlock` 单测与 `FusionFix`/36 `.sco`: `python3 tools/qa/audit_fusionfix_parity.py --run-stateblock-test --matrix-out docs/phases/evidence/phaseC/ff_matrix.json --json docs/phases/evidence/phaseC/c32.json`
 - [ ] `MC.4.1` [MAC-HOST] `D-C1,6` 共享 `vkey`+摘脏盘与双 APK/ISA 审计: `python3 tools/qa/audit_g4vk_cache.py --self-test --json docs/phases/evidence/phaseC/c41c.json && bash tools/qa/audit_android_arm64_elf.sh --build-all --with-vvl-variant --json docs/phases/evidence/phaseC/c41.json`

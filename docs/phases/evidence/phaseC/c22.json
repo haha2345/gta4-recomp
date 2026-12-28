@@ -1,0 +1,172 @@
+{
+  "schema_version": "2.1.0",
+  "milestone": "MC.2.2",
+  "decisions": [
+    "D-C5",
+    "D-C6"
+  ],
+  "tier0_mv_bytes_saved": 23629312,
+  "non_drs_mv_bounds_safe": true,
+  "up_img_deferred_retire_ok": true,
+  "spsc_stateblock_parity_ok": true,
+  "corrupt_files_removed_on_heal": true,
+  "shared_vkey_parity_ok": false,
+  "sb_native_harness_detail": "PASS",
+  "ndk_arm64_syntax_ok": true,
+  "ndk_arm64_syntax_detail": "PASS",
+  "negative_mutations_caught": true,
+  "mv_budget_details": {
+    "full_3k_mv_bytes": 46305280,
+    "tier0_mv_bytes": 22675968,
+    "tier0_mv_dim": [
+      2128,
+      1332
+    ],
+    "deferred_retire_ok": true,
+    "has_max_tier_b3": true,
+    "has_mv_sx_sy_ubo2": true,
+    "bounds_matrix": [
+      {
+        "case": "tier0_46pct",
+        "b3_src": [
+          1398,
+          876
+        ],
+        "mv_alloc": [
+          2128,
+          1332
+        ],
+        "saved_bytes": 23629312,
+        "bounds_safe": true
+      },
+      {
+        "case": "tier0_50pct",
+        "b3_src": [
+          1520,
+          952
+        ],
+        "mv_alloc": [
+          2128,
+          1332
+        ],
+        "saved_bytes": 23629312,
+        "bounds_safe": true
+      },
+      {
+        "case": "tier0_70pct",
+        "b3_src": [
+          2128,
+          1332
+        ],
+        "mv_alloc": [
+          2128,
+          1332
+        ],
+        "saved_bytes": 23629312,
+        "bounds_safe": true
+      },
+      {
+        "case": "tier0_85pct_override",
+        "b3_src": [
+          2584,
+          1618
+        ],
+        "mv_alloc": [
+          2584,
+          1618
+        ],
+        "saved_bytes": 12857984,
+        "bounds_safe": true
+      },
+      {
+        "case": "tier0_non_drs_full",
+        "b3_src": [
+          3040,
+          1904
+        ],
+        "mv_alloc": [
+          3040,
+          1904
+        ],
+        "saved_bytes": 0,
+        "bounds_safe": true
+      },
+      {
+        "case": "tier1_75pct",
+        "b3_src": [
+          2280,
+          1428
+        ],
+        "mv_alloc": [
+          2280,
+          1428
+        ],
+        "saved_bytes": 20258560,
+        "bounds_safe": true
+      },
+      {
+        "case": "tier1_non_drs_full",
+        "b3_src": [
+          3040,
+          1904
+        ],
+        "mv_alloc": [
+          3040,
+          1904
+        ],
+        "saved_bytes": 0,
+        "bounds_safe": true
+      },
+      {
+        "case": "tier2_native_3k",
+        "b3_src": [
+          3040,
+          1904
+        ],
+        "mv_alloc": [
+          3040,
+          1904
+        ],
+        "saved_bytes": 0,
+        "bounds_safe": true
+      }
+    ]
+  },
+  "stateblock_details": {
+    "includes_sb_hdr": true,
+    "destroy_releases_sb": true,
+    "clone_pushed_on_spsc": true,
+    "consumer_applies_and_frees_clone": true,
+    "stop_drains_clones": true,
+    "sync_consts_copy_out": true,
+    "spv_seam_wired": true
+  },
+  "cache_heal_details": {
+    "pso_cache_remove_sites": 1,
+    "spv_cache_remove_sites": 4,
+    "spv_wal_remove_sites": 4,
+    "g4vk_recipes_remove_sites": 4
+  },
+  "shared_vkey_details": {
+    "vkey_header_present": false
+  },
+  "negative_self_tests": [
+    {
+      "case": "full_3k_mv_alloc_caught",
+      "caught": true
+    },
+    {
+      "case": "immediate_destroy_up_img_caught",
+      "caught": true
+    },
+    {
+      "case": "raw_spsc_sb_without_clone_caught",
+      "caught": true
+    },
+    {
+      "case": "stale_g4vk_not_removed_caught",
+      "caught": true
+    }
+  ],
+  "status": "PASS"
+}
