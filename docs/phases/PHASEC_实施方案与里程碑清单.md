@@ -35,9 +35,9 @@ flowchart LR
 - [x] `MC.5.1` [Y700-DEVICE] `D-C1,8` 真机 `y700VvlAudit` 双注入+三部曲 0 VVL/Sync: `bash tools/android/run_y700_phaseC_verify.sh --step vvl-audit --json docs/phases/evidence/phaseC/c51.json`
 - [x] `MC.5.2` [Y700-DEVICE] `D-C2,3,6,8` 冷却后切回 `y700Prod` 验 `50%`+Tier0 TBDR/FDM/MV: `bash tools/android/run_y700_phaseC_verify.sh --step tbdr-fdm-mv --json docs/phases/evidence/phaseC/c52.json`
 - [x] `MC.5.3` [Y700-DEVICE] `D-C4,8` 冷却后白昼消条纹+确定性 A/B 与三部曲冒烟: `bash tools/android/run_y700_phaseC_verify.sh --step visual-playable-smoke --json docs/phases/evidence/phaseC/c53.json`
-- [ ] `MC.6.1` [EXIT-GATE] `finalize_phaseC.py` 冻结台账/洁净L0/净室/看板: `python3 tools/qa/finalize_phaseC.py --out docs/phases/evidence/phaseC/c61.json --decision-log docs/phases/evidence/phaseC/phaseC_decision_log.json`
-- [ ] `MC.6.2` [EXIT-GATE] `sha256sums.txt`: `(cd docs/phases/evidence/phaseC && find . -type f ! -name 'sha256sums.txt' ! -name 'phaseC_audit_final.json' | LC_ALL=C sort | xargs shasum -a 256 > sha256sums.txt && shasum -a 256 -c sha256sums.txt >/dev/null)`
-- [ ] `MC.6.3` [EXIT-GATE] `--strict` 与 `v2.1-phaseC-exit`: `python3 tools/qa/verify_phase_completion.py --phase C --plan docs/phases/PHASEC_实施方案与里程碑清单.md --gates docs/y700_gates_v2.json --scope ALL --strict --json-out docs/phases/evidence/phaseC/phaseC_audit_final.json && git rev-parse --verify refs/tags/v2.1-phaseC-exit >/dev/null`
+- [x] `MC.6.1` [EXIT-GATE] `finalize_phaseC.py` 冻结台账/洁净L0/净室/看板: `python3 tools/qa/finalize_phaseC.py --out docs/phases/evidence/phaseC/c61.json --decision-log docs/phases/evidence/phaseC/phaseC_decision_log.json`
+- [x] `MC.6.2` [EXIT-GATE] `sha256sums.txt`: `(cd docs/phases/evidence/phaseC && find . -type f ! -name 'sha256sums.txt' ! -name 'phaseC_audit_final.json' | LC_ALL=C sort | xargs shasum -a 256 > sha256sums.txt && shasum -a 256 -c sha256sums.txt >/dev/null)`
+- [x] `MC.6.3` [EXIT-GATE] `--strict` 与 `v2.1-phaseC-exit`: `python3 tools/qa/verify_phase_completion.py --phase C --plan docs/phases/PHASEC_实施方案与里程碑清单.md --gates docs/y700_gates_v2.json --scope ALL --strict --json-out docs/phases/evidence/phaseC/phaseC_audit_final.json && git rev-parse --verify refs/tags/v2.1-phaseC-exit >/dev/null`
 
 ## 1. 锁定架构决策 (`D-C1..D-C8`)
 

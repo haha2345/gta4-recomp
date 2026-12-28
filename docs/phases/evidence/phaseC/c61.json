@@ -1,0 +1,32 @@
+{
+  "schema_version": "2.1.0",
+  "milestone": "MC.6.1",
+  "phase": "C",
+  "check_only": false,
+  "clean_clone_l0_pass": true,
+  "clean_clone_l0": {
+    "step": "run_l0_ci",
+    "rc": 0,
+    "pass": true,
+    "stdout": "[L0-Mac] phase=C gates_valid=True secrets=0 bash4=0 linuxism=0 hardcoded_pass=0 notices=True ffmpeg_gpl_flags=0 env_adb=True forbidden=0",
+    "stderr": ""
+  },
+  "cleanroom_violations": 0,
+  "cleanroom_audit": {
+    "rc": 0,
+    "files_scanned": 1644,
+    "tracked_count": 361,
+    "cleanroom_violations": 0,
+    "passed": true
+  },
+  "evidence_files_hashed": 16,
+  "missing_evidence_files": [],
+  "roadmap_ok": true,
+  "roadmap_updated": true,
+  "roadmap_changed": false,
+  "roadmap_missing_anchors": [],
+  "master_index_ok": true,
+  "master_index_missing_anchors": [],
+  "decision_log_path": "docs/phases/evidence/phaseC/phaseC_decision_log.json",
+  "pass": true
+}

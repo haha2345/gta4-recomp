@@ -1,0 +1,136 @@
+{
+  "schema_version": "2.1.0",
+  "phase": "C",
+  "exit_tag": "v2.1-phaseC-exit",
+  "readiness_after_phaseC": 0.4596,
+  "closed_p0_after_phaseC": 8,
+  "open_p0_after_phaseC": 4,
+  "open_p0_gaps": [
+    "GAP-P0-08",
+    "GAP-P0-09",
+    "GAP-P0-10",
+    "GAP-P0-12"
+  ],
+  "closed_p1_after_phaseC": 8,
+  "total_p1": 19,
+  "closed_p2_after_phaseC": 5,
+  "total_p2": 11,
+  "verified_shards_after_phaseC": 0,
+  "total_shards": 36,
+  "overall_status": "BLOCKED",
+  "closed_gaps_in_phaseC": [
+    "GAP-P0-01",
+    "DRIFT-09",
+    "GAP-P1-01",
+    "GAP-P1-02",
+    "GAP-P1-03",
+    "GAP-P1-04",
+    "GAP-P2-03"
+  ],
+  "verified_na_gaps": {
+    "GAP-P2-01": "VERIFIED_NA_BY_SPIKE3B",
+    "GAP-P2-02": "VERIFIED_NA_BY_SPIKE3B"
+  },
+  "partial_gaps_phaseC_slice": [
+    "GAP-P1-06",
+    "GAP-P1-19"
+  ],
+  "deferred_to_phaseE": [
+    "FDM GPU/wattage gain (WP-E3)"
+  ],
+  "deferred_to_phaseF": [
+    "S00..S35 pso_misses==0",
+    "36 .sco live run",
+    "GTA4.CHS"
+  ],
+  "evidence_digests": {
+    "docs/phases/evidence/phaseC/c01_l0.json": "b9f8edf2bf1278b1dcc074b54186f170101d4245217dd8ec6a8f88a60b9f2612",
+    "docs/phases/evidence/phaseC/c01.json": "40dc1ea8da3b99164130b1c6dafbf6765046fda4b7f1abd9453e6dd5fa3c6f25",
+    "docs/phases/evidence/phaseC/c11.json": "23340ef888f0f22e5c2bb27aeaa827caeed7d94ebbea796ed79d593f0d09348b",
+    "docs/phases/evidence/phaseC/c12.json": "0cdfe154e31e68038f617146589c763bbb3d0823178579179aa7d000040e9dc7",
+    "docs/phases/evidence/phaseC/c21.json": "7dfbe8e2fc06fdb428d8f3fcae314f776f389019d09eaf1886e1c60c1d851ccb",
+    "docs/phases/evidence/phaseC/c22.json": "c256fb7499ae57da8b5844ae83f5f44df9eb883c856fdeedcc25e065efb44664",
+    "docs/phases/evidence/phaseC/c31.json": "33fbfba5188830e8e6ddad72b6e35e6efe73922a7b0e88c45cb04fda1ddee78c",
+    "docs/phases/evidence/phaseC/c31s.json": "f7c76a2ef805f488d9e65db91ebabc09e1a05789f94b7e7072bdfbf2e292302e",
+    "docs/phases/evidence/phaseC/ff_matrix.json": "3b4c46329605585c5186370555081a6e5508972e39f7915a78e8c88689b8ad2a",
+    "docs/phases/evidence/phaseC/c32.json": "30a5a5385746f36b37a1704b3e5499a69ad927700e08cddd6970532fd12ffa62",
+    "docs/phases/evidence/phaseC/c41c.json": "223ba80847f05d0c77af294315004c09e5b81d5f8e93e228874ac19867007c06",
+    "docs/phases/evidence/phaseC/c41.json": "57c8d60128ec49bbe38b297c2fa2fefa92b96f11ca38bdb748e2fbb052666b7d",
+    "docs/phases/evidence/phaseC/c42.json": "1314e55b70cf1df014d54965735b126e9920e75789cf0d9969eca67293f60f27",
+    "docs/phases/evidence/phaseC/c51.json": "033fafcd8c018945cb3485b308d8dae7d34c5e81fdd5e8faa4ef4e5ffd01b8de",
+    "docs/phases/evidence/phaseC/c52.json": "100832aec4eb0da385fffb0f4fc04f42f63cc9155d568f79263a9d08c764a58c",
+    "docs/phases/evidence/phaseC/c53.json": "7128b3a69d7171ffe56b498677aefea45d958286b67244d78ffd66306063ba5d"
+  },
+  "decisions": {
+    "D-C1": {
+      "decision_id": "D-C1",
+      "summary": "GAP-P0-01/DRIFT-09: VkFeedbackScratch SHADER_READ_ONLY_OPTIMAL + fb_override ro_ds_mask fix; Khronos VVL (>=1.4.313.0) y700VvlAudit (vc=4, debuggable=true, same keystore, Release libgta4recomp.so) with SYNCHRONIZATION_VALIDATION + handshake probe + clean messenger teardown; 0 VVL/Sync/UnknownStruct across trilogy",
+      "evidence_file": "docs/phases/evidence/phaseC/c11.json",
+      "evidence_sha256": "23340ef888f0f22e5c2bb27aeaa827caeed7d94ebbea796ed79d593f0d09348b",
+      "fetch_evidence_file": "docs/phases/evidence/phaseC/c12.json",
+      "fetch_evidence_sha256": "0cdfe154e31e68038f617146589c763bbb3d0823178579179aa7d000040e9dc7",
+      "device_evidence_file": "docs/phases/evidence/phaseC/c51.json",
+      "device_evidence_sha256": "033fafcd8c018945cb3485b308d8dae7d34c5e81fdd5e8faa4ef4e5ffd01b8de"
+    },
+    "D-C2": {
+      "decision_id": "D-C2",
+      "summary": "GAP-P1-01/DEC-02: TileGbufPool DRS bucketing (0 hysteresis on grow, fence-synced Heap[2] reallocation, 3-frame Type[9] deferred retire), mandatory VK_QCOM_tile_properties with VK_QCOM_tile_shading allowlist, atomic [VK_TILE_DEMOTE] & CreateImage failure summary",
+      "evidence_file": "docs/phases/evidence/phaseC/c21.json",
+      "evidence_sha256": "7dfbe8e2fc06fdb428d8f3fcae314f776f389019d09eaf1886e1c60c1d851ccb",
+      "device_evidence_file": "docs/phases/evidence/phaseC/c52.json",
+      "device_evidence_sha256": "100832aec4eb0da385fffb0f4fc04f42f63cc9155d568f79263a9d08c764a58c"
+    },
+    "D-C3": {
+      "decision_id": "D-C3",
+      "summary": "GAP-P1-02: DRS-bucketed read-only 95x60 FDM pool with per-slot VkImageLayout*, deferred retire, explicit exclusion of UI/shadow/reflection/deferred lighting/SGSRv2/cross-size fused, and PSO flags bit3 tied to g_rp_has_fdm",
+      "evidence_file": "docs/phases/evidence/phaseC/c21.json",
+      "evidence_sha256": "7dfbe8e2fc06fdb428d8f3fcae314f776f389019d09eaf1886e1c60c1d851ccb",
+      "device_evidence_file": "docs/phases/evidence/phaseC/c52.json",
+      "device_evidence_sha256": "100832aec4eb0da385fffb0f4fc04f42f63cc9155d568f79263a9d08c764a58c"
+    },
+    "D-C4": {
+      "decision_id": "D-C4",
+      "summary": "GAP-P1-04/P1-19[C]: pure C11/C++20 gta4_resolve_shadow_quality unified across 5 call sites; R32F non-cancelling vogel bias with empirically locked .fxc depth polarity (1e6 quant, kTranslatorAbi 7->8); FusionFix parity matrix and 36 .sco TOCs verified",
+      "evidence_file": "docs/phases/evidence/phaseC/c31.json",
+      "evidence_sha256": "33fbfba5188830e8e6ddad72b6e35e6efe73922a7b0e88c45cb04fda1ddee78c",
+      "fusionfix_evidence_file": "docs/phases/evidence/phaseC/c32.json",
+      "fusionfix_evidence_sha256": "30a5a5385746f36b37a1704b3e5499a69ad927700e08cddd6970532fd12ffa62",
+      "matrix_file": "docs/phases/evidence/phaseC/ff_matrix.json",
+      "matrix_sha256": "3b4c46329605585c5186370555081a6e5508972e39f7915a78e8c88689b8ad2a"
+    },
+    "D-C5": {
+      "decision_id": "D-C5",
+      "summary": "GAP-P1-03/P2-01..02: user_sb_Capture STREAM/STREAM_FREQ/IB (AddRef-before-Release) + Vulkan-free vulkan_sb_snapshot.h shared by ops and Mac test; immutable SPSC VKS_APPLY_SB snapshots; KIND_STATEBLOCK cleanup in destroy_root_obj(); P2-01/02 archived VERIFIED_NA_BY_SPIKE3B",
+      "evidence_file": "docs/phases/evidence/phaseC/c32.json",
+      "evidence_sha256": "30a5a5385746f36b37a1704b3e5499a69ad927700e08cddd6970532fd12ffa62",
+      "secondary_evidence_file": "docs/phases/evidence/phaseC/c22.json",
+      "secondary_evidence_sha256": "c256fb7499ae57da8b5844ae83f5f44df9eb883c856fdeedcc25e065efb44664"
+    },
+    "D-C6": {
+      "decision_id": "D-C6",
+      "summary": "GAP-P1-06[C]/P2-03: shared compute_shader_vkey precompilation header + corrupt disk cache removal; SGSRv2 MV pool sizing (>=19 MiB DRS savings), deferred up_img retire + g_view_destroy_epoch bump, and unclipped mv_uv_max with ubo2[14..15] bounds fix",
+      "evidence_file": "docs/phases/evidence/phaseC/c22.json",
+      "evidence_sha256": "c256fb7499ae57da8b5844ae83f5f44df9eb883c856fdeedcc25e065efb44664",
+      "cache_evidence_file": "docs/phases/evidence/phaseC/c41c.json",
+      "cache_evidence_sha256": "223ba80847f05d0c77af294315004c09e5b81d5f8e93e228874ac19867007c06"
+    },
+    "D-C7": {
+      "decision_id": "D-C7",
+      "summary": "L1-Mac Phase C promotion: phase-aware versionCode (B->3, C->4), dual APK/ISA audit (vc=4), 2,354 unique rgxa + 13 helper SPIR-V structural suite, and >=42 negative + >=8 positive fault-injection suite",
+      "evidence_file": "docs/phases/evidence/phaseC/c41.json",
+      "evidence_sha256": "57c8d60128ec49bbe38b297c2fa2fefa92b96f11ca38bdb748e2fbb052666b7d",
+      "l1_evidence_file": "docs/phases/evidence/phaseC/c42.json",
+      "l1_evidence_sha256": "1314e55b70cf1df014d54965735b126e9920e75789cf0d9969eca67293f60f27"
+    },
+    "D-C8": {
+      "decision_id": "D-C8",
+      "summary": "On-device qa_sandbox verification with thermal cooldown gates (batt<=31C, soc<=42C): y700VvlAudit dual-injection + trilogy clean run, y700Prod 50% (mask==3) + Tier0 TBDR/FDM/MV, deterministic daytime shadow striping & FDM A/B (SSIM>=0.92, PSNR>=28dB), and >=180-frame trilogy smoke with player saves/ untouched",
+      "evidence_file": "docs/phases/evidence/phaseC/c51.json",
+      "evidence_sha256": "033fafcd8c018945cb3485b308d8dae7d34c5e81fdd5e8faa4ef4e5ffd01b8de",
+      "tbdr_evidence_file": "docs/phases/evidence/phaseC/c52.json",
+      "tbdr_evidence_sha256": "100832aec4eb0da385fffb0f4fc04f42f63cc9155d568f79263a9d08c764a58c",
+      "visual_evidence_file": "docs/phases/evidence/phaseC/c53.json",
+      "visual_evidence_sha256": "7128b3a69d7171ffe56b498677aefea45d958286b67244d78ffd66306063ba5d"
+    }
+  }
+}
