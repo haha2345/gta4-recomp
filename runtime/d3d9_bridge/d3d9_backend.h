@@ -16,16 +16,29 @@ extern "C" {
 #endif
 
 typedef enum {
-    GTA4_BACKEND_AUTO  = 0,
-    GTA4_BACKEND_DXVK  = 1,
-    GTA4_BACKEND_METAL = 2
+    GTA4_BACKEND_AUTO   = 0,
+    GTA4_BACKEND_DXVK   = 1,
+    GTA4_BACKEND_METAL  = 2,
+    GTA4_BACKEND_VULKAN = 3
 } gta4_d3d9_backend_kind_t;
 
 typedef enum {
     GTA4_UPSCALER_OFF     = 0,
     GTA4_UPSCALER_METALFX = 1,
-    GTA4_UPSCALER_RCAS    = 2
+    GTA4_UPSCALER_SGSR    = 1,
+    GTA4_UPSCALER_RCAS    = 2,
+    GTA4_UPSCALER_FSR1    = 2,
+    GTA4_UPSCALER_SGSR2   = 3
 } gta4_d3d9_upscaler_mode_t;
+
+typedef enum {
+    GTA4_RP_UNKNOWN           = 0,
+    GTA4_RP_SHADOW_CASCADE    = 1,
+    GTA4_RP_REFLECTION        = 2,
+    GTA4_RP_WATER             = 3,
+    GTA4_RP_DEFERRED_LIGHTING = 4,
+    GTA4_RP_HUD               = 5
+} gta4_render_phase_t;
 
 typedef struct gta4_d3d9_backend_ops {
     const char *name;
@@ -228,10 +241,13 @@ typedef struct gta4_d3d9_backend_ops {
     uint32_t (*query_issue)(uint32_t q_va, uint32_t flags);
     uint32_t (*query_get_data)(uint32_t q_va, uint32_t data_va, uint32_t size, uint32_t flags);
 
-    /* Optional MetalFX / Native HUD hooks (NULL on DXVK) */
+    /* Optional MetalFX / Upscaler & Native HUD hooks */
     void     (*notify_hud_text_draw)(void);
     void     (*set_upscale_config)(int upscaler_mode, int hud_native_res, uint32_t out_w, uint32_t out_h);
     void     (*sync_hud_ortho)(const float *vs_c0_to_3);
+    void     (*begin_ui_phase)(void);
+    /* Optional zero-copy dirty float-constant bank sync for native Vulkan/Metal backends */
+    void     (*sync_dirty_consts_f)(int is_ps, const float regs[][4], const uint64_t dirty[4], uint32_t max_regs);
 } gta4_d3d9_backend_ops_t;
 
 #ifdef GTA4_ENABLE_DXVK_NATIVE
@@ -242,10 +258,17 @@ extern const gta4_d3d9_backend_ops_t g_gta4_dxvk_backend_ops;
 extern const gta4_d3d9_backend_ops_t g_gta4_metal_backend_ops;
 #endif
 
+#ifdef GTA4_ENABLE_VULKAN_BACKEND
+extern const gta4_d3d9_backend_ops_t g_gta4_vulkan_backend_ops;
+#endif
+
 /* Backend & Upscaler selection (implemented in d3d9_shim.c) */
 void                      gta4_d3d9_set_backend_mode(gta4_d3d9_backend_kind_t mode);
 gta4_d3d9_backend_kind_t  gta4_d3d9_get_backend_mode(void);
 const char               *gta4_d3d9_get_active_backend_name(void);
+void                      gta4_d3d9_wait_idle_for_surface_loss(void);
+void                      gta4_d3d9_notify_surface_changed(uint32_t generation);
+uint32_t                  gta4_d3d9_hot_recreate_swapchain(uint32_t dev_va, uint32_t *out_elapsed_us);
 
 void                      gta4_d3d9_set_upscale_config(gta4_d3d9_upscaler_mode_t mode,
                                                        int hud_native_res,
@@ -256,6 +279,33 @@ void                      gta4_d3d9_get_upscale_config(gta4_d3d9_upscaler_mode_t
                                                        uint32_t *out_w,
                                                        uint32_t *out_h);
 void                      gta4_d3d9_notify_hud_text_draw(void);
+void                      gta4_d3d9_begin_ui_phase(void);
+uint64_t                  gta4_d3d9_get_last_gpu_duration_ns(void);
+uint64_t                  gta4_d3d9_get_last_gbuf_duration_ns(void);
+uint32_t                  gta4_d3d9_get_last_frame_draws(void);
+
+/* Milestone 1 C-ABI seams: display rate, pause cache flush, 3-tier DRS, CRenderPhase & visual knobs */
+void                      gta4_d3d9_notify_display_rate_changed(void);
+void                      gta4_d3d9_flush_caches_on_pause(void);
+void                      gta4_d3d9_set_drs_tier(int tier);
+int                       gta4_d3d9_get_drs_tier(void);
+void                      gta4_d3d9_set_thermal_stage(int stage);
+int                       gta4_d3d9_get_thermal_stage(void);
+uint32_t                  gta4_d3d9_get_drs_pct(void);
+void                      gta4_d3d9_set_render_phase(int phase);
+void                      gta4_d3d9_set_guest_camera(const float view16[16],
+                                                     const float proj16[16],
+                                                     const float cam_pos3[3],
+                                                     float fov_rad);
+void                      gta4_d3d9_set_visual_knobs(int filter_taps,
+                                                     float softness,
+                                                     float bias,
+                                                     float blend_range,
+                                                     float tree_alpha,
+                                                     int auto_exposure,
+                                                     int rain_fix,
+                                                     float corona_refl);
+void                      gta4_d3d9_set_reflection_cap(int max_dim);
 
 #ifdef GTA4_ENABLE_METAL_BACKEND
 typedef enum {

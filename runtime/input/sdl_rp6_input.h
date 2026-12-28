@@ -19,12 +19,31 @@ extern "C" {
 #define GTA4_DIK_1           0x02u
 #define GTA4_DIK_2           0x03u
 #define GTA4_DIK_3           0x04u
+#define GTA4_DIK_4           0x05u
+#define GTA4_DIK_5           0x06u
+#define GTA4_DIK_6           0x07u
+#define GTA4_DIK_7           0x08u
+#define GTA4_DIK_8           0x09u
+#define GTA4_DIK_9           0x0Au
+#define GTA4_DIK_0           0x0Bu
+#define GTA4_DIK_BACK        0x0Eu
+#define GTA4_DIK_TAB         0x0Fu
+#define GTA4_DIK_Q           0x10u
 #define GTA4_DIK_W           0x11u
+#define GTA4_DIK_E           0x12u
+#define GTA4_DIK_R           0x13u
+#define GTA4_DIK_T           0x14u
+#define GTA4_DIK_RETURN      0x1Cu
+#define GTA4_DIK_LCONTROL    0x1Du
 #define GTA4_DIK_A           0x1Eu
 #define GTA4_DIK_S           0x1Fu
 #define GTA4_DIK_D           0x20u
-#define GTA4_DIK_RETURN      0x1Cu
+#define GTA4_DIK_F           0x21u
+#define GTA4_DIK_G           0x22u
+#define GTA4_DIK_H           0x23u
 #define GTA4_DIK_LSHIFT      0x2Au
+#define GTA4_DIK_Z           0x2Cu
+#define GTA4_DIK_X           0x2Du
 #define GTA4_DIK_SPACE       0x39u
 #define GTA4_DIK_UP          0xC8u
 #define GTA4_DIK_LEFT        0xCBu
@@ -92,11 +111,40 @@ int  gta4_input_get_aim_mode(void);
 void gta4_input_set_aim_sensitivity(float sens); /* 0.6..1.8, default 1.0 */
 float gta4_input_get_aim_sensitivity(void);
 
+typedef enum {
+    GTA4_GYRO_OFF = 0,
+    GTA4_GYRO_AIM_ONLY = 1,
+    GTA4_GYRO_ALWAYS_ON = 2
+} gta4_gyro_mode_t;
+
+typedef enum {
+    GTA4_STICK_CURVE_LINEAR = 0,
+    GTA4_STICK_CURVE_SCURVE = 1,
+    GTA4_STICK_CURVE_FAST = 2
+} gta4_stick_curve_t;
+
 void gta4_input_set_gyro_enabled(int enabled);
+void gta4_input_set_gyro_mode(int mode); /* gta4_gyro_mode_t */
 void gta4_input_set_gyro_sensitivity(float sens);
+void gta4_input_set_gyro_axes_params(float sens_x, float sens_y, int invert_x, int invert_y);
 void gta4_input_set_gyro_in_driving(int enabled);
 void gta4_input_push_imu_gyro(float pitch_rate_rad_s, float yaw_rate_rad_s,
                               float roll_rate_rad_s, uint64_t timestamp_ns);
+
+/* 3-Lane Configuration & Touch / Remap / Mouse APIs */
+void gta4_input_set_tune_params(float ls_deadzone, float rs_deadzone, float trig_deadzone,
+                                int stick_curve, float rumble_scale,
+                                int gyro_mode, float gyro_sens_x, float gyro_sens_y,
+                                int gyro_inv_x, int gyro_inv_y, int gyro_in_driving);
+void gta4_input_set_pad_remap(int pad_idx, const int8_t btn_remap[32],
+                              const int8_t axis_remap[6], const int8_t axis_invert[6]);
+void gta4_input_set_touch_active(int active);
+void gta4_input_touch_set(uint32_t xbtns, float lx, float ly, float rx, float ry, float lt, float rt);
+void gta4_input_set_kb_remap(const uint8_t dik_remap[256]);
+void gta4_input_inject_key_physical(uint8_t dik_code, int down);
+void gta4_input_push_mouse_delta(float dx, float dy, uint8_t buttons_mask, float wheel_delta);
+void gta4_input_set_mouse_tune(float sens, int invert_y);
+int  gta4_input_get_phys_pad_connected(int pad_idx);
 
 void gta4_input_release_held_controls(void);
 

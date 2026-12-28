@@ -30,6 +30,8 @@ uint32_t g_image_delta   = 0;
 #define GTA4_PAGE_PROT_MASK       0x07u
 
 static uint8_t *g_page_prot = NULL;
+static void    *g_gta4_mmap_raw_base = NULL;
+static size_t   g_gta4_mmap_raw_size = 0u;
 
 /* Internal allocator state */
 #define GTA4_STACK_FREELIST_CAP   256u
@@ -42,7 +44,11 @@ static uint8_t *g_page_prot = NULL;
 #define GTA4_ARENA_NUM_BINS       28
 #define GTA4_ARENA_SIZE_MASK      (~0xFu)
 #define GTA4_ARENA_FLAG_PREV_FREE 0x1u
+#ifdef __ANDROID__
+#define GTA4_DONTNEED_THRESHOLD   (2u * 1024u * 1024u)
+#else
 #define GTA4_DONTNEED_THRESHOLD   (256u * 1024u)
+#endif
 
 #define GTA4_MAG_MAX_SIZE         256u
 #define GTA4_MAG_NUM_CLASSES      (GTA4_MAG_MAX_SIZE / 16u) /* 16: 16..256B */
@@ -624,14 +630,19 @@ int gta4_mem_init(void) {
     long ps = sysconf(_SC_PAGESIZE);
     g_page_size = (ps > 0 && ((ps & (ps - 1)) == 0)) ? (uint32_t)ps : GTA4_PAGE_SIZE;
 
-    void *base = mmap(NULL, (size_t)GTA4_MEM_WINDOW_SIZE,
-                      PROT_NONE,
-                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
-                      -1, 0);
-    if (base == MAP_FAILED) {
-        fprintf(stderr, "[mem] FATAL: mmap(4 GiB) failed: %s\n", strerror(errno));
+    const size_t raw_size = (size_t)GTA4_MEM_WINDOW_SIZE + (2u * 1024u * 1024u);
+    void *raw_base = mmap(NULL, raw_size,
+                          PROT_NONE,
+                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+                          -1, 0);
+    if (raw_base == MAP_FAILED) {
+        fprintf(stderr, "[mem] FATAL: mmap(4 GiB + 2 MiB) failed: %s\n", strerror(errno));
         return -1;
     }
+    uintptr_t aligned = ((uintptr_t)raw_base + 0x1FFFFFull) & ~0x1FFFFFull;
+    void *base = (void *)aligned;
+    g_gta4_mmap_raw_base = raw_base;
+    g_gta4_mmap_raw_size = raw_size;
 
     uint8_t *pprot = (uint8_t *)mmap(NULL, (size_t)GTA4_NUM_PAGES,
                                      PROT_READ | PROT_WRITE,
@@ -684,7 +695,12 @@ void gta4_mem_shutdown(void) {
         munmap(g_page_prot, (size_t)GTA4_NUM_PAGES);
         g_page_prot = NULL;
     }
-    if (g_gta4_mem_base != NULL) {
+    if (g_gta4_mmap_raw_base != NULL) {
+        munmap(g_gta4_mmap_raw_base, g_gta4_mmap_raw_size);
+        g_gta4_mmap_raw_base = NULL;
+        g_gta4_mmap_raw_size = 0u;
+        g_gta4_mem_base = NULL;
+    } else if (g_gta4_mem_base != NULL) {
         munmap(g_gta4_mem_base, (size_t)GTA4_MEM_WINDOW_SIZE);
         g_gta4_mem_base = NULL;
     }
@@ -761,6 +777,17 @@ int gta4_mem_commit(uint32_t va, uint32_t size, int prot) {
     }
 
     record_page_prot(start, end, prot, 1);
+#if defined(__ANDROID__) && defined(MADV_HUGEPAGE)
+    /* Hint 2 MiB THP only on contiguous PE/heap/stream regions (skip guard-paged stacks). */
+    if ((start >= 0x10000000ull && end <= 0xF0000000ull) ||
+        (start >= 0x00D90000ull && end <= 0x02900000ull)) {
+        uint64_t thp_s = (start + 0x1FFFFFull) & ~0x1FFFFFull;
+        uint64_t thp_e = end & ~0x1FFFFFull;
+        if (thp_e > thp_s) {
+            (void)madvise(g_gta4_mem_base + thp_s, (size_t)(thp_e - thp_s), MADV_HUGEPAGE);
+        }
+    }
+#endif
     pthread_mutex_unlock(&g_prot_lock);
     return 0;
 }
@@ -771,9 +798,14 @@ int gta4_mem_protect(uint32_t va, uint32_t size, int prot) {
 
 int gta4_mem_query(uint32_t va, uint32_t *out_base, uint32_t *out_size, int *out_prot) {
     if (!g_gta4_mem_base || !g_page_prot) return -1;
-    pthread_mutex_lock(&g_prot_lock);
     uint32_t page = va >> 12;
-    uint8_t val = g_page_prot[page];
+    if (!out_base && !out_size) {
+        uint8_t val = __atomic_load_n(&g_page_prot[page], __ATOMIC_RELAXED);
+        if (out_prot) *out_prot = (int)(val & GTA4_PAGE_PROT_MASK);
+        return (val & GTA4_PAGE_COMMITTED_BIT) ? 1 : 0;
+    }
+    pthread_mutex_lock(&g_prot_lock);
+    uint8_t val = __atomic_load_n(&g_page_prot[page], __ATOMIC_RELAXED);
     uint32_t lo = page;
     uint32_t hi = page + 1u;
     const uint32_t max_scan = 16384u; /* cap scan to 64 MiB per query for O(1) latency */

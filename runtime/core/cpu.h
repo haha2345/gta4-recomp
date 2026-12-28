@@ -133,8 +133,18 @@ typedef union GTA4_ALIGN16 {
 #endif
 } XMM;
 
-/* ---- Per-thread 16384-slot lock-free Inline Cache ---- */
+/* ---- Per-thread 16384-slot 2-way LRU lock-free Inline Cache (256 KiB) ---- */
 #define GTA4_CPU_IC_SIZE 16384u
+
+#if defined(__clang__) && defined(__has_attribute)
+#if __has_attribute(musttail)
+#define GTA4_MUSTTAIL __attribute__((musttail))
+#else
+#define GTA4_MUSTTAIL
+#endif
+#else
+#define GTA4_MUSTTAIL
+#endif
 
 struct CPU;
 typedef void (*gta4_lifted_fn)(struct CPU *c);
@@ -144,6 +154,25 @@ typedef struct {
     uint32_t       va;
     gta4_lifted_fn fn;
 } gta4_ic_slot_t;
+
+typedef struct
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((aligned(64)))
+#endif
+{
+    gta4_ic_slot_t *table;
+    uint32_t        mask;
+    uint32_t        shift;
+    int             trace_imports;
+} gta4_disp_hot_t;
+
+#if defined(__APPLE__) && !defined(GTA4_DISPATCH_C) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((weak)) const gta4_disp_hot_t *g_disp_hot_ro = NULL;
+#elif !defined(GTA4_DISPATCH_C) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((weak)) extern const gta4_disp_hot_t *g_disp_hot_ro;
+#else
+extern const gta4_disp_hot_t *g_disp_hot_ro;
+#endif
 
 /* ---- Reentrant per-thread x86-32 CPU state ---- */
 typedef struct GTA4_ALIGN16 CPU {
@@ -173,7 +202,7 @@ _Static_assert((offsetof(CPU, xmm) & 15u) == 0u, "CPU.xmm must be 16-byte aligne
 /* Central indirect/direct call & import/COM thunk dispatcher */
 void dispatch(CPU *c, uint32_t target_va);
 void dispatch_jmp(CPU *c, uint32_t target_va);
-GTA4_COLD void gta4_dispatch_ic_slow(CPU *c, uint32_t target_va, gta4_ic_slot_t *slot);
+void gta4_dispatch_ic_slow(CPU *c, uint32_t target_va, gta4_ic_slot_t *slot);
 
 static inline void dispatch_icall(CPU * __restrict c, uint32_t target_va, uint32_t ic_slot) {
     gta4_ic_slot_t *slot = &c->ic[ic_slot & (GTA4_CPU_IC_SIZE - 1u)];
@@ -181,7 +210,44 @@ static inline void dispatch_icall(CPU * __restrict c, uint32_t target_va, uint32
         slot->fn(c);
         return;
     }
-    gta4_dispatch_ic_slow(c, target_va, slot);
+    gta4_ic_slot_t *pslot = &c->ic[(ic_slot ^ ((target_va * 0x9E3779B1u) >> 18)) & (GTA4_CPU_IC_SIZE - 1u)];
+    if (GTA4_LIKELY(pslot->va == target_va && target_va != 0u)) {
+        gta4_ic_slot_t tmp = *slot;
+        *slot = *pslot;
+        *pslot = tmp;
+        slot->fn(c);
+        return;
+    }
+    gta4_ic_slot_t *fill = (slot->va == 0u) ? slot : pslot;
+#if defined(__APPLE__) || defined(GTA4_DISPATCH_C) || (!defined(__GNUC__) && !defined(__clang__))
+    const gta4_disp_hot_t *hot = g_disp_hot_ro;
+#else
+    const gta4_disp_hot_t *hot = (&g_disp_hot_ro != NULL) ? g_disp_hot_ro : NULL;
+#endif
+    if (GTA4_LIKELY(hot != NULL && hot->trace_imports == 0 &&
+                    target_va != 0u && target_va < 0x0E000000u && hot->table != NULL)) {
+        const gta4_ic_slot_t *tbl = hot->table;
+        uint32_t idx = (target_va * 0x9E3779B1u) >> hot->shift;
+        uint32_t mask = hot->mask;
+        if (GTA4_LIKELY(tbl[idx].va == target_va)) {
+            gta4_lifted_fn fn = tbl[idx].fn;
+            fill->fn = fn;
+            fill->va = target_va;
+            fn(c);
+            return;
+        }
+        while (tbl[idx].va != 0u) {
+            idx = (idx + 1u) & mask;
+            if (tbl[idx].va == target_va) {
+                gta4_lifted_fn fn = tbl[idx].fn;
+                fill->fn = fn;
+                fill->va = target_va;
+                fn(c);
+                return;
+            }
+        }
+    }
+    gta4_dispatch_ic_slow(c, target_va, fill);
 }
 
 #define GTA4_CALL_IC(c, site_id, target_va) \
@@ -1125,16 +1191,16 @@ static inline void   _gta4_wrsd(uint8_t * __restrict m, uint32_t a, double v) { 
 static inline void   _gta4_wrxm(uint8_t * __restrict m, uint32_t a, XMM    v) { memcpy(GTA4_PTR_M(m, a), &v, 16); }
 
 static inline uint32_t _gta4_atomic_xadd32(uint8_t * __restrict m, uint32_t a, uint32_t v) {
-    return __atomic_fetch_add((uint32_t *)GTA4_PTR_M(m, a), v, __ATOMIC_SEQ_CST);
+    return __atomic_fetch_add((uint32_t *)GTA4_PTR_M(m, a), v, __ATOMIC_ACQ_REL);
 }
 static inline uint32_t _gta4_atomic_cmpxchg32(uint8_t * __restrict m, uint32_t a, uint32_t cmp, uint32_t nv) {
     uint32_t expected = cmp;
     __atomic_compare_exchange_n((uint32_t *)GTA4_PTR_M(m, a), &expected, nv, 0,
-                                __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
     return expected;
 }
 static inline uint32_t _gta4_atomic_xchg32(uint8_t * __restrict m, uint32_t a, uint32_t v) {
-    return __atomic_exchange_n((uint32_t *)GTA4_PTR_M(m, a), v, __ATOMIC_SEQ_CST);
+    return __atomic_exchange_n((uint32_t *)GTA4_PTR_M(m, a), v, __ATOMIC_ACQ_REL);
 }
 static inline void _gta4_op_xlatb(uint8_t * __restrict m, CPU * __restrict c) {
     SET8L(c->eax, _gta4_rd8(m, c->ebx + (uint32_t)R8L(c->eax)));
@@ -1292,7 +1358,10 @@ static inline void rep_stos(CPU * __restrict c, uint32_t esz) { _gta4_rep_stos(g
 #define _dw8_wrf80         _gta4_wrf80
 
 #if defined(GTA4_USE_LOCAL_MEM) || defined(DW8_USE_LOCAL_MEM)
-#ifdef GTA4_USE_LOCAL_MEM
+#if defined(__aarch64__) && defined(GTA4_LIFTED_FIXED_X28)
+register uint8_t *_gta4_x28_mem __asm__("x28");
+#define _GTA4_LOCAL_MEM_VAR _gta4_x28_mem
+#elif defined(GTA4_USE_LOCAL_MEM)
 #define _GTA4_LOCAL_MEM_VAR _gta4_m
 #else
 #define _GTA4_LOCAL_MEM_VAR _dw8_m

@@ -101,6 +101,7 @@ const char *gta4_win32_get_profile_save_dir(char *out_dir, size_t cap,
                                             int create_if_missing);
 void        gta4_win32_set_exe_path(const char *win_path);
 void        gta4_win32_set_command_line(const char *cmdline);
+const char *gta4_win32_get_command_line(void);
 int         gta4_win32_get_benchmark_txt_written(void);
 
 void           gta4_trilogy_set_episode(gta4_episode_t ep);
@@ -162,6 +163,7 @@ uint32_t gta4_wait_handle(uint32_t handle, uint32_t timeout_ms);
 uint32_t gta4_wait_multiple(uint32_t count, const uint32_t *handles, int wait_all, uint32_t timeout_ms);
 void     gta4_kernel32_signal_event(uint32_t handle);
 int      gta4_kernel32_is_event_signaled(uint32_t handle);
+void     gta4_win32_dump_thread_waits(uint32_t stuck_frame, uint32_t stuck_secs);
 
 /* ---- Monotonic milliseconds ---- */
 uint64_t gta4_monotonic_ms(void);

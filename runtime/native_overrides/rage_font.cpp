@@ -20,11 +20,19 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace {
+
+static inline void query_display_size_dyn(uint32_t *out_w, uint32_t *out_h) {
+    using PfnGetDispSize = void (*)(uint32_t *, uint32_t *);
+    static PfnGetDispSize fn = reinterpret_cast<PfnGetDispSize>(
+        dlsym(RTLD_DEFAULT, "gta4_user32_get_display_size"));
+    if (fn) fn(out_w, out_h);
+}
 
 #pragma pack(push, 1)
 struct Rp6pHeader {
@@ -509,7 +517,17 @@ extern "C" uint32_t gta4_font_parse_tokens(const uint16_t *utf16_str, uint32_t m
     return n_tok;
 }
 
-static float glyph_advance_norm(uint16_t ch, float scale_x, int screen_w) {
+static inline int resolve_measure_screen_h(int screen_w) {
+    if (screen_w <= 0) return 0;
+    uint32_t dw = 0u, dh = 0u;
+    query_display_size_dyn(&dw, &dh);
+    if (dw >= 320u && dh >= 200u) {
+        return static_cast<int>((static_cast<uint64_t>(screen_w) * dh + (dw / 2u)) / dw);
+    }
+    return static_cast<int>(static_cast<float>(screen_w) * (9.0f / 16.0f) + 0.5f);
+}
+
+static float glyph_advance_norm(uint16_t ch, float scale_x, int screen_w, int screen_h) {
     float adv_px = 20.0f;
     if (g_font.ready) {
         uint16_t slot = g_font.utf16_to_slot[ch];
@@ -525,14 +543,18 @@ static float glyph_advance_norm(uint16_t ch, float scale_x, int screen_w) {
     } else {
         adv_px = 44.0f;
     }
-    /* Map 44px em in atlas to nominal 1080p scale_x units */
-    float px_at_res = adv_px * (scale_x * (static_cast<float>(screen_w) / 1920.0f));
+    /* Map 44px em in atlas using nominal 1080p height normalization (fixes 16:10 3040x1904 scaling) */
+    float ref_h = (screen_h > 0) ? static_cast<float>(screen_h)
+                                 : (static_cast<float>(screen_w) * (9.0f / 16.0f));
+    float px_at_res = adv_px * (scale_x * (ref_h / 1080.0f));
     return px_at_res / static_cast<float>(screen_w);
 }
 
-extern "C" float gta4_font_measure_width(const uint16_t *utf16_str, uint32_t char_count,
-                                         float scale_x, int screen_w) {
+static float font_measure_width_wh(const uint16_t *utf16_str, uint32_t char_count,
+                                   float scale_x, int screen_w, int screen_h) {
     if (!utf16_str || screen_w <= 0) return 0.0f;
+    float ref_h = (screen_h > 0) ? static_cast<float>(screen_h)
+                                 : (static_cast<float>(screen_w) * (9.0f / 16.0f));
     float w = 0.0f;
     for (uint32_t i = 0u; i < char_count && utf16_str[i] != 0u; ++i) {
         if (utf16_str[i] == static_cast<uint16_t>('~')) {
@@ -544,15 +566,21 @@ extern "C" float gta4_font_measure_width(const uint16_t *utf16_str, uint32_t cha
             if (j < char_count && utf16_str[j] == static_cast<uint16_t>('~') && j > i + 1u) {
                 if ((j - i) >= 5u &&
                     (utf16_str[i+1] == 'P' || utf16_str[i+1] == 'B')) {
-                    w += 30.0f * scale_x / 1920.0f; /* Embedded PAD/BLIP glyph */
+                    w += (30.0f * (scale_x * (ref_h / 1080.0f))) / static_cast<float>(screen_w); /* Embedded PAD/BLIP glyph */
                 }
                 i = j;
                 continue;
             }
         }
-        w += glyph_advance_norm(utf16_str[i], scale_x, screen_w);
+        w += glyph_advance_norm(utf16_str[i], scale_x, screen_w, screen_h);
     }
     return w;
+}
+
+extern "C" float gta4_font_measure_width(const uint16_t *utf16_str, uint32_t char_count,
+                                         float scale_x, int screen_w) {
+    return font_measure_width_wh(utf16_str, char_count, scale_x, screen_w,
+                                 resolve_measure_screen_h(screen_w));
 }
 
 extern "C" int gta4_font_wrap_utf16(const uint16_t *utf16_str, uint32_t char_count,
@@ -606,7 +634,7 @@ extern "C" int gta4_font_wrap_utf16(const uint16_t *utf16_str, uint32_t char_cou
                     continue;
                 }
                 if (utf16_str[i + 1u] == 'P' || utf16_str[i + 1u] == 'B') {
-                    cur_w += 30.0f * params->scale_x / 1920.0f;
+                    cur_w += (30.0f * (params->scale_x * (static_cast<float>(screen_h) / 1080.0f))) / static_cast<float>(screen_w);
                 }
                 i = j;
                 last_break = j + 1u;
@@ -629,7 +657,7 @@ extern "C" int gta4_font_wrap_utf16(const uint16_t *utf16_str, uint32_t char_cou
             continue;
         }
 
-        float adv = glyph_advance_norm(ch, params->scale_x, screen_w);
+        float adv = glyph_advance_norm(ch, params->scale_x, screen_w, screen_h);
         if (cur_w + adv > max_width && i > line_start) {
             uint32_t brk = (last_break > line_start) ? last_break : i;
             /* Kinsoku: if next line would start with forbidden punctuation, step back 1 char */
@@ -640,8 +668,8 @@ extern "C" int gta4_font_wrap_utf16(const uint16_t *utf16_str, uint32_t char_cou
                 uint32_t idx = out_lines->line_count++;
                 out_lines->line_start[idx] = line_start;
                 out_lines->line_len[idx]   = brk - line_start;
-                float lw = gta4_font_measure_width(utf16_str + line_start, brk - line_start,
-                                                   params->scale_x, screen_w);
+                float lw = font_measure_width_wh(utf16_str + line_start, brk - line_start,
+                                                 params->scale_x, screen_w, screen_h);
                 if (lw > out_lines->max_line_width_norm) {
                     out_lines->max_line_width_norm = lw;
                 }
@@ -671,8 +699,8 @@ extern "C" int gta4_font_wrap_utf16(const uint16_t *utf16_str, uint32_t char_cou
             uint32_t idx = out_lines->line_count++;
             out_lines->line_start[idx] = line_start;
             out_lines->line_len[idx]   = end - line_start;
-            float lw = gta4_font_measure_width(utf16_str + line_start, end - line_start,
-                                               params->scale_x, screen_w);
+            float lw = font_measure_width_wh(utf16_str + line_start, end - line_start,
+                                             params->scale_x, screen_w, screen_h);
             if (lw > out_lines->max_line_width_norm) {
                 out_lines->max_line_width_norm = lw;
             }

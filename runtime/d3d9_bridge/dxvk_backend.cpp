@@ -18,9 +18,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -28,12 +30,16 @@
 #include <unordered_map>
 #include <vector>
 
+#include <errno.h>
+#include <sys/stat.h>
+
 #ifdef __APPLE__
 #include <SDL2/SDL.h>
-#include <errno.h>
 #include <pthread.h>
-#include <sys/stat.h>
 #include <sys/sysctl.h>
+#endif
+#ifdef __ANDROID__
+#include <android/log.h>
 #endif
 
 #ifndef D3DPTFILTERCAPS_MINFPOINT
@@ -72,6 +78,7 @@ __attribute__((weak)) int      gta4_android_begin_present(void);
 __attribute__((weak)) void     gta4_android_end_present(void);
 __attribute__((weak)) uint32_t gta4_android_get_surface_generation(void);
 __attribute__((weak)) int      gta4_android_wait_for_surface(uint32_t timeout_ms);
+__attribute__((weak)) int      gta4_android_is_using_turnip(void);
 __attribute__((weak)) int      dw8_android_begin_present(void);
 __attribute__((weak)) void     dw8_android_end_present(void);
 __attribute__((weak)) uint32_t dw8_android_get_surface_generation(void);
@@ -351,6 +358,718 @@ std::unordered_map<uint32_t, std::vector<uint32_t>> g_parent_children;
 uint32_t                                            g_stale_evict_logs = 0;
 std::atomic<uint32_t>                               g_extra_buf_lock_count{0};
 
+/* ============================================================================
+ * Truthful 1:1 Guest 3D + Separated Native 3K UI Promotion (SGSR v1 / FSR 1.0)
+ * ============================================================================ */
+static constexpr uint32_t kDxvkFilterSgsrV1  = 0x47535201u;
+static constexpr uint32_t kDxvkFilterFsrEasu = 0x47535202u;
+static constexpr uint32_t kDxvkFilterFsrRcas = 0x47535203u;
+
+struct DxvkScaleState {
+    int      upscaler_mode   = GTA4_UPSCALER_SGSR; /* 0=Linear, 1=SGSR v1, 2=FSR 1.0 */
+    int      hud_native_res  = 1;
+    uint32_t out_w           = 0u;
+    uint32_t out_h           = 0u;
+
+    /* Truthful Guest 3D dimensions (requested in pp; 1:1 with all offscreen RTs/VPOS) */
+    uint32_t guest_w         = 0u;
+    uint32_t guest_h         = 0u;
+    /* Native panel/SwapChain dimensions for promoted 2D UI compositing (e.g. 3040x1904) */
+    uint32_t native_ui_w     = 0u;
+    uint32_t native_ui_h     = 0u;
+    D3DFORMAT native_fmt     = D3DFMT_A8R8G8B8;
+
+    IDirect3DSurface9 *real_bb_surf      = nullptr; /* native_ui_w x native_ui_h SwapChain BB */
+    IDirect3DSurface9 *real_auto_ds_surf = nullptr; /* native_ui_w x native_ui_h SwapChain AutoDS */
+    IDirect3DSurface9 *bb_3d_surf        = nullptr; /* guest_w x guest_h 1:1 3D BB */
+    IDirect3DSurface9 *fsr_easu_surf     = nullptr; /* native_ui_w x native_ui_h EASU scratch */
+    IDirect3DSurface9 *ds_3d_surf        = nullptr; /* guest_w x guest_h 1:1 3D AutoDS */
+
+    IDirect3DSurface9 *guest_rt0_surf    = nullptr;
+    IDirect3DSurface9 *guest_ds_surf     = nullptr;
+
+    bool               ui_phase_active      = false;
+    bool               bb_3d_drawn          = false;
+    bool               seen_postfx_on_bb    = false;
+    bool               hud_text_notified    = false;
+    bool               guest_zenable        = true;
+    bool               guest_stencil_enable = false;
+    bool               ui_ds_unbound        = false;
+    bool               has_guest_vp         = false;
+    D3DVIEWPORT9       guest_vp{};
+    bool               has_guest_scissor = false;
+    RECT               guest_scissor{};
+
+    uint32_t           cur_rt0_gw        = 0u;
+    uint32_t           cur_rt0_gh        = 0u;
+    uint32_t           cur_rt0_pw        = 0u;
+    uint32_t           cur_rt0_ph        = 0u;
+    uint32_t           cur_post_w        = 0u;
+    uint32_t           cur_post_h        = 0u;
+};
+
+DxvkScaleState g_scale;
+
+static inline bool is_3d_scaling_active(void) {
+    return (g_scale.hud_native_res != 0 &&
+            g_scale.guest_w >= 640u && g_scale.guest_h >= 480u &&
+            g_scale.native_ui_w >= 640u && g_scale.native_ui_h >= 480u &&
+            (g_scale.native_ui_w > g_scale.guest_w || g_scale.native_ui_h > g_scale.guest_h) &&
+            g_scale.bb_3d_surf != nullptr && g_scale.real_bb_surf != nullptr);
+}
+
+static int resolve_effective_upscaler_mode(void) {
+    const char *uenv = std::getenv("GTA4_UPSCALER");
+    if (uenv && uenv[0]) {
+        if (std::strcmp(uenv, "0") == 0 || std::strcmp(uenv, "off") == 0 ||
+            std::strcmp(uenv, "linear") == 0 || std::strcmp(uenv, "LINEAR") == 0) {
+            return GTA4_UPSCALER_OFF;
+        }
+        if (std::strcmp(uenv, "2") == 0 || std::strcmp(uenv, "fsr") == 0 ||
+            std::strcmp(uenv, "fsr1") == 0 || std::strcmp(uenv, "rcas") == 0 ||
+            std::strcmp(uenv, "FSR") == 0 || std::strcmp(uenv, "RCAS") == 0) {
+            return GTA4_UPSCALER_FSR1;
+        }
+        return GTA4_UPSCALER_SGSR;
+    }
+    return g_scale.upscaler_mode;
+}
+
+static void resolve_native_ui_size(uint32_t guest_w, uint32_t guest_h,
+                                   uint32_t *out_w, uint32_t *out_h) {
+    uint32_t ui_w = guest_w;
+    uint32_t ui_h = guest_h;
+    if (g_scale.hud_native_res != 0 && guest_w >= 640u && guest_h >= 480u) {
+        uint32_t ew = 0u, eh = 0u;
+        if (const char *wenv = std::getenv("GTA4_NATIVE_UI_W")) {
+            ew = static_cast<uint32_t>(std::strtoul(wenv, nullptr, 10));
+        }
+        if (const char *henv = std::getenv("GTA4_NATIVE_UI_H")) {
+            eh = static_cast<uint32_t>(std::strtoul(henv, nullptr, 10));
+        }
+        if ((ew < 640u || eh < 480u) && g_scale.out_w >= 640u && g_scale.out_h >= 480u) {
+            ew = g_scale.out_w;
+            eh = g_scale.out_h;
+        }
+#ifdef __ANDROID__
+        if (ew < 640u || eh < 480u) {
+            using PfnGetDispSize = void (*)(uint32_t *, uint32_t *);
+            if (auto fn = reinterpret_cast<PfnGetDispSize>(dlsym(RTLD_DEFAULT, "gta4_user32_get_display_size"))) {
+                fn(&ew, &eh);
+            }
+        }
+#endif
+        if (ew >= 640u && eh >= 480u && (ew > guest_w || eh > guest_h)) {
+            ui_w = ew;
+            ui_h = eh;
+        }
+    }
+    if (out_w) *out_w = ui_w;
+    if (out_h) *out_h = ui_h;
+}
+
+#ifdef __ANDROID__
+namespace {
+using PfnDxvkDirect3DCreate9   = IDirect3D9 *(*)(UINT);
+using PfnDxvkDirect3DCreate9Ex = HRESULT (*)(UINT, IDirect3D9Ex **);
+using PfnDxvkSetPosTVp         = void (*)(IDirect3DDevice9 *, uint32_t, uint32_t);
+
+std::mutex               g_dxvk_dl_mtx;
+void                    *g_dxvk_dl_handle = nullptr;
+PfnDxvkDirect3DCreate9   g_pfn_dxvk_create9 = nullptr;
+PfnDxvkDirect3DCreate9Ex g_pfn_dxvk_create9_ex = nullptr;
+PfnDxvkSetPosTVp         g_pfn_dxvk_set_pos_t_vp = nullptr;
+
+static bool ensure_android_dxvk_loaded() {
+    std::lock_guard<std::mutex> lk(g_dxvk_dl_mtx);
+    if (g_dxvk_dl_handle && g_pfn_dxvk_create9) return true;
+    if (!g_dxvk_dl_handle) {
+        g_dxvk_dl_handle = dlopen("libdxvk_d3d9.so", RTLD_NOW | RTLD_NOLOAD);
+        if (!g_dxvk_dl_handle) {
+            g_dxvk_dl_handle = dlopen("libdxvk_d3d9.so", RTLD_NOW | RTLD_LOCAL);
+        }
+        if (!g_dxvk_dl_handle) {
+            const char *err = dlerror();
+            __android_log_print(ANDROID_LOG_ERROR, "GTA4Native",
+                                "[d3d9/dxvk] dlopen(libdxvk_d3d9.so) failed: %s",
+                                err ? err : "unknown");
+            return false;
+        }
+    }
+    g_pfn_dxvk_create9 = reinterpret_cast<PfnDxvkDirect3DCreate9>(
+        dlsym(g_dxvk_dl_handle, "Direct3DCreate9"));
+    g_pfn_dxvk_create9_ex = reinterpret_cast<PfnDxvkDirect3DCreate9Ex>(
+        dlsym(g_dxvk_dl_handle, "Direct3DCreate9Ex"));
+    g_pfn_dxvk_set_pos_t_vp = reinterpret_cast<PfnDxvkSetPosTVp>(
+        dlsym(g_dxvk_dl_handle, "gta4_dxvk_set_pos_t_viewport"));
+    __android_log_print(ANDROID_LOG_INFO, "GTA4Native",
+                        "[d3d9/dxvk] On-demand loaded libdxvk_d3d9.so (create9=%p create9ex=%p postvp=%p)",
+                        reinterpret_cast<void *>(g_pfn_dxvk_create9),
+                        reinterpret_cast<void *>(g_pfn_dxvk_create9_ex),
+                        reinterpret_cast<void *>(g_pfn_dxvk_set_pos_t_vp));
+    return (g_pfn_dxvk_create9 != nullptr);
+}
+} // namespace
+#endif
+
+static void apply_pos_t_viewport(IDirect3DDevice9 *dev, uint32_t guest_w, uint32_t guest_h) {
+    if (!dev) return;
+    if (g_scale.cur_post_w == guest_w && g_scale.cur_post_h == guest_h) {
+        return;
+    }
+#ifdef __ANDROID__
+    if (ensure_android_dxvk_loaded() && g_pfn_dxvk_set_pos_t_vp) {
+        g_pfn_dxvk_set_pos_t_vp(dev, guest_w, guest_h);
+    }
+#else
+    using PfnSetPosTVp = void (*)(IDirect3DDevice9 *, uint32_t, uint32_t);
+    static std::atomic<PfnSetPosTVp> s_pfn{nullptr};
+    static std::atomic<bool>         s_probed{false};
+    PfnSetPosTVp fn = s_pfn.load(std::memory_order_acquire);
+    if (!fn && !s_probed.load(std::memory_order_acquire)) {
+        fn = reinterpret_cast<PfnSetPosTVp>(dlsym(RTLD_DEFAULT, "gta4_dxvk_set_pos_t_viewport"));
+        s_pfn.store(fn, std::memory_order_release);
+        s_probed.store(true, std::memory_order_release);
+    }
+    if (fn) {
+        fn(dev, guest_w, guest_h);
+    }
+#endif
+    g_scale.cur_post_w = guest_w;
+    g_scale.cur_post_h = guest_h;
+}
+
+static inline uint32_t scale_dim_u32(uint32_t v, uint32_t from_dim, uint32_t to_dim) {
+    if (from_dim == 0u || to_dim == 0u || from_dim == to_dim) return v;
+    return static_cast<uint32_t>((static_cast<uint64_t>(v) * to_dim + (from_dim / 2u)) / from_dim);
+}
+
+static inline int32_t scale_dim_i32(int32_t v, uint32_t from_dim, uint32_t to_dim) {
+    if (from_dim == 0u || to_dim == 0u || from_dim == to_dim) return v;
+    if (v <= 0) return 0;
+    return static_cast<int32_t>((static_cast<int64_t>(v) * static_cast<int64_t>(to_dim) +
+                                 static_cast<int64_t>(from_dim / 2u)) / static_cast<int64_t>(from_dim));
+}
+
+static inline void scale_vp_to_cur_rt0(const D3DVIEWPORT9 &in_vp, D3DVIEWPORT9 *out_vp) {
+    *out_vp = in_vp;
+    uint32_t gw = g_scale.cur_rt0_gw, gh = g_scale.cur_rt0_gh;
+    uint32_t pw = g_scale.cur_rt0_pw, ph = g_scale.cur_rt0_ph;
+    if (gw == 0u || gh == 0u || pw == 0u || ph == 0u || (gw == pw && gh == ph)) {
+        return;
+    }
+    uint32_t x = scale_dim_u32(in_vp.X, gw, pw);
+    uint32_t y = scale_dim_u32(in_vp.Y, gh, ph);
+    uint32_t w = std::max(1u, scale_dim_u32(in_vp.Width,  gw, pw));
+    uint32_t h = std::max(1u, scale_dim_u32(in_vp.Height, gh, ph));
+    if (x >= pw) x = pw - 1u;
+    if (y >= ph) y = ph - 1u;
+    if (x + w > pw) w = pw - x;
+    if (y + h > ph) h = ph - y;
+    out_vp->X = x;
+    out_vp->Y = y;
+    out_vp->Width = std::max(1u, w);
+    out_vp->Height = std::max(1u, h);
+}
+
+static inline void scale_rect_dims(const RECT &in_r, uint32_t gw, uint32_t gh, uint32_t pw, uint32_t ph, RECT *out_r) {
+    *out_r = in_r;
+    if (gw == 0u || gh == 0u || pw == 0u || ph == 0u || (gw == pw && gh == ph)) {
+        return;
+    }
+    out_r->left   = std::clamp<LONG>(scale_dim_i32(in_r.left,   gw, pw), 0, static_cast<LONG>(pw));
+    out_r->top    = std::clamp<LONG>(scale_dim_i32(in_r.top,    gh, ph), 0, static_cast<LONG>(ph));
+    out_r->right  = std::clamp<LONG>(scale_dim_i32(in_r.right,  gw, pw), out_r->left,  static_cast<LONG>(pw));
+    out_r->bottom = std::clamp<LONG>(scale_dim_i32(in_r.bottom, gh, ph), out_r->top,   static_cast<LONG>(ph));
+}
+
+static void release_separated_3d_targets(IDirect3DDevice9 *dev) {
+    if (dev) {
+        if (g_scale.real_bb_surf) {
+            dev->SetRenderTarget(0, g_scale.real_bb_surf);
+        }
+        if (g_scale.real_auto_ds_surf) {
+            dev->SetDepthStencilSurface(g_scale.real_auto_ds_surf);
+        }
+        apply_pos_t_viewport(dev, 0u, 0u);
+    }
+    if (g_scale.bb_3d_surf)        { g_scale.bb_3d_surf->Release();        g_scale.bb_3d_surf = nullptr; }
+    if (g_scale.fsr_easu_surf)     { g_scale.fsr_easu_surf->Release();     g_scale.fsr_easu_surf = nullptr; }
+    if (g_scale.ds_3d_surf)        { g_scale.ds_3d_surf->Release();        g_scale.ds_3d_surf = nullptr; }
+    if (g_scale.real_bb_surf)      { g_scale.real_bb_surf->Release();      g_scale.real_bb_surf = nullptr; }
+    if (g_scale.real_auto_ds_surf) { g_scale.real_auto_ds_surf->Release(); g_scale.real_auto_ds_surf = nullptr; }
+    g_scale.guest_rt0_surf    = nullptr;
+    g_scale.guest_ds_surf     = nullptr;
+    g_scale.ui_phase_active      = false;
+    g_scale.bb_3d_drawn          = false;
+    g_scale.seen_postfx_on_bb    = false;
+    g_scale.hud_text_notified    = false;
+    g_scale.guest_zenable        = true;
+    g_scale.guest_stencil_enable = false;
+    g_scale.ui_ds_unbound        = false;
+    g_scale.has_guest_vp         = false;
+    g_scale.has_guest_scissor = false;
+    g_scale.cur_rt0_gw = g_scale.cur_rt0_gh = 0u;
+    g_scale.cur_rt0_pw = g_scale.cur_rt0_ph = 0u;
+    g_scale.cur_post_w = 0u;
+    g_scale.cur_post_h = 0u;
+}
+
+static void ensure_separated_3d_targets(IDirect3DDevice9 *dev,
+                                        const D3DPRESENT_PARAMETERS &guest_pp,
+                                        const D3DPRESENT_PARAMETERS &real_pp) {
+    release_separated_3d_targets(nullptr);
+    if (!dev || guest_pp.BackBufferWidth < 640u || guest_pp.BackBufferHeight < 480u) return;
+
+    g_scale.guest_w     = guest_pp.BackBufferWidth;
+    g_scale.guest_h     = guest_pp.BackBufferHeight;
+    g_scale.native_ui_w = real_pp.BackBufferWidth ? real_pp.BackBufferWidth : guest_pp.BackBufferWidth;
+    g_scale.native_ui_h = real_pp.BackBufferHeight ? real_pp.BackBufferHeight : guest_pp.BackBufferHeight;
+    g_scale.native_fmt  = (real_pp.BackBufferFormat != D3DFMT_UNKNOWN) ? real_pp.BackBufferFormat : D3DFMT_A8R8G8B8;
+
+    if (FAILED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &g_scale.real_bb_surf))) {
+        g_scale.real_bb_surf = nullptr;
+    }
+    if (FAILED(dev->GetDepthStencilSurface(&g_scale.real_auto_ds_surf))) {
+        g_scale.real_auto_ds_surf = nullptr;
+    }
+    g_scale.guest_rt0_surf = g_scale.real_bb_surf;
+    g_scale.guest_ds_surf  = g_scale.real_auto_ds_surf;
+    g_scale.cur_rt0_gw = g_scale.guest_w;
+    g_scale.cur_rt0_gh = g_scale.guest_h;
+    g_scale.cur_rt0_pw = g_scale.native_ui_w;
+    g_scale.cur_rt0_ph = g_scale.native_ui_h;
+
+    if (g_scale.hud_native_res != 0 &&
+        (g_scale.native_ui_w > g_scale.guest_w || g_scale.native_ui_h > g_scale.guest_h) &&
+        g_scale.real_bb_surf != nullptr) {
+        if (FAILED(dev->CreateRenderTarget(g_scale.guest_w, g_scale.guest_h, g_scale.native_fmt,
+                                           D3DMULTISAMPLE_NONE, 0, FALSE, &g_scale.bb_3d_surf, nullptr))) {
+            g_scale.bb_3d_surf = nullptr;
+        }
+        if (g_scale.bb_3d_surf && g_scale.real_auto_ds_surf) {
+            D3DSURFACE_DESC dsd{};
+            if (SUCCEEDED(g_scale.real_auto_ds_surf->GetDesc(&dsd))) {
+                if (FAILED(dev->CreateDepthStencilSurface(g_scale.guest_w, g_scale.guest_h, dsd.Format,
+                                                          D3DMULTISAMPLE_NONE, 0, TRUE, &g_scale.ds_3d_surf, nullptr))) {
+                    g_scale.ds_3d_surf = nullptr;
+                }
+            }
+        }
+        if (g_scale.bb_3d_surf && resolve_effective_upscaler_mode() == GTA4_UPSCALER_FSR1) {
+            if (FAILED(dev->CreateRenderTarget(g_scale.native_ui_w, g_scale.native_ui_h, g_scale.native_fmt,
+                                               D3DMULTISAMPLE_NONE, 0, FALSE, &g_scale.fsr_easu_surf, nullptr))) {
+                g_scale.fsr_easu_surf = nullptr;
+            }
+        }
+        if (g_scale.bb_3d_surf) {
+            dev->SetRenderTarget(0, g_scale.bb_3d_surf);
+            if (g_scale.ds_3d_surf) {
+                dev->SetDepthStencilSurface(g_scale.ds_3d_surf);
+            }
+            g_scale.cur_rt0_gw = g_scale.guest_w;
+            g_scale.cur_rt0_gh = g_scale.guest_h;
+            g_scale.cur_rt0_pw = g_scale.guest_w;
+            g_scale.cur_rt0_ph = g_scale.guest_h;
+            apply_pos_t_viewport(dev, 0u, 0u);
+            std::fprintf(stderr,
+                         "[d3d9/dxvk] Truthful 1:1 3D + Native UI promotion: Guest 3D=%ux%u -> UI SwapChain=%ux%u (upscaler=%d, hud_native=%d)\n",
+                         g_scale.guest_w, g_scale.guest_h, g_scale.native_ui_w, g_scale.native_ui_h,
+                         resolve_effective_upscaler_mode(), g_scale.hud_native_res);
+        }
+    }
+}
+
+static std::atomic<int> g_d3d9_diag_mode{-1};
+static std::atomic<uint32_t> g_d3d9_diag_res_logs{0u};
+static std::atomic<uint32_t> g_d3d9_diag_pass_logs{0u};
+static std::atomic<uint32_t> g_d3d9_diag_draws_this_frame{0u};
+static std::atomic<bool> g_d3d9_diag_capture_frame{false};
+static std::atomic<bool> g_d3d9_diag_captured_3d{false};
+
+static bool is_d3d9_diag_enabled() {
+    int m = g_d3d9_diag_mode.load(std::memory_order_acquire);
+    if (__builtin_expect(m < 0, 0)) {
+        const char *e = std::getenv("GTA4_D3D9_DIAG");
+        m = (e && e[0] == '1') ? 1 : 0;
+        g_d3d9_diag_mode.store(m, std::memory_order_release);
+    }
+    return m == 1;
+}
+
+static struct PassDumpState {
+    int checked = -1;
+    std::string dir;
+    bool active = false;
+    bool done = false;
+    uint32_t capture_frame = 0u;
+    uint32_t cur_draws = 0u;
+    uint32_t pass_idx = 0u;
+    uint32_t pass_draws = 0u;
+    uint32_t clear_cnt = 0u;
+    IDirect3DSurface9 *rt[4] = {nullptr, nullptr, nullptr, nullptr};
+    uint32_t rt_w[4] = {0u, 0u, 0u, 0u};
+    uint32_t rt_h[4] = {0u, 0u, 0u, 0u};
+    uint32_t rt_fmt[4] = {0u, 0u, 0u, 0u};
+    IDirect3DSurface9 *ds = nullptr;
+    uint32_t ds_fmt = 0u;
+    IDirect3DVertexShader9 *last_vs = nullptr;
+    IDirect3DPixelShader9 *last_ps = nullptr;
+    std::string last_vdecl = "none";
+    IDirect3DSurface9 *scratch_rt = nullptr;
+    uint32_t scratch_w = 0u;
+    uint32_t scratch_h = 0u;
+    IDirect3DSurface9 *scratch_sys = nullptr;
+    uint32_t sys_w = 0u;
+    uint32_t sys_h = 0u;
+} g_pass_dump;
+
+static bool pass_dump_is_enabled() {
+    if (__builtin_expect(g_pass_dump.checked < 0, 0)) {
+        const char *e = std::getenv("GTA4_DUMP_3D_PASSES_DIR");
+        if (e && e[0]) {
+            g_pass_dump.dir = e;
+            while (g_pass_dump.dir.size() > 1u && g_pass_dump.dir.back() == '/') {
+                g_pass_dump.dir.pop_back();
+            }
+            g_pass_dump.checked = 1;
+        } else {
+            g_pass_dump.checked = 0;
+        }
+    }
+    return g_pass_dump.checked == 1;
+}
+
+static void pass_dump_ensure_dir(const std::string &dir) {
+    if (dir.empty()) return;
+    std::string cur;
+    cur.reserve(dir.size());
+    for (size_t i = 0; i < dir.size(); ++i) {
+        cur.push_back(dir[i]);
+        if ((dir[i] == '/' && i > 0) || i + 1 == dir.size()) {
+            (void)::mkdir(cur.c_str(), 0755);
+        }
+    }
+}
+
+static void pass_dump_release_scratch() {
+    if (g_pass_dump.scratch_rt) { g_pass_dump.scratch_rt->Release(); g_pass_dump.scratch_rt = nullptr; }
+    if (g_pass_dump.scratch_sys) { g_pass_dump.scratch_sys->Release(); g_pass_dump.scratch_sys = nullptr; }
+    g_pass_dump.scratch_w = g_pass_dump.scratch_h = 0u;
+    g_pass_dump.sys_w = g_pass_dump.sys_h = 0u;
+}
+
+static void pass_dump_release_all() {
+    pass_dump_release_scratch();
+    for (int i = 0; i < 4; ++i) {
+        if (g_pass_dump.rt[i]) { g_pass_dump.rt[i]->Release(); g_pass_dump.rt[i] = nullptr; }
+        g_pass_dump.rt_w[i] = g_pass_dump.rt_h[i] = g_pass_dump.rt_fmt[i] = 0u;
+    }
+    if (g_pass_dump.ds) { g_pass_dump.ds->Release(); g_pass_dump.ds = nullptr; }
+    g_pass_dump.ds_fmt = 0u;
+}
+
+static bool pass_dump_save_surface_ppm(IDirect3DDevice9 *dev, IDirect3DSurface9 *surf,
+                                       const std::string &path, HRESULT *out_hr) {
+    if (!dev || !surf || path.empty()) return false;
+    D3DSURFACE_DESC desc{};
+    HRESULT hr = surf->GetDesc(&desc);
+    if (FAILED(hr) || desc.Width == 0u || desc.Height == 0u) {
+        if (out_hr) *out_hr = hr;
+        return false;
+    }
+
+    IDirect3DSurface9 *resolved = nullptr;
+    IDirect3DSurface9 *blit_src = surf;
+    if (desc.MultiSampleType != D3DMULTISAMPLE_NONE) {
+        hr = dev->CreateRenderTarget(desc.Width, desc.Height, desc.Format,
+                                     D3DMULTISAMPLE_NONE, 0, FALSE, &resolved, nullptr);
+        if (SUCCEEDED(hr) && resolved) {
+            if (SUCCEEDED(dev->StretchRect(surf, nullptr, resolved, nullptr, D3DTEXF_NONE))) {
+                blit_src = resolved;
+            }
+        }
+    }
+
+    if (!g_pass_dump.scratch_rt || g_pass_dump.scratch_w != desc.Width || g_pass_dump.scratch_h != desc.Height) {
+        if (g_pass_dump.scratch_rt) { g_pass_dump.scratch_rt->Release(); g_pass_dump.scratch_rt = nullptr; }
+        hr = dev->CreateRenderTarget(desc.Width, desc.Height, D3DFMT_A8R8G8B8,
+                                     D3DMULTISAMPLE_NONE, 0, FALSE, &g_pass_dump.scratch_rt, nullptr);
+        if (FAILED(hr) || !g_pass_dump.scratch_rt) {
+            g_pass_dump.scratch_rt = nullptr;
+            if (resolved) resolved->Release();
+            if (out_hr) *out_hr = hr;
+            return false;
+        }
+        g_pass_dump.scratch_w = desc.Width;
+        g_pass_dump.scratch_h = desc.Height;
+    }
+
+    if (!g_pass_dump.scratch_sys || g_pass_dump.sys_w != desc.Width || g_pass_dump.sys_h != desc.Height) {
+        if (g_pass_dump.scratch_sys) { g_pass_dump.scratch_sys->Release(); g_pass_dump.scratch_sys = nullptr; }
+        hr = dev->CreateOffscreenPlainSurface(desc.Width, desc.Height, D3DFMT_A8R8G8B8,
+                                              D3DPOOL_SYSTEMMEM, &g_pass_dump.scratch_sys, nullptr);
+        if (FAILED(hr) || !g_pass_dump.scratch_sys) {
+            g_pass_dump.scratch_sys = nullptr;
+            if (resolved) resolved->Release();
+            if (out_hr) *out_hr = hr;
+            return false;
+        }
+        g_pass_dump.sys_w = desc.Width;
+        g_pass_dump.sys_h = desc.Height;
+    }
+
+    IDirect3DSurface9 *readback_rt = g_pass_dump.scratch_rt;
+    hr = dev->StretchRect(blit_src, nullptr, g_pass_dump.scratch_rt, nullptr, D3DTEXF_NONE);
+    if (FAILED(hr)) {
+        hr = dev->StretchRect(blit_src, nullptr, g_pass_dump.scratch_rt, nullptr, D3DTEXF_POINT);
+    }
+    if (FAILED(hr)) {
+        if (desc.Format == D3DFMT_A8R8G8B8 || desc.Format == D3DFMT_X8R8G8B8) {
+            readback_rt = blit_src;
+            hr = D3D_OK;
+        } else {
+            if (resolved) resolved->Release();
+            if (out_hr) *out_hr = hr;
+            return false;
+        }
+    }
+
+    hr = dev->GetRenderTargetData(readback_rt, g_pass_dump.scratch_sys);
+    if (FAILED(hr)) {
+        if (resolved) resolved->Release();
+        if (out_hr) *out_hr = hr;
+        return false;
+    }
+
+    D3DLOCKED_RECT lr{};
+    hr = g_pass_dump.scratch_sys->LockRect(&lr, nullptr, D3DLOCK_READONLY);
+    if (SUCCEEDED(hr) && lr.pBits) {
+        FILE *fp = std::fopen(path.c_str(), "wb");
+        if (fp) {
+            std::fprintf(fp, "P6\n%u %u\n255\n", desc.Width, desc.Height);
+            std::vector<uint8_t> row_rgb(static_cast<size_t>(desc.Width) * 3u);
+            const uint8_t *base = static_cast<const uint8_t *>(lr.pBits);
+            for (uint32_t y = 0u; y < desc.Height; ++y) {
+                const uint8_t *row = base + static_cast<size_t>(y) * static_cast<size_t>(lr.Pitch);
+                for (uint32_t x = 0u; x < desc.Width; ++x) {
+                    row_rgb[x * 3u + 0u] = row[x * 4u + 2u];
+                    row_rgb[x * 3u + 1u] = row[x * 4u + 1u];
+                    row_rgb[x * 3u + 2u] = row[x * 4u + 0u];
+                }
+                std::fwrite(row_rgb.data(), 1u, row_rgb.size(), fp);
+            }
+            std::fclose(fp);
+        }
+        g_pass_dump.scratch_sys->UnlockRect();
+    }
+    if (resolved) resolved->Release();
+    if (out_hr) *out_hr = hr;
+    return SUCCEEDED(hr);
+}
+
+static void pass_dump_flush_current(IDirect3DDevice9 *dev, const char *reason) {
+    if (!pass_dump_is_enabled() || !g_pass_dump.active || !dev) return;
+    if (g_pass_dump.pass_draws == 0u || !g_pass_dump.rt[0]) return;
+    if (g_pass_dump.rt_w[0] < 512u || g_pass_dump.rt_h[0] < 512u) {
+        g_pass_dump.pass_draws = 0u;
+        g_pass_dump.clear_cnt = 0u;
+        return;
+    }
+
+    pass_dump_ensure_dir(g_pass_dump.dir);
+    std::string trace_path = g_pass_dump.dir + "/pass_trace.txt";
+    FILE *tfp = std::fopen(trace_path.c_str(), "a");
+    HRESULT dump_hr[4] = {D3D_OK, D3D_OK, D3D_OK, D3D_OK};
+    bool dumped[4] = {false, false, false, false};
+
+    for (int i = 0; i < 4; ++i) {
+        if (!g_pass_dump.rt[i]) continue;
+        if (i > 0 && g_pass_dump.pass_draws < 50u) continue;
+        char fname[64];
+        std::snprintf(fname, sizeof(fname), "/pass_%02u_rt%d.ppm", g_pass_dump.pass_idx, i);
+        dumped[i] = pass_dump_save_surface_ppm(dev, g_pass_dump.rt[i], g_pass_dump.dir + fname, &dump_hr[i]);
+    }
+
+    if (tfp) {
+        std::fprintf(tfp,
+                     "pass=%02u draws=%u rt0=%ux%u(0x%X) rt1=0x%X rt2=0x%X rt3=0x%X ds=0x%X "
+                     "clear_cnt=%u last_vs=%p last_ps=%p vdecl=%s end=%s hr0=0x%08X hr1=0x%08X\n",
+                     g_pass_dump.pass_idx, g_pass_dump.pass_draws,
+                     g_pass_dump.rt_w[0], g_pass_dump.rt_h[0], g_pass_dump.rt_fmt[0],
+                     g_pass_dump.rt_fmt[1], g_pass_dump.rt_fmt[2], g_pass_dump.rt_fmt[3],
+                     g_pass_dump.ds_fmt, g_pass_dump.clear_cnt,
+                     static_cast<void *>(g_pass_dump.last_vs),
+                     static_cast<void *>(g_pass_dump.last_ps),
+                     g_pass_dump.last_vdecl.c_str(), reason ? reason : "switch",
+                     static_cast<uint32_t>(dump_hr[0]), static_cast<uint32_t>(dump_hr[1]));
+        std::fclose(tfp);
+    }
+    std::fprintf(stderr,
+                 "[d3d9/pass_dump] pass=%02u draws=%u rt0=%ux%u(0x%X) rt1=0x%X rt2=0x%X rt3=0x%X ds=0x%X "
+                 "clear=%u dumped=%d/%d/%d/%d end=%s\n",
+                 g_pass_dump.pass_idx, g_pass_dump.pass_draws,
+                 g_pass_dump.rt_w[0], g_pass_dump.rt_h[0], g_pass_dump.rt_fmt[0],
+                 g_pass_dump.rt_fmt[1], g_pass_dump.rt_fmt[2], g_pass_dump.rt_fmt[3],
+                 g_pass_dump.ds_fmt, g_pass_dump.clear_cnt,
+                 dumped[0] ? 1 : 0, dumped[1] ? 1 : 0, dumped[2] ? 1 : 0, dumped[3] ? 1 : 0,
+                 reason ? reason : "switch");
+
+    g_pass_dump.pass_idx += 1u;
+    g_pass_dump.pass_draws = 0u;
+    g_pass_dump.clear_cnt = 0u;
+}
+
+static void pass_dump_record_rt(IDirect3DDevice9 *dev, uint32_t rt_idx, IDirect3DSurface9 *surf) {
+    if (!pass_dump_is_enabled() || g_pass_dump.done || rt_idx >= 4u) return;
+    if (g_pass_dump.rt[rt_idx] == surf) return;
+    if (g_pass_dump.active && g_pass_dump.pass_draws > 0u) {
+        pass_dump_flush_current(dev, rt_idx == 0u ? "set_rt0" : "set_mrt");
+    }
+    if (surf) surf->AddRef();
+    if (g_pass_dump.rt[rt_idx]) g_pass_dump.rt[rt_idx]->Release();
+    g_pass_dump.rt[rt_idx] = surf;
+    if (surf) {
+        D3DSURFACE_DESC d{};
+        if (SUCCEEDED(surf->GetDesc(&d))) {
+            g_pass_dump.rt_w[rt_idx] = d.Width;
+            g_pass_dump.rt_h[rt_idx] = d.Height;
+            g_pass_dump.rt_fmt[rt_idx] = static_cast<uint32_t>(d.Format);
+        } else {
+            g_pass_dump.rt_w[rt_idx] = g_pass_dump.rt_h[rt_idx] = g_pass_dump.rt_fmt[rt_idx] = 0u;
+        }
+    } else {
+        g_pass_dump.rt_w[rt_idx] = g_pass_dump.rt_h[rt_idx] = g_pass_dump.rt_fmt[rt_idx] = 0u;
+    }
+}
+
+static void pass_dump_record_ds(IDirect3DDevice9 *dev, IDirect3DSurface9 *ds_surf) {
+    if (!pass_dump_is_enabled() || g_pass_dump.done) return;
+    if (g_pass_dump.ds == ds_surf) return;
+    if (g_pass_dump.active && g_pass_dump.pass_draws > 0u) {
+        pass_dump_flush_current(dev, "set_ds");
+    }
+    if (ds_surf) ds_surf->AddRef();
+    if (g_pass_dump.ds) g_pass_dump.ds->Release();
+    g_pass_dump.ds = ds_surf;
+    if (ds_surf) {
+        D3DSURFACE_DESC d{};
+        if (SUCCEEDED(ds_surf->GetDesc(&d))) {
+            g_pass_dump.ds_fmt = static_cast<uint32_t>(d.Format);
+        } else {
+            g_pass_dump.ds_fmt = 0u;
+        }
+    } else {
+        g_pass_dump.ds_fmt = 0u;
+    }
+}
+
+static void pass_dump_on_frame_end(IDirect3DDevice9 *dev, uint32_t frame_num) {
+    if (!pass_dump_is_enabled() || g_pass_dump.done) return;
+    uint32_t d = g_pass_dump.cur_draws;
+    g_pass_dump.cur_draws = 0u;
+    if (g_pass_dump.active) {
+        pass_dump_flush_current(dev, "present");
+        std::fprintf(stderr, "[d3d9/pass_dump] Completed 1-frame dump frame=%u passes=%u total_draws=%u dir=%s\n",
+                     frame_num, g_pass_dump.pass_idx, d, g_pass_dump.dir.c_str());
+        g_pass_dump.active = false;
+        g_pass_dump.done = true;
+        pass_dump_release_all();
+    } else if (frame_num >= 4350u && d >= 600u) {
+        pass_dump_ensure_dir(g_pass_dump.dir);
+        std::string trace_path = g_pass_dump.dir + "/pass_trace.txt";
+        FILE *tfp = std::fopen(trace_path.c_str(), "w");
+        if (tfp) {
+            std::fprintf(tfp, "# frame=%u (armed after frame=%u prev_draws=%u)\n",
+                         frame_num + 1u, frame_num, d);
+            std::fclose(tfp);
+        }
+        g_pass_dump.active = true;
+        g_pass_dump.capture_frame = frame_num + 1u;
+        g_pass_dump.pass_idx = 0u;
+        g_pass_dump.pass_draws = 0u;
+        g_pass_dump.clear_cnt = 0u;
+        std::fprintf(stderr, "[d3d9/pass_dump] Armed 1-frame dump for frame=%u (prev_draws=%u dir=%s)\n",
+                     frame_num + 1u, d, g_pass_dump.dir.c_str());
+    }
+}
+
+static void transition_to_ui_phase(IDirect3DDevice9 *dev) {
+    if (!dev || g_scale.ui_phase_active || !is_3d_scaling_active()) return;
+    pass_dump_flush_current(dev, "ui_phase");
+    g_scale.ui_phase_active = true;
+
+    if (g_scale.bb_3d_drawn && g_scale.bb_3d_surf && g_scale.real_bb_surf) {
+        int mode = resolve_effective_upscaler_mode();
+        HRESULT uhr = E_FAIL;
+        if (mode == GTA4_UPSCALER_FSR1) {
+            if (!g_scale.fsr_easu_surf) {
+                if (FAILED(dev->CreateRenderTarget(g_scale.native_ui_w, g_scale.native_ui_h, g_scale.native_fmt,
+                                                   D3DMULTISAMPLE_NONE, 0, FALSE, &g_scale.fsr_easu_surf, nullptr))) {
+                    g_scale.fsr_easu_surf = nullptr;
+                }
+            }
+            if (g_scale.fsr_easu_surf) {
+                uhr = dev->StretchRect(g_scale.bb_3d_surf, nullptr, g_scale.fsr_easu_surf, nullptr,
+                                       static_cast<D3DTEXTUREFILTERTYPE>(kDxvkFilterFsrEasu));
+                if (SUCCEEDED(uhr)) {
+                    uhr = dev->StretchRect(g_scale.fsr_easu_surf, nullptr, g_scale.real_bb_surf, nullptr,
+                                           static_cast<D3DTEXTUREFILTERTYPE>(kDxvkFilterFsrRcas));
+                }
+            }
+        } else if (mode == GTA4_UPSCALER_SGSR) {
+            uhr = dev->StretchRect(g_scale.bb_3d_surf, nullptr, g_scale.real_bb_surf, nullptr,
+                                   static_cast<D3DTEXTUREFILTERTYPE>(kDxvkFilterSgsrV1));
+        }
+        if (FAILED(uhr)) {
+            dev->StretchRect(g_scale.bb_3d_surf, nullptr, g_scale.real_bb_surf, nullptr, D3DTEXF_LINEAR);
+        }
+    }
+
+    if (g_scale.guest_rt0_surf == g_scale.real_bb_surf && g_scale.real_bb_surf) {
+        dev->SetRenderTarget(0, g_scale.real_bb_surf);
+        g_scale.cur_rt0_gw = g_scale.guest_w;
+        g_scale.cur_rt0_gh = g_scale.guest_h;
+        g_scale.cur_rt0_pw = g_scale.native_ui_w;
+        g_scale.cur_rt0_ph = g_scale.native_ui_h;
+        if (g_scale.has_guest_vp) {
+            D3DVIEWPORT9 scaled_vp{};
+            scale_vp_to_cur_rt0(g_scale.guest_vp, &scaled_vp);
+            dev->SetViewport(&scaled_vp);
+        } else {
+            D3DVIEWPORT9 full_vp{ 0u, 0u, g_scale.native_ui_w, g_scale.native_ui_h, 0.0f, 1.0f };
+            dev->SetViewport(&full_vp);
+        }
+        if (g_scale.has_guest_scissor) {
+            RECT scaled_sr{};
+            scale_rect_dims(g_scale.guest_scissor, g_scale.cur_rt0_gw, g_scale.cur_rt0_gh,
+                            g_scale.cur_rt0_pw, g_scale.cur_rt0_ph, &scaled_sr);
+            dev->SetScissorRect(&scaled_sr);
+        }
+        apply_pos_t_viewport(dev, g_scale.guest_w, g_scale.guest_h);
+    }
+    if (g_scale.guest_ds_surf == g_scale.real_auto_ds_surf && g_scale.real_auto_ds_surf) {
+        const char *no_autods_env = std::getenv("GTA4_UI_NO_AUTODS");
+        const bool allow_unbind = !(no_autods_env && no_autods_env[0] == '0');
+        if (allow_unbind && !g_scale.guest_zenable && !g_scale.guest_stencil_enable) {
+            dev->SetDepthStencilSurface(nullptr);
+            g_scale.ui_ds_unbound = true;
+        } else {
+            dev->SetDepthStencilSurface(g_scale.real_auto_ds_surf);
+            g_scale.ui_ds_unbound = false;
+        }
+    }
+}
+
+static bool matches_dxvk_hud_ortho(const float *vs_c0_to_3, uint32_t bb_w) {
+    if (!vs_c0_to_3 || bb_w == 0u) return false;
+    float exp_c0x = 2.0f / static_cast<float>(bb_w);
+    return (std::fabs(vs_c0_to_3[0] - exp_c0x) < 0.01f &&
+            std::fabs(vs_c0_to_3[1]) < 1e-4f &&
+            std::fabs(vs_c0_to_3[12] + 1.0f) < 0.05f &&
+            std::fabs(vs_c0_to_3[13] - 1.0f) < 0.05f);
+}
+
 static void free_shadows_for_object_locked(uint32_t guest_obj);
 
 std::atomic<IDirect3DDevice9 *> g_active_device{nullptr};
@@ -362,6 +1081,7 @@ std::atomic<uint32_t>           g_android_surface_gen{0};
 std::atomic<uint32_t>           g_presented_surface_gen{0};
 std::atomic<bool>               g_surface_recreate_pending{false};
 D3DPRESENT_PARAMETERS           g_last_present_pp{};
+D3DPRESENT_PARAMETERS           g_last_real_pp{};
 uint32_t                        g_last_guest_dev_hwnd = 0u;
 uint32_t                        g_last_hot_recreate_us = 0u;
 
@@ -486,16 +1206,34 @@ static const D3DDISPLAYMODE kStdGta4Modes[] = {
     { 1280,  960, 60, D3DFMT_X8R8G8B8 },
     { 1280, 1024, 60, D3DFMT_X8R8G8B8 },
     { 1440,  900, 60, D3DFMT_X8R8G8B8 },
+    { 1520,  952, 60, D3DFMT_X8R8G8B8 },
     { 1600,  900, 60, D3DFMT_X8R8G8B8 },
     { 1600, 1200, 60, D3DFMT_X8R8G8B8 },
     { 1680, 1050, 60, D3DFMT_X8R8G8B8 },
     { 1920, 1080, 60, D3DFMT_X8R8G8B8 },
     { 1920, 1200, 60, D3DFMT_X8R8G8B8 },
+    { 2280, 1428, 60, D3DFMT_X8R8G8B8 },
     { 2560, 1440, 60, D3DFMT_X8R8G8B8 },
     { 2560, 1600, 60, D3DFMT_X8R8G8B8 },
+    { 3040, 1904, 60, D3DFMT_X8R8G8B8 },
 };
 
+static inline uint32_t resolve_android_target_hz() {
+#ifdef __ANDROID__
+    using PfnGetHz = uint32_t (*)();
+    static PfnGetHz s_fn = reinterpret_cast<PfnGetHz>(dlsym(RTLD_DEFAULT, "gta4_android_get_target_refresh_hz"));
+    if (!s_fn) s_fn = reinterpret_cast<PfnGetHz>(dlsym(RTLD_DEFAULT, "gta4_android_get_target_refresh_hz"));
+    uint32_t hz = s_fn ? s_fn() : 60u;
+    if (hz == 0u) hz = 120u;
+    if (hz < 30u || hz > 240u) hz = 120u;
+    return hz;
+#else
+    return 60u;
+#endif
+}
+
 static std::vector<D3DDISPLAYMODE> build_adapter_modes(IDirect3D9 *d3d, uint32_t adapter, D3DFORMAT fmt) {
+    const uint32_t target_hz = resolve_android_target_hz();
     std::vector<D3DDISPLAYMODE> modes;
     if (d3d) {
         uint32_t n = d3d->GetAdapterModeCount(adapter, fmt);
@@ -518,6 +1256,7 @@ static std::vector<D3DDISPLAYMODE> build_adapter_modes(IDirect3D9 *d3d, uint32_t
             }
             if (!found) {
                 D3DDISPLAYMODE add = stdm;
+                add.RefreshRate = target_hz;
                 add.Format = fmt;
                 modes.push_back(add);
             }
@@ -544,7 +1283,30 @@ static std::vector<D3DDISPLAYMODE> build_adapter_modes(IDirect3D9 *d3d, uint32_t
                 D3DDISPLAYMODE nat_dm{};
                 nat_dm.Width       = nat_w;
                 nat_dm.Height      = nat_h;
-                nat_dm.RefreshRate = 60u;
+                nat_dm.RefreshRate = target_hz;
+                nat_dm.Format      = fmt;
+                modes.push_back(nat_dm);
+            }
+        }
+#elif defined(__ANDROID__)
+        uint32_t nat_w = 0u, nat_h = 0u;
+        using PfnGetDispSize = void (*)(uint32_t *, uint32_t *);
+        if (auto fn = reinterpret_cast<PfnGetDispSize>(dlsym(RTLD_DEFAULT, "gta4_user32_get_display_size"))) {
+            fn(&nat_w, &nat_h);
+        }
+        if (nat_w >= 640u && nat_h >= 480u) {
+            bool found = false;
+            for (const auto &m : modes) {
+                if (m.Width == nat_w && m.Height == nat_h) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                D3DDISPLAYMODE nat_dm{};
+                nat_dm.Width       = nat_w;
+                nat_dm.Height      = nat_h;
+                nat_dm.RefreshRate = target_hz;
                 nat_dm.Format      = fmt;
                 modes.push_back(nat_dm);
             }
@@ -1667,6 +2429,29 @@ static void apply_turnip_dxvk_defaults() {
            "d3d9.maxFrameLatency = 1; "
            "d3d9.numBackBuffers = 3",
            0);
+#elif defined(__ANDROID__)
+    {
+        const bool use_turnip = (gta4_android_is_using_turnip && gta4_android_is_using_turnip());
+        setenv("DXVK_CONFIG",
+               use_turnip
+                   ? "dxvk.enableGraphicsPipelineLibrary = False; "
+                     "dxvk.numCompilerThreads = 3; "
+                     "dxvk.trackPipelineLifetime = True; "
+                     "dxvk.maxMemoryBudget = 3072; "
+                     "d3d9.maxAvailableMemory = 2048; "
+                     "d3d9.deferSurfaceCreation = True; "
+                     "d3d9.maxFrameLatency = 2; "
+                     "d3d9.numBackBuffers = 3"
+                   : "dxvk.enableGraphicsPipelineLibrary = True; "
+                     "dxvk.numCompilerThreads = 3; "
+                     "dxvk.trackPipelineLifetime = True; "
+                     "dxvk.maxMemoryBudget = 3072; "
+                     "d3d9.maxAvailableMemory = 2048; "
+                     "d3d9.deferSurfaceCreation = True; "
+                     "d3d9.maxFrameLatency = 2; "
+                     "d3d9.numBackBuffers = 3",
+               0);
+    }
 #else
     setenv("DXVK_CONFIG",
            "dxvk.enableGraphicsPipelineLibrary = False; "
@@ -1692,9 +2477,10 @@ static uint32_t do_hot_recreate_swapchain(IDirect3DDevice9 *dev) {
     HRESULT hr = D3D_OK;
     IDirect3DDevice9Ex *dev_ex = nullptr;
     if (SUCCEEDED(dev->QueryInterface(IID_IDirect3DDevice9Ex, reinterpret_cast<void **>(&dev_ex))) && dev_ex) {
-        D3DPRESENT_PARAMETERS pp = g_last_present_pp;
+        D3DPRESENT_PARAMETERS pp = g_last_real_pp.BackBufferWidth ? g_last_real_pp : g_last_present_pp;
         pp.hDeviceWindow = resolve_guest_hwnd(g_last_guest_dev_hwnd);
         if (pp.BackBufferWidth > 0u && pp.BackBufferHeight > 0u) {
+            release_separated_3d_targets(dev);
             hr = dev_ex->ResetEx(&pp, nullptr);
             if (hr == D3DERR_INVALIDCALL) {
                 /* Non-Ex IDirect3DDevice9 disallows ResetEx while D3DPOOL_DEFAULT MRT/depth
@@ -1704,7 +2490,7 @@ static uint32_t do_hot_recreate_swapchain(IDirect3DDevice9 *dev) {
                 if (SUCCEEDED(dev->GetSwapChain(0, &sc)) && sc) {
                     D3DPRESENT_PARAMETERS cur_pp{};
                     if (SUCCEEDED(sc->GetPresentParameters(&cur_pp))) {
-                        g_last_present_pp = cur_pp;
+                        g_last_real_pp = cur_pp;
                     }
                     sc->Release();
                 }
@@ -1713,7 +2499,10 @@ static uint32_t do_hot_recreate_swapchain(IDirect3DDevice9 *dev) {
                     probe_sc->Release();
                 }
                 hr = D3D_OK;
+            } else if (SUCCEEDED(hr)) {
+                g_last_real_pp = pp;
             }
+            ensure_separated_3d_targets(dev, g_last_present_pp, g_last_real_pp);
         }
         dev_ex->Release();
     } else {
@@ -1766,7 +2555,15 @@ static uint32_t common_present_impl(IDirect3DDevice9 *dev, IDirect3DSwapChain9 *
         }
     }
 
+    /* Flush 3D->Native UI upscale before frame dump and Present() */
+    if (dev && is_3d_scaling_active() && !g_scale.ui_phase_active) {
+        transition_to_ui_phase(dev);
+    }
+
     /* Capture backbuffer BEFORE Present() so D3DSWAPEFFECT_DISCARD preserves rendered frame */
+    if (dev) {
+        pass_dump_on_frame_end(dev, frame_num);
+    }
     if (__builtin_expect(g_has_dump_frames.load(std::memory_order_acquire), 0) && dev) {
         std::vector<std::string> dump_paths;
         {
@@ -1788,27 +2585,35 @@ static uint32_t common_present_impl(IDirect3DDevice9 *dev, IDirect3DSwapChain9 *
     const RGNDATA *dirty = dirty_va ? static_cast<const RGNDATA *>(GTA4_PTR(dirty_va)) : nullptr;
 
     HRESULT hr = D3D_OK;
+    static std::atomic<uint32_t> s_present_diag_logs{0u};
+    const auto t_gate0 = std::chrono::steady_clock::now();
+    if (!call_begin_present()) {
+        dyn_arena_flip(frame_num);
+        return hr_u32(D3D_OK);
+    }
+    const auto t_pres0 = std::chrono::steady_clock::now();
+    g_in_present.fetch_add(1u, std::memory_order_acq_rel);
+    if (sc) hr = sc->Present(src_rect, dst_rect, win, dirty, flags);
+    else    hr = dev->Present(src_rect, dst_rect, win, dirty);
+    g_in_present.fetch_sub(1u, std::memory_order_acq_rel);
+    const auto t_pres1 = std::chrono::steady_clock::now();
+    call_end_present();
+    const auto t_end = std::chrono::steady_clock::now();
+    const double total_ms = std::chrono::duration<double, std::milli>(t_end - t_gate0).count();
+    if (total_ms > 20.0 && s_present_diag_logs.load(std::memory_order_relaxed) < 48u) {
+        s_present_diag_logs.fetch_add(1u, std::memory_order_relaxed);
+        const double begin_ms = std::chrono::duration<double, std::milli>(t_pres0 - t_gate0).count();
+        const double dxvk_ms  = std::chrono::duration<double, std::milli>(t_pres1 - t_pres0).count();
+        const double end_ms   = std::chrono::duration<double, std::milli>(t_end - t_pres1).count();
+        std::fprintf(stderr,
+                     "[PRESENT_DIAG] frame=%u total_ms=%.2f begin_gate_ms=%.2f dxvk_present_ms=%.2f end_gate_ms=%.2f\n",
+                     frame_num, total_ms, begin_ms, dxvk_ms, end_ms);
 #ifdef __ANDROID__
-    if (!call_begin_present()) {
-        dyn_arena_flip(frame_num);
-        return hr_u32(D3D_OK);
-    }
-    g_in_present.fetch_add(1u, std::memory_order_acq_rel);
-    if (sc) hr = sc->Present(src_rect, dst_rect, win, dirty, flags);
-    else    hr = dev->Present(src_rect, dst_rect, win, dirty);
-    g_in_present.fetch_sub(1u, std::memory_order_acq_rel);
-    call_end_present();
-#else
-    if (!call_begin_present()) {
-        dyn_arena_flip(frame_num);
-        return hr_u32(D3D_OK);
-    }
-    g_in_present.fetch_add(1u, std::memory_order_acq_rel);
-    if (sc) hr = sc->Present(src_rect, dst_rect, win, dirty, flags);
-    else    hr = dev->Present(src_rect, dst_rect, win, dirty);
-    g_in_present.fetch_sub(1u, std::memory_order_acq_rel);
-    call_end_present();
+        __android_log_print(ANDROID_LOG_INFO, "GTA4",
+                            "[PRESENT_DIAG] frame=%u total_ms=%.2f begin_gate_ms=%.2f dxvk_present_ms=%.2f end_gate_ms=%.2f",
+                            frame_num, total_ms, begin_ms, dxvk_ms, end_ms);
 #endif
+    }
 
     if (hr == D3DERR_DEVICELOST && dev) {
         g_surface_recreate_pending.store(true, std::memory_order_release);
@@ -1816,6 +2621,40 @@ static uint32_t common_present_impl(IDirect3DDevice9 *dev, IDirect3DSwapChain9 *
     }
 
     dyn_arena_flip(frame_num);
+    if (is_d3d9_diag_enabled()) {
+        uint32_t d = g_d3d9_diag_draws_this_frame.exchange(0u, std::memory_order_acq_rel);
+        if (g_d3d9_diag_capture_frame.load(std::memory_order_acquire)) {
+            std::fprintf(stderr, "[d3d9/diag] End3DFrame(frame=%u draws=%u)\n", frame_num, d);
+            g_d3d9_diag_capture_frame.store(false, std::memory_order_release);
+            g_d3d9_diag_captured_3d.store(true, std::memory_order_release);
+        } else if (d >= 300u && !g_d3d9_diag_captured_3d.load(std::memory_order_acquire)) {
+            g_d3d9_diag_pass_logs.store(0u, std::memory_order_release);
+            g_d3d9_diag_capture_frame.store(true, std::memory_order_release);
+            std::fprintf(stderr, "[d3d9/diag] Start3DFrame(next_after=%u prev_draws=%u)\n", frame_num, d);
+        }
+    }
+    g_scale.ui_phase_active   = false;
+    g_scale.ui_ds_unbound     = false;
+    g_scale.bb_3d_drawn       = false;
+    g_scale.seen_postfx_on_bb = false;
+    g_scale.hud_text_notified = false;
+    if (dev && is_3d_scaling_active() && g_scale.guest_rt0_surf == g_scale.real_bb_surf) {
+        dev->SetRenderTarget(0, g_scale.bb_3d_surf);
+        if (g_scale.guest_ds_surf == g_scale.real_auto_ds_surf && g_scale.ds_3d_surf) {
+            dev->SetDepthStencilSurface(g_scale.ds_3d_surf);
+        }
+        g_scale.cur_rt0_gw = g_scale.guest_w;
+        g_scale.cur_rt0_gh = g_scale.guest_h;
+        g_scale.cur_rt0_pw = g_scale.guest_w;
+        g_scale.cur_rt0_ph = g_scale.guest_h;
+        if (g_scale.has_guest_vp) {
+            dev->SetViewport(&g_scale.guest_vp);
+        }
+        if (g_scale.has_guest_scissor) {
+            dev->SetScissorRect(&g_scale.guest_scissor);
+        }
+        apply_pos_t_viewport(dev, 0u, 0u);
+    }
     return hr_u32(hr);
 }
 
@@ -1896,6 +2735,8 @@ void gta4_dxvk_shutdown(void) {
     leave_render_frame_gate(false);
     g_render_thread_token.store(0u, std::memory_order_release);
     g_bg_streaming_dirty.store(false, std::memory_order_release);
+    pass_dump_release_all();
+    release_separated_3d_targets(nullptr);
     std::vector<IUnknown *> rel_resources;
     std::vector<IUnknown *> rel_devices;
     std::vector<IUnknown *> rel_d3d9;
@@ -2068,7 +2909,15 @@ int gta4_dxvk_direct3d_create9(uint32_t sdk_ver, uint32_t d3d_guest_va) {
     apply_turnip_dxvk_defaults();
     call_ensure_video_init();
 
+#ifdef __ANDROID__
+    if (!ensure_android_dxvk_loaded() || !g_pfn_dxvk_create9) {
+        std::fprintf(stderr, "[d3d9/dxvk] On-demand libdxvk_d3d9.so Direct3DCreate9 unavailable!\n");
+        return 0;
+    }
+    IDirect3D9 *d3d = g_pfn_dxvk_create9(sdk_ver ? sdk_ver : D3D_SDK_VERSION);
+#else
     IDirect3D9 *d3d = Direct3DCreate9(sdk_ver ? sdk_ver : D3D_SDK_VERSION);
+#endif
     if (!d3d) {
         std::fprintf(stderr, "[d3d9/dxvk] Direct3DCreate9(sdk=0x%X) returned NULL!\n", sdk_ver);
         return 0;
@@ -2085,7 +2934,14 @@ uint32_t gta4_dxvk_direct3d_create9_ex(uint32_t sdk_ver, uint32_t d3d_guest_va) 
     call_ensure_video_init();
 
     IDirect3D9Ex *d3d_ex = nullptr;
+#ifdef __ANDROID__
+    if (!ensure_android_dxvk_loaded() || !g_pfn_dxvk_create9_ex) {
+        return hr_u32(E_FAIL);
+    }
+    HRESULT hr = g_pfn_dxvk_create9_ex(sdk_ver ? sdk_ver : D3D_SDK_VERSION, &d3d_ex);
+#else
     HRESULT hr = Direct3DCreate9Ex(sdk_ver ? sdk_ver : D3D_SDK_VERSION, &d3d_ex);
+#endif
     if (FAILED(hr) || !d3d_ex) {
         std::fprintf(stderr, "[d3d9/dxvk] Direct3DCreate9Ex(sdk=0x%X) failed (hr=0x%08X)\n",
                      sdk_ver, hr_u32(hr));
@@ -2149,11 +3005,34 @@ uint32_t gta4_dxvk_d3d9_check_device_format(uint32_t d3d_va, uint32_t adapter, u
     if (check_fmt == GTA4_FOURCC_RAWZ) {
         return hr_u32(D3DERR_NOTAVAILABLE);
     }
+    /* Optional bisection toggle: mask 10-bit MRT RTs so RAGE falls back to A8R8G8B8 G-Buffer RTs */
+    static std::atomic<int> s_no_10bit_rt{-1};
+    int no_10bit = s_no_10bit_rt.load(std::memory_order_acquire);
+    if (__builtin_expect(no_10bit < 0, 0)) {
+        const char *e = std::getenv("GTA4_NO_A2R10G10B10_RT");
+        no_10bit = (e && e[0] == '1') ? 1 : 0;
+        s_no_10bit_rt.store(no_10bit, std::memory_order_release);
+    }
+    if (no_10bit == 1 && (usage & D3DUSAGE_RENDERTARGET) != 0u &&
+        (check_fmt == D3DFMT_A2R10G10B10 || check_fmt == D3DFMT_A2B10G10R10)) {
+        return hr_u32(D3DERR_NOTAVAILABLE);
+    }
     IDirect3D9 *d3d = lookup_as<IDirect3D9>(d3d_va);
     if (!d3d) return hr_u32(D3DERR_INVALIDCALL);
-    return hr_u32(d3d->CheckDeviceFormat(adapter, static_cast<D3DDEVTYPE>(dev_type),
-                                         static_cast<D3DFORMAT>(adapter_fmt), usage,
-                                         static_cast<D3DRESOURCETYPE>(rtype), static_cast<D3DFORMAT>(check_fmt)));
+    HRESULT hr = d3d->CheckDeviceFormat(adapter, static_cast<D3DDEVTYPE>(dev_type),
+                                        static_cast<D3DFORMAT>(adapter_fmt), usage,
+                                        static_cast<D3DRESOURCETYPE>(rtype), static_cast<D3DFORMAT>(check_fmt));
+    if (is_d3d9_diag_enabled()) {
+        if (check_fmt == 111u || check_fmt == 112u || check_fmt == 113u || check_fmt == 114u ||
+            check_fmt == 31u || check_fmt == GTA4_FOURCC_INTZ || check_fmt == GTA4_FOURCC_DF24 ||
+            check_fmt == 0x4C4C554Eu /* NULL */) {
+            if (g_d3d9_diag_res_logs.fetch_add(1u, std::memory_order_relaxed) < 64u) {
+                std::fprintf(stderr, "[d3d9/diag] CheckDeviceFormat(fmt=0x%08X usage=0x%X rtype=%u) -> hr=0x%08X\n",
+                             check_fmt, usage, rtype, hr_u32(hr));
+            }
+        }
+    }
+    return hr_u32(hr);
 }
 
 uint32_t gta4_dxvk_d3d9_check_device_multisample_type(uint32_t d3d_va, uint32_t adapter, uint32_t dev_type, uint32_t surf_fmt, uint32_t windowed, uint32_t ms_type, uint32_t pquality_va) {
@@ -2211,12 +3090,19 @@ static uint32_t create_device_common(IDirect3D9 *d3d, bool is_ex, uint32_t adapt
     g_presented_surface_gen.store(sgen, std::memory_order_release);
 #endif
 
-    D3DPRESENT_PARAMETERS pp{};
+    D3DPRESENT_PARAMETERS guest_pp{};
     uint32_t guest_dev_hwnd = 0;
-    read_guest_pp(pp_va, guest_hwnd, &pp, &guest_dev_hwnd);
+    read_guest_pp(pp_va, guest_hwnd, &guest_pp, &guest_dev_hwnd);
 
     HWND focus_win = resolve_guest_hwnd(guest_hwnd, guest_dev_hwnd);
-    if (!pp.hDeviceWindow) pp.hDeviceWindow = focus_win;
+    if (!guest_pp.hDeviceWindow) guest_pp.hDeviceWindow = focus_win;
+
+    D3DPRESENT_PARAMETERS pp = guest_pp;
+    uint32_t real_ui_w = guest_pp.BackBufferWidth;
+    uint32_t real_ui_h = guest_pp.BackBufferHeight;
+    resolve_native_ui_size(guest_pp.BackBufferWidth, guest_pp.BackBufferHeight, &real_ui_w, &real_ui_h);
+    pp.BackBufferWidth  = real_ui_w;
+    pp.BackBufferHeight = real_ui_h;
 
     const uint32_t mt_flags = behavior_flags | D3DCREATE_MULTITHREADED;
     IDirect3DDevice9 *dev = nullptr;
@@ -2280,24 +3166,35 @@ static uint32_t create_device_common(IDirect3D9 *d3d, bool is_ex, uint32_t adapt
         ext_dev = nullptr;
     }
 
-    write_guest_pp(pp_va, pp, guest_dev_hwnd);
+    guest_pp.Windowed = pp.Windowed;
+    guest_pp.FullScreen_RefreshRateInHz = pp.FullScreen_RefreshRateInHz;
+    guest_pp.MultiSampleType = pp.MultiSampleType;
+    guest_pp.MultiSampleQuality = pp.MultiSampleQuality;
+    guest_pp.BackBufferFormat = pp.BackBufferFormat;
+    guest_pp.BackBufferCount = pp.BackBufferCount;
+    guest_pp.AutoDepthStencilFormat = pp.AutoDepthStencilFormat;
+    write_guest_pp(pp_va, guest_pp, guest_dev_hwnd);
     uint32_t dev_va = wrap_new_obj(dev, GTA4_D3D9_KIND_DEVICE,
-                                   pp.BackBufferWidth, pp.BackBufferHeight,
-                                   static_cast<uint32_t>(pp.BackBufferFormat),
+                                   guest_pp.BackBufferWidth, guest_pp.BackBufferHeight,
+                                   static_cast<uint32_t>(guest_pp.BackBufferFormat),
                                    0, guest_hwnd);
     {
         std::lock_guard<std::recursive_mutex> lk(g_mtx);
         g_active_device.store(dev, std::memory_order_release);
         g_active_device_va.store(dev_va, std::memory_order_release);
         g_active_ext_dev.store(ext_dev, std::memory_order_release);
-        g_last_present_pp = pp;
+        g_last_present_pp = guest_pp;
+        g_last_real_pp = pp;
         g_last_guest_dev_hwnd = guest_dev_hwnd ? guest_dev_hwnd : guest_hwnd;
     }
     dyn_arena_ensure_init();
+    ensure_separated_3d_targets(dev, guest_pp, pp);
     note_render_thread(false);
     *out_dev_va = dev_va;
-    std::fprintf(stderr, "[d3d9/dxvk] IDirect3D9::CreateDevice(guest_hwnd=0x%08X -> native=%p, %ux%u, fmt=%u, win=%d) -> real %p (guest 0x%08X)\n",
-                 guest_hwnd, static_cast<void *>(focus_win), pp.BackBufferWidth, pp.BackBufferHeight,
+    std::fprintf(stderr, "[d3d9/dxvk] IDirect3D9::CreateDevice(guest_hwnd=0x%08X -> native=%p, guest=%ux%u swap=%ux%u, fmt=%u, win=%d) -> real %p (guest 0x%08X)\n",
+                 guest_hwnd, static_cast<void *>(focus_win),
+                 guest_pp.BackBufferWidth, guest_pp.BackBufferHeight,
+                 pp.BackBufferWidth, pp.BackBufferHeight,
                  static_cast<uint32_t>(pp.BackBufferFormat), pp.Windowed,
                  static_cast<void *>(dev), dev_va);
     return hr_u32(D3D_OK);
@@ -2392,7 +3289,12 @@ uint32_t gta4_dxvk_sc_get_back_buffer(uint32_t sc_va, uint32_t backbuf, uint32_t
     if (SUCCEEDED(hr) && surf) {
         D3DSURFACE_DESC d{};
         surf->GetDesc(&d);
-        *out_surf_va = wrap_real_obj(surf, GTA4_D3D9_KIND_SURFACE, d.Width, d.Height,
+        uint32_t rw = d.Width, rh = d.Height;
+        if (is_3d_scaling_active() && (surf == g_scale.real_bb_surf || surf == g_scale.real_auto_ds_surf)) {
+            rw = g_scale.guest_w;
+            rh = g_scale.guest_h;
+        }
+        *out_surf_va = wrap_real_obj(surf, GTA4_D3D9_KIND_SURFACE, rw, rh,
                                      static_cast<uint32_t>(d.Format), 0, 0, d.Usage, false, sc_va);
     } else {
         *out_surf_va = 0u;
@@ -2415,7 +3317,11 @@ uint32_t gta4_dxvk_sc_get_display_mode(uint32_t sc_va, uint32_t pmode_va) {
     D3DDISPLAYMODE dm{};
     HRESULT hr = sc->GetDisplayMode(&dm);
     if (SUCCEEDED(hr)) {
-        if (dm.RefreshRate == 0u) dm.RefreshRate = 60u;
+        if (dm.RefreshRate == 0u) dm.RefreshRate = resolve_android_target_hz();
+        if (is_3d_scaling_active()) {
+            dm.Width  = g_scale.guest_w;
+            dm.Height = g_scale.guest_h;
+        }
         std::memcpy(GTA4_PTR(pmode_va), &dm, sizeof(dm));
     }
     return hr_u32(hr);
@@ -2435,7 +3341,13 @@ uint32_t gta4_dxvk_sc_get_present_parameters(uint32_t sc_va, uint32_t pp_va) {
     if (!sc || !pp_va) return hr_u32(D3DERR_INVALIDCALL);
     D3DPRESENT_PARAMETERS pp{};
     HRESULT hr = sc->GetPresentParameters(&pp);
-    if (SUCCEEDED(hr)) write_guest_pp(pp_va, pp, g_last_guest_dev_hwnd);
+    if (SUCCEEDED(hr)) {
+        if (is_3d_scaling_active()) {
+            pp.BackBufferWidth  = g_scale.guest_w;
+            pp.BackBufferHeight = g_scale.guest_h;
+        }
+        write_guest_pp(pp_va, pp, g_last_guest_dev_hwnd);
+    }
     return hr_u32(hr);
 }
 
@@ -2484,7 +3396,11 @@ uint32_t gta4_dxvk_dev_get_display_mode(uint32_t dev_va, uint32_t swapchain, uin
     D3DDISPLAYMODE dm{};
     HRESULT hr = dev->GetDisplayMode(swapchain, &dm);
     if (SUCCEEDED(hr)) {
-        if (dm.RefreshRate == 0u) dm.RefreshRate = 60u;
+        if (dm.RefreshRate == 0u) dm.RefreshRate = resolve_android_target_hz();
+        if (swapchain == 0u && is_3d_scaling_active()) {
+            dm.Width  = g_scale.guest_w;
+            dm.Height = g_scale.guest_h;
+        }
         std::memcpy(GTA4_PTR(pmode_va), &dm, sizeof(dm));
     }
     return hr_u32(hr);
@@ -2511,9 +3427,16 @@ uint32_t gta4_dxvk_dev_reset(uint32_t dev_va, uint32_t pp_va) {
     ObjEntry e;
     if (!lookup_entry(dev_va, &e) || !e.ptr || !pp_va) return hr_u32(D3DERR_INVALIDCALL);
     IDirect3DDevice9 *dev = static_cast<IDirect3DDevice9 *>(e.ptr);
-    D3DPRESENT_PARAMETERS pp{};
+    D3DPRESENT_PARAMETERS guest_pp{};
     uint32_t guest_dev_hwnd = 0;
-    read_guest_pp(pp_va, e.guest_focus_hwnd, &pp, &guest_dev_hwnd);
+    read_guest_pp(pp_va, e.guest_focus_hwnd, &guest_pp, &guest_dev_hwnd);
+    D3DPRESENT_PARAMETERS pp = guest_pp;
+    uint32_t real_ui_w = guest_pp.BackBufferWidth;
+    uint32_t real_ui_h = guest_pp.BackBufferHeight;
+    resolve_native_ui_size(guest_pp.BackBufferWidth, guest_pp.BackBufferHeight, &real_ui_w, &real_ui_h);
+    pp.BackBufferWidth  = real_ui_w;
+    pp.BackBufferHeight = real_ui_h;
+    release_separated_3d_targets(dev);
     HRESULT hr = dev->Reset(&pp);
     if (FAILED(hr) && !pp.Windowed) {
         pp.Windowed = TRUE;
@@ -2521,9 +3444,16 @@ uint32_t gta4_dxvk_dev_reset(uint32_t dev_va, uint32_t pp_va) {
         hr = dev->Reset(&pp);
     }
     if (SUCCEEDED(hr)) {
-        g_last_present_pp = pp;
+        guest_pp.Windowed = pp.Windowed;
+        guest_pp.FullScreen_RefreshRateInHz = pp.FullScreen_RefreshRateInHz;
+        guest_pp.BackBufferFormat = pp.BackBufferFormat;
+        guest_pp.BackBufferCount = pp.BackBufferCount;
+        guest_pp.AutoDepthStencilFormat = pp.AutoDepthStencilFormat;
+        g_last_present_pp = guest_pp;
+        g_last_real_pp = pp;
         g_last_guest_dev_hwnd = guest_dev_hwnd ? guest_dev_hwnd : e.guest_focus_hwnd;
-        write_guest_pp(pp_va, pp, guest_dev_hwnd);
+        write_guest_pp(pp_va, guest_pp, guest_dev_hwnd);
+        ensure_separated_3d_targets(dev, guest_pp, pp);
     }
     return hr_u32(hr);
 }
@@ -2543,7 +3473,13 @@ uint32_t gta4_dxvk_dev_get_back_buffer(uint32_t dev_va, uint32_t swapchain, uint
     if (SUCCEEDED(hr) && surf) {
         D3DSURFACE_DESC d{};
         surf->GetDesc(&d);
-        *out_surf_va = wrap_real_obj(surf, GTA4_D3D9_KIND_SURFACE, d.Width, d.Height, static_cast<uint32_t>(d.Format), 0, 0, d.Usage);
+        uint32_t rw = d.Width, rh = d.Height;
+        if (swapchain == 0u && is_3d_scaling_active() &&
+            (surf == g_scale.real_bb_surf || surf == g_scale.real_auto_ds_surf)) {
+            rw = g_scale.guest_w;
+            rh = g_scale.guest_h;
+        }
+        *out_surf_va = wrap_real_obj(surf, GTA4_D3D9_KIND_SURFACE, rw, rh, static_cast<uint32_t>(d.Format), 0, 0, d.Usage);
     } else {
         *out_surf_va = 0;
     }
@@ -2578,7 +3514,15 @@ uint32_t gta4_dxvk_dev_create_texture(uint32_t dev_va, uint32_t w, uint32_t h, u
     HRESULT hr = dev->CreateTexture(w, h, levels, usage, static_cast<D3DFORMAT>(fmt),
                                     static_cast<D3DPOOL>(pool), &tex, nullptr);
     if (SUCCEEDED(hr) && tex) {
-        *out_tex_va = wrap_new_obj(tex, GTA4_D3D9_KIND_TEXTURE, w, h, fmt, 0, 0, usage);
+        *out_tex_va = wrap_new_obj(tex, GTA4_D3D9_KIND_TEXTURE, w, h, fmt, 0, 0, usage, 0);
+        if (is_d3d9_diag_enabled() && (usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL)) != 0u) {
+            std::fprintf(stderr, "[d3d9/rt_census] kind=TEX_RT_DS %ux%u lv=%u fmt=0x%08X usage=0x%X\n",
+                         w, h, levels, fmt, usage);
+            if (g_d3d9_diag_res_logs.fetch_add(1u, std::memory_order_relaxed) < 64u) {
+                std::fprintf(stderr, "[d3d9/diag] CreateTexture(%ux%u lv=%u usage=0x%X fmt=0x%08X) -> va=0x%08X\n",
+                             w, h, levels, usage, fmt, *out_tex_va);
+            }
+        }
     } else {
         *out_tex_va = 0;
     }
@@ -2661,7 +3605,14 @@ uint32_t gta4_dxvk_dev_create_render_target(uint32_t dev_va, uint32_t w, uint32_
                                          static_cast<D3DMULTISAMPLE_TYPE>(ms_type), ms_qual,
                                          effective_lockable, &surf, nullptr);
     if (SUCCEEDED(hr) && surf) {
-        *out_surf_va = wrap_new_obj(surf, GTA4_D3D9_KIND_SURFACE, w, h, fmt, 0, 0, D3DUSAGE_RENDERTARGET);
+        *out_surf_va = wrap_new_obj(surf, GTA4_D3D9_KIND_SURFACE, w, h, fmt, 0, 0, D3DUSAGE_RENDERTARGET, 0);
+        if (is_d3d9_diag_enabled()) {
+            std::fprintf(stderr, "[d3d9/rt_census] kind=RT %ux%u fmt=0x%08X ms=%u\n", w, h, fmt, ms_type);
+            if (g_d3d9_diag_res_logs.fetch_add(1u, std::memory_order_relaxed) < 64u) {
+                std::fprintf(stderr, "[d3d9/diag] CreateRenderTarget(%ux%u fmt=0x%08X ms=%u) -> va=0x%08X\n",
+                             w, h, fmt, ms_type, *out_surf_va);
+            }
+        }
     } else {
         *out_surf_va = 0;
     }
@@ -2674,10 +3625,12 @@ uint32_t gta4_dxvk_dev_create_depth_stencil_surface(uint32_t dev_va, uint32_t w,
     DxvkDeviceLockGuard dev_lock;
     IDirect3DDevice9 *dev = lookup_as<IDirect3DDevice9>(dev_va);
     if (!dev || !out_surf_va) return hr_u32(D3DERR_INVALIDCALL);
+    const char *pres_ds = std::getenv("GTA4_DXVK_PRESERVE_DS");
     BOOL effective_discard = static_cast<BOOL>(discard);
-    if (fmt == static_cast<uint32_t>(D3DFMT_D24S8) ||
-        fmt == static_cast<uint32_t>(D3DFMT_D24X8) ||
-        fmt == static_cast<uint32_t>(D3DFMT_D16)) {
+    if (!(pres_ds && pres_ds[0] == '1') &&
+        (fmt == static_cast<uint32_t>(D3DFMT_D24S8) ||
+         fmt == static_cast<uint32_t>(D3DFMT_D24X8) ||
+         fmt == static_cast<uint32_t>(D3DFMT_D16))) {
         effective_discard = TRUE;
     }
     IDirect3DSurface9 *surf = nullptr;
@@ -2685,7 +3638,14 @@ uint32_t gta4_dxvk_dev_create_depth_stencil_surface(uint32_t dev_va, uint32_t w,
                                                 static_cast<D3DMULTISAMPLE_TYPE>(ms_type), ms_qual,
                                                 effective_discard, &surf, nullptr);
     if (SUCCEEDED(hr) && surf) {
-        *out_surf_va = wrap_new_obj(surf, GTA4_D3D9_KIND_SURFACE, w, h, fmt, 0, 0, D3DUSAGE_DEPTHSTENCIL);
+        *out_surf_va = wrap_new_obj(surf, GTA4_D3D9_KIND_SURFACE, w, h, fmt, 0, 0, D3DUSAGE_DEPTHSTENCIL, 0);
+        if (is_d3d9_diag_enabled()) {
+            std::fprintf(stderr, "[d3d9/rt_census] kind=DS %ux%u fmt=0x%08X discard=%d\n", w, h, fmt, effective_discard ? 1 : 0);
+            if (g_d3d9_diag_res_logs.fetch_add(1u, std::memory_order_relaxed) < 64u) {
+                std::fprintf(stderr, "[d3d9/diag] CreateDS(%ux%u fmt=0x%08X discard=%d) -> va=0x%08X\n",
+                             w, h, fmt, effective_discard ? 1 : 0, *out_surf_va);
+            }
+        }
     } else {
         *out_surf_va = 0;
     }
@@ -2830,8 +3790,29 @@ uint32_t gta4_dxvk_dev_stretch_rect(uint32_t dev_va, uint32_t src_surf, uint32_t
     if (!dev) return hr_u32(D3DERR_INVALIDCALL);
     IDirect3DSurface9 *s = lookup_as<IDirect3DSurface9>(src_surf);
     IDirect3DSurface9 *d = lookup_as<IDirect3DSurface9>(dst_surf);
+    const bool scaling_active = is_3d_scaling_active();
+    if (scaling_active && !g_scale.ui_phase_active) {
+        if (s == g_scale.real_bb_surf) s = g_scale.bb_3d_surf;
+        if (d == g_scale.real_bb_surf) {
+            d = g_scale.bb_3d_surf;
+            g_scale.bb_3d_drawn = true;
+        }
+    }
     const RECT *sr = src_rect_va ? static_cast<const RECT *>(GTA4_PTR(src_rect_va)) : nullptr;
     const RECT *dr = dst_rect_va ? static_cast<const RECT *>(GTA4_PTR(dst_rect_va)) : nullptr;
+    RECT scaled_sr{}, scaled_dr{};
+    if (scaling_active && g_scale.ui_phase_active) {
+        if (sr && s == g_scale.real_bb_surf) {
+            scale_rect_dims(*sr, g_scale.guest_w, g_scale.guest_h,
+                            g_scale.native_ui_w, g_scale.native_ui_h, &scaled_sr);
+            sr = &scaled_sr;
+        }
+        if (dr && d == g_scale.real_bb_surf) {
+            scale_rect_dims(*dr, g_scale.guest_w, g_scale.guest_h,
+                            g_scale.native_ui_w, g_scale.native_ui_h, &scaled_dr);
+            dr = &scaled_dr;
+        }
+    }
     HRESULT hr = dev->StretchRect(s, sr, d, dr, static_cast<D3DTEXTUREFILTERTYPE>(filter));
     if (SUCCEEDED(hr) && dst_surf) {
         std::lock_guard<std::recursive_mutex> lk(g_mtx);
@@ -2844,7 +3825,17 @@ uint32_t gta4_dxvk_dev_color_fill(uint32_t dev_va, uint32_t surf, uint32_t rect_
     IDirect3DDevice9 *dev = lookup_as<IDirect3DDevice9>(dev_va);
     if (!dev) return hr_u32(D3DERR_INVALIDCALL);
     IDirect3DSurface9 *s = lookup_as<IDirect3DSurface9>(surf);
+    if (is_3d_scaling_active() && !g_scale.ui_phase_active && s == g_scale.real_bb_surf) {
+        s = g_scale.bb_3d_surf;
+        g_scale.bb_3d_drawn = true;
+    }
     const RECT *r = rect_va ? static_cast<const RECT *>(GTA4_PTR(rect_va)) : nullptr;
+    RECT scaled_r{};
+    if (r && s == g_scale.real_bb_surf && is_3d_scaling_active() && g_scale.ui_phase_active) {
+        scale_rect_dims(*r, g_scale.guest_w, g_scale.guest_h,
+                        g_scale.native_ui_w, g_scale.native_ui_h, &scaled_r);
+        r = &scaled_r;
+    }
     HRESULT hr = dev->ColorFill(s, r, static_cast<D3DCOLOR>(color));
     if (SUCCEEDED(hr) && surf) {
         std::lock_guard<std::recursive_mutex> lk(g_mtx);
@@ -2860,7 +3851,67 @@ uint32_t gta4_dxvk_dev_set_render_target(uint32_t dev_va, uint32_t rt_idx, uint3
     if (rt_idx == 0u && surf_va == 0u) return hr_u32(D3DERR_INVALIDCALL);
     IDirect3DSurface9 *s = surf_va ? lookup_as<IDirect3DSurface9>(surf_va) : nullptr;
     if (surf_va != 0u && !s) return hr_u32(D3DERR_INVALIDCALL);
-    return hr_u32(dev->SetRenderTarget(rt_idx, s));
+    IDirect3DSurface9 *real_target = s;
+    if (rt_idx == 0u) {
+        g_scale.guest_rt0_surf = s;
+        g_scale.has_guest_vp   = false;
+        uint32_t gw = 0u, gh = 0u, pw = 0u, ph = 0u;
+        bool use_post_override = false;
+        if (s && s == g_scale.real_bb_surf) {
+            gw = g_scale.guest_w;
+            gh = g_scale.guest_h;
+            if (is_3d_scaling_active()) {
+                if (!g_scale.ui_phase_active) {
+                    real_target = g_scale.bb_3d_surf;
+                    pw = g_scale.guest_w;
+                    ph = g_scale.guest_h;
+                } else {
+                    pw = g_scale.native_ui_w;
+                    ph = g_scale.native_ui_h;
+                    use_post_override = true;
+                }
+            } else {
+                pw = g_scale.guest_w;
+                ph = g_scale.guest_h;
+            }
+        }
+        g_scale.cur_rt0_gw = gw;
+        g_scale.cur_rt0_gh = gh;
+        g_scale.cur_rt0_pw = pw;
+        g_scale.cur_rt0_ph = ph;
+        if (is_d3d9_diag_enabled() && g_d3d9_diag_capture_frame.load(std::memory_order_relaxed)) {
+            uint32_t n = g_d3d9_diag_pass_logs.fetch_add(1u, std::memory_order_relaxed);
+            if (n < 160u) {
+                ObjEntry e{};
+                bool ok = surf_va ? lookup_entry(surf_va, &e) : false;
+                std::fprintf(stderr, "[d3d9/diag] SetRT(0, va=0x%08X %ux%u fmt=0x%08X -> phys=%ux%u d=%u)\n",
+                             surf_va, ok ? e.width : 0u, ok ? e.height : 0u, ok ? e.format : 0u, pw, ph,
+                             g_d3d9_diag_draws_this_frame.load(std::memory_order_relaxed));
+            }
+        }
+        HRESULT hr = dev->SetRenderTarget(0, real_target);
+        if (SUCCEEDED(hr)) {
+            pass_dump_record_rt(dev, 0u, real_target);
+            apply_pos_t_viewport(dev, use_post_override ? g_scale.guest_w : 0u,
+                                      use_post_override ? g_scale.guest_h : 0u);
+        }
+        return hr_u32(hr);
+    }
+    if (is_d3d9_diag_enabled() && g_d3d9_diag_capture_frame.load(std::memory_order_relaxed)) {
+        uint32_t n = g_d3d9_diag_pass_logs.fetch_add(1u, std::memory_order_relaxed);
+        if (n < 160u) {
+            ObjEntry e{};
+            bool ok = surf_va ? lookup_entry(surf_va, &e) : false;
+            std::fprintf(stderr, "[d3d9/diag] SetRT(%u, va=0x%08X %ux%u fmt=0x%08X d=%u)\n",
+                         rt_idx, surf_va, ok ? e.width : 0u, ok ? e.height : 0u, ok ? e.format : 0u,
+                         g_d3d9_diag_draws_this_frame.load(std::memory_order_relaxed));
+        }
+    }
+    HRESULT hr = dev->SetRenderTarget(rt_idx, real_target);
+    if (SUCCEEDED(hr)) {
+        pass_dump_record_rt(dev, rt_idx, real_target);
+    }
+    return hr_u32(hr);
 }
 
 uint32_t gta4_dxvk_dev_get_render_target(uint32_t dev_va, uint32_t rt_idx, uint32_t *out_surf_va) {
@@ -2869,9 +3920,20 @@ uint32_t gta4_dxvk_dev_get_render_target(uint32_t dev_va, uint32_t rt_idx, uint3
     IDirect3DSurface9 *surf = nullptr;
     HRESULT hr = dev->GetRenderTarget(rt_idx, &surf);
     if (SUCCEEDED(hr) && surf) {
+        if (rt_idx == 0u && surf == g_scale.bb_3d_surf && g_scale.real_bb_surf) {
+            surf->Release();
+            surf = g_scale.real_bb_surf;
+            surf->AddRef();
+        }
         D3DSURFACE_DESC d{};
         surf->GetDesc(&d);
-        *out_surf_va = wrap_real_obj(surf, GTA4_D3D9_KIND_SURFACE, d.Width, d.Height, static_cast<uint32_t>(d.Format));
+        uint32_t gw = d.Width, gh = d.Height;
+        if (is_3d_scaling_active() && (surf == g_scale.real_bb_surf || surf == g_scale.real_auto_ds_surf)) {
+            gw = g_scale.guest_w;
+            gh = g_scale.guest_h;
+        }
+        *out_surf_va = wrap_real_obj(surf, GTA4_D3D9_KIND_SURFACE, gw, gh,
+                                     static_cast<uint32_t>(d.Format));
     } else {
         *out_surf_va = 0;
     }
@@ -2883,7 +3945,27 @@ uint32_t gta4_dxvk_dev_set_depth_stencil_surface(uint32_t dev_va, uint32_t surf_
     IDirect3DDevice9 *dev = lookup_as<IDirect3DDevice9>(dev_va);
     if (!dev) return hr_u32(D3DERR_INVALIDCALL);
     IDirect3DSurface9 *s = surf_va ? lookup_as<IDirect3DSurface9>(surf_va) : nullptr;
-    return hr_u32(dev->SetDepthStencilSurface(s));
+    g_scale.guest_ds_surf = s;
+    IDirect3DSurface9 *real_ds = s;
+    if (s && s == g_scale.real_auto_ds_surf &&
+        is_3d_scaling_active() && !g_scale.ui_phase_active && g_scale.ds_3d_surf) {
+        real_ds = g_scale.ds_3d_surf;
+    }
+    if (is_d3d9_diag_enabled() && g_d3d9_diag_capture_frame.load(std::memory_order_relaxed)) {
+        uint32_t n = g_d3d9_diag_pass_logs.fetch_add(1u, std::memory_order_relaxed);
+        if (n < 160u) {
+            ObjEntry e{};
+            bool ok = surf_va ? lookup_entry(surf_va, &e) : false;
+            std::fprintf(stderr, "[d3d9/diag] SetDS(va=0x%08X %ux%u fmt=0x%08X d=%u)\n",
+                         surf_va, ok ? e.width : 0u, ok ? e.height : 0u, ok ? e.format : 0u,
+                         g_d3d9_diag_draws_this_frame.load(std::memory_order_relaxed));
+        }
+    }
+    HRESULT hr = dev->SetDepthStencilSurface(real_ds);
+    if (SUCCEEDED(hr)) {
+        pass_dump_record_ds(dev, real_ds);
+    }
+    return hr_u32(hr);
 }
 
 uint32_t gta4_dxvk_dev_get_depth_stencil_surface(uint32_t dev_va, uint32_t *out_surf_va) {
@@ -2892,9 +3974,20 @@ uint32_t gta4_dxvk_dev_get_depth_stencil_surface(uint32_t dev_va, uint32_t *out_
     IDirect3DSurface9 *surf = nullptr;
     HRESULT hr = dev->GetDepthStencilSurface(&surf);
     if (SUCCEEDED(hr) && surf) {
+        if (surf == g_scale.ds_3d_surf && g_scale.real_auto_ds_surf) {
+            surf->Release();
+            surf = g_scale.real_auto_ds_surf;
+            surf->AddRef();
+        }
         D3DSURFACE_DESC d{};
         surf->GetDesc(&d);
-        *out_surf_va = wrap_real_obj(surf, GTA4_D3D9_KIND_SURFACE, d.Width, d.Height, static_cast<uint32_t>(d.Format));
+        uint32_t gw = d.Width, gh = d.Height;
+        if (is_3d_scaling_active() && (surf == g_scale.real_bb_surf || surf == g_scale.real_auto_ds_surf)) {
+            gw = g_scale.guest_w;
+            gh = g_scale.guest_h;
+        }
+        *out_surf_va = wrap_real_obj(surf, GTA4_D3D9_KIND_SURFACE, gw, gh,
+                                     static_cast<uint32_t>(d.Format));
     } else {
         *out_surf_va = 0;
     }
@@ -2936,7 +4029,42 @@ uint32_t gta4_dxvk_dev_clear(uint32_t dev_va, uint32_t count, uint32_t rects_va,
     enter_render_frame_gate(false);
     IDirect3DDevice9 *dev = lookup_as<IDirect3DDevice9>(dev_va);
     if (!dev) return hr_u32(D3D_OK);
+    if ((flags & D3DCLEAR_TARGET) != 0u && is_3d_scaling_active() &&
+        !g_scale.ui_phase_active && g_scale.guest_rt0_surf == g_scale.real_bb_surf) {
+        g_scale.bb_3d_drawn = true;
+    }
+    if (g_scale.ui_phase_active && g_scale.ui_ds_unbound &&
+        (flags & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL)) != 0u &&
+        g_scale.guest_ds_surf == g_scale.real_auto_ds_surf && g_scale.real_auto_ds_surf) {
+        dev->SetDepthStencilSurface(g_scale.real_auto_ds_surf);
+        g_scale.ui_ds_unbound = false;
+    }
     const D3DRECT *rects = (count && rects_va) ? static_cast<const D3DRECT *>(GTA4_PTR(rects_va)) : nullptr;
+    std::vector<D3DRECT> scaled_rects;
+    if (rects && count > 0u &&
+        g_scale.cur_rt0_gw > 0u && g_scale.cur_rt0_pw > 0u &&
+        (g_scale.cur_rt0_gw != g_scale.cur_rt0_pw || g_scale.cur_rt0_gh != g_scale.cur_rt0_ph)) {
+        scaled_rects.resize(count);
+        for (uint32_t i = 0u; i < count; ++i) {
+            RECT r_in{ rects[i].x1, rects[i].y1, rects[i].x2, rects[i].y2 };
+            RECT r_out{};
+            scale_rect_dims(r_in, g_scale.cur_rt0_gw, g_scale.cur_rt0_gh,
+                            g_scale.cur_rt0_pw, g_scale.cur_rt0_ph, &r_out);
+            scaled_rects[i] = { r_out.left, r_out.top, r_out.right, r_out.bottom };
+        }
+        rects = scaled_rects.data();
+    }
+    if (is_d3d9_diag_enabled() && g_d3d9_diag_capture_frame.load(std::memory_order_relaxed)) {
+        uint32_t n = g_d3d9_diag_pass_logs.fetch_add(1u, std::memory_order_relaxed);
+        if (n < 160u) {
+            std::fprintf(stderr, "[d3d9/diag] Clear(flags=0x%X col=0x%08X z=%.3f st=%u d=%u)\n",
+                         flags, color, z, stencil,
+                         g_d3d9_diag_draws_this_frame.load(std::memory_order_relaxed));
+        }
+    }
+    if (pass_dump_is_enabled() && g_pass_dump.active) {
+        g_pass_dump.clear_cnt += 1u;
+    }
     return hr_u32(dev->Clear(count, rects, flags, static_cast<D3DCOLOR>(color), z, stencil));
 }
 
@@ -2967,12 +4095,22 @@ uint32_t gta4_dxvk_dev_get_transform(uint32_t dev_va, uint32_t state, uint32_t m
 uint32_t gta4_dxvk_dev_set_viewport_host(uint32_t dev_va, const void *vp_host) {
     IDirect3DDevice9 *dev = lookup_as<IDirect3DDevice9>(dev_va);
     if (!dev || !vp_host) return hr_u32(D3DERR_INVALIDCALL);
-    return hr_u32(dev->SetViewport(static_cast<const D3DVIEWPORT9 *>(vp_host)));
+    const D3DVIEWPORT9 *in_vp = static_cast<const D3DVIEWPORT9 *>(vp_host);
+    g_scale.guest_vp = *in_vp;
+    g_scale.has_guest_vp = true;
+    D3DVIEWPORT9 scaled_vp{};
+    scale_vp_to_cur_rt0(*in_vp, &scaled_vp);
+    return hr_u32(dev->SetViewport(&scaled_vp));
 }
 
 uint32_t gta4_dxvk_dev_get_viewport_host(uint32_t dev_va, void *vp_host) {
     IDirect3DDevice9 *dev = lookup_as<IDirect3DDevice9>(dev_va);
     if (!dev || !vp_host) return hr_u32(D3DERR_INVALIDCALL);
+    if (g_scale.has_guest_vp && g_scale.cur_rt0_gw > 0u &&
+        (g_scale.cur_rt0_gw != g_scale.cur_rt0_pw || g_scale.cur_rt0_gh != g_scale.cur_rt0_ph)) {
+        std::memcpy(vp_host, &g_scale.guest_vp, sizeof(D3DVIEWPORT9));
+        return hr_u32(D3D_OK);
+    }
     D3DVIEWPORT9 vp{};
     HRESULT hr = dev->GetViewport(&vp);
     if (SUCCEEDED(hr)) std::memcpy(vp_host, &vp, sizeof(vp));
@@ -2990,12 +4128,23 @@ uint32_t gta4_dxvk_dev_get_viewport(uint32_t dev_va, uint32_t vp_va) {
 uint32_t gta4_dxvk_dev_set_scissor_rect_host(uint32_t dev_va, const void *rect_host) {
     IDirect3DDevice9 *dev = lookup_as<IDirect3DDevice9>(dev_va);
     if (!dev || !rect_host) return hr_u32(D3DERR_INVALIDCALL);
-    return hr_u32(dev->SetScissorRect(static_cast<const RECT *>(rect_host)));
+    const RECT *in_r = static_cast<const RECT *>(rect_host);
+    g_scale.guest_scissor = *in_r;
+    g_scale.has_guest_scissor = true;
+    RECT scaled_r{};
+    scale_rect_dims(*in_r, g_scale.cur_rt0_gw, g_scale.cur_rt0_gh,
+                    g_scale.cur_rt0_pw, g_scale.cur_rt0_ph, &scaled_r);
+    return hr_u32(dev->SetScissorRect(&scaled_r));
 }
 
 uint32_t gta4_dxvk_dev_get_scissor_rect_host(uint32_t dev_va, void *rect_host) {
     IDirect3DDevice9 *dev = lookup_as<IDirect3DDevice9>(dev_va);
     if (!dev || !rect_host) return hr_u32(D3DERR_INVALIDCALL);
+    if (g_scale.has_guest_scissor && g_scale.cur_rt0_gw > 0u &&
+        (g_scale.cur_rt0_gw != g_scale.cur_rt0_pw || g_scale.cur_rt0_gh != g_scale.cur_rt0_ph)) {
+        std::memcpy(rect_host, &g_scale.guest_scissor, sizeof(RECT));
+        return hr_u32(D3D_OK);
+    }
     RECT r{};
     HRESULT hr = dev->GetScissorRect(&r);
     if (SUCCEEDED(hr)) std::memcpy(rect_host, &r, sizeof(r));
@@ -3040,6 +4189,17 @@ uint32_t gta4_dxvk_dev_get_clip_plane(uint32_t dev_va, uint32_t idx, uint32_t pl
 uint32_t gta4_dxvk_dev_set_render_state(uint32_t dev_va, uint32_t state, uint32_t value) {
     IDirect3DDevice9 *dev = lookup_as<IDirect3DDevice9>(dev_va);
     if (!dev) return hr_u32(D3D_OK);
+    if (state == static_cast<uint32_t>(D3DRS_ZENABLE)) {
+        g_scale.guest_zenable = (value != 0u);
+    } else if (state == static_cast<uint32_t>(D3DRS_STENCILENABLE)) {
+        g_scale.guest_stencil_enable = (value != 0u);
+    }
+    if (g_scale.ui_phase_active && g_scale.ui_ds_unbound &&
+        (g_scale.guest_zenable || g_scale.guest_stencil_enable) &&
+        g_scale.guest_ds_surf == g_scale.real_auto_ds_surf && g_scale.real_auto_ds_surf) {
+        dev->SetDepthStencilSurface(g_scale.real_auto_ds_surf);
+        g_scale.ui_ds_unbound = false;
+    }
     return hr_u32(dev->SetRenderState(static_cast<D3DRENDERSTATETYPE>(state), value));
 }
 
@@ -3090,6 +4250,14 @@ uint32_t gta4_dxvk_dev_get_texture(uint32_t dev_va, uint32_t stage, uint32_t *ou
 uint32_t gta4_dxvk_dev_set_texture(uint32_t dev_va, uint32_t stage, uint32_t tex_va) {
     IDirect3DDevice9 *dev = lookup_as<IDirect3DDevice9>(dev_va);
     if (!dev) return hr_u32(D3D_OK);
+    if (tex_va && is_3d_scaling_active() && !g_scale.ui_phase_active &&
+        g_scale.guest_rt0_surf == g_scale.real_bb_surf) {
+        ObjSlot *ts = lookup_slot(tex_va);
+        if (ts && (ts->usage & D3DUSAGE_RENDERTARGET) != 0u &&
+            ts->width >= (g_scale.guest_w / 2u) && ts->height >= (g_scale.guest_h / 2u)) {
+            g_scale.seen_postfx_on_bb = true;
+        }
+    }
     IDirect3DBaseTexture9 *tex = lookup_as<IDirect3DBaseTexture9>(tex_va);
     return hr_u32(dev->SetTexture(stage, tex));
 }
@@ -3140,6 +4308,26 @@ uint32_t gta4_dxvk_dev_set_vertex_declaration(uint32_t dev_va, uint32_t decl_va)
     IDirect3DDevice9 *dev = lookup_as<IDirect3DDevice9>(dev_va);
     if (!dev) return hr_u32(D3D_OK);
     IDirect3DVertexDeclaration9 *decl = lookup_as<IDirect3DVertexDeclaration9>(decl_va);
+    if (pass_dump_is_enabled() && !g_pass_dump.done) {
+        if (decl) {
+            D3DVERTEXELEMENT9 elems[32]{};
+            UINT n = 32;
+            if (SUCCEEDED(decl->GetDeclaration(elems, &n))) {
+                std::string s;
+                for (UINT i = 0; i < n && elems[i].Stream != 0xFF; ++i) {
+                    if (!s.empty()) s.push_back(',');
+                    char buf[24];
+                    std::snprintf(buf, sizeof(buf), "u%u:t%u", elems[i].Usage, elems[i].Type);
+                    s += buf;
+                }
+                g_pass_dump.last_vdecl = s.empty() ? "empty" : s;
+            } else {
+                g_pass_dump.last_vdecl = "err";
+            }
+        } else {
+            g_pass_dump.last_vdecl = "null";
+        }
+    }
     return hr_u32(dev->SetVertexDeclaration(decl));
 }
 
@@ -3170,6 +4358,7 @@ uint32_t gta4_dxvk_dev_set_vertex_shader(uint32_t dev_va, uint32_t vs_va) {
     IDirect3DDevice9 *dev = lookup_as<IDirect3DDevice9>(dev_va);
     if (!dev) return hr_u32(D3D_OK);
     IDirect3DVertexShader9 *vs = lookup_as<IDirect3DVertexShader9>(vs_va);
+    if (pass_dump_is_enabled() && !g_pass_dump.done) g_pass_dump.last_vs = vs;
     return hr_u32(dev->SetVertexShader(vs));
 }
 
@@ -3185,7 +4374,15 @@ uint32_t gta4_dxvk_dev_get_vertex_shader(uint32_t dev_va, uint32_t *out_vs_va) {
 uint32_t gta4_dxvk_dev_set_pixel_shader(uint32_t dev_va, uint32_t ps_va) {
     IDirect3DDevice9 *dev = lookup_as<IDirect3DDevice9>(dev_va);
     if (!dev) return hr_u32(D3D_OK);
+    if (is_d3d9_diag_enabled() && g_d3d9_diag_capture_frame.load(std::memory_order_relaxed)) {
+        uint32_t n = g_d3d9_diag_pass_logs.fetch_add(1u, std::memory_order_relaxed);
+        if (n < 160u) {
+            std::fprintf(stderr, "[d3d9/diag] SetPS(va=0x%08X d=%u)\n",
+                         ps_va, g_d3d9_diag_draws_this_frame.load(std::memory_order_relaxed));
+        }
+    }
     IDirect3DPixelShader9 *ps = lookup_as<IDirect3DPixelShader9>(ps_va);
+    if (pass_dump_is_enabled() && !g_pass_dump.done) g_pass_dump.last_ps = ps;
     return hr_u32(dev->SetPixelShader(ps));
 }
 
@@ -3289,6 +4486,14 @@ uint32_t gta4_dxvk_dev_draw_primitive(uint32_t dev_va, uint32_t prim_type, uint3
     gta4_dxvk_flush_dynamic_buffers();
     IDirect3DDevice9 *dev = lookup_as<IDirect3DDevice9>(dev_va);
     if (!dev) return hr_u32(D3D_OK);
+    if (is_3d_scaling_active() && !g_scale.ui_phase_active && g_scale.guest_rt0_surf == g_scale.real_bb_surf) {
+        g_scale.bb_3d_drawn = true;
+    }
+    if (is_d3d9_diag_enabled()) g_d3d9_diag_draws_this_frame.fetch_add(1u, std::memory_order_relaxed);
+    if (pass_dump_is_enabled() && !g_pass_dump.done) {
+        g_pass_dump.cur_draws += 1u;
+        if (g_pass_dump.active) g_pass_dump.pass_draws += 1u;
+    }
     return hr_u32(dev->DrawPrimitive(static_cast<D3DPRIMITIVETYPE>(prim_type), start_vertex, prim_count));
 }
 
@@ -3298,6 +4503,14 @@ uint32_t gta4_dxvk_dev_draw_indexed_primitive(uint32_t dev_va, uint32_t prim_typ
     gta4_dxvk_flush_dynamic_buffers();
     IDirect3DDevice9 *dev = lookup_as<IDirect3DDevice9>(dev_va);
     if (!dev) return hr_u32(D3D_OK);
+    if (is_3d_scaling_active() && !g_scale.ui_phase_active && g_scale.guest_rt0_surf == g_scale.real_bb_surf) {
+        g_scale.bb_3d_drawn = true;
+    }
+    if (is_d3d9_diag_enabled()) g_d3d9_diag_draws_this_frame.fetch_add(1u, std::memory_order_relaxed);
+    if (pass_dump_is_enabled() && !g_pass_dump.done) {
+        g_pass_dump.cur_draws += 1u;
+        if (g_pass_dump.active) g_pass_dump.pass_draws += 1u;
+    }
     return hr_u32(dev->DrawIndexedPrimitive(static_cast<D3DPRIMITIVETYPE>(prim_type),
                                             base_vtx, min_idx, num_verts, start_idx, prim_count));
 }
@@ -3307,6 +4520,13 @@ uint32_t gta4_dxvk_dev_draw_primitive_up(uint32_t dev_va, uint32_t prim_type, ui
     gta4_dxvk_flush_dynamic_buffers();
     IDirect3DDevice9 *dev = lookup_as<IDirect3DDevice9>(dev_va);
     if (!dev || !data_va) return hr_u32(D3DERR_INVALIDCALL);
+    if (is_3d_scaling_active() && !g_scale.ui_phase_active && g_scale.guest_rt0_surf == g_scale.real_bb_surf) {
+        g_scale.bb_3d_drawn = true;
+    }
+    if (pass_dump_is_enabled() && !g_pass_dump.done) {
+        g_pass_dump.cur_draws += 1u;
+        if (g_pass_dump.active) g_pass_dump.pass_draws += 1u;
+    }
     return hr_u32(dev->DrawPrimitiveUP(static_cast<D3DPRIMITIVETYPE>(prim_type),
                                        prim_count, GTA4_PTR(data_va), stride));
 }
@@ -3318,6 +4538,13 @@ uint32_t gta4_dxvk_dev_draw_indexed_primitive_up(uint32_t dev_va, uint32_t prim_
     gta4_dxvk_flush_dynamic_buffers();
     IDirect3DDevice9 *dev = lookup_as<IDirect3DDevice9>(dev_va);
     if (!dev || !idx_va || !vtx_va) return hr_u32(D3DERR_INVALIDCALL);
+    if (is_3d_scaling_active() && !g_scale.ui_phase_active && g_scale.guest_rt0_surf == g_scale.real_bb_surf) {
+        g_scale.bb_3d_drawn = true;
+    }
+    if (pass_dump_is_enabled() && !g_pass_dump.done) {
+        g_pass_dump.cur_draws += 1u;
+        if (g_pass_dump.active) g_pass_dump.pass_draws += 1u;
+    }
     return hr_u32(dev->DrawIndexedPrimitiveUP(static_cast<D3DPRIMITIVETYPE>(prim_type),
                                               min_vtx, num_verts, prim_count,
                                               GTA4_PTR(idx_va), static_cast<D3DFORMAT>(idx_fmt),
@@ -3332,37 +4559,50 @@ uint32_t gta4_dxvk_surf_get_desc(uint32_t surf_va, uint32_t desc_va) {
     if (!surf || !desc_va) return hr_u32(D3DERR_INVALIDCALL);
     D3DSURFACE_DESC d{};
     HRESULT hr = surf->GetDesc(&d);
-    if (SUCCEEDED(hr)) std::memcpy(GTA4_PTR(desc_va), &d, sizeof(d));
+    if (SUCCEEDED(hr)) {
+        if (is_3d_scaling_active() && (surf == g_scale.real_bb_surf || surf == g_scale.real_auto_ds_surf)) {
+            d.Width  = g_scale.guest_w;
+            d.Height = g_scale.guest_h;
+        }
+        std::memcpy(GTA4_PTR(desc_va), &d, sizeof(d));
+    }
     return hr_u32(hr);
 }
 
 uint32_t gta4_dxvk_surf_lock_rect(uint32_t surf_va, uint32_t lr_va, uint32_t rect_va, uint32_t flags) {
-    DxvkDeviceLockGuard dev_lock;
     ObjEntry e;
     if (!lookup_entry(surf_va, &e) || !e.ptr || !lr_va) return hr_u32(D3DERR_INVALIDCALL);
     IDirect3DSurface9 *surf = static_cast<IDirect3DSurface9 *>(e.ptr);
     D3DSURFACE_DESC desc{};
-    if (e.width != 0 && e.height != 0 && e.format != 0) {
-        desc.Width  = e.width;
-        desc.Height = e.height;
-        desc.Format = static_cast<D3DFORMAT>(e.format);
-    } else {
-        surf->GetDesc(&desc);
-    }
     const RECT *rect = rect_va ? static_cast<const RECT *>(GTA4_PTR(rect_va)) : nullptr;
     D3DLOCKED_RECT real_lr{};
-    HRESULT hr = surf->LockRect(&real_lr, rect, flags);
+    HRESULT hr = D3DERR_INVALIDCALL;
+    {
+        DxvkDeviceLockGuard dev_lock;
+        if (e.width != 0 && e.height != 0 && e.format != 0 &&
+            !(is_3d_scaling_active() && (surf == g_scale.real_bb_surf || surf == g_scale.real_auto_ds_surf))) {
+            desc.Width  = e.width;
+            desc.Height = e.height;
+            desc.Format = static_cast<D3DFORMAT>(e.format);
+        } else {
+            surf->GetDesc(&desc);
+        }
+        hr = surf->LockRect(&real_lr, rect, flags);
+    }
     if (FAILED(hr)) return hr_u32(hr);
     uint32_t br = bridge_lock_2d(surf_va, 0, desc, real_lr, rect, flags, lr_va);
-    if (br != hr_u32(D3D_OK)) surf->UnlockRect();
+    if (br != hr_u32(D3D_OK)) {
+        DxvkDeviceLockGuard dev_lock;
+        surf->UnlockRect();
+    }
     return br;
 }
 
 uint32_t gta4_dxvk_surf_unlock_rect(uint32_t surf_va) {
-    DxvkDeviceLockGuard dev_lock;
     IDirect3DSurface9 *surf = lookup_as<IDirect3DSurface9>(surf_va);
     if (!surf) return hr_u32(D3D_OK);
     bridge_unlock_2d_commit(surf_va, 0);
+    DxvkDeviceLockGuard dev_lock;
     return hr_u32(surf->UnlockRect());
 }
 
@@ -3394,7 +4634,9 @@ uint32_t gta4_dxvk_tex_get_level_desc(uint32_t tex_va, uint32_t level, uint32_t 
     if (!tex || !desc_va) return hr_u32(D3DERR_INVALIDCALL);
     D3DSURFACE_DESC d{};
     HRESULT hr = tex->GetLevelDesc(level, &d);
-    if (SUCCEEDED(hr)) std::memcpy(GTA4_PTR(desc_va), &d, sizeof(d));
+    if (SUCCEEDED(hr)) {
+        std::memcpy(GTA4_PTR(desc_va), &d, sizeof(d));
+    }
     return hr_u32(hr);
 }
 
@@ -3408,7 +4650,7 @@ uint32_t gta4_dxvk_tex_get_surface_level(uint32_t tex_va, uint32_t level, uint32
         surf->GetDesc(&d);
         *out_surf_va = wrap_real_obj(surf, GTA4_D3D9_KIND_SURFACE, d.Width, d.Height,
                                      static_cast<uint32_t>(d.Format), 0, 0, d.Usage,
-                                     false, tex_va);
+                                     false, tex_va, 0);
     } else {
         *out_surf_va = 0;
     }
@@ -3416,33 +4658,39 @@ uint32_t gta4_dxvk_tex_get_surface_level(uint32_t tex_va, uint32_t level, uint32
 }
 
 uint32_t gta4_dxvk_tex_lock_rect(uint32_t tex_va, uint32_t level, uint32_t lr_va, uint32_t rect_va, uint32_t flags) {
-    DxvkDeviceLockGuard dev_lock;
     ObjEntry e;
     if (!lookup_entry(tex_va, &e) || !e.ptr || !lr_va) return hr_u32(D3DERR_INVALIDCALL);
     IDirect3DTexture9 *tex = static_cast<IDirect3DTexture9 *>(e.ptr);
     D3DSURFACE_DESC desc{};
-    if (level == 0 && e.width != 0 && e.height != 0 && e.format != 0) {
-        desc.Width  = e.width;
-        desc.Height = e.height;
-        desc.Format = static_cast<D3DFORMAT>(e.format);
-    } else {
-        tex->GetLevelDesc(level, &desc);
-    }
     const RECT *rect = rect_va ? static_cast<const RECT *>(GTA4_PTR(rect_va)) : nullptr;
     D3DLOCKED_RECT real_lr{};
-    HRESULT hr = tex->LockRect(level, &real_lr, rect, flags);
+    HRESULT hr = D3DERR_INVALIDCALL;
+    {
+        DxvkDeviceLockGuard dev_lock;
+        if (level == 0 && e.width != 0 && e.height != 0 && e.format != 0) {
+            desc.Width  = e.width;
+            desc.Height = e.height;
+            desc.Format = static_cast<D3DFORMAT>(e.format);
+        } else {
+            tex->GetLevelDesc(level, &desc);
+        }
+        hr = tex->LockRect(level, &real_lr, rect, flags);
+    }
     if (FAILED(hr)) return hr_u32(hr);
     uint16_t subres = static_cast<uint16_t>(level & 0xFFu);
     uint32_t br = bridge_lock_2d(tex_va, subres, desc, real_lr, rect, flags, lr_va);
-    if (br != hr_u32(D3D_OK)) tex->UnlockRect(level);
+    if (br != hr_u32(D3D_OK)) {
+        DxvkDeviceLockGuard dev_lock;
+        tex->UnlockRect(level);
+    }
     return br;
 }
 
 uint32_t gta4_dxvk_tex_unlock_rect(uint32_t tex_va, uint32_t level) {
-    DxvkDeviceLockGuard dev_lock;
     IDirect3DTexture9 *tex = lookup_as<IDirect3DTexture9>(tex_va);
     if (!tex) return hr_u32(D3D_OK);
     bridge_unlock_2d_commit(tex_va, static_cast<uint16_t>(level & 0xFFu));
+    DxvkDeviceLockGuard dev_lock;
     return hr_u32(tex->UnlockRect(level));
 }
 
@@ -3546,27 +4794,33 @@ uint32_t gta4_dxvk_cube_get_cubemap_surface(uint32_t cube_va, uint32_t face, uin
 
 uint32_t gta4_dxvk_cube_lock_rect(uint32_t cube_va, uint32_t face, uint32_t level,
                                   uint32_t lr_va, uint32_t rect_va, uint32_t flags) {
-    DxvkDeviceLockGuard dev_lock;
     IDirect3DCubeTexture9 *cube = lookup_as<IDirect3DCubeTexture9>(cube_va);
     if (!cube || !lr_va) return hr_u32(D3DERR_INVALIDCALL);
     D3DSURFACE_DESC desc{};
-    cube->GetLevelDesc(level, &desc);
     const RECT *rect = rect_va ? static_cast<const RECT *>(GTA4_PTR(rect_va)) : nullptr;
     D3DLOCKED_RECT real_lr{};
-    HRESULT hr = cube->LockRect(static_cast<D3DCUBEMAP_FACES>(face), level, &real_lr, rect, flags);
+    HRESULT hr = D3DERR_INVALIDCALL;
+    {
+        DxvkDeviceLockGuard dev_lock;
+        cube->GetLevelDesc(level, &desc);
+        hr = cube->LockRect(static_cast<D3DCUBEMAP_FACES>(face), level, &real_lr, rect, flags);
+    }
     if (FAILED(hr)) return hr_u32(hr);
     uint16_t subres = static_cast<uint16_t>(((face & 0xFu) << 8) | (level & 0xFFu));
     uint32_t br = bridge_lock_2d(cube_va, subres, desc, real_lr, rect, flags, lr_va);
-    if (br != hr_u32(D3D_OK)) cube->UnlockRect(static_cast<D3DCUBEMAP_FACES>(face), level);
+    if (br != hr_u32(D3D_OK)) {
+        DxvkDeviceLockGuard dev_lock;
+        cube->UnlockRect(static_cast<D3DCUBEMAP_FACES>(face), level);
+    }
     return br;
 }
 
 uint32_t gta4_dxvk_cube_unlock_rect(uint32_t cube_va, uint32_t face, uint32_t level) {
-    DxvkDeviceLockGuard dev_lock;
     IDirect3DCubeTexture9 *cube = lookup_as<IDirect3DCubeTexture9>(cube_va);
     if (!cube) return hr_u32(D3D_OK);
     uint16_t subres = static_cast<uint16_t>(((face & 0xFu) << 8) | (level & 0xFFu));
     bridge_unlock_2d_commit(cube_va, subres);
+    DxvkDeviceLockGuard dev_lock;
     return hr_u32(cube->UnlockRect(static_cast<D3DCUBEMAP_FACES>(face), level));
 }
 
@@ -3607,34 +4861,40 @@ uint32_t gta4_dxvk_voltex_get_volume_level(uint32_t voltex_va, uint32_t level, u
 }
 
 uint32_t gta4_dxvk_voltex_lock_box(uint32_t voltex_va, uint32_t level, uint32_t lb_va, uint32_t box_va, uint32_t flags) {
-    DxvkDeviceLockGuard dev_lock;
     ObjEntry e;
     if (!lookup_entry(voltex_va, &e) || !e.ptr || !lb_va) return hr_u32(D3DERR_INVALIDCALL);
     IDirect3DVolumeTexture9 *voltex = static_cast<IDirect3DVolumeTexture9 *>(e.ptr);
     D3DVOLUME_DESC desc{};
-    if (level == 0 && e.width != 0 && e.height != 0 && e.depth != 0 && e.format != 0) {
-        desc.Width  = e.width;
-        desc.Height = e.height;
-        desc.Depth  = e.depth;
-        desc.Format = static_cast<D3DFORMAT>(e.format);
-    } else {
-        voltex->GetLevelDesc(level, &desc);
-    }
     const D3DBOX *box = box_va ? static_cast<const D3DBOX *>(GTA4_PTR(box_va)) : nullptr;
     D3DLOCKED_BOX real_lb{};
-    HRESULT hr = voltex->LockBox(level, &real_lb, box, flags);
+    HRESULT hr = D3DERR_INVALIDCALL;
+    {
+        DxvkDeviceLockGuard dev_lock;
+        if (level == 0 && e.width != 0 && e.height != 0 && e.depth != 0 && e.format != 0) {
+            desc.Width  = e.width;
+            desc.Height = e.height;
+            desc.Depth  = e.depth;
+            desc.Format = static_cast<D3DFORMAT>(e.format);
+        } else {
+            voltex->GetLevelDesc(level, &desc);
+        }
+        hr = voltex->LockBox(level, &real_lb, box, flags);
+    }
     if (FAILED(hr)) return hr_u32(hr);
     uint16_t subres = static_cast<uint16_t>(level & 0xFFu);
     uint32_t br = bridge_lock_3d(voltex_va, subres, desc, real_lb, box, flags, lb_va);
-    if (br != hr_u32(D3D_OK)) voltex->UnlockBox(level);
+    if (br != hr_u32(D3D_OK)) {
+        DxvkDeviceLockGuard dev_lock;
+        voltex->UnlockBox(level);
+    }
     return br;
 }
 
 uint32_t gta4_dxvk_voltex_unlock_box(uint32_t voltex_va, uint32_t level) {
-    DxvkDeviceLockGuard dev_lock;
     IDirect3DVolumeTexture9 *voltex = lookup_as<IDirect3DVolumeTexture9>(voltex_va);
     if (!voltex) return hr_u32(D3D_OK);
     bridge_unlock_3d_commit(voltex_va, static_cast<uint16_t>(level & 0xFFu));
+    DxvkDeviceLockGuard dev_lock;
     return hr_u32(voltex->UnlockBox(level));
 }
 
@@ -3679,33 +4939,39 @@ uint32_t gta4_dxvk_vol_get_desc(uint32_t vol_va, uint32_t desc_va) {
 }
 
 uint32_t gta4_dxvk_vol_lock_box(uint32_t vol_va, uint32_t lb_va, uint32_t box_va, uint32_t flags) {
-    DxvkDeviceLockGuard dev_lock;
     ObjEntry e;
     if (!lookup_entry(vol_va, &e) || !e.ptr || !lb_va) return hr_u32(D3DERR_INVALIDCALL);
     IDirect3DVolume9 *vol = static_cast<IDirect3DVolume9 *>(e.ptr);
     D3DVOLUME_DESC desc{};
-    if (e.width != 0 && e.height != 0 && e.depth != 0 && e.format != 0) {
-        desc.Width  = e.width;
-        desc.Height = e.height;
-        desc.Depth  = e.depth;
-        desc.Format = static_cast<D3DFORMAT>(e.format);
-    } else {
-        vol->GetDesc(&desc);
-    }
     const D3DBOX *box = box_va ? static_cast<const D3DBOX *>(GTA4_PTR(box_va)) : nullptr;
     D3DLOCKED_BOX real_lb{};
-    HRESULT hr = vol->LockBox(&real_lb, box, flags);
+    HRESULT hr = D3DERR_INVALIDCALL;
+    {
+        DxvkDeviceLockGuard dev_lock;
+        if (e.width != 0 && e.height != 0 && e.depth != 0 && e.format != 0) {
+            desc.Width  = e.width;
+            desc.Height = e.height;
+            desc.Depth  = e.depth;
+            desc.Format = static_cast<D3DFORMAT>(e.format);
+        } else {
+            vol->GetDesc(&desc);
+        }
+        hr = vol->LockBox(&real_lb, box, flags);
+    }
     if (FAILED(hr)) return hr_u32(hr);
     uint32_t br = bridge_lock_3d(vol_va, 0, desc, real_lb, box, flags, lb_va);
-    if (br != hr_u32(D3D_OK)) vol->UnlockBox();
+    if (br != hr_u32(D3D_OK)) {
+        DxvkDeviceLockGuard dev_lock;
+        vol->UnlockBox();
+    }
     return br;
 }
 
 uint32_t gta4_dxvk_vol_unlock_box(uint32_t vol_va) {
-    DxvkDeviceLockGuard dev_lock;
     IDirect3DVolume9 *vol = lookup_as<IDirect3DVolume9>(vol_va);
     if (!vol) return hr_u32(D3D_OK);
     bridge_unlock_3d_commit(vol_va, 0);
+    DxvkDeviceLockGuard dev_lock;
     return hr_u32(vol->UnlockBox());
 }
 
@@ -3754,7 +5020,6 @@ uint32_t gta4_dxvk_buf_lock(uint32_t buf_va, uint32_t offset, uint32_t size,
     }
 
     /* Standard striped-locked path (static buffers, readonly, background thread, or arena full) */
-    DxvkDeviceLockGuard dev_lock;
     if (ObjSlot *s = lookup_slot(buf_va)) {
         uint32_t slot_idx = static_cast<uint32_t>(s - g_obj_slots);
         if (g_dyn_states[slot_idx].span_count > 0u) {
@@ -3775,32 +5040,35 @@ uint32_t gta4_dxvk_buf_lock(uint32_t buf_va, uint32_t offset, uint32_t size,
             uint32_t total_len = s->length_bytes;
             uint32_t usage     = s->usage;
 
-            if (s->kind == GTA4_D3D9_KIND_VBUFFER) {
-                IDirect3DVertexBuffer9 *vb = static_cast<IDirect3DVertexBuffer9 *>(u);
-                if (__builtin_expect(total_len == 0u, 0)) {
-                    D3DVERTEXBUFFER_DESC d{};
-                    if (SUCCEEDED(vb->GetDesc(&d))) {
-                        total_len = d.Size;
-                        usage     = d.Usage;
-                        s->length_bytes = total_len;
-                        s->usage        = usage;
+            {
+                DxvkDeviceLockGuard dev_lock;
+                if (s->kind == GTA4_D3D9_KIND_VBUFFER) {
+                    IDirect3DVertexBuffer9 *vb = static_cast<IDirect3DVertexBuffer9 *>(u);
+                    if (__builtin_expect(total_len == 0u, 0)) {
+                        D3DVERTEXBUFFER_DESC d{};
+                        if (SUCCEEDED(vb->GetDesc(&d))) {
+                            total_len = d.Size;
+                            usage     = d.Usage;
+                            s->length_bytes = total_len;
+                            s->usage        = usage;
+                        }
                     }
-                }
-                hr = vb->Lock(offset, size, &real_ptr, flags);
-            } else if (s->kind == GTA4_D3D9_KIND_IBUFFER) {
-                IDirect3DIndexBuffer9 *ib = static_cast<IDirect3DIndexBuffer9 *>(u);
-                if (__builtin_expect(total_len == 0u, 0)) {
-                    D3DINDEXBUFFER_DESC d{};
-                    if (SUCCEEDED(ib->GetDesc(&d))) {
-                        total_len = d.Size;
-                        usage     = d.Usage;
-                        s->length_bytes = total_len;
-                        s->usage        = usage;
+                    hr = vb->Lock(offset, size, &real_ptr, flags);
+                } else if (s->kind == GTA4_D3D9_KIND_IBUFFER) {
+                    IDirect3DIndexBuffer9 *ib = static_cast<IDirect3DIndexBuffer9 *>(u);
+                    if (__builtin_expect(total_len == 0u, 0)) {
+                        D3DINDEXBUFFER_DESC d{};
+                        if (SUCCEEDED(ib->GetDesc(&d))) {
+                            total_len = d.Size;
+                            usage     = d.Usage;
+                            s->length_bytes = total_len;
+                            s->usage        = usage;
+                        }
                     }
+                    hr = ib->Lock(offset, size, &real_ptr, flags);
+                } else {
+                    return hr_u32(D3DERR_INVALIDCALL);
                 }
-                hr = ib->Lock(offset, size, &real_ptr, flags);
-            } else {
-                return hr_u32(D3DERR_INVALIDCALL);
             }
 
             if (FAILED(hr)) return hr_u32(hr);
@@ -3813,6 +5081,7 @@ uint32_t gta4_dxvk_buf_lock(uint32_t buf_va, uint32_t offset, uint32_t size,
 
             uint64_t end64 = static_cast<uint64_t>(offset) + static_cast<uint64_t>(lock_bytes);
             if (__builtin_expect(end64 > 256ULL * 1024ULL * 1024ULL, 0)) {
+                DxvkDeviceLockGuard dev_lock;
                 if (s->kind == GTA4_D3D9_KIND_VBUFFER) static_cast<IDirect3DVertexBuffer9 *>(u)->Unlock();
                 else static_cast<IDirect3DIndexBuffer9 *>(u)->Unlock();
                 return hr_u32(D3DERR_INVALIDCALL);
@@ -3976,7 +5245,6 @@ uint32_t gta4_dxvk_buf_unlock(uint32_t buf_va) {
         }
     }
 
-    DxvkDeviceLockGuard dev_lock;
     if (ObjSlot *s = lookup_slot(buf_va)) {
         uint32_t slot_idx = static_cast<uint32_t>(s - g_obj_slots);
         std::lock_guard<std::recursive_mutex> slk(g_slot_stripes[slot_idx & (kSlotStripes - 1u)]);
@@ -4017,8 +5285,10 @@ uint32_t gta4_dxvk_buf_unlock(uint32_t buf_va) {
                 s->buf_real_ptr = nullptr;
             }
             if (s->kind == GTA4_D3D9_KIND_VBUFFER) {
+                DxvkDeviceLockGuard dev_lock;
                 return hr_u32(static_cast<IDirect3DVertexBuffer9 *>(u)->Unlock());
             } else if (s->kind == GTA4_D3D9_KIND_IBUFFER) {
+                DxvkDeviceLockGuard dev_lock;
                 return hr_u32(static_cast<IDirect3DIndexBuffer9 *>(u)->Unlock());
             }
             return hr_u32(D3D_OK);
@@ -4150,6 +5420,40 @@ uint32_t gta4_dxvk_query_get_data(uint32_t q_va, uint32_t data_va, uint32_t size
         }
     }
     return hr_u32(hr);
+}
+
+static void gta4_dxvk_notify_hud_text_draw(void) {
+    g_scale.hud_text_notified = true;
+    IDirect3DDevice9 *dev = g_active_device.load(std::memory_order_acquire);
+    if (dev && g_scale.hud_native_res != 0 && is_3d_scaling_active() && !g_scale.ui_phase_active) {
+        transition_to_ui_phase(dev);
+    }
+}
+
+static void gta4_dxvk_set_upscale_config(int upscaler_mode, int hud_native_res,
+                                         uint32_t out_w, uint32_t out_h) {
+    g_scale.upscaler_mode  = upscaler_mode;
+    g_scale.hud_native_res = hud_native_res ? 1 : 0;
+    g_scale.out_w          = out_w;
+    g_scale.out_h          = out_h;
+}
+
+static void gta4_dxvk_sync_hud_ortho(const float *vs_c0_to_3) {
+    if (!vs_c0_to_3 || g_scale.hud_native_res == 0 || !is_3d_scaling_active() || g_scale.ui_phase_active) {
+        return;
+    }
+    if ((g_scale.seen_postfx_on_bb || g_scale.hud_text_notified) &&
+        matches_dxvk_hud_ortho(vs_c0_to_3, g_scale.guest_w)) {
+        IDirect3DDevice9 *dev = g_active_device.load(std::memory_order_acquire);
+        if (dev) transition_to_ui_phase(dev);
+    }
+}
+
+static void gta4_dxvk_begin_ui_phase(void) {
+    IDirect3DDevice9 *dev = g_active_device.load(std::memory_order_acquire);
+    if (dev && g_scale.hud_native_res != 0 && is_3d_scaling_active() && !g_scale.ui_phase_active) {
+        transition_to_ui_phase(dev);
+    }
 }
 
 const gta4_d3d9_backend_ops_t g_gta4_dxvk_backend_ops = {
@@ -4315,8 +5619,10 @@ const gta4_d3d9_backend_ops_t g_gta4_dxvk_backend_ops = {
     gta4_dxvk_sb_apply,
     gta4_dxvk_query_issue,
     gta4_dxvk_query_get_data,
-    nullptr,
-    nullptr,
+    gta4_dxvk_notify_hud_text_draw,
+    gta4_dxvk_set_upscale_config,
+    gta4_dxvk_sync_hud_ortho,
+    gta4_dxvk_begin_ui_phase,
     nullptr
 };
 

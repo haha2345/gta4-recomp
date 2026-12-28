@@ -1724,6 +1724,19 @@ static int run_metal_selftest_worker(void) {
         TEST_HR(call_com_slot(dev_va, 106u, { ps_async_bc_va, out_sh_va }), "CreatePS async cold");
         uint32_t ps_async = rd32(out_sh_va);
 
+        auto ps_async2_bc = build_ps3_add_consts(0u, 1u);
+        ps_async2_bc.insert(ps_async2_bc.begin() + 1, {
+            dx9_op(OP_DEF, 5u), dx9_dst(R_CONST, 2u, 0xFu),
+            0u, 0u, 0u, float_bits(uniq_val + 0.125f)
+        });
+        uint32_t ps_async2_bc_va = alloc_guest_dwords(ps_async2_bc);
+        TEST_HR(call_com_slot(dev_va, 106u, { ps_async2_bc_va, out_sh_va }), "CreatePS async non-occluding cold");
+        uint32_t ps_async2 = rd32(out_sh_va);
+
+        TEST_HR(call_com_slot(dev_va, 36u, { TEST_W, TEST_H, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, out_surf_va, 0u }),
+                "CreateRB backbuf async PSO");
+        uint32_t rb_bb_async = rd32(out_surf_va);
+
         std::vector<QuadVert> mesh6(18u);
         for (uint32_t i = 0u; i < 6u; ++i) {
             mesh6[i * 3u + 0u] = quad16[0];
@@ -1747,35 +1760,65 @@ static int run_metal_selftest_worker(void) {
         const float half_rg[8] = { 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f };
         std::memcpy(GTA4_PTR(c_half), half_rg, 32u);
 
-        gta4_metal_drs_perf_stats_t s0 = {}, s1 = {}, s2 = {};
+        gta4_metal_drs_perf_stats_t s0 = {}, s_solid = {}, s1 = {}, s2 = {};
         gta4_metal_get_drs_perf_stats(&s0);
 
-        auto draw_nonessential_3d = [&](bool clear_blue) -> uint32_t {
+        /* Solid 3D occluders (ZENABLE=1 && ZWRITEENABLE=1) MUST never skip under --async-pso */
+        {
+            TEST_HR(call_com_slot(dev_va, 41u, {}), "BeginScene solid sync PSO");
+            TEST_HR(call_com_slot(dev_va, 37u, { 0u, rt16_surf }), "SetRT solid sync PSO");
+            TEST_HR(call_com_slot(dev_va, 39u, { ds16_surf }), "SetDS solid sync PSO");
+            TEST_HR(call_com_slot(dev_va, 47u, { vp_va }), "SetVP solid sync PSO");
+            TEST_HR(call_com_slot(dev_va, 43u, { 0u, 0u, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xFF0000FFu, float_bits(1.0f), 0u }),
+                    "Clear solid sync PSO");
+            TEST_HR(call_com_slot(dev_va, 57u, { D3DRS_ZENABLE, 1u }), "ZENABLE=1 solid");
+            TEST_HR(call_com_slot(dev_va, 57u, { D3DRS_ZWRITEENABLE, 1u }), "ZWRITEENABLE=1 solid");
+            TEST_HR(call_com_slot(dev_va, 57u, { D3DRS_ALPHABLENDENABLE, 0u }), "ALPHABLEND=0 solid");
+            TEST_HR(call_com_slot(dev_va, 65u, { 0u, 0u }), "SetTexture 0 NULL solid");
+            TEST_HR(call_com_slot(dev_va, 92u, { vs_va }), "SetVS solid");
+            TEST_HR(call_com_slot(dev_va, 107u, { ps_async }), "SetPS solid cold");
+            TEST_HR(call_com_slot(dev_va, 109u, { 0u, c_half, 2u }), "SetPSConst solid");
+            TEST_HR(call_com_slot(dev_va, 100u, { 0u, vb6_async, 0u, (uint32_t)sizeof(QuadVert) }), "SetStream vb6 solid");
+            TEST_HR(call_com_slot(dev_va, 81u, { D3DPT_TRIANGLELIST, 0u, 6u }), "Draw 6 tris solid");
+            TEST_HR(call_com_slot(dev_va, 42u, {}), "EndScene solid");
+            TEST_HR(call_com_slot(dev_va, 32u, { rt16_surf, rb16_surf }), "GetRTData solid");
+
+            gta4_metal_get_drs_perf_stats(&s_solid);
+            TEST_ASSERT(s_solid.async_pso_skips == s0.async_pso_skips,
+                        "Solid 3D ZENABLE=1 && ZWRITEENABLE=1 never skipped under --async-pso");
+            TEST_HR(call_com_slot(rb16_surf, 13u, { lr_va, 0u, 0u }), "LockRect solid");
+            const uint8_t *spx = (const uint8_t *)GTA4_PTR(rd32(lr_va + 4u));
+            TEST_ASSERT(spx[2] > 245u && spx[1] > 245u && spx[0] < 10u,
+                        "Solid 3D draw rendered yellow on first frame");
+            TEST_HR(call_com_slot(rb16_surf, 14u, {}), "UnlockRect solid");
+        }
+
+        auto draw_nonessential_bb = [&](bool clear_blue) -> uint32_t {
             TEST_HR(call_com_slot(dev_va, 41u, {}), "BeginScene async PSO");
-            TEST_HR(call_com_slot(dev_va, 37u, { 0u, rt16_surf }), "SetRT async PSO");
-            TEST_HR(call_com_slot(dev_va, 39u, { ds16_surf }), "SetDS async PSO");
+            TEST_HR(call_com_slot(dev_va, 37u, { 0u, backbuf_surf }), "SetRT backbuf async PSO");
+            TEST_HR(call_com_slot(dev_va, 39u, { intz_surf }), "SetDS intz async PSO");
             TEST_HR(call_com_slot(dev_va, 47u, { vp_va }), "SetVP async PSO");
             if (clear_blue) {
                 TEST_HR(call_com_slot(dev_va, 43u, { 0u, 0u, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xFF0000FFu, float_bits(1.0f), 0u }),
                         "Clear async PSO");
             }
             TEST_HR(call_com_slot(dev_va, 57u, { D3DRS_ZENABLE, 1u }), "ZENABLE=1");
-            TEST_HR(call_com_slot(dev_va, 57u, { D3DRS_ZWRITEENABLE, 1u }), "ZWRITEENABLE=1");
+            TEST_HR(call_com_slot(dev_va, 57u, { D3DRS_ZWRITEENABLE, 0u }), "ZWRITEENABLE=0");
             TEST_HR(call_com_slot(dev_va, 57u, { D3DRS_ALPHABLENDENABLE, 0u }), "ALPHABLEND=0");
             TEST_HR(call_com_slot(dev_va, 65u, { 0u, 0u }), "SetTexture 0 NULL");
             TEST_HR(call_com_slot(dev_va, 92u, { vs_va }), "SetVS async PSO");
-            TEST_HR(call_com_slot(dev_va, 107u, { ps_async }), "SetPS async PSO");
+            TEST_HR(call_com_slot(dev_va, 107u, { ps_async2 }), "SetPS async PSO");
             TEST_HR(call_com_slot(dev_va, 109u, { 0u, c_half, 2u }), "SetPSConst async PSO");
             TEST_HR(call_com_slot(dev_va, 100u, { 0u, vb6_async, 0u, (uint32_t)sizeof(QuadVert) }), "SetStream vb6");
             TEST_HR(call_com_slot(dev_va, 81u, { D3DPT_TRIANGLELIST, 0u, 6u }), "Draw 6 tris non-essential");
             TEST_HR(call_com_slot(dev_va, 42u, {}), "EndScene async PSO");
-            TEST_HR(call_com_slot(dev_va, 32u, { rt16_surf, rb16_surf }), "GetRTData async PSO");
+            TEST_HR(call_com_slot(dev_va, 32u, { backbuf_surf, rb_bb_async }), "GetRTData async PSO");
             return 0u;
         };
 
-        TEST_HR(draw_nonessential_3d(true), "First cold async PSO draw");
+        TEST_HR(draw_nonessential_bb(true), "First cold async PSO draw");
         gta4_metal_get_drs_perf_stats(&s1);
-        TEST_ASSERT(s1.async_pso_jobs > s0.async_pso_jobs && s1.async_pso_skips > s0.async_pso_skips,
+        TEST_ASSERT(s1.async_pso_jobs > s_solid.async_pso_jobs && s1.async_pso_skips > s_solid.async_pso_skips,
                     "Non-essential cold PSO enqueued & skipped cleanly");
 
         bool ready_rendered = false;
@@ -1784,31 +1827,33 @@ static int run_metal_selftest_worker(void) {
         for (int attempt = 0; attempt < 400 && !ready_rendered; ++attempt) {
             attempts_used = attempt + 1;
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            TEST_HR(draw_nonessential_3d(true), "Retry async PSO draw");
-            TEST_HR(call_com_slot(rb16_surf, 13u, { lr_va, 0u, 0u }), "LockRect async PSO");
+            TEST_HR(draw_nonessential_bb(true), "Retry async PSO draw");
+            TEST_HR(call_com_slot(rb_bb_async, 13u, { lr_va, 0u, 0u }), "LockRect async PSO");
             const uint8_t *px = (const uint8_t *)GTA4_PTR(rd32(lr_va + 4u));
             last_rgb[0] = px[2]; last_rgb[1] = px[1]; last_rgb[2] = px[0];
             if (px[2] > 245u && px[1] > 245u && px[0] < 10u) {
                 ready_rendered = true;
             }
-            TEST_HR(call_com_slot(rb16_surf, 14u, {}), "UnlockRect async PSO");
+            TEST_HR(call_com_slot(rb_bb_async, 14u, {}), "UnlockRect async PSO");
         }
         gta4_metal_get_drs_perf_stats(&s1);
         std::printf("[selftest] Async PSO ready=%d attempts=%d px=(%u,%u,%u) jobs=%llu->%llu skips=%llu->%llu\n",
                     ready_rendered ? 1 : 0, attempts_used,
                     last_rgb[0], last_rgb[1], last_rgb[2],
-                    (unsigned long long)s0.async_pso_jobs, (unsigned long long)s1.async_pso_jobs,
-                    (unsigned long long)s0.async_pso_skips, (unsigned long long)s1.async_pso_skips);
+                    (unsigned long long)s_solid.async_pso_jobs, (unsigned long long)s1.async_pso_jobs,
+                    (unsigned long long)s_solid.async_pso_skips, (unsigned long long)s1.async_pso_skips);
         TEST_ASSERT(ready_rendered, "Async PSO compiled to PSO_READY and rendered yellow");
 
         gta4_metal_get_drs_perf_stats(&s1);
         uint64_t skips_ready = s1.async_pso_skips;
-        TEST_HR(draw_nonessential_3d(true), "Warm async PSO repeat draw");
+        TEST_HR(draw_nonessential_bb(true), "Warm async PSO repeat draw");
         gta4_metal_get_drs_perf_stats(&s2);
         TEST_ASSERT(s2.async_pso_skips == skips_ready, "Zero skips once async PSO is ready");
 
         call_com_slot(dev_va, 39u, { 0u });
+        call_com_slot(rb_bb_async, 2u, {});
         call_com_slot(vb6_async, 2u, {});
+        call_com_slot(ps_async2, 2u, {});
         call_com_slot(ps_async, 2u, {});
         call_com_slot(ds16_surf, 2u, {});
         gta4_metal_set_async_pso(0);

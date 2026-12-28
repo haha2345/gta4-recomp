@@ -11,14 +11,14 @@
         tools:ignore="ScopedStorage" />
     <uses-permission android:name="android.permission.VIBRATE" />
 
-    <!-- Target hardware: Retroid Pocket 6 (Snapdragon 8 Gen 2 / Adreno 740, Vulkan 1.3+) -->
+    <!-- Target hardware: Lenovo Legion Y700 Gen5 (SM8850P / Adreno 840, Vulkan 1.4+) -->
     <uses-feature
         android:name="android.hardware.vulkan.level"
         android:version="1"
         android:required="true" />
     <uses-feature
         android:name="android.hardware.vulkan.version"
-        android:version="0x403000"
+        android:version="0x404000"
         android:required="false" />
     <uses-feature
         android:name="android.hardware.gamepad"
@@ -32,6 +32,7 @@
 
     <application
         android:allowBackup="false"
+        android:appCategory="game"
         android:enableOnBackInvokedCallback="true"
         android:extractNativeLibs="true"
         android:hardwareAccelerated="true"
@@ -40,6 +41,14 @@
         android:requestLegacyExternalStorage="true"
         android:supportsRtl="false"
         android:theme="@style/Theme.GTA4Recomp">
+
+        <meta-data
+            android:name="android.game_mode_config"
+            android:resource="@xml/game_mode_config" />
+
+        <profileable
+            android:shell="true"
+            tools:targetApi="29" />
 
         <activity
             android:name=".MainActivity"

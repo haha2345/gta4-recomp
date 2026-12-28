@@ -5,6 +5,13 @@
 #include <stdio.h>
 #include <stdatomic.h>
 
+/* The standalone input test has no mapped guest pages for menu hover state. */
+uint8_t *g_gta4_mem_base;
+int gta4_mem_query(uint32_t va, uint32_t *base, uint32_t *size, int *prot) {
+    (void)va; (void)base; (void)size; (void)prot;
+    return 0;
+}
+
 static atomic_int started, done;
 
 static void *produce(void *unused) {

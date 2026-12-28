@@ -1,14 +1,14 @@
 /*
  * runtime/vcomp/sched_rp6.h
  *
- * Snapdragon 8 Gen 2 (Retroid Pocket 6) tri-cluster scheduler, ADPF
- * PerformanceHintSession hook, 10-frame Prime affinity self-healing, and
- * lock-free Silver-core GTA4_Rumble ring queue.
+ * Snapdragon 8 Gen 2 (tri-cluster) and Qualcomm SM8850P Oryon (2+6 dual-cluster)
+ * scheduler, Android 16 ADPF PerformanceHintSession + AWorkDuration v2 hook,
+ * 10-frame Prime affinity self-healing, and lock-free GTA4_Rumble ring queue.
  *
  * Cluster mapping discovered dynamically via cpuinfo_max_freq:
- *   - Prime  CPU 7   (3.19 GHz, mask 0x80): GTA4_Main, RenderThread, PRIO_PROCESS=-4
- *   - Gold   CPU 3-6 (2.80 GHz, mask 0x78): dxvk-submit, dxvk-shader, pgStreamer, phSimulator, GTA4_AudioDMA, GTA4_THREAD_AUDIO (nice=-8)
- *   - Silver CPU 0-2 (2.02 GHz, mask 0x07): GTA4_Rumble (ART-isolated), GTA4_LogPipe, background I/O
+ *   - SM8850P Oryon 2+6: Prime {6,7} (0xC0: GTA4_Main->cpu7 0x80, Render/dxvk-cs/dxvk-submit->cpu6 0x40),
+ *                        Perf {0..5} (0x3F: dxvk-compiler, Streamer, Physics, Audio, workers, Rumble)
+ *   - SD8 Gen 2 1+4+3:   Prime {7} (0x80), Gold {3..6} (0x78), Silver {0..2} (0x07)
  */
 #ifndef GTA4_VCOMP_SCHED_RP6_H
 #define GTA4_VCOMP_SCHED_RP6_H
@@ -21,14 +21,21 @@ extern "C" {
 
 #define GTA4_SCHED_MAX_CPUS            64
 
-/* Expected SD8 Gen 2 cluster masks */
-#define GTA4_CLUSTER_MASK_SILVER       0x07u  /* CPU 0..2 */
-#define GTA4_CLUSTER_MASK_GOLD         0x78u  /* CPU 3..6 */
-#define GTA4_CLUSTER_MASK_PRIME        0x80u  /* CPU 7    */
-#define GTA4_CLUSTER_MASK_PERF         0xF8u  /* CPU 3..7 */
+/* Expected SD8 Gen 2 / Oryon 2+6 cluster masks */
+#define GTA4_CLUSTER_MASK_SILVER       0x07u  /* SD8G2 CPU 0..2 */
+#define GTA4_CLUSTER_MASK_GOLD         0x78u  /* SD8G2 CPU 3..6 */
+#define GTA4_CLUSTER_MASK_PRIME        0x80u  /* SD8G2 CPU 7    */
+#define GTA4_CLUSTER_MASK_PERF         0xF8u  /* SD8G2 CPU 3..7 */
+#define GTA4_ORYON_MASK_PERF           0x3Fu  /* SM8850P CPU 0..5 */
+#define GTA4_ORYON_MASK_RENDER         0x40u  /* SM8850P CPU 6    */
+#define GTA4_ORYON_MASK_MAIN           0x80u  /* SM8850P CPU 7    */
+#define GTA4_ORYON_MASK_PRIME          0xC0u  /* SM8850P CPU 6..7 */
 
-/* ADPF target frame work budgets */
-#define GTA4_ADPF_TARGET_60HZ_NS       14800000LL /* 14.80 ms (TSMC N4 <5W knee) */
+/* ADPF target frame work budgets (frame_period_ns * 0.80 headroom for 60/90/120/165 Hz) */
+#define GTA4_ADPF_TARGET_165HZ_NS       4848485LL /*  4.85 ms (6.06ms * 0.80) */
+#define GTA4_ADPF_TARGET_120HZ_NS       6666667LL /*  6.67 ms (8.33ms * 0.80) */
+#define GTA4_ADPF_TARGET_90HZ_NS        8888889LL /*  8.89 ms (11.11ms * 0.80) */
+#define GTA4_ADPF_TARGET_60HZ_NS       13333333LL /* 13.33 ms (16.67ms * 0.80) */
 #define GTA4_ADPF_TARGET_ECO_60HZ_NS   15400000LL /* 15.40 ms (Eco-ADPF thermal/power nudge) */
 #define GTA4_ADPF_TARGET_30HZ_NS       28000000LL /* 28.00 ms */
 
@@ -103,17 +110,28 @@ typedef struct {
 
 typedef void (*gta4_rumble_handler_fn)(const gta4_rumble_event_t *ev, void *user);
 
+/* Oryon 2+6 dynamic cluster routing modes */
+typedef enum {
+    GTA4_ORYON_ROUTE_PRIME  = 0, /* Main->CPU7, Render->CPU6, Workers->CPU0..5 (0x3F) */
+    GTA4_ORYON_ROUTE_PERF   = 1, /* Main->CPU5, Render->CPU4, Workers->CPU0..3+6..7 (0xCF) */
+    GTA4_ORYON_ROUTE_HYBRID = 2  /* Main->CPU7, Render->CPU5, Workers->CPU0..4+6 (0x5F) */
+} gta4_oryon_route_t;
+
 /* Lifecycle & topology discovery */
 int  gta4_sched_init(void);
 void gta4_sched_shutdown(void);
 void gta4_sched_get_topology(gta4_cpu_topo_t *out);
 void gta4_sched_get_stats(gta4_sched_stats_t *out);
+int  gta4_sched_get_oryon_route(void);
 
 /* Thread affinity & priority pinning */
 int  gta4_sched_pin_role(gta4_thread_role_t role);
 int  gta4_sched_pin_role_tid(int32_t tid, gta4_thread_role_t role);
 int  gta4_sched_pin_main_thread(void);
 int  gta4_sched_register_render_thread(void);
+int  gta4_sched_pin_vk_enc_thread(void);
+void gta4_sched_clear_vk_enc_thread(void);
+int32_t gta4_sched_get_vk_enc_tid(void);
 int  gta4_sched_pin_guest_affinity(uint32_t win32_mask);
 int  gta4_sched_pin_guest_affinity_tid(int32_t tid, uint32_t win32_mask);
 int  gta4_sched_is_main_on_prime(void);
@@ -123,8 +141,15 @@ int  gta4_sched_refresh_main_affinity(int force);
 void gta4_sched_register_adpf_hooks(const gta4_adpf_hooks_t *hooks);
 void gta4_sched_attach_adpf_threads(const int32_t *extra_tids, int extra_count, int64_t initial_target_ns);
 void gta4_sched_register_worker_tid(int32_t tid);
+void gta4_sched_unregister_worker_tid(int32_t tid);
 void gta4_sched_shutdown_adpf(void);
 void gta4_sched_set_adpf_target_override(int64_t target_ns);
+int64_t gta4_sched_target_ns_for_fps(int target_fps);
+void gta4_sched_set_gpu_busy_pct(int busy_pct);
+void gta4_sched_set_prefer_power_efficiency(int enabled);
+void gta4_sched_set_dxvk_active(int active);
+int  gta4_sched_get_last_adpf_rc(void);
+void gta4_sched_on_frame_end_v2(uint64_t wall_work_ns, uint64_t cpu_work_ns, uint64_t gpu_work_ns, int target_fps);
 void gta4_sched_on_frame_end(uint64_t frame_work_ns, int target_fps);
 
 /* Lock-free Silver-core GTA4_Rumble ring queue & worker */

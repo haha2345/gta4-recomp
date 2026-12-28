@@ -117,6 +117,10 @@ static void glue_sched_on_frame_end(uint64_t work_ns, int target_fps) {
     gta4_sched_on_frame_end(work_ns, target_fps);
 }
 
+static void glue_sched_on_frame_end_v2(uint64_t wall_ns, uint64_t cpu_ns, uint64_t gpu_ns, int target_fps) {
+    gta4_sched_on_frame_end_v2(wall_ns, cpu_ns, gpu_ns, target_fps);
+}
+
 /* ---- KERNEL32 VFS <-> rage_fixes vfs_hud_scaler overlay hook ---- */
 static int glue_vfs_overlay(const char *norm_rel_path,
                             const char *host_path,
@@ -242,7 +246,8 @@ void gta4_wire_subsystem_hooks(void) {
 
     gta4_d3d9_sched_hooks_t sched_hooks;
     memset(&sched_hooks, 0, sizeof(sched_hooks));
-    sched_hooks.on_frame_end = glue_sched_on_frame_end;
+    sched_hooks.on_frame_end    = glue_sched_on_frame_end;
+    sched_hooks.on_frame_end_v2 = glue_sched_on_frame_end_v2;
     gta4_d3d9_set_sched_hooks(&sched_hooks);
 
     /* 4. KERNEL32 VFS overlay -> vfs_hud_scaler */

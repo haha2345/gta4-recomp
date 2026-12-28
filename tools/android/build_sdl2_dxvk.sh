@@ -12,9 +12,24 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
-NDK_HOME="${ANDROID_NDK_HOME:-/opt/android-ndk/current}"
+HOST_OS="$(uname -s)"
+HOST_ARCH="$(uname -m)"
+if [[ "${HOST_OS}" == "Darwin" ]]; then
+    HOST_TAG="darwin-x86_64"
+    DEFAULT_NDK="${HOME}/Library/Android/sdk/ndk/28.2.13676358"
+    if [[ ! -d "${DEFAULT_NDK}" && -d "${HOME}/Library/Android/sdk/ndk" ]]; then
+        DEFAULT_NDK="$(ls -1d "${HOME}/Library/Android/sdk/ndk/"* 2>/dev/null | sort -V | tail -n1 || true)"
+    fi
+    JOBS="${GTA4_JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 8)}"
+else
+    HOST_TAG="linux-x86_64"
+    DEFAULT_NDK="/opt/android-ndk/current"
+    JOBS="${GTA4_JOBS:-$(nproc 2>/dev/null || echo 16)}"
+fi
+
+NDK_HOME="${ANDROID_NDK_HOME:-${DEFAULT_NDK}}"
 TOOLCHAIN_CMAKE="${NDK_HOME}/build/cmake/android.toolchain.cmake"
-TOOLCHAIN_BIN="${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+TOOLCHAIN_BIN="${NDK_HOME}/toolchains/llvm/prebuilt/${HOST_TAG}/bin"
 READELF_BIN="${TOOLCHAIN_BIN}/llvm-readelf"
 NM_BIN="${TOOLCHAIN_BIN}/llvm-nm"
 
@@ -26,14 +41,31 @@ ADRENO_SRC="${BUILD_ROOT}/libadrenotools"
 
 CROSS_FILE="${SCRIPT_DIR}/meson_dxvk_arm64.txt"
 ANDROID_PATCHER="${SCRIPT_DIR}/apply_dxvk_android_patch.py"
-JOBS="${GTA4_JOBS:-16}"
+
+DXVK_ONLY=0
+for arg in "$@"; do
+    case "${arg}" in
+        --dxvk-only) DXVK_ONLY=1 ;;
+    esac
+done
 
 DEPS_X64="${REPO_ROOT}/build/deps_x64"
 DEPS_ARM64="${REPO_ROOT}/build/android_arm64/deps"
 
-if [[ ! -f "${SDL2_SRC}/CMakeLists.txt" || ! -f "${DXVK_SRC}/meson.build" || ! -d "${DXMATH_SRC}/Inc" || ! -f "${ADRENO_SRC}/CMakeLists.txt" ]]; then
+if [[ "${DXVK_ONLY}" == "1" ]]; then
+    if [[ ! -f "${DXVK_SRC}/meson.build" ]]; then
+        echo "[ERROR] --dxvk-only requires DXVK source at ${DXVK_SRC}" >&2
+        exit 1
+    fi
+    if [[ ! -d "${DEPS_ARM64}/sdl2/lib/pkgconfig" ]]; then
+        echo "[ERROR] --dxvk-only requires staged SDL2 at ${DEPS_ARM64}/sdl2" >&2
+        exit 1
+    fi
+elif [[ ! -f "${SDL2_SRC}/CMakeLists.txt" || ! -f "${DXVK_SRC}/meson.build" || ! -d "${DXMATH_SRC}/Inc" || ! -f "${ADRENO_SRC}/CMakeLists.txt" ]]; then
     bash "${SCRIPT_DIR}/setup_third_party.sh"
 fi
+
+if [[ "${DXVK_ONLY}" != "1" ]]; then
 
 echo "=== [1/5] Patching & Building SDL2 for Android arm64-v8a ==="
 python3 - "${SDL2_SRC}/src/core/android/SDL_android.c" <<'PY'
@@ -580,12 +612,15 @@ cmake --install "${SDL2_WORK}"
 
 SDL2_PC="${SDL2_STAGE}/lib/pkgconfig/sdl2.pc"
 if grep -q -- '-lSDL2main' "${SDL2_PC}"; then
-    sed -i 's/-lSDL2main[[:space:]]*//g' "${SDL2_PC}"
+    python3 -c "from pathlib import Path; p=Path('${SDL2_PC}'); p.write_text(p.read_text().replace('-lSDL2main ', '').replace('-lSDL2main', ''))"
 fi
 
 mkdir -p "${DEPS_ARM64}"
 rm -rf "${DEPS_ARM64}/sdl2"
 cp -a "${SDL2_STAGE}" "${DEPS_ARM64}/sdl2"
+else
+    SDL2_STAGE="${DEPS_ARM64}/sdl2"
+fi
 
 echo ""
 echo "=== [2/5] Patching & Building dxvk-native 3.2.0 for Android arm64-v8a ==="
@@ -596,17 +631,59 @@ DXVK_ARM_STAGE="${BUILD_ROOT}/stage_arm64/dxvk"
 rm -rf "${DXVK_ARM_WORK}" "${DXVK_ARM_STAGE}"
 mkdir -p "${DXVK_ARM_WORK}" "${DXVK_ARM_STAGE}"
 
+SDL2_PC_STAGE="${DXVK_ARM_WORK}/sdl2_pc"
+mkdir -p "${SDL2_PC_STAGE}"
+python3 - "${SDL2_STAGE}" "${SDL2_PC_STAGE}" <<'PY'
+import sys
+from pathlib import Path
+sdl_dir = Path(sys.argv[1]).resolve()
+out_dir = Path(sys.argv[2])
+pc = (sdl_dir / "lib/pkgconfig/sdl2.pc").read_text()
+lines = []
+for ln in pc.splitlines():
+    if ln.startswith("prefix="):
+        lines.append(f"prefix={sdl_dir}")
+    else:
+        lines.append(ln)
+(out_dir / "sdl2.pc").write_text("\n".join(lines) + "\n")
+PY
+
+EFFECTIVE_CROSS="${DXVK_ARM_WORK}/meson_dxvk_arm64_host.txt"
+cat > "${EFFECTIVE_CROSS}" <<EOF
+[binaries]
+c = '${TOOLCHAIN_BIN}/aarch64-linux-android35-clang'
+cpp = '${TOOLCHAIN_BIN}/aarch64-linux-android35-clang++'
+ar = '${TOOLCHAIN_BIN}/llvm-ar'
+strip = '${TOOLCHAIN_BIN}/llvm-strip'
+pkg-config = 'pkg-config'
+
+[built-in options]
+c_args = ['-fPIC', '-O3', '-fomit-frame-pointer', '-march=armv9.2-a+crypto+fp16+dotprod+rcpc3+i8mm+bf16+nosve', '-mtune=cortex-x4', '-D_GNU_SOURCE']
+cpp_args = ['-fPIC', '-O3', '-fomit-frame-pointer', '-march=armv9.2-a+crypto+fp16+dotprod+rcpc3+i8mm+bf16+nosve', '-mtune=cortex-x4', '-D_GNU_SOURCE']
+c_link_args = ['-llog', '-landroid']
+cpp_link_args = ['-static-libstdc++', '-llog', '-landroid']
+
+[properties]
+needs_exe_wrapper = true
+
+[host_machine]
+system = 'android'
+cpu_family = 'aarch64'
+cpu = 'aarch64'
+endian = 'little'
+EOF
+
 PKG_OVERLAY="${DXVK_ARM_WORK}/meson_sdl2_pkg.txt"
 cat > "${PKG_OVERLAY}" <<EOF
 [properties]
-pkg_config_libdir = '${SDL2_STAGE}/lib/pkgconfig'
+pkg_config_libdir = '${SDL2_PC_STAGE}'
 EOF
 
 (
-    export PKG_CONFIG_LIBDIR="${SDL2_STAGE}/lib/pkgconfig"
+    export PKG_CONFIG_LIBDIR="${SDL2_PC_STAGE}"
     unset PKG_CONFIG_PATH || true
     meson setup "${DXVK_ARM_WORK}" "${DXVK_SRC}" \
-        --cross-file "${CROSS_FILE}" \
+        --cross-file "${EFFECTIVE_CROSS}" \
         --cross-file "${PKG_OVERLAY}" \
         --buildtype=release \
         --prefix="${DXVK_ARM_STAGE}" \
@@ -627,6 +704,17 @@ ninja -C "${DXVK_ARM_WORK}" install
 
 rm -rf "${DEPS_ARM64}/dxvk"
 cp -a "${DXVK_ARM_STAGE}" "${DEPS_ARM64}/dxvk"
+
+if [[ "${DXVK_ONLY}" == "1" || "${HOST_OS}" == "Darwin" ]]; then
+    echo "=== [5/5] Verifying dxvk-native ARM64 output ==="
+    DXVK_ARM_SO="${DEPS_ARM64}/dxvk/lib/libdxvk_d3d9.so"
+    file "${DXVK_ARM_SO}"
+    "${READELF_BIN}" -h "${DXVK_ARM_SO}" | grep -E "Class:|Machine:"
+    echo "Exported D3D9 symbols (arm64):"
+    "${NM_BIN}" -D --defined-only "${DXVK_ARM_SO}" | grep -E ' Direct3DCreate9$| Direct3DCreate9Ex$| gta4_dxvk_set_pos_t_viewport$'
+    echo "[OK] dxvk-native ARM64 staged cleanly."
+    exit 0
+fi
 
 echo ""
 echo "=== [3/5] Building dxvk-native 3.2.0 for Linux x86_64 ==="
