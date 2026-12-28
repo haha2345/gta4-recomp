@@ -41,14 +41,14 @@ while [[ $# -gt 0 ]]; do
             ;;
         --phase)
             if [[ $# -lt 2 ]]; then
-                echo "[ERROR] --phase requires 0, A, B, or C" >&2
+                echo "[ERROR] --phase requires 0, A, B, C, or D" >&2
                 exit 2
             fi
             PHASE="$2"
             shift 2
             ;;
         -h|--help)
-            echo "Usage: $(basename "$0") [--repo-root <dir>] [--phase <0|A|B|C>] [--json <output.json>]"
+            echo "Usage: $(basename "$0") [--repo-root <dir>] [--phase <0|A|B|C|D>] [--json <output.json>]"
             exit 0
             ;;
         *)
@@ -59,9 +59,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$PHASE" in
-    0|A|B|C) ;;
+    0|A|B|C|D) ;;
     *)
-        echo "[ERROR] Unsupported --phase '$PHASE' (expected 0, A, B, or C)" >&2
+        echo "[ERROR] Unsupported --phase '$PHASE' (expected 0, A, B, C, or D)" >&2
         exit 2
         ;;
 esac

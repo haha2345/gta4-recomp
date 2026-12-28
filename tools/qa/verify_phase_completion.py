@@ -3,7 +3,7 @@
 tools/qa/verify_phase_completion.py
 
 Pure Python 3 stdlib completion & anti-omission auditor for GTA IV Recomp Y700
-Phase 0, Phase A, Phase B, and Phase C (v2.1 SSOT). Zero third-party pip dependencies.
+Phase 0, Phase A, Phase B, Phase C, and Phase D (v2.1 SSOT). Zero third-party pip dependencies.
 
 Exit codes:
   0  All checks passed (non-strict mode allows unchecked [ ] items)
@@ -51,6 +51,13 @@ PHASE_CONFIGS: Dict[str, Dict[str, str]] = {
         "audit_filename": "phaseC_audit_final.json",
         "sha256_trigger_id": "MC.6.2",
         "default_evidence_dir": "docs/phases/evidence/phaseC",
+    },
+    "D": {
+        "id_pattern": r"MD\.\d+\.\d+",
+        "registry_name": "phaseD-registry",
+        "audit_filename": "phaseD_audit_final.json",
+        "sha256_trigger_id": "MD.6.2",
+        "default_evidence_dir": "docs/phases/evidence/phaseD",
     },
 }
 
@@ -384,7 +391,7 @@ def run_audit(
         if item_errs:
             invalid_checked.append({"id": mid, "errors": item_errs})
 
-    # Verify sha256sums.txt if the phase trigger milestone (M0.8.2 / MA.7.5 / MB.7.2 / MC.6.2) is checked
+    # Verify sha256sums.txt if the phase trigger milestone (M0.8.2 / MA.7.5 / MB.7.2 / MC.6.2 / MD.6.2) is checked
     sha256_mismatches: List[str] = []
     sums_path = evidence_dir / "sha256sums.txt"
     trigger_id = cfg["sha256_trigger_id"]
@@ -446,20 +453,20 @@ def run_audit(
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Verify GTA IV Recomp Y700 phase completion (Phase 0 / A / B / C)"
+        description="Verify GTA IV Recomp Y700 phase completion (Phase 0 / A / B / C / D)"
     )
     parser.add_argument(
         "--phase",
         choices=VALID_PHASES,
         default="0",
-        help="Target phase to audit ('0', 'A', 'B', or 'C'; default: '0')",
+        help="Target phase to audit ('0', 'A', 'B', 'C', or 'D'; default: '0')",
     )
     parser.add_argument("--plan", required=True, help="Path to PHASE*_实施方案与里程碑清单.md")
     parser.add_argument("--gates", required=True, help="Path to docs/y700_gates_v2.json")
     parser.add_argument(
         "--evidence-dir",
         default=None,
-        help="Path to phase evidence directory (defaults to docs/phases/evidence/phase{0|A|B|C})",
+        help="Path to phase evidence directory (defaults to docs/phases/evidence/phase{0|A|B|C|D})",
     )
     parser.add_argument(
         "--repo-root",

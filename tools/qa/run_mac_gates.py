@@ -34,12 +34,15 @@ import gates_lib as gl  # noqa: E402
 _PHASE_VERSION_CODE: Dict[str, int] = {
     "B": 3,
     "C": 4,
+    "D": 5,
 }
 
 
 def _expected_version_code(phase: str) -> int:
     if phase in _PHASE_VERSION_CODE:
         return _PHASE_VERSION_CODE[phase]
+    if gl.phase_rank(phase) >= gl.phase_rank("D"):
+        return 5
     return 4 if gl.phase_rank(phase) >= gl.phase_rank("C") else 3
 
 
@@ -142,7 +145,7 @@ def run_l0_section(
     with tempfile.TemporaryDirectory(prefix="gta4_l0_") as td:
         out_p = pathlib.Path(td) / "l0.json"
         proc = subprocess.run(
-            ["bash", str(l0_script), "--repo-root", str(repo_root), "--phase", phase if phase in ("0", "A", "B", "C") else "A", "--json", str(out_p)],
+            ["bash", str(l0_script), "--repo-root", str(repo_root), "--phase", phase if phase in ("0", "A", "B", "C", "D") else "A", "--json", str(out_p)],
             capture_output=True,
             text=True,
         )
