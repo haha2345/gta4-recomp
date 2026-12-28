@@ -11,6 +11,7 @@
 #define _FILE_OFFSET_BITS 64
 
 #include "win32_common.h"
+#include "semaphore_wake.h"
 #include "../core/dispatch.h"
 #include "../core/mem.h"
 #include "../core/tls_seh.h"
@@ -3158,7 +3159,11 @@ uint32_t gta4_wait_handle(uint32_t handle, uint32_t timeout_ms) {
             int rc = has_deadline
                 ? cond_timedwait_monotonic_abs(&obj->u.sem.cv, &obj->u.sem.mtx, &deadline)
                 : pthread_cond_wait(&obj->u.sem.cv, &obj->u.sem.mtx);
-            if (rc == ETIMEDOUT) { res = GTA4_WAIT_TIMEOUT; break; }
+            if (rc == ETIMEDOUT) {
+                gta4_sem_timeout_locked(&obj->u.sem.cv, obj->u.sem.count);
+                res = GTA4_WAIT_TIMEOUT;
+                break;
+            }
         }
         if (gta4_win32_is_shutting_down() || kobj_is_closing(obj)) res = GTA4_WAIT_FAILED;
         else if (res == GTA4_WAIT_OBJECT_0) {
@@ -4946,11 +4951,8 @@ static void k32_ReleaseSemaphore(CPU *c) {
     }
     pthread_mutex_lock(&obj->u.sem.mtx);
     int32_t old = obj->u.sem.count;
-    int ok = (rel > 0 && old + rel <= obj->u.sem.max_count);
-    if (ok) {
-        obj->u.sem.count += rel;
-        pthread_cond_broadcast(&obj->u.sem.cv);
-    }
+    int ok = gta4_sem_release_locked(&obj->u.sem.cv, &obj->u.sem.count,
+                                     obj->u.sem.max_count, rel);
     pthread_mutex_unlock(&obj->u.sem.mtx);
     if (ok) notify_multi_waiters();
     htbl_release(obj);
