@@ -1179,28 +1179,56 @@ extern "C" void gta4_native_bt_sap_sweep_insert(CPU *c) {
 /* ============================================================================
  * 6. 0x014E58E0: Physics/cloth solver bucket weight normalizer (ret 0x10)
  * ============================================================================ */
-extern "C" void gta4_native_ph_bucket_weight_norm(CPU *c) {
-    if ((__builtin_expect(!gta4_override_allowed_by_bisect(0x014E58E0u), 0) ||
-         __builtin_expect(neon_all_disabled(), 0)) && L_014E58E0_orig) {
-        gta4_call_lifted_x28(L_014E58E0_orig, c);
-        return;
+static bool normalize_small_groups(const int32_t *buckets, float *weights, int32_t count) {
+    // One bit per source index. Gathering all group memberships before
+    // any store preserves the guest alias contract of the original code.
+    struct Group { float sum; uint32_t members; };
+    Group group[9] = {};
+    uint32_t live = 0;
+    for (int32_t i = 0; i < count; ++i) {
+        const uint32_t b = static_cast<uint32_t>(buckets[i]);
+        if (b < 9u) {
+            // Keep unusual inputs on the general path. No writes precede this check.
+            const float w = weights[i];
+            if (!(w >= 0.0f && w <= 1.0f)) return false;
+            group[b].sum += w;
+            group[b].members |= 1u << i;
+            live |= 1u << b;
+        }
     }
-    const uint32_t this_va    = c->ecx;
-    const uint8_t  mode       = rd8(c->esp + 4u);
-    const int32_t  count      = static_cast<int32_t>(rd32(c->esp + 12u));
-    const uint32_t weights_va = rd32(c->esp + 16u);
-
-    if (mode > 1u && mode != 0x15u) {
-        c->esp += 20u;
-        return;
+    float remaining = 1.0f;
+    const volatile float zero = 0.f;
+    unsigned top = 9;
+    while (live) {
+        const unsigned b = 31u - __builtin_clz(live);
+        // One subtraction by +0 preserves round-down's -0 in a gap.
+        if (b + 1 != top) remaining -= zero;
+        top = b;
+        live ^= 1u << b;
+        if (group[b].sum <= remaining) {
+            remaining -= group[b].sum;
+            continue;
+        }
+        uint32_t members = group[b].members;
+        if ((members & (members - 1)) == 0) {
+            weights[__builtin_ctz(members)] = remaining;
+        } else {
+            do {
+                weights[__builtin_ctz(members)] *= remaining;
+                members &= members - 1;
+            } while (members);
+        }
+        remaining = 0.0f;
     }
+    return true;
+}
 
+static __attribute__((noinline)) void normalize_general_groups(
+        const int32_t *buckets, float *weights, int32_t count) {
     float sums[9] = {};
     int32_t counts[9] = {};
     int32_t idx[9][32];
 
-    const int32_t *buckets = static_cast<const int32_t *>(GTA4_PTR(rd32(this_va + 8u)));
-    float *weights = static_cast<float *>(GTA4_PTR(weights_va));
     for (int32_t i = 0; i < count; ++i) {
         const uint32_t b = static_cast<uint32_t>(buckets[i]);
         if (b < 9u) {
@@ -1242,7 +1270,30 @@ extern "C" void gta4_native_ph_bucket_weight_norm(CPU *c) {
         }
         remaining = 0.0f;
     }
+}
 
+extern "C" void gta4_native_ph_bucket_weight_norm(CPU *c) {
+    if ((__builtin_expect(!gta4_override_allowed_by_bisect(0x014E58E0u), 0) ||
+         __builtin_expect(neon_all_disabled(), 0)) && L_014E58E0_orig) {
+        gta4_call_lifted_x28(L_014E58E0_orig, c);
+        return;
+    }
+    const uint32_t this_va    = c->ecx;
+    const uint8_t  mode       = rd8(c->esp + 4u);
+    const int32_t  count      = static_cast<int32_t>(rd32(c->esp + 12u));
+    const uint32_t weights_va = rd32(c->esp + 16u);
+
+    if (mode > 1u && mode != 0x15u) {
+        c->esp += 20u;
+        return;
+    }
+
+    const int32_t *buckets = static_cast<const int32_t *>(GTA4_PTR(rd32(this_va + 8u)));
+    float *weights = static_cast<float *>(GTA4_PTR(weights_va));
+    if (count > 3 || rd32(0x019788E8u) != 0x3f800000u ||
+        !normalize_small_groups(buckets, weights, count)) {
+        normalize_general_groups(buckets, weights, count);
+    }
     c->esp += 20u;
 }
 
