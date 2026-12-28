@@ -31,6 +31,7 @@
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
+#include "matrix_neon.h"
 #elif defined(__x86_64__) && defined(__SSE2__)
 #include <emmintrin.h>
 #endif
@@ -1007,6 +1008,16 @@ static inline void set_shader_const_f_rt_fast(int is_ps, uint32_t start_reg, con
         return;
     }
     if (__builtin_expect(vec4_count == 4u && (start_reg & 63u) <= 60u, 1)) {
+#if defined(__aarch64__)
+        unsigned bank = start_reg >> 6;
+        unsigned skipped = gta4_store_matrix4(dst + start_reg, data,
+                                               valid + bank, dirty + bank, start_reg & 63u);
+#ifdef GTA4_D3D9_CONST_STATS
+        g_stat_const_skipped += skipped;
+#else
+        (void)skipped;
+#endif
+#else
         uint32_t w = start_reg >> 6;
         uint32_t b = start_reg & 63u;
         uint64_t vw = valid[w];
@@ -1027,6 +1038,7 @@ static inline void set_shader_const_f_rt_fast(int is_ps, uint32_t start_reg, con
             valid[w] = vw | changed;
             dirty[w] |= changed;
         }
+#endif
         return;
     }
     uint32_t r = start_reg;
