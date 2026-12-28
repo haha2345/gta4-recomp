@@ -1,0 +1,19 @@
+{
+  "schema_version": "2.1.0",
+  "phase": "D",
+  "scope": "ALL",
+  "strict": true,
+  "gates_file_valid": true,
+  "total_checkboxes": 15,
+  "registry_entries": 15,
+  "registry_bijection_ok": true,
+  "in_scope_total": 15,
+  "checked_count": 15,
+  "unchecked_count": 0,
+  "unchecked_ids": [],
+  "invalid_checked_count": 0,
+  "invalid_checked": [],
+  "sha256_mismatches": [],
+  "errors": [],
+  "exit_code": 0
+}

@@ -1,0 +1,147 @@
+{
+  "schema_version": "2.1.0",
+  "phase": "D",
+  "exit_tag": "v2.1-phaseD-exit",
+  "readiness_after_phaseD": 0.6377,
+  "closed_p0_after_phaseD": 10,
+  "open_p0_after_phaseD": 2,
+  "open_p0_gaps": [
+    "GAP-P0-09",
+    "GAP-P0-12"
+  ],
+  "closed_p1_after_phaseD": 14,
+  "total_p1": 19,
+  "closed_p2_after_phaseD": 9,
+  "total_p2": 11,
+  "verified_shards_after_phaseD": 0,
+  "total_shards": 36,
+  "overall_status": "BLOCKED",
+  "closed_gaps_in_phaseD": [
+    "GAP-P0-08",
+    "GAP-P0-10",
+    "GAP-P1-05",
+    "GAP-P1-11",
+    "GAP-P1-12",
+    "GAP-P1-13",
+    "GAP-P1-14",
+    "GAP-P1-16",
+    "GAP-P2-06",
+    "GAP-P2-07",
+    "GAP-P2-08",
+    "GAP-P2-09"
+  ],
+  "partial_gaps_phaseD_slice": [
+    "GAP-P0-09",
+    "GAP-P1-06",
+    "GAP-P1-18",
+    "GAP-P1-19"
+  ],
+  "deferred_to_phaseE": [
+    "WP-E1 PGO+BOLT",
+    "WP-E2 90Hz physics/QTE audit",
+    "WP-E3 15m Eco<6.5W SOP & manual bypass toggle (closes GAP-P0-09)"
+  ],
+  "deferred_to_phaseF": [
+    "S00..S35 trilogy verification (closes GAP-P0-12)",
+    "4h endurance >=99.5% crash-free soak (closes GAP-P1-18)"
+  ],
+  "evidence_digests": {
+    "docs/phases/evidence/phaseD/d01_l0.json": "eaf51dbc50d248ba08d896aa573e9066f33d9c2bf1ffd17761161b9e7ed38b5f",
+    "docs/phases/evidence/phaseD/d01.json": "c036060cf9b8ae4292a8d86f2c6da4cbc9eb129afd64c2a5521fed9acc8a0836",
+    "docs/phases/evidence/phaseD/d11.json": "0b7649054b73b76f9771863c9db9777b9b3ab49652c3989990593a6010977bb4",
+    "docs/phases/evidence/phaseD/d12.json": "a5f6bafe1d57680e35e3a138ad0cec3399b25265cc7b445d030cef5c3cc49b69",
+    "docs/phases/evidence/phaseD/d21.json": "3f2f53e26854e924ae2ef3fc89819b6c058dcadb2360af5d4b7125dec0507117",
+    "docs/phases/evidence/phaseD/d22.json": "a8ae89f9ebd990bcd157a0eb4d7085951c7e2e08b5a06bb98fa7ee7b3b19fa9f",
+    "docs/phases/evidence/phaseD/d31.json": "ab8fffa5e6ab89037534e4b541355eeb69cc46b0dbe232f136cd914b108979b9",
+    "docs/phases/evidence/phaseD/d32.json": "3967464ce0151a5546965d47c17c96eb39f5c47227a263f740fd21f09aa4056a",
+    "docs/phases/evidence/phaseD/d41.json": "29e327896ab3f60807b220c1d08a56fc43115734bee6509c30afd9acd700d987",
+    "docs/phases/evidence/phaseD/d42.json": "b113ec7bbe65c2c8b747bbfc1a18b307660203ae5daae8c6566636d8d818cc6b",
+    "docs/phases/evidence/phaseD/d51.json": "82c2ddb6a70a7e38669e31f46fb769f438f97449f36d4a6d45e48f5c057bc138",
+    "docs/phases/evidence/phaseD/d52.json": "a2099066a11683d569d90c81a0f9534a50f51f008be94365f65f79c0e768f644",
+    "docs/phases/evidence/phaseD/d53.json": "5ac00994ff2602e1c72593ce78e195f3d1a2d67753617a42a51e4e25b0c6d248"
+  },
+  "decisions": {
+    "D-D1": {
+      "decision_id": "D-D1",
+      "summary": "GAP-P0-08/P1-11: 4-bit atomic audio pause mask (LIFECYCLE|SURFACE|FOCUS|NOISY), -12dB atomic ducking, AudioFocusRequest (USAGE_GAME), RECEIVER_NOT_EXPORTED BECOMING_NOISY (<100ms mute, explicit pill/isSink unmute), AudioDeviceCallback isSink filter, STREAM_MUSIC low-latency probe, ALC_FLOAT_SOFT chunked C1 -1.0dBTP soft limiter (0 clips, <=29204 i16), DMA pause/resume grace",
+      "evidence_file": "docs/phases/evidence/phaseD/d11.json",
+      "evidence_sha256": "0b7649054b73b76f9771863c9db9777b9b3ab49652c3989990593a6010977bb4",
+      "ui_evidence_file": "docs/phases/evidence/phaseD/d32.json",
+      "ui_evidence_sha256": "3967464ce0151a5546965d47c17c96eb39f5c47227a263f740fd21f09aa4056a",
+      "device_evidence_file": "docs/phases/evidence/phaseD/d51.json",
+      "device_evidence_sha256": "82c2ddb6a70a7e38669e31f46fb769f438f97449f36d4a6d45e48f5c057bc138"
+    },
+    "D-D2": {
+      "decision_id": "D-D2",
+      "summary": "GAP-P0-10: gta4_android_acquire_native_window + 4-site RAII Vulkan acquire/release + bound_window/bound_gen tracking + retired window queue on timeout (zero timeout wait_idle deadlock), unlock before ApplyNativeWindowFrameRate, 50x mixed stress e2e hot resume p95 < 20ms (0 crashes/ANRs/leaks)",
+      "evidence_file": "docs/phases/evidence/phaseD/d31.json",
+      "evidence_sha256": "ab8fffa5e6ab89037534e4b541355eeb69cc46b0dbe232f136cd914b108979b9",
+      "vulkan_evidence_file": "docs/phases/evidence/phaseD/d12.json",
+      "vulkan_evidence_sha256": "a5f6bafe1d57680e35e3a138ad0cec3399b25265cc7b445d030cef5c3cc49b69",
+      "device_evidence_file": "docs/phases/evidence/phaseD/d51.json",
+      "device_evidence_sha256": "82c2ddb6a70a7e38669e31f46fb769f438f97449f36d4a6d45e48f5c057bc138"
+    },
+    "D-D3": {
+      "decision_id": "D-D3",
+      "summary": "GAP-P0-09[D]/DEC-03: dynamic 3040x1904+FIXED_SOURCE, CURRENT_NOW-only, read-only bypass sysfs/prop probe with EACCES fallback gated by 60s |I_batt|<50mA&&<0.25W, decoupled board_w_is_synthetic_est / wattage_gate_valid=false, SSOT 3-tier thermal hysteresis + ADPF HintSession thermal yield (15m Eco<6.5W deferred to E)",
+      "evidence_file": "docs/phases/evidence/phaseD/d31.json",
+      "evidence_sha256": "ab8fffa5e6ab89037534e4b541355eeb69cc46b0dbe232f136cd914b108979b9",
+      "device_evidence_file": "docs/phases/evidence/phaseD/d51.json",
+      "device_evidence_sha256": "82c2ddb6a70a7e38669e31f46fb769f438f97449f36d4a6d45e48f5c057bc138"
+    },
+    "D-D4": {
+      "decision_id": "D-D4",
+      "summary": "GAP-P1-05,12..14: live AF cap override (8<->16) with generation bump, zero dead controls (gyro SSOT preserving ALWAYS_ON, customPresetBox aa/shadow live, presetMode wired, nativeSetGpuPowerMode, nativeSetDisplayConfig upscale), dual-path haptics (CombinedVibration + VibrationEffect.startComposition), GTA4_BTN_HASH_CAP=512 + 5-WTD trilogy scan",
+      "evidence_file": "docs/phases/evidence/phaseD/d32.json",
+      "evidence_sha256": "3967464ce0151a5546965d47c17c96eb39f5c47227a263f740fd21f09aa4056a",
+      "audio_af_evidence_file": "docs/phases/evidence/phaseD/d11.json",
+      "audio_af_evidence_sha256": "0b7649054b73b76f9771863c9db9777b9b3ab49652c3989990593a6010977bb4",
+      "device_evidence_file": "docs/phases/evidence/phaseD/d52.json",
+      "device_evidence_sha256": "a2099066a11683d569d90c81a0f9534a50f51f008be94365f65f79c0e768f644"
+    },
+    "D-D5": {
+      "decision_id": "D-D5",
+      "summary": "GAP-P1-16/P2-07,09: WindowInsets.getRoundedCorner() >=28px inset (r=22px 0 clips), PointerIcon.TYPE_NULL, pure stdlib 3040x1904 UI ergonomics + 5-WTD audit, 8.8in 16:10 rage_font line_h_norm=(36*sy)/1080, direct 3x4 phone keypad + weapon/23-radio wheels + 6 real AES-decrypted script.img minigame .sco IDs in bits 48..51",
+      "evidence_file": "docs/phases/evidence/phaseD/d21.json",
+      "evidence_sha256": "3f2f53e26854e924ae2ef3fc89819b6c058dcadb2360af5d4b7125dec0507117",
+      "ergo_evidence_file": "docs/phases/evidence/phaseD/d22.json",
+      "ergo_evidence_sha256": "a8ae89f9ebd990bcd157a0eb4d7085951c7e2e08b5a06bb98fa7ee7b3b19fa9f",
+      "device_evidence_file": "docs/phases/evidence/phaseD/d52.json",
+      "device_evidence_sha256": "a2099066a11683d569d90c81a0f9534a50f51f008be94365f65f79c0e768f644"
+    },
+    "D-D6": {
+      "decision_id": "D-D6",
+      "summary": "GAP-P2-08/DEC-05: 3-step BYOG onboarding + prewarm progress bar, isolated :switch EpisodeSwitchActivity (3 clean PIDs IV->TLAD->TBoGT <=2.5s, zeroed 4GiB .bss/heap), SAF User Music MP3 import strictly to vault, legacy /mnt/d removed from wmvcore_ffmpeg_shim.c",
+      "evidence_file": "docs/phases/evidence/phaseD/d21.json",
+      "evidence_sha256": "3f2f53e26854e924ae2ef3fc89819b6c058dcadb2360af5d4b7125dec0507117",
+      "ui_evidence_file": "docs/phases/evidence/phaseD/d32.json",
+      "ui_evidence_sha256": "3967464ce0151a5546965d47c17c96eb39f5c47227a263f740fd21f09aa4056a",
+      "device_evidence_file": "docs/phases/evidence/phaseD/d52.json",
+      "device_evidence_sha256": "a2099066a11683d569d90c81a0f9534a50f51f008be94365f65f79c0e768f644"
+    },
+    "D-D7": {
+      "decision_id": "D-D7",
+      "summary": "GAP-P1-18[D]: per-thread 16KiB sigaltstack + self-pipe probe + zero-snprintf async-signal-safe crash JSON strictly under crashes/ (outside saves/) + llvm-addr2line + ApplicationExitInfo, onTrimMemory PSS<=3379MiB, >=256MiB POSIX_FADV_DONTNEED cold-read (f2fs UFS4.0 >=800MB/s, p99<0.5ms + FUSE logged), UUID self-heal, 5x atomic .bak.1..5 rotation + GTA4RP6C v1/v2 backward compatibility",
+      "evidence_file": "docs/phases/evidence/phaseD/d12.json",
+      "evidence_sha256": "a5f6bafe1d57680e35e3a138ad0cec3399b25265cc7b445d030cef5c3cc49b69",
+      "device_evidence_file": "docs/phases/evidence/phaseD/d53.json",
+      "device_evidence_sha256": "5ac00994ff2602e1c72593ce78e195f3d1a2d67753617a42a51e4e25b0c6d248"
+    },
+    "D-D8": {
+      "decision_id": "D-D8",
+      "summary": "GAP-P2-06: full Y700/Adreno 840/SM8850P debranding across d3d9/offline_trilogy/adreno_driver/misc_win32/dsound_openal/rp6_glyphs(Y700 SDF)/kernel32/crypt_wintrust_ws2/alsoft_y700.conf/README.md + top-of-onCreate gta4_recomp_y700_prefs migration with synchronous commit()",
+      "evidence_file": "docs/phases/evidence/phaseD/d12.json",
+      "evidence_sha256": "a5f6bafe1d57680e35e3a138ad0cec3399b25265cc7b445d030cef5c3cc49b69",
+      "device_evidence_file": "docs/phases/evidence/phaseD/d53.json",
+      "device_evidence_sha256": "5ac00994ff2602e1c72593ce78e195f3d1a2d67753617a42a51e4e25b0c6d248"
+    },
+    "D-D9": {
+      "decision_id": "D-D9",
+      "summary": "Phase D gate & fault-injection promotion: vc=5 (2.1-phaseD-ux-audio-ops) dual APK/ISA audit (sve=mops=cssc=0), phase-aware verify_phase_completion/run_mac_gates/run_l0_ci/run_l1_mac/audit_android_arm64_elf, L1-Mac smoke 86/86 + >=60 negative (64) & >=10 positive (11) fault-injection controls",
+      "evidence_file": "docs/phases/evidence/phaseD/d41.json",
+      "evidence_sha256": "29e327896ab3f60807b220c1d08a56fc43115734bee6509c30afd9acd700d987",
+      "l1_evidence_file": "docs/phases/evidence/phaseD/d42.json",
+      "l1_evidence_sha256": "b113ec7bbe65c2c8b747bbfc1a18b307660203ae5daae8c6566636d8d818cc6b"
+    }
+  }
+}
