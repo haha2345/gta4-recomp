@@ -1,6 +1,7 @@
 package com.gta4recomp
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Environment
@@ -72,7 +73,16 @@ class UserDataVault {
         const val MANIFEST_FILE_NAME = "VAULT_MANIFEST.json"
         const val VERIFY_LAST_FILE_NAME = "VAULT_VERIFY_LAST.json"
         const val MIGRATED_MARKER_NAME = ".vault_migrated_v1"
+        const val LEGACY_PREFS_NAME = "gta4_recomp_rp6_prefs"
+        const val Y700_PREFS_NAME = "gta4_recomp_y700_prefs"
+        const val ALSOFT_CONF_FILE_NAME = "alsoft_y700.conf"
         private const val PREFS_TYPES_KEY = "__types__"
+        private const val PREFS_MIGRATED_MARKER_KEY = "__migrated_from_legacy_rp6_prefs_v1"
+
+        private val TRANSIENT_VAULT_FILE_REGEX =
+            Regex("""(?:\.tmp(?:\.\d+)?|\.bak(?:$|[._-].*|\d+))$""", RegexOption.IGNORE_CASE)
+        private val ALSOFT_CONF_FILE_REGEX =
+            Regex("""^alsoft.*\.conf$""", RegexOption.IGNORE_CASE)
 
         const val PROFILE_PLAYER = "player"
         const val PROFILE_QA = "qa"
@@ -134,10 +144,16 @@ class UserDataVault {
             return false
         }
 
+        fun isAlsoftConfFileName(name: String): Boolean =
+            ALSOFT_CONF_FILE_REGEX.matches(name)
+
         fun isIgnoredVaultFile(relPath: String): Boolean {
-            val name = relPath.substringAfterLast('/')
-            if (name.endsWith(".tmp")) return true
-            return relPath in IGNORED_TOP_FILES
+            val norm = relPath.replace('\\', '/')
+            if (norm in IGNORED_TOP_FILES) return true
+            val name = norm.substringAfterLast('/')
+            if (name in IGNORED_TOP_FILES) return true
+            if (isAlsoftConfFileName(name)) return true
+            return TRANSIENT_VAULT_FILE_REGEX.containsMatchIn(name)
         }
 
         private fun isSafeRelPath(relPath: String): Boolean {
@@ -345,13 +361,106 @@ class UserDataVault {
                 put("reason", "recreatable_baked_apk_assets")
             })
             put(JSONObject().apply {
-                put("path", "filesDir/alsoft_rp6.conf")
+                put("path", "filesDir/$ALSOFT_CONF_FILE_NAME")
                 put("reason", "recreatable_per_launch_openal_config")
             })
             put(JSONObject().apply {
                 put("path", "pgo")
                 put("reason", "instrumentation_only_profraw")
             })
+        }
+
+        /**
+         * Resolves `alsoft_y700.conf` under `filesDir`, gracefully tolerating and migrating
+         * any legacy `alsoft*.conf` file if `alsoft_y700.conf` does not yet exist.
+         */
+        fun resolveAlsoftConfFile(filesDir: File): File {
+            if (!filesDir.exists()) filesDir.mkdirs()
+            val canonical = File(filesDir, ALSOFT_CONF_FILE_NAME)
+            if (canonical.isFile && canonical.length() > 0L) {
+                return canonical
+            }
+            val legacy = filesDir.listFiles()?.firstOrNull { f ->
+                f.isFile && f.name != ALSOFT_CONF_FILE_NAME && isAlsoftConfFileName(f.name) && f.length() > 0L
+            }
+            if (legacy != null) {
+                atomicCopyFile(legacy, canonical)
+            }
+            return canonical
+        }
+
+        fun writeAlsoftConf(filesDir: File, content: String): File? {
+            if (!filesDir.exists() && !filesDir.mkdirs() && !filesDir.isDirectory) return null
+            val dst = File(filesDir, ALSOFT_CONF_FILE_NAME)
+            return if (atomicWriteText(dst, content)) dst else null
+        }
+
+        fun readAlsoftConf(filesDir: File): String? {
+            val f = resolveAlsoftConfFile(filesDir)
+            if (!f.isFile) return null
+            return try {
+                f.readText(Charsets.UTF_8)
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        /**
+         * Top-of-`onCreate()` SharedPreferences migration from `gta4_recomp_rp6_prefs` to
+         * `gta4_recomp_y700_prefs`. Synchronously copies all typed keys (`String`, `Int`, `Long`,
+         * `Float`, `Boolean`, `Set<String>`), records migration completion idempotently, leaves
+         * legacy prefs untouched as backup, and commits via `.commit()` (zero key loss).
+         */
+        fun migrateLegacyRp6PrefsIfNeeded(context: Context): SharedPreferences {
+            val targetPrefs = context.getSharedPreferences(Y700_PREFS_NAME, Context.MODE_PRIVATE)
+            if (targetPrefs.getBoolean(PREFS_MIGRATED_MARKER_KEY, false)) {
+                return targetPrefs
+            }
+            val legacyPrefs = context.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE)
+            val legacyAll = legacyPrefs.all
+            val editor = targetPrefs.edit()
+            var migratedCount = 0
+            for ((key, value) in legacyAll) {
+                if (key.isNullOrEmpty() || value == null || key == PREFS_MIGRATED_MARKER_KEY) continue
+                if (targetPrefs.contains(key)) continue
+                when (value) {
+                    is String -> {
+                        editor.putString(key, value)
+                        migratedCount++
+                    }
+                    is Int -> {
+                        editor.putInt(key, value)
+                        migratedCount++
+                    }
+                    is Long -> {
+                        editor.putLong(key, value)
+                        migratedCount++
+                    }
+                    is Float -> {
+                        editor.putFloat(key, value)
+                        migratedCount++
+                    }
+                    is Boolean -> {
+                        editor.putBoolean(key, value)
+                        migratedCount++
+                    }
+                    is Set<*> -> {
+                        val strSet = LinkedHashSet<String>()
+                        for (item in value) {
+                            if (item is String) strSet.add(item)
+                        }
+                        editor.putStringSet(key, strSet)
+                        migratedCount++
+                    }
+                }
+            }
+            editor.putBoolean(PREFS_MIGRATED_MARKER_KEY, true)
+            val committed = editor.commit()
+            Log.i(
+                TAG,
+                "$LOG_PREFIX PREFS_MIGRATE_Y700 ok=$committed migrated_keys=$migratedCount legacy_keys=${legacyAll.size} legacy_preserved=true"
+            )
+            return targetPrefs
         }
 
         private fun collectRegularFiles(root: File, ignoreVaultMeta: Boolean): List<File> {
@@ -383,7 +492,16 @@ class UserDataVault {
                 }
             }
             val prefs = ctx.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
-            return prefs.all.isNotEmpty()
+            if (prefs.all.keys.any { it != PREFS_MIGRATED_MARKER_KEY && it != PREFS_TYPES_KEY }) {
+                return true
+            }
+            if (prefsName != LEGACY_PREFS_NAME) {
+                val legacy = ctx.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE)
+                if (legacy.all.keys.any { it != PREFS_MIGRATED_MARKER_KEY && it != PREFS_TYPES_KEY }) {
+                    return true
+                }
+            }
+            return false
         }
 
         fun exportPrefsToVault(
@@ -398,13 +516,21 @@ class UserDataVault {
                 val obj = JSONObject()
                 val types = JSONObject()
                 for ((k, v) in all) {
-                    if (v == null || k == PREFS_TYPES_KEY) continue
+                    if (v == null || k == PREFS_TYPES_KEY || k == PREFS_MIGRATED_MARKER_KEY) continue
                     when (v) {
                         is Boolean -> { obj.put(k, v); types.put(k, "boolean") }
                         is Int -> { obj.put(k, v); types.put(k, "int") }
                         is Long -> { obj.put(k, v); types.put(k, "long") }
                         is Float -> { obj.put(k, v.toDouble()); types.put(k, "float") }
                         is String -> { obj.put(k, v); types.put(k, "string") }
+                        is Set<*> -> {
+                            val arr = JSONArray()
+                            for (item in v) {
+                                if (item is String) arr.put(item)
+                            }
+                            obj.put(k, arr)
+                            types.put(k, "string_set")
+                        }
                     }
                 }
                 if (currentGameDir.isNotEmpty()) {
@@ -447,6 +573,15 @@ class UserDataVault {
                         "long" -> if (value is Number) { editor.putLong(key, value.toLong()); restoredCount++ }
                         "float" -> if (value is Number) { editor.putFloat(key, value.toFloat()); restoredCount++ }
                         "string" -> if (value is String) { editor.putString(key, value); restoredCount++ }
+                        "string_set" -> if (value is JSONArray) {
+                            val strSet = LinkedHashSet<String>()
+                            for (idx in 0 until value.length()) {
+                                val s = value.optString(idx, null)
+                                if (s != null) strSet.add(s)
+                            }
+                            editor.putStringSet(key, strSet)
+                            restoredCount++
+                        }
                         else -> when (value) {
                             is Boolean -> { editor.putBoolean(key, value); restoredCount++ }
                             is Int -> { editor.putInt(key, value); restoredCount++ }

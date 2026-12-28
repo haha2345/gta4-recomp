@@ -1,0 +1,529 @@
+{
+  "schema_version": "2.1.0",
+  "target_device": "TB323FU",
+  "resolution": "3040x1904",
+  "aspect_ratio": "16:10",
+  "corner_radius_px": 22,
+  "safe_inset_px": 28,
+  "min_edge_margin_px": 28,
+  "corner_clips": 0,
+  "overlaps": 0,
+  "min_wcag_contrast": 7.05,
+  "subtitle_cap_px": 59,
+  "min_subtitle_cap_target_px": 52,
+  "min_secondary_hud_cap_px": 43,
+  "min_secondary_cap_target_px": 42,
+  "hud_dat_source": "/Users/mysterio/0_projects/AI_projects/gta4recomp/Grand Theft Auto IV-TCE/common/data/hud.dat",
+  "hud_entries_parsed": 61,
+  "glyph_metrics_loaded": 3646,
+  "wtds_verified": 5,
+  "wtd_details": [
+    {
+      "rel_path": "pc/textures/buttons_360.wtd",
+      "exists": true,
+      "size_bytes": 22282,
+      "magic_hex": "0x05435352",
+      "rsc_version": 8,
+      "rsc_flags": "0xD40B0810",
+      "valid": true
+    },
+    {
+      "rel_path": "pc/textures/frontend_360.wtd",
+      "exists": true,
+      "size_bytes": 304687,
+      "magic_hex": "0x05435352",
+      "rsc_version": 8,
+      "rsc_flags": "0xDC220810",
+      "valid": true
+    },
+    {
+      "rel_path": "update/pc/textures/buttons_360.wtd",
+      "exists": true,
+      "size_bytes": 844226,
+      "magic_hex": "0x05435352",
+      "rsc_version": 8,
+      "rsc_flags": "0xE0A39818",
+      "valid": true
+    },
+    {
+      "rel_path": "TLAD/pc/textures/frontend.wtd",
+      "exists": true,
+      "size_bytes": 305534,
+      "magic_hex": "0x05435352",
+      "rsc_version": 8,
+      "rsc_flags": "0xDC220810",
+      "valid": true
+    },
+    {
+      "rel_path": "TBoGT/pc/textures/frontend.wtd",
+      "exists": true,
+      "size_bytes": 306839,
+      "magic_hex": "0x05435352",
+      "rsc_version": 8,
+      "rsc_flags": "0xDC220810",
+      "valid": true
+    }
+  ],
+  "hud_groups": [
+    {
+      "name": "subtitle_pill",
+      "box": [
+        763,
+        1710,
+        2277,
+        1861
+      ],
+      "cap_px": 59
+    },
+    {
+      "name": "help_pill",
+      "box": [
+        151,
+        85,
+        985,
+        225
+      ],
+      "cap_px": 53
+    },
+    {
+      "name": "radar",
+      "box": [
+        170,
+        1386,
+        732,
+        1849
+      ],
+      "cap_px": null
+    },
+    {
+      "name": "phone_msg",
+      "box": [
+        262,
+        1245,
+        814,
+        1361
+      ],
+      "cap_px": 43
+    },
+    {
+      "name": "cash_hud",
+      "box": [
+        2546,
+        115,
+        2885,
+        239
+      ],
+      "cap_px": 48
+    },
+    {
+      "name": "street_name",
+      "box": [
+        2284,
+        1718,
+        2885,
+        1853
+      ],
+      "cap_px": 54
+    },
+    {
+      "name": "area_name",
+      "box": [
+        2413,
+        1558,
+        2885,
+        1693
+      ],
+      "cap_px": 54
+    },
+    {
+      "name": "phone_popup",
+      "box": [
+        2496,
+        1065,
+        3012,
+        1523
+      ],
+      "cap_px": 61
+    }
+  ],
+  "scenes": [
+    {
+      "scene": "daytime_sky_glare",
+      "corner_clips": 0,
+      "clip_details": [],
+      "min_edge_margin_px": 28,
+      "overlaps": 0,
+      "max_iou": 0.0,
+      "overlap_details": [],
+      "min_wcag_contrast": 7.12,
+      "contrast_by_element": {
+        "subtitle_pill": {
+          "fg_rgb": [
+            255,
+            255,
+            255
+          ],
+          "worst_bg_rgb": [
+            237,
+            240,
+            224
+          ],
+          "composited_pill_rgb": [
+            83.0,
+            85.32,
+            82.89
+          ],
+          "contrast_ratio": 7.5
+        },
+        "help_pill": {
+          "fg_rgb": [
+            255,
+            255,
+            255
+          ],
+          "worst_bg_rgb": [
+            224,
+            234,
+            244
+          ],
+          "composited_pill_rgb": [
+            78.82,
+            83.39,
+            89.32
+          ],
+          "contrast_ratio": 7.71
+        },
+        "phone_msg": {
+          "fg_rgb": [
+            255,
+            255,
+            255
+          ],
+          "worst_bg_rgb": [
+            227,
+            230,
+            227
+          ],
+          "composited_pill_rgb": [
+            79.78,
+            82.1,
+            83.85
+          ],
+          "contrast_ratio": 7.85
+        },
+        "cash_hud": {
+          "fg_rgb": [
+            255,
+            255,
+            255
+          ],
+          "worst_bg_rgb": [
+            185,
+            220,
+            234
+          ],
+          "composited_pill_rgb": [
+            66.27,
+            78.89,
+            86.1
+          ],
+          "contrast_ratio": 8.46
+        },
+        "street_name": {
+          "fg_rgb": [
+            224,
+            255,
+            226
+          ],
+          "worst_bg_rgb": [
+            218,
+            240,
+            224
+          ],
+          "composited_pill_rgb": [
+            76.89,
+            85.32,
+            82.89
+          ],
+          "contrast_ratio": 7.12
+        },
+        "area_name": {
+          "fg_rgb": [
+            255,
+            255,
+            255
+          ],
+          "worst_bg_rgb": [
+            213,
+            239,
+            225
+          ],
+          "composited_pill_rgb": [
+            75.28,
+            85.0,
+            83.21
+          ],
+          "contrast_ratio": 7.7
+        },
+        "phone_popup": {
+          "fg_rgb": [
+            255,
+            248,
+            178
+          ],
+          "worst_bg_rgb": [
+            209,
+            235,
+            226
+          ],
+          "composited_pill_rgb": [
+            73.99,
+            83.71,
+            83.53
+          ],
+          "contrast_ratio": 7.22
+        }
+      }
+    },
+    {
+      "scene": "explosion_glare",
+      "corner_clips": 0,
+      "clip_details": [],
+      "min_edge_margin_px": 28,
+      "overlaps": 0,
+      "max_iou": 0.0,
+      "overlap_details": [],
+      "min_wcag_contrast": 13.02,
+      "contrast_by_element": {
+        "subtitle_pill": {
+          "fg_rgb": [
+            255,
+            255,
+            255
+          ],
+          "worst_bg_rgb": [
+            186,
+            112,
+            46
+          ],
+          "composited_pill_rgb": [
+            66.6,
+            44.16,
+            25.65
+          ],
+          "contrast_ratio": 13.02
+        },
+        "help_pill": {
+          "fg_rgb": [
+            255,
+            255,
+            255
+          ],
+          "worst_bg_rgb": [
+            68,
+            24,
+            12
+          ],
+          "composited_pill_rgb": [
+            28.65,
+            15.86,
+            14.71
+          ],
+          "contrast_ratio": 18.56
+        },
+        "phone_msg": {
+          "fg_rgb": [
+            255,
+            255,
+            255
+          ],
+          "worst_bg_rgb": [
+            169,
+            86,
+            29
+          ],
+          "composited_pill_rgb": [
+            61.13,
+            35.8,
+            20.18
+          ],
+          "contrast_ratio": 14.39
+        },
+        "cash_hud": {
+          "fg_rgb": [
+            255,
+            255,
+            255
+          ],
+          "worst_bg_rgb": [
+            68,
+            24,
+            12
+          ],
+          "composited_pill_rgb": [
+            28.65,
+            15.86,
+            14.71
+          ],
+          "contrast_ratio": 18.56
+        },
+        "street_name": {
+          "fg_rgb": [
+            224,
+            255,
+            226
+          ],
+          "worst_bg_rgb": [
+            136,
+            51,
+            15
+          ],
+          "composited_pill_rgb": [
+            50.52,
+            24.54,
+            15.68
+          ],
+          "contrast_ratio": 15.28
+        },
+        "area_name": {
+          "fg_rgb": [
+            255,
+            255,
+            255
+          ],
+          "worst_bg_rgb": [
+            142,
+            57,
+            17
+          ],
+          "composited_pill_rgb": [
+            52.45,
+            26.47,
+            16.32
+          ],
+          "contrast_ratio": 16.05
+        },
+        "phone_popup": {
+          "fg_rgb": [
+            255,
+            248,
+            178
+          ],
+          "worst_bg_rgb": [
+            144,
+            59,
+            17
+          ],
+          "composited_pill_rgb": [
+            53.09,
+            27.11,
+            16.32
+          ],
+          "contrast_ratio": 14.67
+        }
+      }
+    }
+  ],
+  "analytical_peak_glare_contrast": {
+    "daytime_sky_228_236_245": {
+      "white": 7.62,
+      "yellow": 7.01,
+      "green": 7.1
+    },
+    "explosion_peak_255_252_222": {
+      "white": 7.05,
+      "yellow": 6.48,
+      "green": 6.57
+    }
+  },
+  "glyph_audit": {
+    "truth_table_ok": true,
+    "truth_table": [
+      {
+        "hw_retro_swap": 0,
+        "user_swap": 0,
+        "effective_swap": 0,
+        "layout": "xbox"
+      },
+      {
+        "hw_retro_swap": 0,
+        "user_swap": 1,
+        "effective_swap": 1,
+        "layout": "retro"
+      },
+      {
+        "hw_retro_swap": 1,
+        "user_swap": 0,
+        "effective_swap": 1,
+        "layout": "retro"
+      },
+      {
+        "hw_retro_swap": 1,
+        "user_swap": 1,
+        "effective_swap": 0,
+        "layout": "xbox"
+      }
+    ],
+    "min_retro_xbox_glyph_ssim": 0.9967,
+    "per_button_roundtrip_ssim": {
+      "retro/a_butt": 1.0,
+      "retro/b_butt": 1.0,
+      "retro/x_butt": 1.0,
+      "retro/y_butt": 1.0,
+      "retro/lb_butt": 1.0,
+      "retro/rb_butt": 1.0,
+      "xbox/a_butt": 1.0,
+      "xbox/b_butt": 1.0,
+      "xbox/x_butt": 1.0,
+      "xbox/y_butt": 1.0,
+      "xbox/lb_butt": 1.0,
+      "xbox/rb_butt": 1.0
+    },
+    "retro_xbox_silhouette_ssim": {
+      "a_butt": 0.998,
+      "b_butt": 0.998,
+      "x_butt": 0.9985,
+      "y_butt": 0.9985,
+      "lb_butt": 0.9973,
+      "rb_butt": 0.9967,
+      "lt_butt": 0.9981,
+      "rt_butt": 0.9983
+    }
+  },
+  "self_stdlib_audit": {
+    "stdlib_only_ok": true,
+    "imported_modules": [
+      "__future__",
+      "argparse",
+      "ast",
+      "dataclasses",
+      "json",
+      "math",
+      "os",
+      "pathlib",
+      "struct",
+      "sys",
+      "typing",
+      "zlib"
+    ],
+    "non_stdlib_imports": [],
+    "legacy_literal_hits": []
+  },
+  "gate_results": {
+    "stdlib_only": true,
+    "res_3040x1904": true,
+    "corner_clips_0": true,
+    "overlaps_0": true,
+    "wcag_ge_7": true,
+    "wtds_5": true
+  },
+  "gates": [
+    "stdlib_only",
+    "res_3040x1904",
+    "corner_clips_0",
+    "overlaps_0",
+    "wcag_ge_7",
+    "wtds_5"
+  ],
+  "pass": true
+}

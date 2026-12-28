@@ -14,6 +14,10 @@ import java.io.File
  * - HUD Safe Zones (`runtime/rage_fixes/vfs_hud_scaler.cpp`)
  */
 object TouchConstants {
+    // Y700 Gen 5 (TB323FU) 3040x1904 display rounded corners r=22px -> minimum safe inset >= 28px
+    const val Y700_CORNER_RADIUS_PX = 22
+    const val MIN_SAFE_CORNER_INSET_PX = 28
+
     // Context states decoded from bits 0..3 of Contract B word
     const val CTX_ON_FOOT = 0
     const val CTX_AIM_OR_COVER = 1
@@ -25,6 +29,15 @@ object TouchConstants {
     const val CTX_PAUSE_MENU_MAP = 7
     const val CTX_CUTSCENE_LOADING = 8
     const val CTX_FRONTEND_MENU = 9
+
+    // Minigame overlay IDs decoded from bits 48..51 of g_touch_context_word
+    const val MINIGAME_NONE = 0
+    const val MINIGAME_BOWLING = 1
+    const val MINIGAME_POOL = 2
+    const val MINIGAME_DARTS = 3
+    const val MINIGAME_GOLF = 4
+    const val MINIGAME_ARM_WRESTLING = 5
+    const val MINIGAME_CLUB_DANCE = 6
 
     // Editor layout tabs
     const val TAB_ON_FOOT = "on_foot"
@@ -93,6 +106,139 @@ object TouchConstants {
         CTX_PARACHUTE -> TAB_PARACHUTE
         else -> TAB_ON_FOOT
     }
+
+    // Direct 3x4 Phone Keypad (state == CTX_PHONE_OR_CAMERA && !isPhoneCamera)
+    const val PHONE_KEYPAD_ROWS = 4
+    const val PHONE_KEYPAD_COLS = 3
+    val PHONE_KEYPAD_KEYS: List<String> = listOf(
+        "1", "2", "3",
+        "4", "5", "6",
+        "7", "8", "9",
+        "*", "0", "#"
+    )
+    val PHONE_KEYPAD_SUBLABELS: List<String> = listOf(
+        "", "ABC", "DEF",
+        "GHI", "JKL", "MNO",
+        "PQRS", "TUV", "WXYZ",
+        "", "+", ""
+    )
+
+    fun phoneKeypadCellForKey(key: String): Pair<Int, Int>? {
+        val idx = PHONE_KEYPAD_KEYS.indexOf(key)
+        if (idx < 0) return null
+        return (idx / PHONE_KEYPAD_COLS) to (idx % PHONE_KEYPAD_COLS)
+    }
+
+    /**
+     * Converts a direct tap on the 3x4 phone keypad into deterministic D-Pad grid stepping + A confirm.
+     */
+    fun buildPhoneKeypadMacroSteps(
+        fromRow: Int,
+        fromCol: Int,
+        toRow: Int,
+        toCol: Int
+    ): List<Int> {
+        val r0 = fromRow.coerceIn(0, PHONE_KEYPAD_ROWS - 1)
+        val c0 = fromCol.coerceIn(0, PHONE_KEYPAD_COLS - 1)
+        val r1 = toRow.coerceIn(0, PHONE_KEYPAD_ROWS - 1)
+        val c1 = toCol.coerceIn(0, PHONE_KEYPAD_COLS - 1)
+        val steps = ArrayList<Int>(8)
+        if (r1 > r0) {
+            repeat(r1 - r0) { steps.add(XINPUT_DPAD_DOWN) }
+        } else if (r1 < r0) {
+            repeat(r0 - r1) { steps.add(XINPUT_DPAD_UP) }
+        }
+        if (c1 > c0) {
+            repeat(c1 - c0) { steps.add(XINPUT_DPAD_RIGHT) }
+        } else if (c1 < c0) {
+            repeat(c0 - c1) { steps.add(XINPUT_DPAD_LEFT) }
+        }
+        steps.add(XINPUT_A)
+        return steps
+    }
+
+    // All 23 canonical GTA IV + EFLC (TLAD / TBoGT) radio stations + Radio Off (24 radial wheel slots)
+    data class RadioStationSpec(
+        val index: Int,
+        val name: String,
+        val shortBadge: String,
+        val genreZh: String
+    )
+
+    val RADIO_STATIONS_23: List<RadioStationSpec> = listOf(
+        RadioStationSpec(0, "The Beat 102.7", "BEAT", "嘻哈"),
+        RadioStationSpec(1, "The Classics 104.1", "CLAS", "经典嘻哈"),
+        RadioStationSpec(2, "Electro-Choc", "CHOC", "电子舞曲"),
+        RadioStationSpec(3, "Fusion FM", "FUSN", "融合爵士"),
+        RadioStationSpec(4, "IF99 - International Funk", "IF99", "放克"),
+        RadioStationSpec(5, "JNR - Jazz Nation Radio 108.5", "JNR", "爵士"),
+        RadioStationSpec(6, "The Journey", "JRNY", "氛围电子"),
+        RadioStationSpec(7, "K109 The Studio", "K109", "迪斯科"),
+        RadioStationSpec(8, "L.C.H.C. - Liberty City Hardcore", "LCHC", "硬核金属"),
+        RadioStationSpec(9, "Liberty Rock Radio 97.8", "LRR", "经典摇滚"),
+        RadioStationSpec(10, "Massive B Soundsystem 96.9", "MASB", "舞厅雷鬼"),
+        RadioStationSpec(11, "PLR - Public Liberty Radio", "PLR", "脱口秀"),
+        RadioStationSpec(12, "Radio Broker", "BRKR", "另类摇滚"),
+        RadioStationSpec(13, "San Juan Sounds", "SJS", "拉丁"),
+        RadioStationSpec(14, "Tuff Gong Radio", "TUFF", "雷鬼"),
+        RadioStationSpec(15, "The Vibe 98.8", "VIBE", "R&B"),
+        RadioStationSpec(16, "Vladivostok FM", "VLAD", "东欧流行"),
+        RadioStationSpec(17, "WKTT - We Know The Truth", "WKTT", "脱口秀"),
+        RadioStationSpec(18, "Integrity 2.0", "INTG", "Lazlow"),
+        RadioStationSpec(19, "Independence FM", "IFM", "自定义音乐"),
+        RadioStationSpec(20, "Self-Actualization FM", "SELF", "EFLC 环境"),
+        RadioStationSpec(21, "Vice City FM", "VCFM", "EFLC 80年代"),
+        RadioStationSpec(22, "RamJam FM", "RAMJ", "EFLC 雷鬼")
+    )
+
+    const val RADIO_OFF_INDEX = 23
+    const val RADIO_WHEEL_SLOT_COUNT = 24 // 23 stations + 1 Radio Off slot
+
+    data class WeaponWheelSlotSpec(
+        val slotIndex: Int,
+        val labelZh: String,
+        val shortBadge: String,
+        val dikCode: Int
+    )
+
+    val WEAPON_WHEEL_SLOTS: List<WeaponWheelSlotSpec> = listOf(
+        WeaponWheelSlotSpec(0, "徒手", "1:拳", DIK_1),
+        WeaponWheelSlotSpec(1, "近战武器", "2:近", DIK_2),
+        WeaponWheelSlotSpec(2, "手枪", "3:枪", DIK_3),
+        WeaponWheelSlotSpec(3, "霰弹枪", "4:霰", DIK_4),
+        WeaponWheelSlotSpec(4, "冲锋枪", "5:冲", DIK_5),
+        WeaponWheelSlotSpec(5, "突击步枪", "6:步", DIK_6),
+        WeaponWheelSlotSpec(6, "狙击步枪", "7:狙", DIK_7),
+        WeaponWheelSlotSpec(7, "重型武器", "8:重", DIK_8),
+        WeaponWheelSlotSpec(8, "投掷/爆破", "9:爆", DIK_9)
+    )
+}
+
+enum class MinigameTouchProfile(
+    val minigameId: Int,
+    val codeName: String,
+    val titleZh: String,
+    val hintZh: String
+) {
+    NONE(TouchConstants.MINIGAME_NONE, "NONE", "无", ""),
+    BOWLING(TouchConstants.MINIGAME_BOWLING, "BOWLING", "保龄球", "下拉蓄力再上推投球 · 左右微调旋转"),
+    POOL(TouchConstants.MINIGAME_POOL, "POOL", "台球", "右侧球杆下拉上推击球 · 左侧微调瞄准/母球旋转"),
+    DARTS(TouchConstants.MINIGAME_DARTS, "DARTS", "飞镖", "拖拽准星瞄准 · 按住屏息稳准 · 松手或点投掷"),
+    GOLF(TouchConstants.MINIGAME_GOLF, "GOLF", "高尔夫 (TBoGT)", "下拉挥杆槽并在甜点区释放 · LB/RB 换杆"),
+    ARM_WRESTLING(TouchConstants.MINIGAME_ARM_WRESTLING, "ARM_WRESTLING", "掰手腕 (TLAD)", "左右交替快点或画圈摇杆发力 · 按住 A 冲刺"),
+    CLUB_DANCE(TouchConstants.MINIGAME_CLUB_DANCE, "CLUB_DANCE", "夜店热舞 (TBoGT)", "跟随节拍点击律动板 · HOLD 时按住方向并点 LT/RT");
+
+    companion object {
+        fun fromId(id: Int): MinigameTouchProfile = when (id) {
+            TouchConstants.MINIGAME_BOWLING -> BOWLING
+            TouchConstants.MINIGAME_POOL -> POOL
+            TouchConstants.MINIGAME_DARTS -> DARTS
+            TouchConstants.MINIGAME_GOLF -> GOLF
+            TouchConstants.MINIGAME_ARM_WRESTLING -> ARM_WRESTLING
+            TouchConstants.MINIGAME_CLUB_DANCE -> CLUB_DANCE
+            else -> NONE
+        }
+    }
 }
 
 data class TouchContextSnapshot(
@@ -113,8 +259,12 @@ data class TouchContextSnapshot(
     var hasStickyBomb: Boolean = false,
     var weaponSlot: Int = 0xF,
     var weaponId: Int = 0,
-    var ownedSlotsMask: Int = 0
+    var ownedSlotsMask: Int = 0,
+    var minigameId: Int = TouchConstants.MINIGAME_NONE
 ) {
+    val minigameProfile: MinigameTouchProfile
+        get() = MinigameTouchProfile.fromId(minigameId)
+
     fun updateFromWord(w: Long) {
         state = (w and 0xFL).toInt()
         episode = ((w ushr 4) and 0x3L).toInt()
@@ -134,6 +284,7 @@ data class TouchContextSnapshot(
         weaponSlot = ((w ushr 20) and 0xFL).toInt()
         weaponId = ((w ushr 24) and 0xFFL).toInt()
         ownedSlotsMask = ((w ushr 32) and 0xFFFFL).toInt()
+        minigameId = ((w ushr 48) and 0xFL).toInt()
     }
 
     companion object {
@@ -239,6 +390,8 @@ data class TouchActionSpec(
             "LOCK_AIM_FULL_LT" -> "全按 LT 锁定瞄准 (1.0)"
             "SPRINT_LOCK_TOGGLE" -> "冲刺锁定 (A)"
             "GYRO_HOLD" -> "按住启用陀螺仪"
+            "WEAPON_WHEEL" -> "呼出武器轮盘 (长按)"
+            "RADIO_WHEEL" -> "呼出23电台轮盘 (长按)"
             "RADIO_OFF_DPAD_DOWN" -> "关闭电台 (长按 D-Pad 下)"
             "ENGINE_OFF_HOLD_Y" -> "下车熄火/乘出租 (长按 Y)"
             "RADAR_ZOOM_DPAD_DOWN" -> "放大雷达 (D-Pad 下)"
@@ -275,6 +428,8 @@ data class TouchActionSpec(
             "START (暂停菜单/地图)" to xbtn(TouchConstants.XINPUT_START),
             "BACK (切换视角)" to xbtn(TouchConstants.XINPUT_BACK),
             "远光/近光切换 (长按 X)" to macro("HIGH_BEAM_HOLD_X"),
+            "呼出武器轮盘 (长按)" to macro("WEAPON_WHEEL"),
+            "呼出23电台轮盘 (长按)" to macro("RADIO_WHEEL"),
             "关闭电台 (长按 D-Pad 下)" to macro("RADIO_OFF_DPAD_DOWN"),
             "驾车射击+滑动瞄准 (LB)" to macro("DRAG_AIM_LB"),
             "翻滚闪避 (LS+X)" to macro("COMBAT_ROLL"),
@@ -730,7 +885,7 @@ object TouchPresetFactory {
             TouchButtonSpec("jump_x", "跳跃", mx(0.92f), 0.56f, 0.92f, 0.38f, 0.88f, true, TouchShape.CIRCLE,
                 TouchActionSpec.xbtn(TouchConstants.XINPUT_X), TouchActionSpec.macro("COMBAT_ROLL")),
             TouchButtonSpec("reload_b", "换弹", mx(0.71f), 0.72f, 0.88f, 0.36f, 0.86f, true, TouchShape.CIRCLE,
-                TouchActionSpec.xbtn(TouchConstants.XINPUT_B), TouchActionSpec.xbtn(TouchConstants.XINPUT_B)),
+                TouchActionSpec.xbtn(TouchConstants.XINPUT_B), TouchActionSpec.macro("WEAPON_WHEEL")),
             TouchButtonSpec("enter_y", "上车", mx(0.68f), 0.84f, 0.86f, 0.38f, 0.88f, true, TouchShape.CIRCLE,
                 TouchActionSpec.xbtn(TouchConstants.XINPUT_Y), TouchActionSpec.macro("ENGINE_OFF_HOLD_Y")),
             TouchButtonSpec("cover_rb", "掩体", mx(0.85f), 0.43f, 0.86f, 0.36f, 0.88f, true, TouchShape.CIRCLE,
@@ -766,7 +921,7 @@ object TouchPresetFactory {
             TouchButtonSpec("phone_up", "手机", mx(0.065f), 0.25f, 0.80f, 0.36f, 0.86f, true, TouchShape.CIRCLE,
                 TouchActionSpec.xbtn(TouchConstants.XINPUT_DPAD_UP), TouchActionSpec.xbtn(TouchConstants.XINPUT_DPAD_UP)),
             TouchButtonSpec("radio_btn", "电台/关", mx(0.065f), 0.14f, 0.80f, 0.34f, 0.85f, true, TouchShape.PILL,
-                TouchActionSpec.xbtn(TouchConstants.XINPUT_DPAD_RIGHT), TouchActionSpec.macro("RADIO_OFF_DPAD_DOWN")),
+                TouchActionSpec.xbtn(TouchConstants.XINPUT_DPAD_RIGHT), TouchActionSpec.macro("RADIO_WHEEL")),
             TouchButtonSpec("cam_cin_b", "视角", mx(0.165f), 0.14f, 0.80f, 0.34f, 0.85f, true, TouchShape.PILL,
                 TouchActionSpec.xbtn(TouchConstants.XINPUT_BACK), TouchActionSpec.xbtn(TouchConstants.XINPUT_B)),
             TouchButtonSpec("start_menu", "菜单", mx(0.145f), 0.048f, 0.78f, 0.34f, 0.84f, true, TouchShape.PILL,
@@ -804,7 +959,7 @@ object TouchPresetFactory {
             TouchButtonSpec("heli_cam_back", "视角", mx(0.08f), 0.14f, 0.80f, 0.34f, 0.84f, true, TouchShape.PILL,
                 TouchActionSpec.xbtn(TouchConstants.XINPUT_BACK), TouchActionSpec.xbtn(TouchConstants.XINPUT_B)),
             TouchButtonSpec("radio_btn", "电台/关", mx(0.17f), 0.14f, 0.78f, 0.34f, 0.84f, true, TouchShape.PILL,
-                TouchActionSpec.xbtn(TouchConstants.XINPUT_DPAD_RIGHT), TouchActionSpec.macro("RADIO_OFF_DPAD_DOWN")),
+                TouchActionSpec.xbtn(TouchConstants.XINPUT_DPAD_RIGHT), TouchActionSpec.macro("RADIO_WHEEL")),
             TouchButtonSpec("start_menu", "菜单", mx(0.145f), 0.048f, 0.78f, 0.34f, 0.84f, true, TouchShape.PILL,
                 TouchActionSpec.xbtn(TouchConstants.XINPUT_START), TouchActionSpec.xbtn(TouchConstants.XINPUT_START))
         )
@@ -966,11 +1121,27 @@ object TouchProfileStore {
                 base.buttonsForTab(TouchConstants.TAB_VEH_LAND).firstOrNull { it.id == id }?.let { vehLand.add(it.copy()) }
             }
         }
-        vehLand.firstOrNull { it.id == "radio_btn" }?.let { if (it.label == "电台") it.label = "电台/关" }
+        vehLand.firstOrNull { it.id == "radio_btn" }?.let {
+            if (it.label == "电台") it.label = "电台/关"
+            if (it.holdAction.kind == TouchActionKind.MACRO && it.holdAction.macroId == "RADIO_OFF_DPAD_DOWN") {
+                it.holdAction = TouchActionSpec.macro("RADIO_WHEEL")
+            }
+        }
         vehLand.firstOrNull { it.id == "cam_cin_b" }?.let { shiftIfDefault(it, 0.15f, 0.14f, 0.165f, 0.14f) }
         val vehHeli = profile.buttonsForTab(TouchConstants.TAB_VEH_HELI)
         if (vehHeli.none { it.id == "radio_btn" }) {
             base.buttonsForTab(TouchConstants.TAB_VEH_HELI).firstOrNull { it.id == "radio_btn" }?.let { vehHeli.add(it.copy()) }
+        } else {
+            vehHeli.firstOrNull { it.id == "radio_btn" }?.let {
+                if (it.holdAction.kind == TouchActionKind.MACRO && it.holdAction.macroId == "RADIO_OFF_DPAD_DOWN") {
+                    it.holdAction = TouchActionSpec.macro("RADIO_WHEEL")
+                }
+            }
+        }
+        profile.buttonsForTab(TouchConstants.TAB_ON_FOOT).firstOrNull { it.id == "reload_b" }?.let {
+            if (it.holdAction.kind == TouchActionKind.XINPUT_BTN && it.holdAction.code == TouchConstants.XINPUT_B) {
+                it.holdAction = TouchActionSpec.macro("WEAPON_WHEEL")
+            }
         }
     }
 

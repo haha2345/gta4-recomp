@@ -27,13 +27,19 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 SCHEMA_VERSION = "gta4.userdata_vault.v1"
 VALID_PROFILES = ("player", "qa")
 IGNORED_EXACT_NAMES = frozenset({"VAULT_MANIFEST.json", "VAULT_VERIFY_LAST.json"})
+TRANSIENT_SUFFIX_RE = re.compile(r"(?:\.tmp(?:\.\d+)?|\.bak(?:$|[._-].*|\d+))$", re.IGNORECASE)
+ALSOFT_CONF_RE = re.compile(r"^alsoft.*\.conf$", re.IGNORECASE)
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 
 
 def is_ignored_rel_path(rel_path: str) -> bool:
     name = pathlib.PurePosixPath(rel_path).name
-    return name in IGNORED_EXACT_NAMES or name.endswith(".tmp")
+    return (
+        name in IGNORED_EXACT_NAMES
+        or bool(TRANSIENT_SUFFIX_RE.search(name))
+        or bool(ALSOFT_CONF_RE.match(name))
+    )
 
 
 def validate_rel_path(rel_path: Any) -> Tuple[bool, str]:

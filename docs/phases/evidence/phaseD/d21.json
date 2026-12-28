@@ -1,0 +1,157 @@
+{
+  "schema_version": "2.1.0",
+  "milestone": "MD.2.1",
+  "decisions": [
+    "D-D5",
+    "D-D6",
+    "D-D7",
+    "D-D8"
+  ],
+  "gates": [
+    "inset_ge_28px",
+    "keypad_3x4",
+    "wheels_23radio",
+    "minigames_6",
+    "prefs_top_migrate",
+    "switch_proc",
+    "ignore_tmp_bak"
+  ],
+  "passed_gates": [
+    "inset_ge_28px",
+    "keypad_3x4",
+    "wheels_23radio",
+    "minigames_6",
+    "prefs_top_migrate",
+    "switch_proc",
+    "ignore_tmp_bak"
+  ],
+  "failed_gates": [],
+  "kotlinc_compile_ok": true,
+  "kotlinc_compile_detail": "COMPILED_OK",
+  "negative_self_tests_caught": true,
+  "negative_self_tests": [
+    {
+      "gate": "inset_ge_28px",
+      "caught": true
+    },
+    {
+      "gate": "keypad_3x4",
+      "caught": true
+    },
+    {
+      "gate": "wheels_23radio",
+      "caught": true
+    },
+    {
+      "gate": "minigames_6",
+      "caught": true
+    },
+    {
+      "gate": "prefs_top_migrate",
+      "caught": true
+    },
+    {
+      "gate": "switch_proc",
+      "caught": true
+    },
+    {
+      "gate": "ignore_tmp_bak",
+      "caught": true
+    }
+  ],
+  "details": {
+    "inset_ge_28px": {
+      "min_safe_corner_inset_px": 28,
+      "default_field_ok": true,
+      "has_setter_clamp": true,
+      "has_4edge_clamp": true,
+      "has_btn_clamp": true,
+      "static_clamp_calls": 22,
+      "has_stick_safe_inset": true,
+      "simulated_buttons": 55,
+      "corner_22px_clips": 0,
+      "min_observed_inset_px": 60.36
+    },
+    "keypad_3x4": {
+      "grid_shape": "3x4",
+      "keys": [
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9",
+        "*",
+        "0",
+        "#"
+      ],
+      "macro_steps_ok": true,
+      "state5_non_camera_guard_ok": true,
+      "tap_wires_cursor_and_actions": true,
+      "sequential_gap_queue_ok": true,
+      "draw_ok": true
+    },
+    "wheels_23radio": {
+      "radio_stations_count": 23,
+      "canonical_23_exact_match": true,
+      "radio_off_index": 23,
+      "radio_wheel_total_wedges": 24,
+      "weapon_wheel_categories": 9,
+      "presets_have_wheels": true,
+      "radial_hit_ok": true,
+      "radio_switch_ok": true,
+      "hold_dispatch_ok": true
+    },
+    "minigames_6": {
+      "constants": {
+        "MINIGAME_NONE": 0,
+        "MINIGAME_BOWLING": 1,
+        "MINIGAME_POOL": 2,
+        "MINIGAME_DARTS": 3,
+        "MINIGAME_GOLF": 4,
+        "MINIGAME_ARM_WRESTLING": 5,
+        "MINIGAME_CLUB_DANCE": 6
+      },
+      "bits_48_51_ok": true,
+      "low48_preserved": true,
+      "has_minigame_id_property": true,
+      "active_range_1_to_6_ok": true,
+      "static_rects_all_6": true,
+      "touch_down_all_6": true,
+      "draw_all_6": true,
+      "move_gestures_ok": true,
+      "lane_b_wired": true
+    },
+    "prefs_top_migrate": {
+      "constants_ok": true,
+      "alsoft_y700_helpers_ok": true,
+      "zero_stale_alsoft_conf": true,
+      "signature_ok": true,
+      "all_6_pref_types_migrated": true,
+      "synchronous_commit_and_legacy_intact": true,
+      "idempotent_marker_ok": true
+    },
+    "switch_proc": {
+      "manifest_process": ":switch",
+      "manifest_exported": "false",
+      "manifest_orientation": "sensorLandscape",
+      "manifest_theme": "@android:style/Theme.Black.NoTitleBar.Fullscreen",
+      "poll_interval_ms": 10,
+      "wait_timeout_ms": 1500,
+      "kill_guard_ok": true,
+      "proc_poll_ok": true,
+      "episodes_ok": true,
+      "relaunch_ok": true
+    },
+    "ignore_tmp_bak": {
+      "kt_ignore_matrix_ok": true,
+      "py_ignore_matrix_ok": true,
+      "fs_tmp_digits_and_bak5_ignored": true,
+      "fs_untracked_rogue_caught": true
+    }
+  },
+  "pass": true
+}

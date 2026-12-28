@@ -23,10 +23,10 @@ flowchart LR
 ### 0.3 里程碑清单 (1:1 双射)
 
 - [x] `MD.0.1` [MAC-HOST] 注册`D`(`MD.6.2`,`vc=5`): `python3 -m unittest tests/test_verify_phase_completion.py && bash tools/qa/run_l0_ci.sh --phase D --json docs/phases/evidence/phaseD/d01_l0.json && python3 tools/qa/verify_phase_completion.py --phase D --plan docs/phases/PHASED_实施方案与里程碑清单.md --gates docs/y700_gates_v2.json --json-out docs/phases/evidence/phaseD/d01.json`
-- [ ] `MD.1.1` [MAC-HOST] `D-D1,3,4,8` 音频/AF/震动/ADPF: `python3 tools/qa/audit_audio_haptics.py --json docs/phases/evidence/phaseD/d11.json`
-- [ ] `MD.1.2` [MAC-HOST] `D-D2,5..8` 崩溃/租约/6`.sco`/5`.bak`: `python3 tools/qa/audit_ops_resilience.py --json docs/phases/evidence/phaseD/d12.json`
-- [ ] `MD.2.1` [MAC-HOST] `D-D5,6,8` 拨号/轮盘/6游戏/`:switch`: `python3 tools/qa/audit_touch_debrand.py --json docs/phases/evidence/phaseD/d21.json`
-- [ ] `MD.2.2` [MAC-HOST] `D-D4,5` stdlib 3K/`r=22px`/5WTD: `python3 tools/qa/ui_ergonomics_audit.py --json docs/phases/evidence/phaseD/d22.json`
+- [x] `MD.1.1` [MAC-HOST] `D-D1,3,4,8` 音频/AF/震动/ADPF: `python3 tools/qa/audit_audio_haptics.py --json docs/phases/evidence/phaseD/d11.json`
+- [x] `MD.1.2` [MAC-HOST] `D-D2,5..8` 崩溃/租约/6`.sco`/5`.bak`: `python3 tools/qa/audit_ops_resilience.py --json docs/phases/evidence/phaseD/d12.json`
+- [x] `MD.2.1` [MAC-HOST] `D-D5,6,8` 拨号/轮盘/6游戏/`:switch`: `python3 tools/qa/audit_touch_debrand.py --json docs/phases/evidence/phaseD/d21.json`
+- [x] `MD.2.2` [MAC-HOST] `D-D4,5` stdlib 3K/`r=22px`/5WTD: `python3 tools/qa/ui_ergonomics_audit.py --json docs/phases/evidence/phaseD/d22.json`
 - [ ] `MD.3.1` [MAC-HOST] `D-D2..4,6..8` `jni_bridge` 退役/旁路/滞回: `python3 tools/qa/audit_surface_power.py --json docs/phases/evidence/phaseD/d31.json`
 - [ ] `MD.3.2` [MAC-HOST] `D-D1,3..8` `MainActivity`/`:switch`/SAF: `python3 tools/qa/audit_ui_wiring.py --json docs/phases/evidence/phaseD/d32.json`
 - [ ] `MD.4.1` [MAC-HOST] `D-D8,9` `vc=5` 双APK/ISA: `bash tools/qa/audit_android_arm64_elf.sh --phase D --build-all --with-vvl-variant --json docs/phases/evidence/phaseD/d41.json`
