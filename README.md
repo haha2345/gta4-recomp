@@ -77,7 +77,7 @@
 | `r4_city`（TLAD 时代广场白昼） | **60.00** | **60.00** | **16.76** | **0** | **0** | `0 / 0` | `38.2–38.7°C` |
 | `r6_eflc`（TBoGT 时代广场夜景） | **60.00** | **60.00** | **16.77** | **0** | **0** | `0 / 0` | `36.6–37.0°C` |
 
-> **说明（Batch 1–3 提交 `5545d51` 更新）**：在 `5545d51` 彻底修复动态阴影裁剪（恢复白天车辆/人物/路灯阴影与夜间车灯剪影阴影）、消除岸边水面等深线色带并统一 Xbox 按键极性后：夜间 `star_junction_night`（`NightShadows=1`）仍保持 **`60.0 FPS / 16.7 ms P99`**；白天高密度时代广场若启用 `Preset=2` 默认 **`ShadowQuality=2`**，开车保持 `60 FPS`，步行重场景约 `52–55 FPS / ~8.15 W`（可通过 `GTA4_HIGH_RES_SHADOWS=0` / `ShadowQuality=1` 切回全场景稳锁 60 FPS）。`Eco` 电池档功耗甜点约 `4.32–4.65 W`；锁屏/切后台交换链热恢复仅 `1.47 ms`。
+> **说明（Batch 1–3 提交 `5545d51` 更新）**：在 `5545d51` 彻底修复动态阴影裁剪（恢复白天车辆/人物/路灯阴影与夜间车灯剪影阴影）、消除岸边水面等深线色带并统一 Xbox 按键极性后：夜间 `star_junction_night`（`NightShadows=1`）仍保持 **`60.0 FPS / 16.7 ms P99`**；阴影质量已按三档单调统一（`Preset={0,1,2}` 默认 `ShadowQuality={1,2,3}` / `512/1024/2048`；`GTA4_HIGH_RES_SHADOWS=0` 统一强制 `{1,1,1}` `512` 稳锁 60 FPS；`GTA4_HIGH_RES_SHADOWS=1` 升为 `{2,3,3}` `1024/2048/2048`）。`Eco` 电池档功耗甜点约 `4.32–4.65 W`；锁屏/切后台交换链热恢复仅 `1.47 ms`。
 
 #### 2.2 macOS Apple Silicon (M4 `2560×1664` Ultra，Algonquin `Benchmark.cli`)
 
@@ -268,7 +268,7 @@ Three native targets are supported:
 | `r4_city` (TLAD Star Junction Day) | **60.00** | **60.00** | **16.76** | **0** | **0** | `0 / 0` | `38.2–38.7°C` |
 | `r6_eflc` (TBoGT Star Junction Night) | **60.00** | **60.00** | **16.77** | **0** | **0** | `0 / 0` | `36.6–37.0°C` |
 
-> **Note (`5545d51` Batch 1–3 update)**: After restoring dynamic day/night headlight cast shadows, eliminating shoreline water banding, and fixing Xbox glyph polarity, night Star Junction (`NightShadows=1`) continues to hold **`60.0 FPS / 16.7 ms P99`**. With `Preset=2` defaulting to **`ShadowQuality=2`**, daytime Star Junction driving runs at `60 FPS` while heavy on-foot angles run ~`52–55 FPS / ~8.15 W` (set `GTA4_HIGH_RES_SHADOWS=0` / `ShadowQuality=1` for locked 60 FPS everywhere). Battery `Eco` mode targets `4.32–4.65 W`, and lockscreen/home swapchain resume takes `1.47 ms`.
+> **Note (`5545d51` Batch 1–3 update)**: After restoring dynamic day/night headlight cast shadows, eliminating shoreline water banding, and fixing Xbox glyph polarity, night Star Junction (`NightShadows=1`) continues to hold **`60.0 FPS / 16.7 ms P99`**. Shadow quality is unified monotonically across all 5 runtime/JNI sites (`Preset={0,1,2}` defaults to `ShadowQuality={1,2,3}` / `512/1024/2048`; `GTA4_HIGH_RES_SHADOWS=0` forces `{1,1,1}` `512` for locked 60 FPS everywhere; `GTA4_HIGH_RES_SHADOWS=1` raises to `{2,3,3}` `1024/2048/2048`). Battery `Eco` mode targets `4.32–4.65 W`, and lockscreen/home swapchain resume takes `1.47 ms`.
 
 #### 2.2 macOS Apple Silicon (M4 `2560×1664` Ultra, Algonquin `Benchmark.cli`)
 

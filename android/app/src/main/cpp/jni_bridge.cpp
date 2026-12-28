@@ -1346,9 +1346,8 @@ void ApplyPresetToFixes(int preset_mode, int aa_mode, int shadow_filter, bool ap
     cfg.dynamic_shadow_for_trees = 0;
     const char *hrs_env = std::getenv("GTA4_HIGH_RES_SHADOWS");
     const char *ns_env = std::getenv("GTA4_NIGHT_SHADOWS");
-    const int default_hi = (preset_mode >= 2) ? 1 : 0;
     const int default_ns = 1;
-    const int allow_hi_sh = (hrs_env && hrs_env[0]) ? (hrs_env[0] == '1' ? 1 : 0) : default_hi;
+    const int allow_hi_sh = (gta4_resolve_shadow_quality(preset_mode, hrs_env) >= 3u) ? 1 : 0;
     const int allow_ns = (ns_env && ns_env[0]) ? (atoi(ns_env) > 0 ? 1 : 0) : default_ns;
     cfg.high_resolution_shadows = allow_hi_sh;
     cfg.high_resolution_night_shadows = allow_ns;
@@ -3239,8 +3238,8 @@ Java_com_gta4recomp_MainActivity_nativeStartGame(
         }
         char cmdline[1024];
         const char *hrs_env = std::getenv("GTA4_HIGH_RES_SHADOWS");
+        const unsigned sh_q = static_cast<unsigned>(gta4_resolve_shadow_quality(preset, hrs_env));
         if (preset == 0) {
-            const unsigned sh_q = (hrs_env && hrs_env[0]) ? ((hrs_env[0] == '1') ? 3u : 2u) : 1u;
             std::snprintf(cmdline, sizeof(cmdline),
                           "\"C:\\GTAIV\\GTAIV.exe\" -nomemrestrict -norestrictions -percentvidmem 100 -availablevidmem 2048 "
                           "-width %u -height %u%s "
@@ -3248,7 +3247,6 @@ Java_com_gta4recomp_MainActivity_nativeStartGame(
                           "-viewdistance 12 -detailquality 10 -noswapdelay -novblank -windowed %s%s",
                           disp_w, disp_h, refresh_arg, sh_q, ep_arg, bench_arg);
         } else if (preset == 1) {
-            const unsigned sh_q = (hrs_env && hrs_env[0]) ? ((hrs_env[0] == '1') ? 3u : 2u) : 2u;
             std::snprintf(cmdline, sizeof(cmdline),
                           "\"C:\\GTAIV\\GTAIV.exe\" -nomemrestrict -norestrictions -percentvidmem 100 -availablevidmem 2048 "
                           "-width %u -height %u%s "
@@ -3256,7 +3254,6 @@ Java_com_gta4recomp_MainActivity_nativeStartGame(
                           "-viewdistance 15 -detailquality 12 -noswapdelay -novblank -windowed %s%s",
                           disp_w, disp_h, refresh_arg, sh_q, ep_arg, bench_arg);
         } else {
-            const unsigned sh_q = (hrs_env && hrs_env[0]) ? ((hrs_env[0] == '1') ? 2u : 1u) : 2u;
             const char *hrr_env = std::getenv("GTA4_HIGH_RES_REFL");
             const unsigned refl_q = (hrr_env && hrr_env[0] == '1') ? 2u : 1u;
             std::snprintf(cmdline, sizeof(cmdline),

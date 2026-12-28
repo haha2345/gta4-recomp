@@ -282,9 +282,7 @@ static void write_guest_settings_table(uint32_t base_va, int mode)
     const char *ns_env = getenv("GTA4_NIGHT_SHADOWS");
     const uint32_t night_shadows  = (ns_env && ns_env[0]) ? ((atoi(ns_env) > 0) ? 1u : 0u) : ((tier >= 1) ? 1u : 0u);
     const char *hrs_env = getenv("GTA4_HIGH_RES_SHADOWS");
-    const uint32_t shadow_quality = (hrs_env && hrs_env[0])
-        ? ((hrs_env[0] == '1') ? 3u : 2u)
-        : ((tier >= 2) ? 3u : ((tier == 1) ? 2u : 1u));
+    const uint32_t shadow_quality = gta4_resolve_shadow_quality(tier, hrs_env);
     const uint32_t refl_res       = 3u; /* 0x01AF0EB0 = 3u -> 512x512 via L_01490B60, capped at 512 in L_014E9690/L_014E9420 */
     const uint32_t water_quality  = (tier >= 1) ? 2u : 1u;
 
@@ -1441,12 +1439,11 @@ void gta4_fixes_set_rp6_preset_mode(int preset_mode)
     const int norm = (preset_mode >= 0 && preset_mode <= 3) ? ((preset_mode >= 2) ? 2 : preset_mode) : 0;
     g_rp6_preset_mode.store(norm, std::memory_order_release);
 
+    const char *hrs_env = getenv("GTA4_HIGH_RES_SHADOWS");
+    const int hi_sh = (gta4_resolve_shadow_quality(norm, hrs_env) >= 3u) ? 1 : 0;
 #if defined(__APPLE__)
-    const int hi_sh = (norm >= 2) ? 1 : 0;
     const int ns_en = (norm >= 1) ? 1 : 0;
 #else
-    const char *hrs_env = getenv("GTA4_HIGH_RES_SHADOWS");
-    const int hi_sh = (hrs_env && hrs_env[0]) ? ((hrs_env[0] == '1') ? 1 : 0) : ((norm >= 2) ? 1 : 0);
     const char *ns_env = getenv("GTA4_NIGHT_SHADOWS");
     const int ns_en = (ns_env && ns_env[0]) ? ((atoi(ns_env) > 0) ? 1 : 0) : ((norm >= 1) ? 1 : 0);
 #endif

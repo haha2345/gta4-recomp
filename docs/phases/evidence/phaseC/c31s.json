@@ -1,0 +1,95 @@
+{
+  "schema_version": "2.1.0",
+  "milestone": "MC.3.1",
+  "source_audit_ok": true,
+  "source_audit_errors": [],
+  "shadow_site_counts": {
+    "runtime/rage_fixes/rage_fixes.cpp": 2,
+    "android/app/src/main/cpp/jni_bridge.cpp": 2,
+    "runtime/native_overrides/rage_hotspots_neon.cpp": 1
+  },
+  "shadow_sites_total": 5,
+  "c11_header_compat_ok": true,
+  "c11_header_detail": "pure C11 strict compile + probe execution passed",
+  "spv_suite_executed": true,
+  "spv_suite_ok": true,
+  "spv_suite_detail": "[MC.3.1] rgxa=2354 (VS=1079 PS=1275) builtins=13 r32f_vars=395 spv_err=0 oob_caught=1 sq_mono=1 bias_ok=1 pol_ok=1 mv_unclipped=1 -> PASS",
+  "rgxa_unique_compiled": 2354,
+  "spv_structural_errors": 0,
+  "oob_ubo_negative_caught": true,
+  "shadow_quality_5sites_monotonic": true,
+  "r32f_bias_non_cancelling": true,
+  "r32f_bias_polarity_verified": true,
+  "mv_uv_max_unclipped": true,
+  "self_test_executed": true,
+  "self_test_ok": true,
+  "self_test_case_count": 13,
+  "self_test_cases": [
+    {
+      "id": "pos_clean_5sites",
+      "passed": true,
+      "detail": "clean 5-site copy passes static audit"
+    },
+    {
+      "id": "neg_missing_5th_site_caught",
+      "passed": true,
+      "detail": "errors=['runtime/native_overrides/rage_hotspots_neon.cpp: expected 1 gta4_resolve_shadow_quality calls, found 0']"
+    },
+    {
+      "id": "neg_cpp_in_rage_fixes_h_caught",
+      "passed": true,
+      "detail": "errors=[\"rage_fixes.h:187 contains C++ '//' comment\"]"
+    },
+    {
+      "id": "neg_sgsr2_ubo3_regression_caught",
+      "passed": true,
+      "detail": "errors=['vulkan_shader_spv.cpp still contains OOB add_ubo(0u, 1u, 3u)']"
+    },
+    {
+      "id": "neg_c31_rgxa_unique_compiled_caught",
+      "passed": true,
+      "detail": "errs=['c31.rgxa_unique_compiled: expected 2354, got 2353']"
+    },
+    {
+      "id": "neg_c31_spv_structural_errors_caught",
+      "passed": true,
+      "detail": "errs=['c31.spv_structural_errors: expected 0, got 1']"
+    },
+    {
+      "id": "neg_c31_oob_ubo_negative_caught_caught",
+      "passed": true,
+      "detail": "errs=['c31.oob_ubo_negative_caught: expected True, got False']"
+    },
+    {
+      "id": "neg_c31_shadow_quality_5sites_monotonic_caught",
+      "passed": true,
+      "detail": "errs=['c31.shadow_quality_5sites_monotonic: expected True, got False']"
+    },
+    {
+      "id": "neg_c31_r32f_bias_non_cancelling_caught",
+      "passed": true,
+      "detail": "errs=['c31.r32f_bias_non_cancelling: expected True, got False']"
+    },
+    {
+      "id": "neg_c31_r32f_bias_polarity_verified_caught",
+      "passed": true,
+      "detail": "errs=['c31.r32f_bias_polarity_verified: expected True, got False']"
+    },
+    {
+      "id": "neg_c31_mv_uv_max_unclipped_caught",
+      "passed": true,
+      "detail": "errs=['c31.mv_uv_max_unclipped: expected True, got False']"
+    },
+    {
+      "id": "neg_c31_translator_abi_caught",
+      "passed": true,
+      "detail": "errs=['c31.translator_abi: expected 8, got 7']"
+    },
+    {
+      "id": "striping_energy_estimator_ab",
+      "passed": true,
+      "detail": "smooth_ratio=0.000000 striped_ratio=0.470920"
+    }
+  ],
+  "pass": true
+}

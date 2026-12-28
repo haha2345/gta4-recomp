@@ -25,6 +25,7 @@ using namespace gta4::sm3;
  * ============================================================================ */
 static constexpr uint32_t SPV_MAGIC          = 0x07230203u;
 static constexpr uint32_t SPV_VERSION_1_5    = 0x00010500u;
+static constexpr uint32_t kTranslatorAbi     = GTA4_VK_TRANSLATOR_ABI;
 
 enum SpvOp : uint32_t {
     SpvOpExtInstImport          = 11,
@@ -559,16 +560,18 @@ public:
     }
 
     uint32_t add_ubo(uint32_t set, uint32_t binding, uint32_t vec4_count) {
-        (void)vec4_count;
-        uint32_t arr_f  = arr_type(t_v4f32_, 256u, 16u);
+        const uint32_t n_f    = (vec4_count > 0u) ? vec4_count : 1u;
+        const uint32_t off_i  = n_f * 16u;
+        const uint32_t off_cp = off_i + 16u * 16u;
+        uint32_t arr_f  = arr_type(t_v4f32_, n_f, 16u);
         uint32_t arr_i  = arr_type(t_v4i32_, 16u, 16u);
         uint32_t arr_cp = arr_type(t_v4f32_, 6u, 16u);
         uint32_t st     = alloc_id();
         emit_inst(sec_types_, SpvOpTypeStruct, {st, arr_f, arr_i, arr_cp});
         decorate(st, DecBlock);
         member_decorate(st, 0u, DecOffset, 0u);
-        member_decorate(st, 1u, DecOffset, 4096u);
-        member_decorate(st, 2u, DecOffset, 4352u);
+        member_decorate(st, 1u, DecOffset, off_i);
+        member_decorate(st, 2u, DecOffset, off_cp);
         uint32_t var = add_global_var(SC_Uniform, st);
         decorate(var, DecDescriptorSet, set);
         decorate(var, DecBinding, binding);
@@ -1173,7 +1176,8 @@ private:
             emit_inst(mod_.sec_body_, SpvOpImageSampleExplicitLod,
                       {mod_.t_v4f32_, tap4, ti.samp_id, tuv, ImgOpLod, mod_.const_f32(0.0f)});
             uint32_t tz = mod_.extract(mod_.t_f32_, tap4, 0u);
-            if (bias != 0.0f) tz = mod_.binop(SpvOpFAdd, mod_.t_f32_, tz, mod_.const_f32(bias));
+            const float tap_bias = bias * (0.5f + 0.5f * (rk / rad));
+            if (tap_bias != 0.0f) tz = mod_.binop(SpvOpFAdd, mod_.t_f32_, tz, mod_.const_f32(tap_bias));
             uint32_t cond_t = (shadow_sgn >= 0)
                 ? mod_.binop(SpvOpFAdd, mod_.t_f32_, other_term, tz)
                 : mod_.binop(SpvOpFSub, mod_.t_f32_, other_term, tz);
@@ -1862,9 +1866,6 @@ private:
                 mod_.store_var(r32f_tex_[i].uv_var, uv);
                 mod_.store_var(r32f_tex_[i].inv_var, inv_sz);
                 uint32_t z0 = mod_.extract(mod_.t_f32_, tex_res, 0u);
-                if (opts_.r32f_shadow_bias != 0.0f) {
-                    z0 = mod_.binop(SpvOpFAdd, mod_.t_f32_, z0, mod_.const_f32(opts_.r32f_shadow_bias));
-                }
                 mod_.store_var(r32f_tex_[i].z0_var, z0);
             } else {
                 if (insn.op == OP_TEXLDL) {
@@ -2862,7 +2863,7 @@ static uint32_t load_ubo_c(SpvModule &m, uint32_t ubo, int32_t reg) {
     return m.load_var(m.t_v4f32_, ptr);
 }
 
-static uint32_t sample_2d(SpvModule &m, uint32_t si, uint32_t uv, bool fp16) {
+[[maybe_unused]] static uint32_t sample_2d(SpvModule &m, uint32_t si, uint32_t uv, bool fp16) {
     uint32_t id = m.alloc_id();
     emit_inst(m.sec_body_, SpvOpImageSampleImplicitLod, {m.t_v4f32_, id, si, uv});
     m.relaxed(id, fp16);
@@ -3134,7 +3135,7 @@ static void build_fs_sgsr2_upscale(std::vector<uint32_t> &out) {
     uint32_t in_uv  = m.add_global_var(SC_Input, m.t_v4f32_);  m.decorate(in_uv, DecLocation, 2u);
     uint32_t o_shp  = m.add_global_var(SC_Output, m.t_v4f32_); m.decorate(o_shp, DecLocation, 0u); m.relaxed(o_shp, true);
     uint32_t o_hst  = m.add_global_var(SC_Output, m.t_v4f32_); m.decorate(o_hst, DecLocation, 1u); m.relaxed(o_hst, true);
-    uint32_t ubo    = m.add_ubo(0u, 1u, 3u); /* c0={isw,ish,sw,sh}, c1={jx,jy,cam_cut,sharp}, c2={idw,idh,alpha,gamma} */
+    uint32_t ubo    = m.add_ubo(0u, 1u, 4u); /* c0={isw,ish,sw,sh}, c1={jx,jy,cam_cut,sharp}, c2={idw,idh,alpha,gamma}, c3={drs_sx,drs_sy,mv_sx,mv_sy} */
     uint32_t s_col  = m.add_sampler(1u, 0u, Dim2D);
     uint32_t s_mvd  = m.add_sampler(1u, 1u, Dim2D);
     uint32_t s_hst  = m.add_sampler(1u, 2u, Dim2D);
@@ -3155,7 +3156,12 @@ static void build_fs_sgsr2_upscale(std::vector<uint32_t> &out) {
     uint32_t uvs_ok  = m.binop(SpvOpFOrdGreaterThan, m.t_v2b_, uvs_raw, m.const_v2f32(0.0f, 0.0f));
     uint32_t uv_s    = m.select_val(m.t_v2f32_, uvs_ok, uvs_raw, m.const_v2f32(1.0f, 1.0f));
     uint32_t uv_max  = m.binop(SpvOpFSub, m.t_v2f32_, uv_s,
-        m.binop(SpvOpFMul, m.t_v2f32_, m.binop(SpvOpFMul, m.t_v2f32_, m.make_v2(isw, ish), uv_s), m.const_v2f32(0.5f, 0.5f)));
+        m.binop(SpvOpFMul, m.t_v2f32_, m.binop(SpvOpFMul, m.t_v2f32_, inv_s, uv_s), m.const_v2f32(0.5f, 0.5f)));
+    uint32_t mv_uvs_raw = m.shuffle(m.t_v2f32_, c3, c3, {2u, 3u});
+    uint32_t mv_uvs_ok  = m.binop(SpvOpFOrdGreaterThan, m.t_v2b_, mv_uvs_raw, m.const_v2f32(0.0f, 0.0f));
+    uint32_t mv_uv_s    = m.select_val(m.t_v2f32_, mv_uvs_ok, mv_uvs_raw, uv_s);
+    uint32_t mv_uv_max  = m.binop(SpvOpFSub, m.t_v2f32_, mv_uv_s,
+        m.binop(SpvOpFMul, m.t_v2f32_, m.binop(SpvOpFMul, m.t_v2f32_, inv_s, mv_uv_s), m.const_v2f32(0.5f, 0.5f)));
 
     uint32_t uv4 = m.load_var(m.t_v4f32_, in_uv);
     uint32_t uv  = m.shuffle(m.t_v2f32_, uv4, uv4, {0u, 1u});
@@ -3193,8 +3199,8 @@ static void build_fs_sgsr2_upscale(std::vector<uint32_t> &out) {
     uint32_t bmin = m.binop(SpvOpFSub, m.t_v3f32_, mu, m.binop(SpvOpVectorTimesScalar, m.t_v3f32_, sd, gamma, true), true);
     uint32_t bmax = m.binop(SpvOpFAdd, m.t_v3f32_, mu, m.binop(SpvOpVectorTimesScalar, m.t_v3f32_, sd, gamma, true), true);
 
-    /* Motion-reprojected history sample (strict FP32 UV; align MV lookup with jittered depth/color layout!) */
-    uint32_t mv_uv = m.ext(GLSL_NClamp, m.t_v2f32_, {m.binop(SpvOpFMul, m.t_v2f32_, uv_unjit, uv_s), m.const_v2f32(0.0f, 0.0f), uv_max});
+    /* Motion-reprojected history sample (strict FP32 UV; scale s_mvd independently by c3.zw / mv_uv_max!) */
+    uint32_t mv_uv = m.ext(GLSL_NClamp, m.t_v2f32_, {m.binop(SpvOpFMul, m.t_v2f32_, uv_unjit, mv_uv_s), m.const_v2f32(0.0f, 0.0f), mv_uv_max});
     uint32_t mvd = sample_2d_lod0(m, imv, mv_uv, false);
     uint32_t mv  = m.shuffle(m.t_v2f32_, mvd, mvd, {0u, 1u});
     uint32_t conf = m.extract(m.t_f32_, mvd, 3);
@@ -3338,4 +3344,8 @@ extern "C" void gta4_vk_free_shader_info(gta4_vk_shader_info_t *info) {
 
 extern "C" void gta4_vk_free_spv_words(uint32_t *words) {
     std::free(words);
+}
+
+extern "C" uint32_t gta4_vk_get_translator_abi(void) {
+    return kTranslatorAbi;
 }

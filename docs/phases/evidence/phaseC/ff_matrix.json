@@ -1,0 +1,858 @@
+{
+  "schema_version": "2.1.0",
+  "milestone": "MC.3.2",
+  "ini_keys_audited": 52,
+  "img_archives_audited": 6,
+  "archives": {
+    "FusionLights.img": {
+      "entry_count": 38,
+      "sco_count": 0,
+      "non_sco_count": 38
+    },
+    "FusionTrees.img": {
+      "entry_count": 62,
+      "sco_count": 0,
+      "non_sco_count": 62
+    },
+    "GTAIV.EFLC.FusionFix.img": {
+      "entry_count": 88,
+      "sco_count": 0,
+      "non_sco_count": 88
+    },
+    "IV/GTAIV.FusionFix.img": {
+      "entry_count": 23,
+      "sco_count": 13,
+      "non_sco_count": 10
+    },
+    "TBOGT/TBOGT.FusionFix.img": {
+      "entry_count": 59,
+      "sco_count": 12,
+      "non_sco_count": 47
+    },
+    "TLAD/TLAD.FusionFix.img": {
+      "entry_count": 16,
+      "sco_count": 11,
+      "non_sco_count": 5
+    }
+  },
+  "episode_sco_counts": {
+    "IV": 13,
+    "TLAD": 11,
+    "TBOGT": 12
+  },
+  "episode_sco_counts_match_13_11_12": true,
+  "sco_files_verified": 36,
+  "disposition_counts": {
+    "FIXED_PHASE_C": 5,
+    "NATIVE": 43,
+    "NON_GOAL_PC_ONLY": 15,
+    "VERIFY_PHASE_F": 39
+  },
+  "total_classified_items": 102,
+  "unclassified_fusionfix_items": 0,
+  "unclassified_details": [],
+  "items": [
+    {
+      "id": "CORE.CBike_60fps_grip_sqrt30dt",
+      "category": "engine_physics_60fps",
+      "disposition": "NATIVE",
+      "anchor": "runtime/rage_fixes/rage_fixes.cpp (gta4_fixes_motorcycle_grip_scale)",
+      "detail": "60+ FPS motorcycle traction decoupling sqrt(30*dt)"
+    },
+    {
+      "id": "CORE.CObject_door_physics_30hz",
+      "category": "engine_physics_60fps",
+      "disposition": "NATIVE",
+      "anchor": "runtime/rage_fixes/rage_fixes.cpp (door_physics_fix)",
+      "detail": "60+ FPS swing-door 30Hz impulse accumulation guard"
+    },
+    {
+      "id": "CORE.finalea_finaleb_heli_qte_30hz",
+      "category": "engine_qte_60fps",
+      "disposition": "NATIVE",
+      "anchor": "runtime/rage_fixes/rage_fixes.cpp (gta4_fixes_heli_qte_decay + pulse stretch)",
+      "detail": "Out of Commission / Revenge helicopter A-button QTE 60+ FPS fix"
+    },
+    {
+      "id": "CORE.16x10_hor_plus_circular_radar_and_phone",
+      "category": "ui_16x10_3040x1904",
+      "disposition": "NATIVE",
+      "anchor": "runtime/rage_fixes/vfs_hud_scaler.cpp + rage_fixes.cpp (phone state=5)",
+      "detail": "Native 3040x1904 16:10 circular CRadar, unclipped 3D phone keypad, and Hor+ FOV"
+    },
+    {
+      "id": "CORE.d3d9_stateblock_full_roundtrip_and_spsc",
+      "category": "d3d9_stateblock",
+      "disposition": "FIXED_PHASE_C",
+      "anchor": "runtime/d3d9_bridge/d3d9_shim.c + vulkan_sb_snapshot.h (D-C5)",
+      "detail": "Complete STREAM/STREAM_FREQ/IB user_sb_Capture + immutable SPSC snapshot clone"
+    },
+    {
+      "id": "CORE.star_junction_day_facial_shadow_striping",
+      "category": "visual_shadows",
+      "disposition": "FIXED_PHASE_C",
+      "anchor": "runtime/d3d9_bridge/vulkan_shader_spv.cpp (emit_vogel_cov radial -8e-5f bias, D-C4)",
+      "detail": "Eliminates self-cancelling z0_var bias and scales Vogel disk anti-acne bias radially"
+    },
+    {
+      "id": "CORE.dec04_vanilla_shaders_early_z_lrz",
+      "category": "shader_pipeline",
+      "disposition": "NATIVE",
+      "anchor": "runtime/win32/kernel32_shim.c (GTA4_PREFER_VANILLA_SHADERS=1, DEC-04)",
+      "detail": "Preserves vanilla win32_30_atidx10 Early-Z/LRZ on Adreno 840 with gta_trees_extended fallback"
+    },
+    {
+      "id": "CORE.pc_dxvk_borderless_alttab_rawinput_volumetric_fog",
+      "category": "pc_desktop_exclusives",
+      "disposition": "NON_GOAL_PC_ONLY",
+      "anchor": "docs/specs/04_phaseC_graphics_vulkan_visuals.md §4.8",
+      "detail": "Desktop windowing, Alt-Tab, high-Hz mouse polling, and heavy volumetric fog pack excluded on Y700"
+    },
+    {
+      "id": "INI.MAIN.RecoilFix",
+      "category": "ini_setting",
+      "configured_value": "1",
+      "disposition": "NATIVE",
+      "anchor": "runtime/rage_fixes/rage_fixes.cpp (recoil_fix -> 30*dt)",
+      "detail": "Native 60+ FPS weapon recoil frame-time scaling"
+    },
+    {
+      "id": "INI.MAIN.AimingZoomFix",
+      "category": "ini_setting",
+      "configured_value": "1",
+      "disposition": "NATIVE",
+      "anchor": "runtime/rage_fixes/rage_fixes.cpp (aiming_zoom_fix -> 30*dt)",
+      "detail": "Native 60+ FPS aiming zoom interpolation scaling"
+    },
+    {
+      "id": "INI.SHADOWS.ExtraDynamicShadows",
+      "category": "ini_setting",
+      "configured_value": "0",
+      "disposition": "NATIVE",
+      "anchor": "runtime/rage_fixes/rage_fixes.h (extra_dynamic_shadows = 0)",
+      "detail": "Explicitly disabled for Y700 60Hz thermal/GPU budget"
+    },
+    {
+      "id": "INI.SHADOWS.DynamicShadowForTrees",
+      "category": "ini_setting",
+      "configured_value": "0",
+      "disposition": "NATIVE",
+      "anchor": "runtime/rage_fixes/rage_fixes.h (dynamic_shadow_for_trees = 0)",
+      "detail": "Explicitly disabled for Y700 60Hz thermal/GPU budget"
+    },
+    {
+      "id": "INI.SHADOWS.OverrideCascadeRanges",
+      "category": "ini_setting",
+      "configured_value": "1",
+      "disposition": "NATIVE",
+      "anchor": "runtime/native_overrides/rage_hotspots_neon.cpp (m1_clamp_active_cascade_splits_fallback)",
+      "detail": "Native 3-tier cascade split range override"
+    },
+    {
+      "id": "INI.SHADOWS.ShadowBlendRange",
+      "category": "ini_setting",
+      "configured_value": "0.3",
+      "disposition": "NATIVE",
+      "anchor": "runtime/rage_fixes/rage_fixes.cpp (shadow_blend_range = 0.3f)",
+      "detail": "Native Console+ cascade blend transition range"
+    },
+    {
+      "id": "INI.SHADOWS.ForceShadowFilter",
+      "category": "ini_setting",
+      "configured_value": "1",
+      "disposition": "NATIVE",
+      "anchor": "runtime/d3d9_bridge/vulkan_shader_spv.cpp (4-tap / 8-tap IGN Vogel disk PCF)",
+      "detail": "Native FP32 IGN temporally-rotated Vogel disk PCF"
+    },
+    {
+      "id": "INI.SHADOWS.HighResolutionShadows",
+      "category": "ini_setting",
+      "configured_value": "0",
+      "disposition": "FIXED_PHASE_C",
+      "anchor": "runtime/rage_fixes/rage_fixes.h (gta4_resolve_shadow_quality 5-site monotonic table)",
+      "detail": "Unified monotonic 512/1024/2048 cascade resolution across all 5 runtime/JNI sites (D-C4)"
+    },
+    {
+      "id": "INI.SHADOWS.HighResolutionNightShadows",
+      "category": "ini_setting",
+      "configured_value": "0",
+      "disposition": "NATIVE",
+      "anchor": "runtime/rage_fixes/rage_fixes.cpp (GTA4_NIGHT_SHADOWS / tier>=1 toggle)",
+      "detail": "Native per-tier night shadow policy"
+    },
+    {
+      "id": "INI.SHADOWFILTERSHARP.ShadowSoftness",
+      "category": "ini_setting",
+      "configured_value": "1.5",
+      "disposition": "NATIVE",
+      "anchor": "runtime/rage_fixes/rage_fixes.cpp (shadow_softness = 1.5f / 2.5f)",
+      "detail": "Native Vogel disk radius softness control"
+    },
+    {
+      "id": "INI.SHADOWFILTERSHARP.ShadowBias",
+      "category": "ini_setting",
+      "configured_value": "5.0",
+      "disposition": "FIXED_PHASE_C",
+      "anchor": "runtime/d3d9_bridge/vulkan_shader_spv.h/.cpp (gta4_vk_resolve_r32f_shadow_bias -8e-5f radial)",
+      "detail": "Non-cancelling radially scaled R32F daytime cascade anti-striping bias (D-C4)"
+    },
+    {
+      "id": "INI.SHADOWFILTERSOFT.ShadowSoftness",
+      "category": "ini_setting",
+      "configured_value": "3.0",
+      "disposition": "NATIVE",
+      "anchor": "runtime/rage_fixes/rage_fixes.cpp (16-tap softness = 3.0f)",
+      "detail": "Native soft-filter radius preset"
+    },
+    {
+      "id": "INI.SHADOWFILTERSOFT.ShadowBias",
+      "category": "ini_setting",
+      "configured_value": "8.0",
+      "disposition": "FIXED_PHASE_C",
+      "anchor": "runtime/d3d9_bridge/vulkan_shader_spv.h/.cpp (raw=8.0f * -8e-5f = -0.00064f)",
+      "detail": "Non-cancelling radially scaled R32F soft-preset bias (D-C4)"
+    },
+    {
+      "id": "INI.NIGHTSHADOWS.VehicleNightShadows",
+      "category": "ini_setting",
+      "configured_value": "0",
+      "disposition": "NATIVE",
+      "anchor": "runtime/rage_fixes/rage_fixes.cpp (vehicle_night_shadows)",
+      "detail": "Native night headlamp shadow configuration"
+    },
+    {
+      "id": "INI.FRAMELIMIT.FrameLimitType",
+      "category": "ini_setting",
+      "configured_value": "2",
+      "disposition": "NATIVE",
+      "anchor": "runtime/d3d9_bridge/vulkan_adreno_ops.cpp (120Hz 2:1 VK_GOOGLE_display_timing + ADPF)",
+      "detail": "Hardware display-timing pacer supersedes desktop sleep/spin limiter"
+    },
+    {
+      "id": "INI.FRAMELIMIT.FpsLimit",
+      "category": "ini_setting",
+      "configured_value": "60",
+      "disposition": "NATIVE",
+      "anchor": "runtime/rage_fixes/rage_fixes.cpp (target_fps = 60 / live target FPS)",
+      "detail": "Native Y700 60/90/120Hz frame pacer"
+    },
+    {
+      "id": "INI.FRAMELIMIT.CutsceneFpsLimit",
+      "category": "ini_setting",
+      "configured_value": "60",
+      "disposition": "NATIVE",
+      "anchor": "runtime/rage_fixes/rage_fixes.cpp (cutscene_fps_limit = 60)",
+      "detail": "Native 60 FPS cutscene sync cap"
+    },
+    {
+      "id": "INI.FRAMELIMIT.ScriptCutsceneFovLimit",
+      "category": "ini_setting",
+      "configured_value": "30",
+      "disposition": "NATIVE",
+      "anchor": "runtime/rage_fixes/rage_fixes.cpp (gta4_fixes_clamp_cutscene_fov = 30.0f)",
+      "detail": "Native 16:10 Hor+ cutscene FOV floor guard"
+    },
+    {
+      "id": "INI.FRAMELIMIT.LoadingFpsLimit",
+      "category": "ini_setting",
+      "configured_value": "30",
+      "disposition": "NATIVE",
+      "anchor": "runtime/rage_fixes/rage_fixes.cpp (loading_fps_limit = 30 during CLoadingScreens)",
+      "detail": "Native automatic 30 FPS loading-screen deadlock guard"
+    },
+    {
+      "id": "INI.FRAMELIMIT.UnlockFramerateDuringLoadscreens",
+      "category": "ini_setting",
+      "configured_value": "0",
+      "disposition": "NON_GOAL_PC_ONLY",
+      "anchor": "Explicitly locked to 0 (30 FPS guard mandatory to prevent Off Route load hang)",
+      "detail": "Desktop unlocked loadscreen toggle intentionally rejected"
+    },
+    {
+      "id": "INI.MISC.DefaultCameraAngleInTLAD",
+      "category": "ini_setting",
+      "configured_value": "0",
+      "disposition": "NATIVE",
+      "anchor": "Preserved vanilla TLAD camera default (0)",
+      "detail": "No legacy hook required"
+    },
+    {
+      "id": "INI.MISC.PedDeathAnimFixFromTBOGT",
+      "category": "ini_setting",
+      "configured_value": "1",
+      "disposition": "NATIVE",
+      "anchor": "runtime/rage_fixes/rage_fixes.cpp (ped_death_anim_fix_tbogt = 1)",
+      "detail": "Native ped death animation parity hook"
+    },
+    {
+      "id": "INI.MISC.WalkKey",
+      "category": "ini_setting",
+      "configured_value": "0x12",
+      "disposition": "NON_GOAL_PC_ONLY",
+      "anchor": "Desktop VK_MENU keyboard walk modifier; Y700 uses analog virtual stick / gamepad",
+      "detail": "PC keyboard-only option (Non-Goal on tablet)"
+    },
+    {
+      "id": "INI.MISC.DoNotRunInside",
+      "category": "ini_setting",
+      "configured_value": "0",
+      "disposition": "NON_GOAL_PC_ONLY",
+      "anchor": "Desktop Always-Run keyboard modifier companion; Y700 uses continuous analog input",
+      "detail": "PC keyboard-only option (Non-Goal on tablet)"
+    },
+    {
+      "id": "INI.MISC.ExtraCutsceneFix",
+      "category": "ini_setting",
+      "configured_value": "1",
+      "disposition": "NATIVE",
+      "anchor": "runtime/rage_fixes/rage_fixes.cpp (60 FPS cutscene & 16:10 camera hooks)",
+      "detail": "Native cutscene timing and framing hooks"
+    },
+    {
+      "id": "INI.MISC.ExtraInfo",
+      "category": "ini_setting",
+      "configured_value": "1",
+      "disposition": "NON_GOAL_PC_ONLY",
+      "anchor": "Debug IMG count string in PC pause menu; Y700 provides native telemetry HUD",
+      "detail": "PC debug overlay non-goal"
+    },
+    {
+      "id": "INI.MISC.FixRainDrops",
+      "category": "ini_setting",
+      "configured_value": "1",
+      "disposition": "NATIVE",
+      "anchor": "runtime/rage_fixes/rage_fixes.cpp (fix_rain_drops = 1)",
+      "detail": "Native Console+ raindrop restoration"
+    },
+    {
+      "id": "INI.MISC.FixAutoExposure",
+      "category": "ini_setting",
+      "configured_value": "1",
+      "disposition": "NATIVE",
+      "anchor": "runtime/rage_fixes/rage_fixes.cpp (fix_auto_exposure = 1)",
+      "detail": "Native Xbox 360 smooth auto-exposure adaptation"
+    },
+    {
+      "id": "INI.MISC.TreeAlphaPC",
+      "category": "ini_setting",
+      "configured_value": "0.625",
+      "disposition": "NATIVE",
+      "anchor": "runtime/rage_fixes/rage_fixes.cpp (superseded by tree_alpha_console = 4.0f)",
+      "detail": "PC alpha reference superseded by Console+ foliage alpha"
+    },
+    {
+      "id": "INI.MISC.TreeAlphaConsole",
+      "category": "ini_setting",
+      "configured_value": "4.0",
+      "disposition": "NATIVE",
+      "anchor": "runtime/rage_fixes/rage_fixes.cpp (tree_alpha_console = 4.0f)",
+      "detail": "Native Console+ lush foliage alpha multiplier"
+    },
+    {
+      "id": "INI.MISC.CoronaReflectionIntensity",
+      "category": "ini_setting",
+      "configured_value": "1.0",
+      "disposition": "NATIVE",
+      "anchor": "runtime/rage_fixes/rage_fixes.cpp (corona_reflection_intensity = 1.0f)",
+      "detail": "Native wet-road/water corona reflection intensity"
+    },
+    {
+      "id": "INI.BudgetedIV.VehicleBudget",
+      "category": "ini_setting",
+      "configured_value": "0",
+      "disposition": "NON_GOAL_PC_ONLY",
+      "anchor": "Disabled (0) to preserve 32-bit guest VA stability within 4 GiB window",
+      "detail": "Experimental PC memory-budget override disabled by design"
+    },
+    {
+      "id": "INI.BudgetedIV.PedBudget",
+      "category": "ini_setting",
+      "configured_value": "0",
+      "disposition": "NON_GOAL_PC_ONLY",
+      "anchor": "Disabled (0) to preserve 32-bit guest VA stability within 4 GiB window",
+      "detail": "Experimental PC memory-budget override disabled by design"
+    },
+    {
+      "id": "INI.BudgetedIV.ExtendedLimits",
+      "category": "ini_setting",
+      "configured_value": "0",
+      "disposition": "NON_GOAL_PC_ONLY",
+      "anchor": "Disabled (0); vanilla Complete Edition limits used without mod packs",
+      "detail": "PC mod-pack limit extender non-goal"
+    },
+    {
+      "id": "INI.EPISODICCONTENT.EpisodicVehicles",
+      "category": "ini_setting",
+      "configured_value": "0",
+      "disposition": "NON_GOAL_PC_ONLY",
+      "anchor": "Disabled (0); preserves authentic per-episode IV/TLAD/TBoGT vehicle rosters",
+      "detail": "Cross-episode sandbox cheat mod non-goal"
+    },
+    {
+      "id": "INI.EPISODICCONTENT.EpisodicWeapons",
+      "category": "ini_setting",
+      "configured_value": "0",
+      "disposition": "NON_GOAL_PC_ONLY",
+      "anchor": "Disabled (0); preserves authentic per-episode weapon balance",
+      "detail": "Cross-episode sandbox cheat mod non-goal"
+    },
+    {
+      "id": "INI.EPISODICCONTENT.ExplosiveAnnihilator",
+      "category": "ini_setting",
+      "configured_value": "0",
+      "disposition": "NON_GOAL_PC_ONLY",
+      "anchor": "Disabled (0); cross-episode weapon mod non-goal",
+      "detail": "Cross-episode sandbox cheat mod non-goal"
+    },
+    {
+      "id": "INI.EPISODICCONTENT.OtherEpisodicChecks",
+      "category": "ini_setting",
+      "configured_value": "0",
+      "disposition": "NON_GOAL_PC_ONLY",
+      "anchor": "Disabled (0); cross-episode cheat toggle non-goal",
+      "detail": "Cross-episode sandbox cheat mod non-goal"
+    },
+    {
+      "id": "INI.EPISODICCONTENT.TBoGTHelicopterHeightLimit",
+      "category": "ini_setting",
+      "configured_value": "0",
+      "disposition": "NON_GOAL_PC_ONLY",
+      "anchor": "Disabled (0); preserves authentic per-episode flight ceiling",
+      "detail": "Cross-episode sandbox mod non-goal"
+    },
+    {
+      "id": "INI.EPISODICCONTENT.TBoGTPoliceWeapons",
+      "category": "ini_setting",
+      "configured_value": "0",
+      "disposition": "NON_GOAL_PC_ONLY",
+      "anchor": "Disabled (0); cross-episode police loadout mod non-goal",
+      "detail": "Cross-episode sandbox mod non-goal"
+    },
+    {
+      "id": "INI.EPISODICCONTENT.RemoveSCOSignatureCheck",
+      "category": "ini_setting",
+      "configured_value": "0",
+      "disposition": "NON_GOAL_PC_ONLY",
+      "anchor": "Disabled (0); each episode loads its own verified episodic scripts",
+      "detail": "Cross-episode script mixing non-goal"
+    },
+    {
+      "id": "INI.USERPROFILE.CustomUserProfilePath",
+      "category": "ini_setting",
+      "configured_value": "",
+      "disposition": "NATIVE",
+      "anchor": "runtime/win32/offline_trilogy_shim.c (_y700_userdata/saves & qa_sandbox vault)",
+      "detail": "Superseded by canonical Y700 userdata vault & QA sandbox isolation"
+    },
+    {
+      "id": "INI.SUNSHAFTS.SSType",
+      "category": "ini_setting",
+      "configured_value": "2",
+      "disposition": "NATIVE",
+      "anchor": "runtime/rage_fixes/rage_fixes.h (sun_shafts = 1)",
+      "detail": "Native Console+ sun-shaft configuration"
+    },
+    {
+      "id": "INI.SUNSHAFTS.SSSamples",
+      "category": "ini_setting",
+      "configured_value": "16",
+      "disposition": "NATIVE",
+      "anchor": "runtime/rage_fixes/rage_fixes.h (sun_shafts sample budget)",
+      "detail": "Native sun-shaft tap configuration"
+    },
+    {
+      "id": "INI.SUNSHAFTS.SSWeight",
+      "category": "ini_setting",
+      "configured_value": "1.5",
+      "disposition": "NATIVE",
+      "anchor": "runtime/rage_fixes/rage_fixes.h (ss_weight = 1.5f)",
+      "detail": "Native sun-shaft weight"
+    },
+    {
+      "id": "INI.SUNSHAFTS.SSDensity",
+      "category": "ini_setting",
+      "configured_value": "0.95",
+      "disposition": "NATIVE",
+      "anchor": "runtime/rage_fixes/rage_fixes.h (ss_density = 0.95f)",
+      "detail": "Native sun-shaft density"
+    },
+    {
+      "id": "INI.SUNSHAFTS.SSExposure",
+      "category": "ini_setting",
+      "configured_value": "0.01",
+      "disposition": "NATIVE",
+      "anchor": "runtime/rage_fixes/rage_fixes.h (ss_exposure = 0.01f)",
+      "detail": "Native sun-shaft exposure"
+    },
+    {
+      "id": "INI.SUNSHAFTS.SSDecay",
+      "category": "ini_setting",
+      "configured_value": "0.975",
+      "disposition": "NATIVE",
+      "anchor": "runtime/rage_fixes/rage_fixes.h (ss_decay = 0.975f)",
+      "detail": "Native sun-shaft radial decay"
+    },
+    {
+      "id": "INI.SUNSHAFTS.SSSunSize",
+      "category": "ini_setting",
+      "configured_value": "0.5",
+      "disposition": "NATIVE",
+      "anchor": "runtime/rage_fixes/rage_fixes.h (sun_shafts sun disc size)",
+      "detail": "Native sun-shaft disc size"
+    },
+    {
+      "id": "INI.SUNSHAFTS.SSPow",
+      "category": "ini_setting",
+      "configured_value": "1",
+      "disposition": "NATIVE",
+      "anchor": "runtime/rage_fixes/rage_fixes.h (sun_shafts falloff exponent)",
+      "detail": "Native sun-shaft exponent"
+    },
+    {
+      "id": "INI.SUNSHAFTS.SSDepth",
+      "category": "ini_setting",
+      "configured_value": "2",
+      "disposition": "NATIVE",
+      "anchor": "runtime/rage_fixes/rage_fixes.h (sun_shafts depth threshold)",
+      "detail": "Native sun-shaft depth gate"
+    },
+    {
+      "id": "INI.SUNSHAFTS.SSPower",
+      "category": "ini_setting",
+      "configured_value": "1.5",
+      "disposition": "NATIVE",
+      "anchor": "runtime/rage_fixes/rage_fixes.h (sun_shafts intensity power)",
+      "detail": "Native sun-shaft intensity"
+    },
+    {
+      "id": "ARCHIVE.FusionLights.img",
+      "category": "img_archive",
+      "disposition": "NATIVE",
+      "anchor": "update/GTAIV.EFLC.FusionFix/FusionLights.img",
+      "detail": "Static light/lamp .wft/.wdr geometry archive compatible with native RAGE streaming"
+    },
+    {
+      "id": "ARCHIVE.FusionTrees.img",
+      "category": "img_archive",
+      "disposition": "NATIVE",
+      "anchor": "update/GTAIV.EFLC.FusionFix/FusionTrees.img",
+      "detail": "Console+ foliage .wtd/.wdr archive paired with gta_trees_extended.fxc fallback"
+    },
+    {
+      "id": "ARCHIVE.GTAIV.EFLC.FusionFix.img",
+      "category": "img_archive",
+      "disposition": "NATIVE",
+      "anchor": "update/GTAIV.EFLC.FusionFix/GTAIV.EFLC.FusionFix.img",
+      "detail": "Shared vehicle/lamp/ped .wft/.wdr/.wtd asset fixes (0 scripts)"
+    },
+    {
+      "id": "ARCHIVE.IV/GTAIV.FusionFix.img",
+      "category": "img_archive",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/IV/GTAIV.FusionFix.img",
+      "detail": "Contains 13 GTA IV episodic .sco scripts + .wad/.wft assets; verified zero private native hook dependency in Phase F S00..S35"
+    },
+    {
+      "id": "SCO.IV.ambblkhawk.sco",
+      "category": "sco_script_iv",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/IV/GTAIV.FusionFix.img:ambblkhawk.sco (3976 B, 0x0E726373)",
+      "sha256": "f0ef76b6032916ef8e836c0fba484b2424b0c0dad3d6915838dd7b422eadc969",
+      "detail": "IV script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "SCO.IV.bell7.sco",
+      "category": "sco_script_iv",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/IV/GTAIV.FusionFix.img:bell7.sco (144996 B, 0x0E726373)",
+      "sha256": "4b1c1d38567d05929f288f0d08a6df6ecc8ce51b41cad437dd9bcfd76770e9b0",
+      "detail": "IV script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "SCO.IV.brucie2.sco",
+      "category": "sco_script_iv",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/IV/GTAIV.FusionFix.img:brucie2.sco (45229 B, 0x0E726373)",
+      "sha256": "98926c034582f534d4a78dfa07f56c78f04fd16bd96b0c05a0a81b8e516cb86b",
+      "detail": "IV script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "SCO.IV.finale2.sco",
+      "category": "sco_script_iv",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/IV/GTAIV.FusionFix.img:finale2.sco (179562 B, 0x0E726373)",
+      "sha256": "e8f50e50f65ebec617dc7cc3a19e33f9f770afaa060129ed9f1cf4472b3f2b96",
+      "detail": "IV script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "SCO.IV.gunlockup.sco",
+      "category": "sco_script_iv",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/IV/GTAIV.FusionFix.img:gunlockup.sco (32597 B, 0x0E726373)",
+      "sha256": "10cd6520504239dacfebe7f2ef789c7bbb395659eba30687d5104b4d87982803",
+      "detail": "IV script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "SCO.IV.gunlockupct.sco",
+      "category": "sco_script_iv",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/IV/GTAIV.FusionFix.img:gunlockupct.sco (27132 B, 0x0E726373)",
+      "sha256": "51625f85e9b1e3d8429a909d8453e4e1bb608241e2a47d80896831bb5fc22f0c",
+      "detail": "IV script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "SCO.IV.pool_game.sco",
+      "category": "sco_script_iv",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/IV/GTAIV.FusionFix.img:pool_game.sco (77325 B, 0x0E726373)",
+      "sha256": "4deeb085d944588fd8422587f3d9ea8d894efb673e61f2adb6e88111991cd900",
+      "detail": "IV script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "SCO.IV.puzzle.sco",
+      "category": "sco_script_iv",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/IV/GTAIV.FusionFix.img:puzzle.sco (63056 B, 0x0E726373)",
+      "sha256": "66478ba19ea31bd76b8a5aa9ad94d46d45e28d4490adf815d0dbd5af5ce7bff7",
+      "detail": "IV script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "SCO.IV.spcellphonecalling.sco",
+      "category": "sco_script_iv",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/IV/GTAIV.FusionFix.img:spcellphonecalling.sco (32354 B, 0x0E726373)",
+      "sha256": "21d708d76bdb00ec5da39b55a0e7f77445e2205dec95372eedfb93528560c6c9",
+      "detail": "IV script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "SCO.IV.spcellphonemain.sco",
+      "category": "sco_script_iv",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/IV/GTAIV.FusionFix.img:spcellphonemain.sco (56358 B, 0x0E726373)",
+      "sha256": "9ca20ff1ed51d70ad2825adbbfe676eac880898ae24eaaadecf43ac527c76beb",
+      "detail": "IV script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "SCO.IV.spcellphonenetwork.sco",
+      "category": "sco_script_iv",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/IV/GTAIV.FusionFix.img:spcellphonenetwork.sco (135322 B, 0x0E726373)",
+      "sha256": "110a93b463a39a49dafa59ac35dc038f6ae2797e40e3d1f4da4e7d1e7b2e37e6",
+      "detail": "IV script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "SCO.IV.spcellphonetutorial.sco",
+      "category": "sco_script_iv",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/IV/GTAIV.FusionFix.img:spcellphonetutorial.sco (31672 B, 0x0E726373)",
+      "sha256": "ccc4a9398c4057557aa28109169c96c6cd5b03d662ee7ab1a764b7420b822285",
+      "detail": "IV script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "SCO.IV.tollbooth.sco",
+      "category": "sco_script_iv",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/IV/GTAIV.FusionFix.img:tollbooth.sco (8935 B, 0x0E726373)",
+      "sha256": "9a0c25b81a034af6868a5e2964ba88403c575f041065932355ce44e4f7287939",
+      "detail": "IV script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "ARCHIVE.TBOGT/TBOGT.FusionFix.img",
+      "category": "img_archive",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/TBOGT/TBOGT.FusionFix.img",
+      "detail": "Contains 12 TBoGT episodic .sco scripts + .wft/.wad assets; verified zero private native hook dependency in Phase F S00..S35"
+    },
+    {
+      "id": "SCO.TBOGT.air_hockey.sco",
+      "category": "sco_script_tbogt",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/TBOGT/TBOGT.FusionFix.img:air_hockey.sco (33891 B, 0x0E726373)",
+      "sha256": "787b7274a5a12cfab29ce53a136ce773c884b2a007249122314985c249c7d3ec",
+      "detail": "TBOGT script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "SCO.TBOGT.ambblkhawk.sco",
+      "category": "sco_script_tbogt",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/TBOGT/TBOGT.FusionFix.img:ambblkhawk.sco (4790 B, 0x0E726373)",
+      "sha256": "eb64e444139950333776591e0789c31db4e67c407bf84eaafb1f0a504ca4590d",
+      "detail": "TBOGT script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "SCO.TBOGT.ambbusker.sco",
+      "category": "sco_script_tbogt",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/TBOGT/TBOGT.FusionFix.img:ambbusker.sco (6717 B, 0x0E726373)",
+      "sha256": "91d447654b63951128cd3d71fae0f7c8204e16286a821326b6567b53a07017be",
+      "detail": "TBOGT script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "SCO.TBOGT.gunlockup.sco",
+      "category": "sco_script_tbogt",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/TBOGT/TBOGT.FusionFix.img:gunlockup.sco (29089 B, 0x0E726373)",
+      "sha256": "a0eba5cf1c0020356e5383694b5bb30b0873560ad33602312cff4ac180a592a7",
+      "detail": "TBOGT script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "SCO.TBOGT.gunlockupct.sco",
+      "category": "sco_script_tbogt",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/TBOGT/TBOGT.FusionFix.img:gunlockupct.sco (27853 B, 0x0E726373)",
+      "sha256": "1a8cd8ec0509b816a34f60653d2db71900e93fcafb2030779d43e85e1ee6ab34",
+      "detail": "TBOGT script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "SCO.TBOGT.manhat_heli_tours.sco",
+      "category": "sco_script_tbogt",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/TBOGT/TBOGT.FusionFix.img:manhat_heli_tours.sco (30093 B, 0x0E726373)",
+      "sha256": "dd2e5148318019828601c017bd922d606d70dda6d015010c2fee3c148182d60c",
+      "detail": "TBOGT script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "SCO.TBOGT.pool_game.sco",
+      "category": "sco_script_tbogt",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/TBOGT/TBOGT.FusionFix.img:pool_game.sco (77450 B, 0x0E726373)",
+      "sha256": "1b6c488eea8b2269ef458f9e32c16f2c935d12d2504835884b9533219edecdc6",
+      "detail": "TBOGT script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "SCO.TBOGT.puzzle.sco",
+      "category": "sco_script_tbogt",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/TBOGT/TBOGT.FusionFix.img:puzzle.sco (62959 B, 0x0E726373)",
+      "sha256": "cc8b60d032adff8d3f175a1105ec4ec86974fb88b74f8aba26fd9e99584623c9",
+      "detail": "TBOGT script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "SCO.TBOGT.spcellphonecalling.sco",
+      "category": "sco_script_tbogt",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/TBOGT/TBOGT.FusionFix.img:spcellphonecalling.sco (33405 B, 0x0E726373)",
+      "sha256": "8b3e8beb43f67d99f7c723d46ac7ac49d9083b58f045fe54ed254c22f842bb65",
+      "detail": "TBOGT script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "SCO.TBOGT.spcellphonemain.sco",
+      "category": "sco_script_tbogt",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/TBOGT/TBOGT.FusionFix.img:spcellphonemain.sco (60385 B, 0x0E726373)",
+      "sha256": "495a19102683a2ee8e50bce2f1a371ed9e1c2231e08c5e3c008fdc23d0b22385",
+      "detail": "TBOGT script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "SCO.TBOGT.spcellphonenetwork.sco",
+      "category": "sco_script_tbogt",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/TBOGT/TBOGT.FusionFix.img:spcellphonenetwork.sco (125423 B, 0x0E726373)",
+      "sha256": "3e18c608e6ad42507fbc2346082e846c08c8b59f28877ba78a4242207e1ee889",
+      "detail": "TBOGT script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "SCO.TBOGT.tollbooth.sco",
+      "category": "sco_script_tbogt",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/TBOGT/TBOGT.FusionFix.img:tollbooth.sco (9014 B, 0x0E726373)",
+      "sha256": "6307df1313bd12cf6bb362720b8047307e2f92ef06f0883a9f8ba8d9eab36016",
+      "detail": "TBOGT script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "ARCHIVE.TLAD/TLAD.FusionFix.img",
+      "category": "img_archive",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/TLAD/TLAD.FusionFix.img",
+      "detail": "Contains 11 TLAD episodic .sco scripts + .wad/.wtd assets; verified zero private native hook dependency in Phase F S00..S35"
+    },
+    {
+      "id": "SCO.TLAD.air_hockey.sco",
+      "category": "sco_script_tlad",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/TLAD/TLAD.FusionFix.img:air_hockey.sco (34762 B, 0x0E726373)",
+      "sha256": "c504a483e6565e5fa6978acdd3ba88ba998e15d11e16b00552b9fbd226d1e43c",
+      "detail": "TLAD script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "SCO.TLAD.ambblkhawk.sco",
+      "category": "sco_script_tlad",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/TLAD/TLAD.FusionFix.img:ambblkhawk.sco (3949 B, 0x0E726373)",
+      "sha256": "0a36d877a4d007c330c44e4e5760844fa647997f78c0a468249904fe108aec7b",
+      "detail": "TLAD script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "SCO.TLAD.gunlockup.sco",
+      "category": "sco_script_tlad",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/TLAD/TLAD.FusionFix.img:gunlockup.sco (28649 B, 0x0E726373)",
+      "sha256": "a247190b54ef42938d3422fe1c2a34af661b7cf28e06a764c4a138ba774ad73b",
+      "detail": "TLAD script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "SCO.TLAD.gunlockupct.sco",
+      "category": "sco_script_tlad",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/TLAD/TLAD.FusionFix.img:gunlockupct.sco (26276 B, 0x0E726373)",
+      "sha256": "d33ebbf59e563506f6a95ae2709993316ebd0bbb4d49a7f5117b7d1d5baad2f1",
+      "detail": "TLAD script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "SCO.TLAD.pool_game.sco",
+      "category": "sco_script_tlad",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/TLAD/TLAD.FusionFix.img:pool_game.sco (77358 B, 0x0E726373)",
+      "sha256": "acd96914d1278f564c429c401df4959f45b32aed6799024bf309f46569337d26",
+      "detail": "TLAD script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "SCO.TLAD.pool_table.sco",
+      "category": "sco_script_tlad",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/TLAD/TLAD.FusionFix.img:pool_table.sco (13259 B, 0x0E726373)",
+      "sha256": "a2b7a0cbf6693450d767820173389e6428b85250821a1a43e809f9b66cbd3646",
+      "detail": "TLAD script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "SCO.TLAD.puzzle.sco",
+      "category": "sco_script_tlad",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/TLAD/TLAD.FusionFix.img:puzzle.sco (63065 B, 0x0E726373)",
+      "sha256": "ecfaba059f55b2b3f57123f20b0abf3fc700b520ff824f2a310ff9105f0abb48",
+      "detail": "TLAD script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "SCO.TLAD.spcellphonecalling.sco",
+      "category": "sco_script_tlad",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/TLAD/TLAD.FusionFix.img:spcellphonecalling.sco (32099 B, 0x0E726373)",
+      "sha256": "fc2e11a231c1d0611ddf630ca4df562e6c316da95658f1418b1d0d1ac985e201",
+      "detail": "TLAD script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "SCO.TLAD.spcellphonemain.sco",
+      "category": "sco_script_tlad",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/TLAD/TLAD.FusionFix.img:spcellphonemain.sco (58118 B, 0x0E726373)",
+      "sha256": "2b6d3ae88630223d0f2732c244be1b5a410f0c2359e8e340f188d71a75f4dff9",
+      "detail": "TLAD script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "SCO.TLAD.spcellphonenetwork.sco",
+      "category": "sco_script_tlad",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/TLAD/TLAD.FusionFix.img:spcellphonenetwork.sco (128744 B, 0x0E726373)",
+      "sha256": "489a1e2ac3093fbeb14a9550b3f57ec6d6fb93cae70706372035865ceba33f28",
+      "detail": "TLAD script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    },
+    {
+      "id": "SCO.TLAD.tollbooth.sco",
+      "category": "sco_script_tlad",
+      "disposition": "VERIFY_PHASE_F",
+      "anchor": "update/GTAIV.EFLC.FusionFix/TLAD/TLAD.FusionFix.img:tollbooth.sco (9096 B, 0x0E726373)",
+      "sha256": "f7ec2149222d776858ab9c96af3a5fbda2670b41b5b4da40e787511feac2cbf8",
+      "detail": "TLAD script override verified in IMG v3 TOC; Phase F S00..S35 runtime parity target"
+    }
+  ]
+}

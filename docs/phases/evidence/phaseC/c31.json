@@ -1,0 +1,35 @@
+{
+  "schema_version": "2.1.0",
+  "milestone": "MC.3.1",
+  "translator_abi": 8,
+  "fxc_files_scanned": 205,
+  "rgxa_unique_vs": 1079,
+  "rgxa_unique_ps": 1275,
+  "rgxa_unique_compiled": 2354,
+  "builtin_helpers_compiled": 13,
+  "r32f_variants_compiled": 395,
+  "spv_structural_errors": 0,
+  "oob_ubo_negative_caught": true,
+  "shadow_quality_5sites_monotonic": true,
+  "r32f_bias_non_cancelling": true,
+  "r32f_bias_polarity_verified": true,
+  "mv_uv_max_unclipped": true,
+  "empirical_polarity_proof": {
+    "cascade_gen_vs0_hw_z": "oPos.z = 1.0 - min(r0.z, 1.0) (inverted Z; larger R32F r0.w is closer to sun)",
+    "cascade_convert_ps1_clear": -100.0,
+    "deferred_lighting_ps1_cmp": "CMP(z_frag - z_map, 1.0_lit, 0.0_shadow) on s15 (gShadowZSamplerDir)",
+    "verified_default_bias_unit": -0.00008,
+    "cov_acne_unbiased": 0.000000,
+    "cov_acne_neg_bias": 1.000000,
+    "cov_acne_pos_bias": 0.000000,
+    "cov_true_occluder_neg_bias": 0.000000
+  },
+  "sgsr2_mv_eval_proof": {
+    "col_uv_at_0p90_drs0p70": 0.630000,
+    "mv_uv_at_0p90_mv1p00": 0.900000,
+    "mv_uv_clamped_subrect": 0.714051
+  },
+  "failure_count": 0,
+  "first_failure": "",
+  "pass": true
+}

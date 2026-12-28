@@ -100,6 +100,24 @@ void gta4_fixes_set_rp6_preset_mode(int preset_mode);
 int  gta4_fixes_get_rp6_preset_mode(void);
 void gta4_fixes_apply_guest_engine_preset(void);
 
+/* Unified 5-site ShadowQuality resolver (D-C4 / GAP-P1-04, pure C11 + C++20):
+ *   hrs == NULL || hrs[0] == '\0' -> {1, 2, 3} for preset {0, 1, 2}
+ *   hrs is "0"                    -> {1, 1, 1}
+ *   hrs is "1"                    -> {2, 3, 3} */
+static inline uint32_t gta4_resolve_shadow_quality(int preset, const char *hrs)
+{
+    int p = (preset <= 0) ? 0 : ((preset >= 2) ? 2 : 1);
+    if (hrs != NULL && hrs[0] != '\0') {
+        if (hrs[0] == '0') {
+            return 1u;
+        }
+        if (hrs[0] == '1') {
+            return (p == 0) ? 2u : 3u;
+        }
+    }
+    return (uint32_t)(p + 1);
+}
+
 /* Upscaler & native-res HUD toggles (0=off, 1=metalfx, 2=rcas) */
 void gta4_fixes_set_upscaler_mode(int mode);
 int  gta4_fixes_get_upscaler_mode(void);

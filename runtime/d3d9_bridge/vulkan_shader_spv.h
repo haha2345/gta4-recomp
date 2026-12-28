@@ -27,10 +27,58 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+#define GTA4_VK_TRANSLATOR_ABI          8u
+
+/* Empirically verified R32F daytime cascade polarity (D-C4):
+ *   - cascadeGen.fxc writes inverted hardware depth oPos.z = 1 - min(z, 1) and stores r0.w in R32F
+ *   - cascadeConvert.fxc clears unoccluded sky to -100.0f
+ *   - deferred_lighting.fxc / gta_default.fxc / gta_ped.fxc test CMP(z_frag - z_map, 1.0, 0.0)
+ * Larger z_map is closer to the sun; anti-acne bias added to sampled z_map must be negative (-8e-5f). */
+#define GTA4_VK_R32F_DEFAULT_BIAS_UNIT  (-8.0e-5f)
+#define GTA4_VK_R32F_BIAS_CLAMP_ABS     0.0025f
+#define GTA4_VK_R32F_BIAS_QUANT_SCALE   1000000.0f
+
+static inline float gta4_vk_resolve_r32f_shadow_bias(float raw_bias, const char *unit_env)
+{
+    float unit = GTA4_VK_R32F_DEFAULT_BIAS_UNIT;
+    if (unit_env != NULL && unit_env[0] != '\0') {
+        char *endp = NULL;
+        float parsed = strtof(unit_env, &endp);
+        if (endp != unit_env && parsed == parsed && parsed > -1.0f && parsed < 1.0f) {
+            unit = parsed;
+        }
+    }
+    float scaled = raw_bias * unit;
+    if (scaled < -GTA4_VK_R32F_BIAS_CLAMP_ABS) {
+        scaled = -GTA4_VK_R32F_BIAS_CLAMP_ABS;
+    } else if (scaled > GTA4_VK_R32F_BIAS_CLAMP_ABS) {
+        scaled = GTA4_VK_R32F_BIAS_CLAMP_ABS;
+    }
+    return scaled;
+}
+
+static inline uint32_t gta4_vk_quantize_r32f_shadow_bias(float bias_f)
+{
+    float clamped = bias_f;
+    if (!(clamped == clamped)) {
+        clamped = 0.0f;
+    } else if (clamped < -100.0f) {
+        clamped = -100.0f;
+    } else if (clamped > 100.0f) {
+        clamped = 100.0f;
+    }
+    float scaled = clamped * GTA4_VK_R32F_BIAS_QUANT_SCALE;
+    int32_t q = (scaled >= 0.0f) ? (int32_t)(scaled + 0.5f) : (int32_t)(scaled - 0.5f);
+    return (uint32_t)q;
+}
+
+uint32_t gta4_vk_get_translator_abi(void);
 
 #define GTA4_VK_MAX_PS_CONST_REGS   224u
 #define GTA4_VK_MAX_VS_CONST_REGS   256u

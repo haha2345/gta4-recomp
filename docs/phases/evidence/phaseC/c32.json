@@ -1,0 +1,56 @@
+{
+  "schema_version": "2.1.0",
+  "milestone": "MC.3.2",
+  "stateblock_roundtrip_pass": true,
+  "d3d9_shim_capture_audit_ok": true,
+  "d3d9_shim_capture_errors": [],
+  "sb_header_c11_no_vulkan_ok": true,
+  "sb_header_c11_detail": "pure C11 compile + roundtrip probe passed (0 Vulkan headers)",
+  "stateblock_asan_suite": {
+    "all_pixel_vertex_roundtrip_ok": true,
+    "stream_offset_and_addref_order_ok": true,
+    "spsc_clone_concurrency_ok": true,
+    "d3d9_shim_vtable_roundtrip_ok": true,
+    "spsc_iterations": 4096,
+    "stateblock_roundtrip_pass": true
+  },
+  "stateblock_suite_stdout": "[d3d9_stateblock_test] roundtrip=1 addref_order=1 spsc_4096=1 shim_vtable=1 -> PASS",
+  "sco_files_verified": 36,
+  "episode_sco_counts": {
+    "IV": 13,
+    "TLAD": 11,
+    "TBOGT": 12
+  },
+  "unclassified_fusionfix_items": 0,
+  "total_classified_fusionfix_items": 102,
+  "disposition_counts": {
+    "FIXED_PHASE_C": 5,
+    "NATIVE": 43,
+    "NON_GOAL_PC_ONLY": 15,
+    "VERIFY_PHASE_F": 39
+  },
+  "negative_controls_ok": true,
+  "negative_controls": [
+    {
+      "id": "neg_stream_release_before_addref_caught",
+      "passed": true,
+      "detail": "errs=['GTA4_SB_OP_STREAM must call be->addref(new_vb) strictly BEFORE be->release(op->b)']"
+    },
+    {
+      "id": "neg_missing_unconditional_stream_off_caught",
+      "passed": true,
+      "detail": "errs=['GTA4_SB_OP_STREAM does not unconditionally refresh op->c (off) and op->d (stride)']"
+    },
+    {
+      "id": "neg_unclassified_fusionfix_item_caught",
+      "passed": true,
+      "detail": "unclassified_fusionfix_items=1"
+    },
+    {
+      "id": "neg_corrupt_img_v3_header_caught",
+      "passed": true,
+      "detail": "ValueError raised on invalid IMG v3 magic"
+    }
+  ],
+  "pass": true
+}

@@ -27,6 +27,7 @@
 #include "../core/dispatch.h"
 #include "../core/gta4_symbols.h"
 #include "../core/mem.h"
+#include "../rage_fixes/rage_fixes.h"
 #include "../win32/win32_common.h"
 
 #include <algorithm>
@@ -3313,8 +3314,8 @@ extern "C" void gta4_hook_shadow_cascade_res(CPU *c) {
     }
     const int tier = m1_active_tier();
     const char *hrs_env = std::getenv("GTA4_HIGH_RES_SHADOWS");
-    const bool force_hi = (hrs_env && hrs_env[0] == '1');
-    c->eax = (tier >= 2) ? 2048u : ((tier == 1 || force_hi) ? 1024u : 512u);
+    const uint32_t res_q = gta4_resolve_shadow_quality(tier, hrs_env);
+    c->eax = (res_q >= 3u) ? 2048u : ((res_q == 2u) ? 1024u : 512u);
     c->esp += 4u;
 }
 

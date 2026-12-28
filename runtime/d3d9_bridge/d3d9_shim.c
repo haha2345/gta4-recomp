@@ -716,6 +716,10 @@ static inline const gta4_d3d9_backend_ops_t *gta4_be_active_fast(void) {
     return __atomic_load_n(&g_be, __ATOMIC_ACQUIRE);
 }
 
+void gta4_d3d9_set_test_backend_ops(const gta4_d3d9_backend_ops_t *ops) {
+    __atomic_store_n(&g_be, ops, __ATOMIC_RELEASE);
+}
+
 void gta4_d3d9_set_backend_mode(gta4_d3d9_backend_kind_t mode) {
     __atomic_store_n(&g_backend_mode, mode, __ATOMIC_RELEASE);
 }
@@ -3699,6 +3703,37 @@ static void user_sb_Capture(CPU *c) {
                 }
                 break;
             }
+            case GTA4_SB_OP_STREAM:
+                if (op->a < 16u && sc_ok && (g_sc.stream_valid & (uint16_t)(1u << op->a))) {
+                    uint32_t new_vb = g_sc.stream_vb[op->a];
+                    op->c = g_sc.stream_off[op->a];
+                    op->d = g_sc.stream_stride[op->a];
+                    if (new_vb != op->b) {
+                        const gta4_d3d9_backend_ops_t *be = gta4_be_active_fast();
+                        if (be) {
+                            if (new_vb) (void)be->addref(new_vb);
+                            if (op->b)  (void)be->release(op->b);
+                        }
+                        op->b = new_vb;
+                    }
+                }
+                break;
+            case GTA4_SB_OP_STREAM_FREQ:
+                if (op->a < 16u && sc_ok && (g_sc.stream_freq_valid & (uint16_t)(1u << op->a))) {
+                    op->b = g_sc.stream_freq[op->a];
+                }
+                break;
+            case GTA4_SB_OP_IB:
+                if (sc_ok && g_sc.ib_valid && g_sc.ib_va != op->a) {
+                    uint32_t new_ib = g_sc.ib_va;
+                    const gta4_d3d9_backend_ops_t *be = gta4_be_active_fast();
+                    if (be) {
+                        if (new_ib) (void)be->addref(new_ib);
+                        if (op->a)  (void)be->release(op->a);
+                    }
+                    op->a = new_ib;
+                }
+                break;
             case GTA4_SB_OP_VS_CONST_F:
                 gta4_d3d9_get_shader_const_f(0, op->a, (float *)(usb->const_data + op->b), op->c);
                 break;
@@ -5518,6 +5553,18 @@ static void dev_SetStreamSourceFreq(CPU *c) {
     }
     GTA4_RET_STDCALL(c, 3, d3d9_exec_set_stream_source_freq(self, st, div));
 }
+static void dev_GetStreamSourceFreq(CPU *c) {
+    uint32_t self = GTA4_ARG(c, 0), st = GTA4_ARG(c, 1), out = GTA4_ARG(c, 2);
+    if (out) {
+        uint32_t freq = 1u;
+        if (st < 16u && is_sc_render_thread() && g_sc.dev_va == self &&
+            (g_sc.stream_freq_valid & (uint16_t)(1u << st))) {
+            freq = g_sc.stream_freq[st];
+        }
+        wr32(out, freq);
+    }
+    GTA4_RET_STDCALL(c, 3, GTA4_S_OK);
+}
 static uint32_t d3d9_exec_set_indices(uint32_t self, uint32_t ib) {
     int can_cache = d3d9_sc_ready_owner(self);
     if (can_cache) {
@@ -5797,7 +5844,7 @@ static uint32_t get_device_vtbl(void) {
         dev_SetStreamSource,            /* 100 SetStreamSource(5) */
         dev_GetStreamSource,            /* 101 GetStreamSource(5) */
         dev_SetStreamSourceFreq,        /* 102 SetStreamSourceFreq(3) */
-        d3d_ok_3,                       /* 103 GetStreamSourceFreq(3) */
+        dev_GetStreamSourceFreq,        /* 103 GetStreamSourceFreq(3) */
         dev_SetIndices,                 /* 104 SetIndices(2) */
         dev_GetIndices,                 /* 105 GetIndices(2) */
         dev_CreatePixelShader,          /* 106 CreatePixelShader(3) */
