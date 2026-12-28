@@ -1,0 +1,191 @@
+{
+  "schema_version": "2.1.0",
+  "milestone": "MD.3.2",
+  "decisions": [
+    "D-D1",
+    "D-D3",
+    "D-D4",
+    "D-D5",
+    "D-D6",
+    "D-D7",
+    "D-D8"
+  ],
+  "gates": [
+    "dead_controls_0",
+    "hardcoded_modes_0",
+    "current_avg_0",
+    "receiver_not_exported",
+    "sink_filter",
+    "haptics_dual_compose",
+    "corners_cursor",
+    "byog_switch_saf_trim"
+  ],
+  "passed_gates": [
+    "dead_controls_0",
+    "hardcoded_modes_0",
+    "current_avg_0",
+    "receiver_not_exported",
+    "sink_filter",
+    "haptics_dual_compose",
+    "corners_cursor",
+    "byog_switch_saf_trim"
+  ],
+  "failed_gates": [],
+  "kotlinc_compile_ok": true,
+  "kotlinc_compile_detail": "COMPILED_OK(api=36,kt_files=7)",
+  "kotlinc_negative_compile_caught": true,
+  "negative_self_tests_caught": true,
+  "negative_self_tests_total": 13,
+  "negative_self_tests": [
+    {
+      "gate": "dead_controls_0",
+      "case": "custom_preset_box_gone",
+      "caught": true
+    },
+    {
+      "gate": "dead_controls_0",
+      "case": "gyro_clobbers_always_on",
+      "caught": true
+    },
+    {
+      "gate": "dead_controls_0",
+      "case": "gpu_power_spinner_dead",
+      "caught": true
+    },
+    {
+      "gate": "hardcoded_modes_0",
+      "case": "hardcoded_mode_id_5",
+      "caught": true
+    },
+    {
+      "gate": "current_avg_0",
+      "case": "current_average_fallback",
+      "caught": true
+    },
+    {
+      "gate": "receiver_not_exported",
+      "case": "missing_receiver_not_exported",
+      "caught": true
+    },
+    {
+      "gate": "receiver_not_exported",
+      "case": "noisy_cleared_in_on_resume",
+      "caught": true
+    },
+    {
+      "gate": "sink_filter",
+      "case": "missing_is_sink_filter",
+      "caught": true
+    },
+    {
+      "gate": "haptics_dual_compose",
+      "case": "missing_start_parallel",
+      "caught": true
+    },
+    {
+      "gate": "corners_cursor",
+      "case": "visible_arrow_cursor",
+      "caught": true
+    },
+    {
+      "gate": "byog_switch_saf_trim",
+      "case": "prefs_migrate_after_vault_setup",
+      "caught": true
+    },
+    {
+      "gate": "byog_switch_saf_trim",
+      "case": "saf_music_writes_files_dir",
+      "caught": true
+    },
+    {
+      "gate": "byog_switch_saf_trim",
+      "case": "crash_dir_inside_saves",
+      "caught": true
+    }
+  ],
+  "details": {
+    "dead_controls_0": {
+      "jni_signatures_ok": {
+        "nativeSetAudioPauseBit": true,
+        "nativeSetAudioDuckGain": true,
+        "nativeReopenAudioStream": true,
+        "nativeSetGpuPowerMode": true,
+        "nativeOnTrimMemory": true,
+        "nativeFlushAndPrepareEpisodeSwitch": true,
+        "nativeGetPrewarmProgress": true,
+        "nativeSetCrashDir": true
+      },
+      "all_8_jni_signatures_ok": true,
+      "zero_custom_preset_box_gone": true,
+      "custom_preset_box_visible": true,
+      "aa_spinner_live_listener": true,
+      "shadow_spinner_live_listener": true,
+      "gyro_seek_updates_touch_profile_ssot": true,
+      "gyro_check_preserves_always_on": true,
+      "gyro_check_listener_sync_ok": true,
+      "load_prefs_preserves_always_on": true,
+      "gpu_power_spinner_calls_native_live": true,
+      "scale_and_upscaler_spinners_live": true
+    },
+    "hardcoded_modes_0": {
+      "hardcoded_mode_id_hits": 0,
+      "hits": [],
+      "dynamic_3040x1904_filter": true,
+      "dynamic_best_mode_id_assignment": true,
+      "surface_set_frame_rate_fixed_source": true
+    },
+    "current_avg_0": {
+      "current_average_hits": 0,
+      "hit_locations": [],
+      "uses_current_now_only": true,
+      "pushes_source_to_native": true
+    },
+    "receiver_not_exported": {
+      "forbidden_assistance_sonification_hits": 0,
+      "pause_bits_and_duck_constants_ok": true,
+      "audio_focus_builder_usage_game_ok": true,
+      "audio_focus_loss_pauses_bit4": true,
+      "audio_focus_can_duck_m12db": true,
+      "audio_focus_gain_restores": true,
+      "audio_focus_lifecycle_ok": true,
+      "becoming_noisy_in_filter": true,
+      "receiver_not_exported_flag_ok": true,
+      "receiver_unregistered_on_destroy": true,
+      "noisy_mutes_bit8_and_shows_pill": true,
+      "noisy_never_cleared_on_resume_or_focus": true,
+      "strict_single_noisy_clear_helper": true
+    },
+    "sink_filter": {
+      "primed_field_initialized_false": true,
+      "added_skips_initial_burst_and_filters_is_sink": true,
+      "removed_skips_initial_burst_and_filters_is_sink_without_unmuting": true,
+      "registered_in_on_create": true,
+      "unregistered_in_on_destroy": true
+    },
+    "haptics_dual_compose": {
+      "no_collapsed_max_freq_shortcut": true,
+      "branches_on_vibrator_ids_ge_2": true,
+      "path1_combined_vibration_start_parallel_ok": true,
+      "path2_y700_start_composition_primitives_and_fallback_ok": true
+    },
+    "corners_cursor": {
+      "reads_all_4_window_rounded_corners": true,
+      "clamps_safe_inset_ge_28px": true,
+      "simulated_y700_r22_safe_inset_px": 29,
+      "passes_safe_inset_to_touch_overlay": true,
+      "pointer_icon_type_null_on_root_surface_overlay": true,
+      "instant_controller_hotswap_ok": true
+    },
+    "byog_switch_saf_trim": {
+      "prefs_name_y700_ok": true,
+      "migrate_legacy_prefs_before_vault_setup": true,
+      "byog_3step_onboarding_and_prewarm_ok": true,
+      "isolated_episode_switch_wiring_ok": true,
+      "saf_user_music_vault_only_ok": true,
+      "on_trim_memory_wired": true,
+      "historical_process_exit_reasons_wired": true,
+      "crash_dir_strictly_outside_saves": true
+    }
+  },
+  "pass": true
+}

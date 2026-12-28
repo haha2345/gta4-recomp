@@ -1,0 +1,154 @@
+{
+  "schema_version": "2.1.0",
+  "milestone": "MD.3.1",
+  "pass": true,
+  "gates": [
+    "win_leaks_0",
+    "no_timeout_wait_idle",
+    "est_watts_blocked",
+    "bypass_eacces_ok",
+    "therm_ssot",
+    "wtd5_order",
+    "adreno840_driver"
+  ],
+  "required_gates_count": 7,
+  "passed_gates_count": 7,
+  "builtin_negative_selftests_ok": true,
+  "builtin_negative_selftests_count": 7,
+  "host_unit_test": {
+    "ok": true,
+    "error": "",
+    "stdout": "[PASS] 1. Retired-window refcount state machine (win_leaks=0, timeout_wait_idle=0, 60x MT stress)\n[PASS] 2. ProbeVendorBypassState (positive/EACCES/missing) + 60s <50mA/<0.25W gate\n[PASS] 3. Synthetic est_watts blocked & decoupled from battery V+I gate_valid\n[PASS] 4. SSOT 3-tier thermal hysteresis governor (eco/balanced/bypass_turbo + 60Hz stepdown)\n[PASS] 5. Canonical 5-WTD trilogy button hash scan order verified\nALL SURFACE/POWER/THERMAL UNIT TESTS PASSED",
+    "metrics": {
+      "unit_test_pass": true,
+      "failures": 0,
+      "win_leaks": 0,
+      "timeout_wait_idle_calls": 0,
+      "use_after_free_errors": 0,
+      "wait_idle_while_presenting_errors": 0,
+      "stress_cycles": 60,
+      "bypass_eacces_ok": true,
+      "est_watts_blocked_ok": true,
+      "therm_ssot_ok": true,
+      "wtd5_order_ok": true,
+      "legacy_power_classifier_regression_ok": true
+    }
+  },
+  "ndk_arm64_compile_isa": {
+    "ran": true,
+    "ok": true,
+    "compiler": "aarch64-linux-android35-clang++",
+    "isa_check_output": "[PASS] jni_bridge.o: SVE=0 MOPS=0 CSSC=0 (insns=24058)\n[PASS] adreno_driver.o: SVE=0 MOPS=0 CSSC=0 (insns=6477)\n[PASS] power_telemetry_classifier.o: SVE=0 MOPS=0 CSSC=0 (insns=2488)",
+    "error": ""
+  },
+  "gate_details": {
+    "win_leaks_0": {
+      "static_ok": true,
+      "dynamic_ok": true,
+      "details": {
+        "has_compat_get": true,
+        "has_acquire_export": true,
+        "acq_locks_and_acquires": true,
+        "disp_unlocked_framerate": true,
+        "disp_no_locked_framerate": true,
+        "raw_audio_set_paused_hits": 0,
+        "audio_4bit_ok": true,
+        "hot_resume_tracked": true,
+        "missing_shared_jni_exports": [],
+        "trim_ok": true,
+        "prewarm_ok": true,
+        "crash_ok": true
+      },
+      "pass": true
+    },
+    "no_timeout_wait_idle": {
+      "static_ok": true,
+      "dynamic_ok": true,
+      "details": {
+        "resume_timeout_safe": true,
+        "destroy_timeout_safe": true,
+        "end_present_drains_unlocked": true
+      },
+      "pass": true
+    },
+    "est_watts_blocked": {
+      "static_ok": true,
+      "dynamic_ok": true,
+      "details": {
+        "has_decoupled_fields": true,
+        "sets_using_synth_on_missing_vi": true,
+        "synth_branch_blocks_gate": true,
+        "preserves_cls_gate_valid": true,
+        "delegates_to_eval": true,
+        "zero_current_avg": true
+      },
+      "pass": true
+    },
+    "bypass_eacces_ok": {
+      "static_ok": true,
+      "dynamic_ok": true,
+      "details": {
+        "has_probe_decl": true,
+        "checks_nodes": true,
+        "checks_props": true,
+        "readonly_open": true,
+        "wired_in_jni": true,
+        "enforces_60s_gate": true
+      },
+      "pass": true
+    },
+    "therm_ssot": {
+      "static_ok": true,
+      "dynamic_ok": true,
+      "details": {
+        "eco_ssot_ok": true,
+        "balanced_ssot_ok": true,
+        "bypass_turbo_ssot_ok": true,
+        "stepdown_consts_ok": true,
+        "demotes_non_bypass": true,
+        "wired_in_jni": true
+      },
+      "pass": true
+    },
+    "wtd5_order": {
+      "static_ok": true,
+      "dynamic_ok": true,
+      "byog_game_dir_present": true,
+      "byog_wtds_found": [
+        "pc/textures/buttons_360.wtd",
+        "pc/textures/frontend_360.wtd",
+        "update/pc/textures/buttons_360.wtd",
+        "TLAD/pc/textures/frontend.wtd",
+        "TBoGT/pc/textures/frontend.wtd"
+      ],
+      "details": {
+        "found_wtd_order": [
+          "pc/textures/buttons_360.wtd",
+          "pc/textures/frontend_360.wtd",
+          "update/pc/textures/buttons_360.wtd",
+          "TLAD/pc/textures/frontend.wtd",
+          "TBoGT/pc/textures/frontend.wtd"
+        ],
+        "exact_wtd5_order": true,
+        "live_af_direct": true,
+        "preset_wired": true,
+        "upscale_wired": true,
+        "alsoft_y700_ok": true
+      },
+      "pass": true
+    },
+    "adreno840_driver": {
+      "static_ok": true,
+      "dynamic_ok": true,
+      "details": {
+        "forbidden_brand_hits": [],
+        "drv_has_adreno_840": true,
+        "drv_has_y700_tb323fu": true,
+        "jni_has_adreno_840": true,
+        "jni_has_y700_tb323fu": true
+      },
+      "pass": true
+    }
+  },
+  "errors": []
+}

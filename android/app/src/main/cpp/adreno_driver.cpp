@@ -1,9 +1,9 @@
 // android/app/src/main/cpp/adreno_driver.cpp
 //
-// Rootless Mesa Turnip Vulkan driver loader for Retroid Pocket 6 (Adreno 740).
-// Extracts .adrenotools.zip / .zip archives via zlib-ng, configures Adreno 740 +
-// DXVK environment variables, and injects libvulkan via bylaws/libadrenotools
-// before DXVK initialization.
+// Vulkan driver loader for Lenovo Legion Y700 Gen 5 (TB323FU) (Adreno (TM) 840).
+// Configures stock Android Adreno (TM) 840 system libvulkan.so + DXVK environment
+// variables (with optional archive extraction support when GTA4_HAVE_ADRENOTOOLS=1)
+// before Vulkan / D3D9 initialization.
 
 #include "adreno_driver.h"
 
@@ -62,7 +62,7 @@ void ApplyTurboLocked(bool enable_turbo) {
         if (enable_turbo != g_active_state.turbo_enabled) {
             adrenotools_set_turbo(enable_turbo);
             g_active_state.turbo_enabled = enable_turbo;
-            GTA4_DRV_LOGI("Adreno 740 KGSL turbo clocks %s", enable_turbo ? "ENABLED" : "DISABLED");
+            GTA4_DRV_LOGI("Adreno (TM) 840 KGSL turbo clocks %s", enable_turbo ? "ENABLED" : "DISABLED");
         }
     } else {
         g_active_state.turbo_enabled = false;
@@ -656,7 +656,7 @@ bool LoadAdrenoVulkanDriver(const AdrenoDriverConfig &cfg, AdrenoDriverState *ou
                 if (cfg.gpu_power_mode == 2) {
                     adrenotools_set_turbo(true);
                     state.turbo_enabled = true;
-                    GTA4_DRV_LOGI("Enabled Adreno 740 KGSL turbo clocks (Max Turbo mode)");
+                    GTA4_DRV_LOGI("Enabled Adreno (TM) 840 KGSL turbo clocks (Max Turbo mode)");
                 }
                 GTA4_DRV_LOGI("Loaded Turnip Vulkan handle=%p (vkGetInstanceProcAddr=%p)",
                               vk_handle, get_proc);
@@ -690,9 +690,9 @@ bool LoadAdrenoVulkanDriver(const AdrenoDriverConfig &cfg, AdrenoDriverState *ou
         state.vulkan_handle = sys_vk;
         state.vk_get_instance_proc_addr = dlsym(sys_vk, "vkGetInstanceProcAddr");
         state.using_turnip = false;
-        state.meta.name = "System Adreno Vulkan";
+        state.meta.name = "System Adreno (TM) 840 Vulkan";
         state.meta.library_name = "libvulkan.so";
-        GTA4_DRV_LOGI("Loaded fallback system libvulkan.so handle=%p (vkGetInstanceProcAddr=%p)",
+        GTA4_DRV_LOGI("Lenovo Legion Y700 Gen 5 (TB323FU): loaded system libvulkan.so (Adreno (TM) 840) handle=%p (vkGetInstanceProcAddr=%p)",
                       sys_vk, state.vk_get_instance_proc_addr);
     }
 
