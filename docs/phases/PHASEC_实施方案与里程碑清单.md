@@ -24,8 +24,8 @@ flowchart LR
 ### 0.3 里程碑清单 (与 §3 1:1 双射)
 
 - [x] `MC.0.1` [MAC-HOST] 注册 `C`(`sha256_trigger_id="MC.6.2"`), 更 L0/L1 脚本: `python3 -m unittest tests/test_verify_phase_completion.py -v && bash tools/qa/run_l0_ci.sh --phase C --json docs/phases/evidence/phaseC/c01_l0.json && python3 tools/qa/verify_phase_completion.py --phase C --plan docs/phases/PHASEC_实施方案与里程碑清单.md --gates docs/y700_gates_v2.json --json-out docs/phases/evidence/phaseC/c01.json`
-- [ ] `MC.1.1` [MAC-HOST] `D-C1` `01210` 与 VVL+Sync 解析自检: `python3 tools/qa/verify_vvl_audit_plumbing.py --self-test --json docs/phases/evidence/phaseC/c11.json`
-- [ ] `MC.1.2` [MAC-HOST] `D-C1` 拉 VVL(`>=1.4.313.0`) `.so` 接 `y700VvlAudit`(`vc=4`): `bash tools/android/fetch_khronos_vvl_android.sh --fetch --json docs/phases/evidence/phaseC/c12.json`
+- [x] `MC.1.1` [MAC-HOST] `D-C1` `01210` 与 VVL+Sync 解析自检: `python3 tools/qa/verify_vvl_audit_plumbing.py --self-test --json docs/phases/evidence/phaseC/c11.json`
+- [x] `MC.1.2` [MAC-HOST] `D-C1` 拉 VVL(`>=1.4.313.0`) `.so` 接 `y700VvlAudit`(`vc=4`): `bash tools/android/fetch_khronos_vvl_android.sh --fetch --json docs/phases/evidence/phaseC/c12.json`
 - [ ] `MC.2.1` [MAC-HOST] `D-C2,3` `Heap[2]`/`tile_shading`/`FDM` 池+bit3: `python3 tools/qa/audit_tbdr_fdm_contract.py --self-test --json docs/phases/evidence/phaseC/c21.json`
 - [ ] `MC.2.2` [MAC-HOST] `D-C5,6` `MV` 缩容+退役与双路 `StateBlock`: `python3 tools/qa/audit_g4vk_cache.py --verify-mv-budget --json docs/phases/evidence/phaseC/c22.json`
 - [ ] `MC.3.1` [MAC-HOST] `D-C4,6,7` 5阴影/R32F极性/`mv_uv_max`/`2,354` SPIR-V: `python3 tools/qa/audit_shadow_striping.py --run-spv-suite --self-test --spv-json docs/phases/evidence/phaseC/c31.json --json docs/phases/evidence/phaseC/c31s.json`

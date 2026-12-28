@@ -16,8 +16,8 @@ android {
         applicationId = "com.gta4recomp"
         minSdk = 29
         targetSdk = 36
-        versionCode = 3
-        versionName = "2.1-phaseB-tso-blackbox"
+        versionCode = 4
+        versionName = "2.1-phaseC-vulkan-visuals"
 
         // Lenovo Legion Y700 Gen5 (SM8850P / Adreno 840) is strictly arm64-v8a.
         ndk {
@@ -85,11 +85,21 @@ android {
             if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
             }
+            isDebuggable = false
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+        }
+        create("y700VvlAudit") {
+            initWith(getByName("release"))
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+            isDebuggable = true
+            isJniDebuggable = false
+            matchingFallbacks += listOf("release")
         }
         debug {
             isDebuggable = true
@@ -98,7 +108,10 @@ android {
     }
 
     gradle.taskGraph.whenReady {
-        val wantsRelease = allTasks.any { it.name.contains("release", ignoreCase = true) }
+        val wantsRelease = allTasks.any {
+            it.name.contains("release", ignoreCase = true) ||
+                it.name.contains("y700VvlAudit", ignoreCase = true)
+        }
         if (wantsRelease && !hasReleaseSigning) {
             throw org.gradle.api.GradleException(
                 "Release signing credentials missing. Provide GTA4_KEYSTORE_PATH, GTA4_KEYSTORE_PASS, GTA4_KEY_ALIAS (and optional GTA4_KEY_PASS) via env vars or keystore.properties."
@@ -115,13 +128,21 @@ android {
         }
     }
 
-    if (prebuiltJniLibsDir != null) {
-        sourceSets {
+    sourceSets {
+        val khronosVvlJniDir = rootProject.file("../build/third_party/khronos_vvl")
+        getByName("y700VvlAudit") {
+            if (khronosVvlJniDir.exists()) {
+                jniLibs.srcDirs(khronosVvlJniDir)
+            }
+        }
+        if (prebuiltJniLibsDir != null) {
             getByName("main") {
                 jniLibs.srcDirs(file(prebuiltJniLibsDir))
             }
         }
-    } else {
+    }
+
+    if (prebuiltJniLibsDir == null) {
         externalNativeBuild {
             cmake {
                 path = file("src/main/cpp/CMakeLists.txt")

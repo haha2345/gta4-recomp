@@ -1,0 +1,55 @@
+{
+  "schema_version": "2.1.0",
+  "milestone": "MC.1.1",
+  "decision": "D-C1",
+  "feedback_ro_ds_hazard_sites": 0,
+  "feedback_hazards": [],
+  "vvl_core_plumbing_ok": true,
+  "vvl_core_missing": [],
+  "missing_sync_field_fails_closed": true,
+  "self_test_ran": true,
+  "source_mutation_negatives_caught": true,
+  "source_mutation_failures": [],
+  "parser_cases_passed": 9,
+  "parser_cases_total": 9,
+  "parser_cases": [
+    {
+      "case": "pos_vvl_clean",
+      "ok": true
+    },
+    {
+      "case": "pos_prod_clean",
+      "ok": true
+    },
+    {
+      "case": "neg_missing_sync_field",
+      "ok": true
+    },
+    {
+      "case": "neg_sync_only_triggers_fail",
+      "ok": true
+    },
+    {
+      "case": "neg_layer_inactive",
+      "ok": true
+    },
+    {
+      "case": "neg_sync_inactive",
+      "ok": true
+    },
+    {
+      "case": "neg_zero_callbacks",
+      "ok": true
+    },
+    {
+      "case": "neg_multiline_late_error_caught",
+      "ok": true
+    },
+    {
+      "case": "neg_vvl_variant_without_markers",
+      "ok": true
+    }
+  ],
+  "self_test_ok": true,
+  "status": "PASS"
+}

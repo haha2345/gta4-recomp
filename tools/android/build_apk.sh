@@ -6,11 +6,12 @@
 # Works natively on both macOS (Apple Silicon) and Linux/WSL2.
 #
 # Usage:
-#   ./tools/android/build_apk.sh [--deploy] [--push-byog] [--debug] [--out <apk_path>] [--no-tail]
+#   ./tools/android/build_apk.sh [--variant <y700Prod|y700VvlAudit>] [--deploy] [--push-byog] [--debug] [--out <apk_path>] [--no-tail]
 #
 # Output:
-#   build/android_arm64/gta4-recomp-y700.apk       (when GTA4_BUILD_TYPE=release, default)
-#   build/android_arm64/gta4-recomp-y700-debug.apk (when --debug / GTA4_BUILD_TYPE=debug)
+#   build/android_arm64/gta4-recomp-y700.apk           (y700Prod release, default)
+#   build/android_arm64/gta4-recomp-y700-vvl-audit.apk (y700VvlAudit: Release .so + Khronos VVL .so + debuggable=true + release keystore)
+#   build/android_arm64/gta4-recomp-y700-debug.apk     (when --debug / GTA4_BUILD_TYPE=debug)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -20,6 +21,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 source "$SCRIPT_DIR/_env.sh"
 
 BUILD_TYPE="${GTA4_BUILD_TYPE:-release}"
+APK_VARIANT="${GTA4_APK_VARIANT:-y700Prod}"
 ENABLE_THINLTO="${GTA4_ENABLE_THINLTO:-ON}"
 if [[ "${GTA4_USE_TURNIP:-0}" == "1" ]]; then
     echo "[ERR] --turnip is retired under DEC-11 (TB323FU uses stock Adreno 840 system driver)" >&2
@@ -31,6 +33,13 @@ DEPLOY_ARGS=()
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --variant)
+            if [[ $# -lt 2 ]]; then
+                echo "[ERR] --variant requires y700Prod or y700VvlAudit" >&2
+                exit 2
+            fi
+            APK_VARIANT="$2"
+            shift 2 ;;
         --deploy)    DO_DEPLOY=1; shift ;;
         --debug)     BUILD_TYPE="debug"; shift ;;
         --release)   BUILD_TYPE="release"; shift ;;
@@ -53,13 +62,32 @@ while [[ $# -gt 0 ]]; do
         --push-byog|--skip-launch|--no-tail|--tail)
             DEPLOY_ARGS+=("$1"); shift ;;
         -h|--help)
-            echo "Usage: $0 [--deploy] [--serial <id>] [--debug|--release] [--out <apk_path>] [--push-byog] [--skip-launch] [--no-tail]"
+            echo "Usage: $0 [--variant <y700Prod|y700VvlAudit>] [--deploy] [--serial <id>] [--debug|--release] [--out <apk_path>] [--push-byog] [--skip-launch] [--no-tail]"
             exit 0 ;;
         *)
             echo "[ERR] Unknown argument: $1" >&2
             exit 2 ;;
     esac
 done
+
+case "$APK_VARIANT" in
+    y700Prod|y700VvlAudit) ;;
+    *)
+        echo "[ERR] Unsupported --variant '$APK_VARIANT' (expected y700Prod or y700VvlAudit)" >&2
+        exit 2 ;;
+esac
+
+if [[ "$APK_VARIANT" == "y700VvlAudit" && "$BUILD_TYPE" != "release" ]]; then
+    echo "[ERR] --variant y700VvlAudit strictly requires Release build + release signing keystore (D-C1 forbids --debug)." >&2
+    exit 2
+fi
+
+VVL_PREBUILT_SO="$REPO_ROOT/build/third_party/khronos_vvl/arm64-v8a/libVkLayer_khronos_validation.so"
+if [[ "$APK_VARIANT" == "y700VvlAudit" && ! -s "$VVL_PREBUILT_SO" ]]; then
+    echo "[ERR] Missing prebuilt Khronos VVL library for y700VvlAudit: $VVL_PREBUILT_SO" >&2
+    echo "      Run: bash tools/android/fetch_khronos_vvl_android.sh --fetch" >&2
+    exit 1
+fi
 
 KEYSTORE=""
 KEY_ALIAS=""
@@ -113,7 +141,11 @@ CMAKE_DIR="$WORK_ROOT/cmake_arm64"
 APK_WORK="$WORK_ROOT/apk_work"
 
 if [[ "$BUILD_TYPE" == "release" ]]; then
-    OUT_APK="$BUILD_ROOT/gta4-recomp-y700.apk"
+    if [[ "$APK_VARIANT" == "y700VvlAudit" ]]; then
+        OUT_APK="$BUILD_ROOT/gta4-recomp-y700-vvl-audit.apk"
+    else
+        OUT_APK="$BUILD_ROOT/gta4-recomp-y700.apk"
+    fi
     CMAKE_BUILD_TYPE="Release"
 else
     OUT_APK="$BUILD_ROOT/gta4-recomp-y700-debug.apk"
@@ -141,6 +173,7 @@ if [[ -z "$KOTLIN_COMPILER_JAR" || -z "$KOTLIN_STDLIB_JAR" ]]; then
 fi
 
 echo "=== gta4-recomp Android ARM64 Full-Stack APK Build ==="
+echo "Variant:      $APK_VARIANT ($BUILD_TYPE)"
 echo "Host OS:      $GTA4_HOST_OS ($NDK_HOST_TAG)"
 echo "JAVA_HOME:    $JAVA_HOME"
 echo "ANDROID_HOME: $SDK_HOME (API $GTA4_ANDROID_API, build-tools $GTA4_BUILD_TOOLS_VER)"
@@ -240,13 +273,18 @@ echo "[2/6] Compiling resources & AndroidManifest.xml with aapt2..."
 rm -rf "$APK_WORK"
 mkdir -p "$APK_WORK/res_flat" "$APK_WORK/gen_java" "$APK_WORK/classes" "$APK_WORK/dex" "$APK_WORK/stage/lib/arm64-v8a"
 
-python3 - "$REPO_ROOT/android/app/src/main/AndroidManifest.xml" "$APK_WORK/AndroidManifest.xml" <<'PY'
+python3 - "$REPO_ROOT/android/app/src/main/AndroidManifest.xml" "$APK_WORK/AndroidManifest.xml" "$APK_VARIANT" <<'PY'
+import re
 import sys
 from pathlib import Path
-src, dst = Path(sys.argv[1]), Path(sys.argv[2])
+
+src, dst, variant = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
 text = src.read_text(encoding="utf-8")
 if 'package="' not in text:
     text = text.replace('<manifest ', '<manifest package="com.gta4recomp" ', 1)
+text = re.sub(r'\s*android:debuggable="(?:true|false)"', '', text)
+dbg_attr = 'true' if variant == 'y700VvlAudit' else 'false'
+text = text.replace('<application', f'<application\n        android:debuggable="{dbg_attr}"', 1)
 dst.write_text(text, encoding="utf-8")
 PY
 
@@ -256,8 +294,8 @@ PY
     --manifest "$APK_WORK/AndroidManifest.xml" \
     --min-sdk-version 29 \
     --target-sdk-version "$GTA4_ANDROID_API" \
-    --version-code 3 \
-    --version-name "2.1-phaseB-tso-blackbox" \
+    --version-code 4 \
+    --version-name "2.1-phaseC-vulkan-visuals" \
     --java "$APK_WORK/gen_java" \
     --auto-add-overlay \
     -o "$APK_WORK/base.apk" \
@@ -330,7 +368,12 @@ if [[ "$BUILD_TYPE" == "release" && -x "$STRIP_BIN" ]]; then
         bash "$REPO_ROOT/tools/qa/check_y700_arm64_isa.sh" "$CMAKE_DIR/libgta4recomp.so"
     fi
 
-    if [[ "${GTA4_PGO_MODE:-}" == "use" && "$CMAKE_ENABLE_BOLT" == "ON" && -x "$NDK_BIN/llvm-bolt" && -f "${GTA4_PGO_PROFDATA:-}" ]]; then
+    if [[ "$APK_VARIANT" == "y700VvlAudit" && -s "$SYMBOLS_DIR/libgta4recomp.so" && ! "$CMAKE_DIR/libgta4recomp.so" -nt "$SYMBOLS_DIR/libgta4recomp.so" ]]; then
+        echo "    [VVL-AUDIT] Reusing archived post-BOLT Release libgta4recomp.so (exact same GNU build-id as y700Prod)..."
+        cp -f "$SYMBOLS_DIR/libgta4recomp.so" "$ABI_DIR/libgta4recomp.so"
+        "$STRIP_BIN" --strip-unneeded "$ABI_DIR"/*.so
+    else
+        if [[ "${GTA4_PGO_MODE:-}" == "use" && "$CMAKE_ENABLE_BOLT" == "ON" && -x "$NDK_BIN/llvm-bolt" && -f "${GTA4_PGO_PROFDATA:-}" ]]; then
         FDATA_PATH="$WORK_ROOT/gta4_y700.fdata"
         BOLT_OUT="$WORK_ROOT/libgta4recomp.so.bolt"
         echo "    [BOLT] Generating .fdata from PGO profdata..."
@@ -424,20 +467,26 @@ if [[ "$BUILD_TYPE" == "release" && -x "$STRIP_BIN" ]]; then
         fi
     fi
 
-    echo "    Archiving post-BOLT unstripped libgta4recomp.so -> $SYMBOLS_DIR/libgta4recomp.so..."
-    cp -f "$ABI_DIR/libgta4recomp.so" "$SYMBOLS_DIR/libgta4recomp.so"
+        echo "    Archiving post-BOLT unstripped libgta4recomp.so -> $SYMBOLS_DIR/libgta4recomp.so..."
+        cp -f "$ABI_DIR/libgta4recomp.so" "$SYMBOLS_DIR/libgta4recomp.so"
 
-    echo "    Stripping unneeded symbols from arm64-v8a .so libs..."
-    "$STRIP_BIN" --strip-unneeded "$ABI_DIR"/*.so
+        echo "    Stripping unneeded symbols from arm64-v8a .so libs..."
+        "$STRIP_BIN" --strip-unneeded "$ABI_DIR"/*.so
 
-    if [[ "${GTA4_PGO_MODE:-}" == "use" && "$CMAKE_ENABLE_BOLT" == "ON" && "${BOLT_OK:-0}" -eq 1 ]]; then
-        echo "    [BOLT] Re-validating post-strip libgta4recomp.so..."
-        if validate_bolt_so "$ABI_DIR/libgta4recomp.so"; then
-            echo "    [BOLT] Post-strip validation PASS!"
-        else
-            echo "[ERR] Post-strip BOLT libgta4recomp.so failed validation!" >&2
-            exit 1
+        if [[ "${GTA4_PGO_MODE:-}" == "use" && "$CMAKE_ENABLE_BOLT" == "ON" && "${BOLT_OK:-0}" -eq 1 ]]; then
+            echo "    [BOLT] Re-validating post-strip libgta4recomp.so..."
+            if validate_bolt_so "$ABI_DIR/libgta4recomp.so"; then
+                echo "    [BOLT] Post-strip validation PASS!"
+            else
+                echo "[ERR] Post-strip BOLT libgta4recomp.so failed validation!" >&2
+                exit 1
+            fi
         fi
+    fi
+
+    if [[ "$APK_VARIANT" == "y700VvlAudit" ]]; then
+        echo "    Staging prebuilt Khronos VVL layer (unstripped): $(basename "$VVL_PREBUILT_SO")..."
+        cp -f "$VVL_PREBUILT_SO" "$ABI_DIR/libVkLayer_khronos_validation.so"
     fi
 else
     echo "    Archiving debug/unstripped libgta4recomp.so -> $SYMBOLS_DIR/libgta4recomp.so..."
@@ -553,6 +602,19 @@ for entry in "${REQUIRED_ENTRIES[@]}"; do
     fi
 done
 
+VVL_APK_ENTRY="lib/arm64-v8a/libVkLayer_khronos_validation.so"
+if [[ "$APK_VARIANT" == "y700VvlAudit" ]]; then
+    if ! printf '%s\n' "$APK_ENTRIES" | grep -Fxq "$VVL_APK_ENTRY"; then
+        echo "[ERR] y700VvlAudit APK missing $VVL_APK_ENTRY" >&2
+        exit 1
+    fi
+else
+    if printf '%s\n' "$APK_ENTRIES" | grep -Fxq "$VVL_APK_ENTRY"; then
+        echo "[ERR] y700Prod APK must NOT bundle $VVL_APK_ENTRY" >&2
+        exit 1
+    fi
+fi
+
 APK_LIST="$(unzip -l "$OUT_APK")"
 echo "--- Verified APK entries ---"
 printf '%s\n' "$APK_LIST" | grep -E "AndroidManifest\.xml|resources\.arsc|classes[0-9]*\.dex|lib/arm64-v8a/|assets/"
@@ -560,7 +622,18 @@ printf '%s\n' "$APK_LIST" | grep -E "AndroidManifest\.xml|resources\.arsc|classe
 echo ""
 echo "--- aapt2 dump badging ---"
 BADGING="$("$AAPT2" dump badging "$OUT_APK")"
-printf '%s\n' "$BADGING" | head -n 15 || true
+printf '%s\n' "$BADGING" | head -n 15
+if [[ "$APK_VARIANT" == "y700VvlAudit" ]]; then
+    if ! printf '%s\n' "$BADGING" | grep -Fq "application-debuggable"; then
+        echo "[ERR] y700VvlAudit APK must have android:debuggable=true" >&2
+        exit 1
+    fi
+elif [[ "$BUILD_TYPE" == "release" ]]; then
+    if printf '%s\n' "$BADGING" | grep -Fq "application-debuggable"; then
+        echo "[ERR] y700Prod Release APK must NOT have android:debuggable=true" >&2
+        exit 1
+    fi
+fi
 
 echo ""
 echo "--- apksigner verify ---"

@@ -40,9 +40,12 @@ UNFLAGGED_AVG_PAT = re.compile(r"\b(UNFLAGGED_AVG|CURRENT_AVERAGE)\b")
 EST_WATTS_PAT = re.compile(r"\best_watts\b")
 REAL_BATT_W_PAT = re.compile(r'\breal_batt_w=[-+]?\d|"real_batt_w"\s*:\s*[-+]?\d')
 REAL_WATTS_SRC_PAT = re.compile(r'\bwatts_source=(CURRENT_NOW|SYSFS)\b|"watts_source"\s*:\s*"(CURRENT_NOW|SYSFS)"')
+VVL_LAYER_PAT = re.compile(r"VVL_LAYER_ACTIVE=(\d+)")
+VVL_SYNC_ACT_PAT = re.compile(r"VVL_SYNC_ACTIVE=(\d+)")
 VVL_ERR_PAT = re.compile(r"VVL_ERRORS=(\d+)")
 VVL_SYNC_PAT = re.compile(r"VVL_SYNC_HAZARDS=(\d+)")
 VVL_CB_PAT = re.compile(r"DEBUG_UTILS_CALLBACK_COUNT=(\d+)")
+VVL_UNKNOWN_STRUCT_PAT = re.compile(r"VVL_UNKNOWN_STRUCTS=(\d+)")
 
 
 def classify_power_source(log_text: str) -> List[str]:
@@ -136,20 +139,53 @@ def evaluate_y700_shard(
                 visual_status = gl.STATUS_FAIL
                 errors.append(f"PNG comparison error: {exc}")
 
-    # --- VVL checks ---
+    # --- VVL checks (fail-closed on missing layer/sync/callback/error/hazard fields) ---
     vvl_status = "PENDING(C)"
-    vvl_err_m = VVL_ERR_PAT.search(log_text)
-    vvl_sync_m = VVL_SYNC_PAT.search(log_text)
-    vvl_cb_m = VVL_CB_PAT.search(log_text)
-    if vvl_variant or vvl_err_m or vvl_cb_m:
-        cb_cnt = int(vvl_cb_m.group(1)) if vvl_cb_m else 0
-        err_cnt = int(vvl_err_m.group(1)) if vvl_err_m else -1
-        sync_cnt = int(vvl_sync_m.group(1)) if vvl_sync_m else 0
-        if cb_cnt > 0 and err_cnt == 0 and sync_cnt == 0:
+    vvl_layer_ms = VVL_LAYER_PAT.findall(log_text)
+    vvl_sync_act_ms = VVL_SYNC_ACT_PAT.findall(log_text)
+    vvl_err_ms = VVL_ERR_PAT.findall(log_text)
+    vvl_sync_ms = VVL_SYNC_PAT.findall(log_text)
+    vvl_cb_ms = VVL_CB_PAT.findall(log_text)
+    vvl_unk_ms = VVL_UNKNOWN_STRUCT_PAT.findall(log_text)
+
+    vvl_layer_m = bool(vvl_layer_ms)
+    vvl_sync_act_m = bool(vvl_sync_act_ms)
+    vvl_err_m = bool(vvl_err_ms)
+    vvl_sync_m = bool(vvl_sync_ms)
+    vvl_cb_m = bool(vvl_cb_ms)
+    vvl_unk_m = bool(vvl_unk_ms)
+
+    vvl_details: Optional[Dict[str, int]] = None
+    if vvl_variant or vvl_layer_m or vvl_sync_act_m or vvl_err_m or vvl_sync_m or vvl_cb_m or vvl_unk_m:
+        layer_active = min(int(x) for x in vvl_layer_ms) if vvl_layer_ms else 0
+        sync_active = min(int(x) for x in vvl_sync_act_ms) if vvl_sync_act_ms else 0
+        cb_cnt = max(int(x) for x in vvl_cb_ms) if vvl_cb_ms else 0
+        err_cnt = max(int(x) for x in vvl_err_ms) if vvl_err_ms else -1
+        sync_cnt = max(int(x) for x in vvl_sync_ms) if vvl_sync_ms else -1
+        unk_cnt = max(int(x) for x in vvl_unk_ms) if vvl_unk_ms else 0
+        vvl_details = {
+            "layer_active": layer_active,
+            "sync_active": sync_active,
+            "callbacks": cb_cnt,
+            "errors": err_cnt,
+            "sync_hazards": sync_cnt,
+            "unknown_structs": unk_cnt,
+        }
+        if (
+            layer_active == 1
+            and sync_active == 1
+            and cb_cnt > 0
+            and err_cnt == 0
+            and sync_cnt == 0
+            and unk_cnt == 0
+        ):
             vvl_status = gl.STATUS_PASS
         else:
             vvl_status = gl.STATUS_FAIL
-            errors.append(f"VVL gate failed: callbacks={cb_cnt} errors={err_cnt} sync_hazards={sync_cnt}")
+            errors.append(
+                f"VVL gate failed: layer_active={layer_active} sync_active={sync_active} "
+                f"callbacks={cb_cnt} errors={err_cnt} sync_hazards={sync_cnt} unknown_structs={unk_cnt}"
+            )
 
     structural_status = gl.STATUS_PASS if structural_ok else gl.STATUS_FAIL
     if structural_status == gl.STATUS_FAIL or visual_status == gl.STATUS_FAIL or vvl_status == gl.STATUS_FAIL:
@@ -184,6 +220,7 @@ def evaluate_y700_shard(
         "status": overall_status,
         "exit_code": exit_code,
         "visual": visual_info,
+        "vvl": vvl_details,
         "errors": errors,
     }
 
