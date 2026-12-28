@@ -16,8 +16,8 @@ android {
         applicationId = "com.gta4recomp"
         minSdk = 29
         targetSdk = 36
-        versionCode = 4
-        versionName = "2.1-phaseC-vulkan-visuals"
+        versionCode = 5
+        versionName = "2.1-phaseD-ux-audio-ops"
 
         // Lenovo Legion Y700 Gen5 (SM8850P / Adreno 840) is strictly arm64-v8a.
         ndk {

@@ -29,8 +29,8 @@ flowchart LR
 - [x] `MD.2.2` [MAC-HOST] `D-D4,5` stdlib 3K/`r=22px`/5WTD: `python3 tools/qa/ui_ergonomics_audit.py --json docs/phases/evidence/phaseD/d22.json`
 - [x] `MD.3.1` [MAC-HOST] `D-D2..4,6..8` `jni_bridge` 退役/旁路/滞回: `python3 tools/qa/audit_surface_power.py --json docs/phases/evidence/phaseD/d31.json`
 - [x] `MD.3.2` [MAC-HOST] `D-D1,3..8` `MainActivity`/`:switch`/SAF: `python3 tools/qa/audit_ui_wiring.py --json docs/phases/evidence/phaseD/d32.json`
-- [ ] `MD.4.1` [MAC-HOST] `D-D8,9` `vc=5` 双APK/ISA: `bash tools/qa/audit_android_arm64_elf.sh --phase D --build-all --with-vvl-variant --json docs/phases/evidence/phaseD/d41.json`
-- [ ] `MD.4.2` [MAC-HOST] `D-D9` `L1-Mac`+`>=60`负/`>=10`正: `bash tools/qa/run_l1_mac.sh --phase D --with-fault-injection --json docs/phases/evidence/phaseD/d42.json && python3 -m unittest tests/test_gates_fault_injection.py`
+- [x] `MD.4.1` [MAC-HOST] `D-D8,9` `vc=5` 双APK/ISA: `bash tools/qa/audit_android_arm64_elf.sh --phase D --build-all --with-vvl-variant --json docs/phases/evidence/phaseD/d41.json`
+- [x] `MD.4.2` [MAC-HOST] `D-D9` `L1-Mac`+`>=60`负/`>=10`正: `bash tools/qa/run_l1_mac.sh --phase D --with-fault-injection --json docs/phases/evidence/phaseD/d42.json && python3 -m unittest tests/test_gates_fault_injection.py`
 - [ ] `MD.5.1` [Y700-DEVICE] `D-D1..3` 50x(`<20ms`)/`<100ms`断耳: `bash tools/android/run_y700_phaseD_verify.sh --step lifecycle-audio-power --json docs/phases/evidence/phaseD/d51.json`
 - [ ] `MD.5.2` [Y700-DEVICE] `D-D4..6` 3K圆角/震动/SAF/`:switch`: `bash tools/android/run_y700_phaseD_verify.sh --step ux-input-trilogy --json docs/phases/evidence/phaseD/d52.json`
 - [ ] `MD.5.3` [Y700-DEVICE] `D-D7,8` 崩溃/Trim/UFS/冒烟: `bash tools/android/run_y700_phaseD_verify.sh --step ops-resilience-smoke --json docs/phases/evidence/phaseD/d53.json`

@@ -31,6 +31,7 @@ source "$REPO_ROOT/tools/android/_env.sh"
 
 BUILD_ALL=0
 WITH_VVL_VARIANT=0
+PHASE="C"
 INPUT_PATH=""
 VVL_APK_PATH=""
 SYMBOLS_PATH=""
@@ -39,13 +40,21 @@ JSON_OUT=""
 usage() {
     cat <<EOF
 Usage:
-  $(basename "$0") --build-all [--with-vvl-variant] [--symbols <path>] [--json <out.json>]
-  $(basename "$0") <path.apk|libgta4recomp.so> [--with-vvl-variant] [--vvl-apk <path>] [--symbols <path>] [--json <out.json>]
+  $(basename "$0") [--phase <B|C|D>] --build-all [--with-vvl-variant] [--symbols <path>] [--json <out.json>]
+  $(basename "$0") [--phase <B|C|D>] <path.apk|libgta4recomp.so> [--with-vvl-variant] [--vvl-apk <path>] [--symbols <path>] [--json <out.json>]
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --phase)
+            if [[ $# -lt 2 ]]; then
+                echo "[ERROR] --phase requires B, C, or D" >&2
+                exit 2
+            fi
+            PHASE="$2"
+            shift 2
+            ;;
         --build-all)
             BUILD_ALL=1
             shift
@@ -94,6 +103,14 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+case "$PHASE" in
+    B|C|D) ;;
+    *)
+        echo "[ERROR] Unsupported --phase '$PHASE' (expected B, C, or D)" >&2
+        exit 2
+        ;;
+esac
 
 MACOS_TARGETS_REBUILT=0
 if [[ "$BUILD_ALL" -eq 1 ]]; then
@@ -363,7 +380,7 @@ python3 - \
     "$WITH_VVL_VARIANT" "$VVL_APK_PATH" \
     "$PROD_BADGING_TXT" "$PROD_CERTS_TXT" "$PROD_SIG_RC" \
     "$VVL_BADGING_TXT" "$VVL_CERTS_TXT" "$VVL_SIG_RC" \
-    "$VVL_NOTES_APP" "$VVL_ISA_RC" "$VVL_ISA_OUT" <<'PYEOF'
+    "$VVL_NOTES_APP" "$VVL_ISA_RC" "$VVL_ISA_OUT" "$PHASE" <<'PYEOF'
 import json
 import pathlib
 import re
@@ -399,7 +416,10 @@ import zipfile
     vvl_notes_app_path,
     vvl_isa_rc_s,
     vvl_isa_out,
-) = sys.argv[1:29]
+    phase_arg,
+) = sys.argv[1:30]
+
+expected_version_code = {"B": 3, "C": 4, "D": 5}.get(phase_arg, 5)
 
 so_bytes = int(so_bytes_s)
 isa_rc = int(isa_rc_s)
@@ -653,7 +673,7 @@ passed = (
 if with_vvl_variant:
     passed = (
         passed
-        and version_code == 4
+        and version_code == expected_version_code
         and vvl_version_code == version_code
         and prod_has_vvl_so is False
         and prod_debuggable is False
@@ -666,6 +686,8 @@ if with_vvl_variant:
 
 report = {
     "schema_version": "2.1.0",
+    "phase": phase_arg,
+    "expected_version_code": expected_version_code,
     "build_all": build_all,
     "with_vvl_variant": with_vvl_variant,
     "macos_targets_rebuilt": macos_rebuilt,

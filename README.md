@@ -50,11 +50,10 @@
      - 设备端洁净室缓存 `shaders_v1.g4spv`（节流落盘，消除 54 MB 反复重写）与 `gta4_vk_recipes_v1.g4vk` 零 Miss 预热。
      - 覆盖全三部曲 7 场纯 3D 剖面的 LLVM IR PGO + NDK `28.2.13676358` `llvm-bolt`（`ext-tsp` + `cdsort` + `split-functions` + `split-all-cold` + `icf=1`）+ `MADV_HUGEPAGE` 双可执行段，全 APK 5/5 `.so` `SVE_TOTAL == 0`。
      - 稳定性加固：有界 `wait_fence_bounded` + `g_ctx_device_lost`、`GTA4_MAX_CS` 溢出告警、`k32_GetOverlappedResult` 停机守卫与 `CLOCK_MONOTONIC` 条件变量、每缓冲独立 AudioDMA 卡死计时器与 SPSC futex 原子位修复。
-   - **移动端原生化体验**：
-     - 全新暗色横屏启动器（`GTA IV Recomp (Y700)`）、`--skip-intro` 与直载存档、双 C 口旁路供电状态显示、`PC ↔ Mac ↔ Y700` 标准离线存档互通（`SGTA400`–`SGTA415`）。
-     - `14/14` 个 60+ FPS 物理/QTE/镜头/光标/16:10 适配钩子，覆盖 IV / TLAD / TBoGT 全三部曲。
-     - 上下文感知触控（Schema `v4` 无损迁移）：步行/载具/直升机/跳伞布局、满按默认踏板与跨上车动作家族按住态继承、`ACTION_CANCEL`/`ACTION_MOVE` 全指针清理与右半屏死区补偿视角、三部曲 3D 手机 `state=5` 与 16:10 完整 `* 0 #` 底部键、暂停菜单 `‹ 上页`/`下页 ›` 与无光标地图缩放、Tw@ 网吧直点、可折叠抽屉触控编辑器。
-     - 蓝牙/USB 实体手柄识别（`!dev.isVirtual` + 键轴校验）自动隐藏/恢复触控、`axisInvert` 反转，以及只读 RSC5/zlib WTD 键位哈希替换（`rp6_glyphs.c`，零改用户资产同步 Xbox `A/B/X/Y` 图标极性），`< 2 ms` 锁屏/后台热恢复。
+   - **移动端原生化体验与运维韧性（Phase D）**：
+     - 暗色横屏启动器（`GTA IV Recomp (Y700)`）内置三步 BYOG 引导与着色器预热进度条、独立 `:switch` 进程三部曲一键秒切（彻底清零 4 GiB `.bss`/堆）、双 C 口旁路供电多信号校验、`alsoft_y700.conf` 与 `PC ↔ Mac ↔ Y700` 外部保险箱存档互通（`_y700_userdata/saves/`，5 份滚动 `.bak.1..5` 原子快照 + `GTA4RP6C` v1/v2 向后兼容）。
+     - Android 16 音频与生命周期合规：4 位原子暂停掩码（`LIFECYCLE/SURFACE/FOCUS/NOISY`）、`AudioFocusRequest`（`-12 dB` 压低）、`ACTION_AUDIO_BECOMING_NOISY` 断耳 `<100 ms` 静音与 `isSink` 路由热切、`-1.0 dBTP` $C^1$ 软限幅防削波；`ANativeWindow` 引用计数与退役队列防超时死锁，端到端热恢复 `< 20 ms`。
+     - 上下文感知触控（`r=22px` 圆角安全内缩 `>=28px` + `PointerIcon.TYPE_NULL` 零鼠标指针）：直按 `3×4` 手机拨号盘、长按呼出 9 类武器轮盘与 23 台官方电台轮盘、三部曲 6 大真实 `.sco` 小游戏（保龄球/台球/飞镖/高尔夫/掰手腕/夜店热舞）专属触控面板、陀螺仪精细瞄准、双路线性马达震动（`CombinedVibration` / `VibrationEffect.startComposition`）与蓝牙/USB 手柄零延迟热切换；全 5 份三部曲 WTD 按键哈希扫描（`GTA4_BTN_HASH_CAP=512`）与独立 `crashes/` 异步安全崩溃采集 + `onTrimMemory()` 内存回收。
 
 2. **macOS Apple Silicon（M1–M4 ARM64）— Direct `D3D9 → Native Metal + MetalFX`**
    - 内置 DXBC SM3.0 → DualBank FP16 MSL 转译器（`2,354/2,354` 游戏内着色器离线零错误预编译）、4 档 MetalFX 动态分辨率缩放 + Retina HUD 分离合成。
@@ -117,7 +116,7 @@ flowchart LR
 | `runtime/native_overrides/` | `rage_hotspots_neon.cpp`（Top-20+ NEON）、`rage_hash_math.cpp`、`rage_font.cpp`、`zlib_ng_bridge.c`、`crt_overrides.c` |
 | `runtime/rage_fixes/` | `rage_fixes.cpp`（60+ FPS 物理/QTE/镜头/手机 `state=5`/16:10 适配）、`vfs_hud_scaler.cpp` |
 | `runtime/win32/`, `audio/`, `video/`, `input/`, `vcomp/` | 21 DLL HLE、OpenAL Soft AAudio/EAX、FFmpeg 6.1.2、SDL2 触控/手柄、Y700 五代 (`TB323FU`) Oryon ADPF 调度 |
-| `android/` | `MainActivity.kt`、`TouchControlConfig.kt`（v4）、`TouchOverlayView.kt`、`TouchEditorOverlay.kt`、`ControllerRemapDialog.kt`、`jni_bridge.cpp`、`CMakeLists.txt` |
+| `android/` | `MainActivity.kt`、`EpisodeSwitchActivity.kt`（`:switch`）、`UserDataVault.kt`、`TouchControlConfig.kt`（v4）、`TouchOverlayView.kt`、`TouchEditorOverlay.kt`、`ControllerRemapDialog.kt`、`jni_bridge.cpp`、`CMakeLists.txt` |
 | `host_pc/`, `tests/` | `main.c`、`smoke_test.c`（86 项）、`gta4_metal_selftest.cpp`、`gta4_neon_override_test.cpp`（27 套件）等 |
 | `docs/` | `Y700_商业上线差距审计与超越级全内容闭环实施方案.md`、`y700_gates_v2.json`、`phases/`（旧版 RP6 蓝图已归档至 `docs/archive_rp6_legacy/`） |
 
@@ -242,11 +241,10 @@ Three native targets are supported:
      - Device-local clean-room `shaders_v1.g4spv` cache (throttled atomic flushes) and `gta4_vk_recipes_v1.g4vk` zero-miss PSO prewarming.
      - Full-trilogy LLVM IR PGO + NDK `28.2.13676358` `llvm-bolt` (`ext-tsp` + `cdsort` + `split-functions` + `split-all-cold` + `icf=1`) + `MADV_HUGEPAGE` on executable segments, verified **`SVE_TOTAL == 0`** across all 5 `.so` libraries.
      - Stability hardening: bounded `wait_fence_bounded` + `g_ctx_device_lost`, `GTA4_MAX_CS` overflow warnings, stop-safe `CLOCK_MONOTONIC` `k32_GetOverlappedResult`, per-buffer AudioDMA stuck-event timers, and atomic RMW fixes for 4 SPSC futex wait sites.
-   - **Mobile-native UX**:
-     - Landscape launcher (`GTA IV Recomp (Y700)`), `--skip-intro` + direct save autoload, live USB bypass-charging indicator, and `PC ↔ Mac ↔ Y700` offline save compatibility (`SGTA400`–`SGTA415`).
-     - `14/14` 60+ FPS physics/QTE/camera/cursor/16:10 hooks across GTA IV, TLAD, and TBoGT.
-     - Schema `v4` context-aware touch controls (non-destructive migration): on-foot/vehicle/heli/parachute layouts, full-press default pedals with action-family-matched hold carry-over on vehicle entry, `ACTION_CANCEL`/`ACTION_MOVE` full pointer cleanup and deadzone-compensated right-side camera drag, full 3D phone `state=5` with unclipped `* 0 #` keypad across all 3 episodes, pause tab pills & cursor-free map zoom, Tw@ direct tap, and collapsible Touch Editor drawer.
-     - Strict physical gamepad detection (`!dev.isVirtual` + key/axis validation) with auto-hide/restore, `axisInvert`, read-only RSC5/zlib WTD button-hash registry (`rp6_glyphs.c`) aligning Xbox `A/B/X/Y` prompt polarity without altering user game files, and `< 2 ms` swapchain hot-resume.
+   - **Mobile-native UX & Ops Resilience (Phase D)**:
+     - Landscape launcher (`GTA IV Recomp (Y700)`) with 3-step BYOG onboarding & shader prewarm progress bar, isolated `:switch` process one-tap trilogy switcher (clean 4 GiB `.bss`/heap reset), multi-signal USB bypass verification, `alsoft_y700.conf`, and `PC ↔ Mac ↔ Y700` external userdata vault (`_y700_userdata/saves/`, rolling 5x `.bak.1..5` atomic snapshots + backward-compatible `GTA4RP6C` v1/v2).
+     - Android 16 audio & lifecycle compliance: 4-bit atomic pause mask (`LIFECYCLE/SURFACE/FOCUS/NOISY`), `AudioFocusRequest` (`-12 dB` ducking), `ACTION_AUDIO_BECOMING_NOISY` `<100 ms` mute + `isSink`-filtered `AudioDeviceCallback`, `-1.0 dBTP` C1 soft-knee limiter, and ref-counted `ANativeWindow` retired-window queue (`< 20 ms` e2e hot-resume).
+     - Context-aware 3K touch UX (`>=28px` rounded-corner inset for `r=22px`, `PointerIcon.TYPE_NULL` cursor hiding): direct `3×4` phone keypad, hold-to-open 9-category weapon wheel & 23-station radio wheel, 6 real trilogy `.sco` minigame touch profiles (bowling/pool/darts/golf/arm-wrestling/club-dance), SSOT gyro aiming, dual-path linear haptics (`CombinedVibration` / `VibrationEffect.startComposition`), instant physical gamepad hot-swap, 5-WTD button hash registry (`GTA4_BTN_HASH_CAP=512`), async-signal-safe `crashes/` recorder, and `onTrimMemory()` trimming.
 
 2. **macOS Apple Silicon (M1–M4 ARM64) — Direct `D3D9 → Native Metal + MetalFX`**
    - Built-in DXBC SM3.0 → DualBank FP16 MSL translator (`2,354/2,354` shaders compiled cleanly offline), 4-tier MetalFX DRS + Retina HUD split, `16 MiB` lock-free SPSC `GTA4_MtlEnc`, async PSO worker, `G4PR` recipe prewarming, Top-20 ARM64 NEON overrides (`max_ulp = 0`), ThinLTO + LLVM IR PGO, and signed standalone `.app` packaging.
@@ -308,7 +306,7 @@ flowchart LR
 | `runtime/native_overrides/` | `rage_hotspots_neon.cpp` (Top-20+ NEON), `rage_hash_math.cpp`, `rage_font.cpp`, `zlib_ng_bridge.c`, `crt_overrides.c` |
 | `runtime/rage_fixes/` | `rage_fixes.cpp` (60+ FPS physics/QTE/camera/phone `state=5`/16:10 hooks), `vfs_hud_scaler.cpp` |
 | `runtime/win32/`, `audio/`, `video/`, `input/`, `vcomp/` | 21-DLL HLE, OpenAL Soft AAudio/EAX, FFmpeg 6.1.2, SDL2 touch/gamepad, Y700 Gen 5 (`TB323FU`) Oryon ADPF scheduler |
-| `android/` | `MainActivity.kt`, `TouchControlConfig.kt` (v4), `TouchOverlayView.kt`, `TouchEditorOverlay.kt`, `ControllerRemapDialog.kt`, `jni_bridge.cpp`, `CMakeLists.txt` |
+| `android/` | `MainActivity.kt`, `EpisodeSwitchActivity.kt` (`:switch`), `UserDataVault.kt`, `TouchControlConfig.kt` (v4), `TouchOverlayView.kt`, `TouchEditorOverlay.kt`, `ControllerRemapDialog.kt`, `jni_bridge.cpp`, `CMakeLists.txt` |
 | `host_pc/`, `tests/` | `main.c`, `smoke_test.c` (86 checks), `gta4_metal_selftest.cpp`, `gta4_neon_override_test.cpp` (27 suites), etc. |
 | `docs/` | `Y700_商业上线差距审计与超越级全内容闭环实施方案.md`, `y700_gates_v2.json`, `phases/` (legacy RP6 docs archived under `docs/archive_rp6_legacy/`) |
 

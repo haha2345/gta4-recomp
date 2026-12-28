@@ -305,8 +305,8 @@ PY
     --manifest "$APK_WORK/AndroidManifest.xml" \
     --min-sdk-version 29 \
     --target-sdk-version "$GTA4_ANDROID_API" \
-    --version-code 4 \
-    --version-name "2.1-phaseC-vulkan-visuals" \
+    --version-code 5 \
+    --version-name "2.1-phaseD-ux-audio-ops" \
     --java "$APK_WORK/gen_java" \
     --auto-add-overlay \
     -o "$APK_WORK/base.apk" \

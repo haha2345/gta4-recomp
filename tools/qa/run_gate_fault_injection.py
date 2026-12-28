@@ -3,9 +3,9 @@
 tools/qa/run_gate_fault_injection.py
 
 Bidirectional zero-fake-PASS gate verification harness:
-  - >=48 real sandboxed fault-injection cases (L0:8, L1:4, L1_B:9, FR:3, L2:7,
-    Trilogy:2, Vault:3, L1_C:6, PHASE_C:8)
-  - >=9 clean positive-control cases (1 per gate family)
+  - >=60 real sandboxed fault-injection cases (L0:8, L1:4, L1_B:9, FR:3, L2:7,
+    Trilogy:2, Vault:3, L1_C:6, PHASE_C:8, L1_D:4, PHASE_D:10)
+  - >=10 clean positive-control cases (1 per gate family)
 
 Calls the REAL repository gate scripts inside isolated TemporaryDirectory()
 sandboxes. Builds all test hazard strings from short fragments so tracked
@@ -30,17 +30,24 @@ REPO_ROOT = SCRIPT_DIR.parents[1]
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import audit_audio_haptics as aah  # noqa: E402
 import audit_fusionfix_parity as aff  # noqa: E402
 import audit_g4vk_cache as agc  # noqa: E402
+import audit_ops_resilience as aor  # noqa: E402
 import audit_shadow_striping as ass  # noqa: E402
+import audit_surface_power as asp  # noqa: E402
 import audit_tbdr_fdm_contract as atf  # noqa: E402
+import audit_touch_debrand as atd  # noqa: E402
+import audit_ui_wiring as auw  # noqa: E402
 import img_compare as ic  # noqa: E402
 import mac_y700_shard_runner as sr  # noqa: E402
+import ui_ergonomics_audit as uea  # noqa: E402
 import userdata_vault_manifest as uvm  # noqa: E402
 import verify_phase_completion as vpc  # noqa: E402
 
 REAL_GATES = REPO_ROOT / "docs" / "y700_gates_v2.json"
 REAL_PHASE_C_PLAN = REPO_ROOT / "docs" / "phases" / "PHASEC_实施方案与里程碑清单.md"
+REAL_PHASE_D_PLAN = REPO_ROOT / "docs" / "phases" / "PHASED_实施方案与里程碑清单.md"
 L0_SCRIPT = REPO_ROOT / "tools" / "qa" / "run_l0_ci.sh"
 MAC_GATES_SCRIPT = REPO_ROOT / "tools" / "qa" / "run_mac_gates.py"
 SHARD_SCRIPT = REPO_ROOT / "tools" / "qa" / "mac_y700_shard_runner.py"
@@ -151,10 +158,10 @@ def _make_fake_tce_save(path: pathlib.Path, unk8: int) -> None:
     path.write_bytes(bytes(hdr))
 
 
-def run_suite(phase: str = "C") -> Dict[str, Any]:
+def run_suite(phase: str = "D") -> Dict[str, Any]:
     phase_norm = phase.strip().upper()
-    if phase_norm not in ("B", "C"):
-        raise ValueError(f"Unsupported phase {phase!r}; expected 'B' or 'C'")
+    if phase_norm not in ("B", "C", "D"):
+        raise ValueError(f"Unsupported phase {phase!r}; expected 'B', 'C', or 'D'")
     faults: List[Dict[str, Any]] = []
     positives: List[Dict[str, Any]] = []
 
@@ -537,7 +544,7 @@ def run_suite(phase: str = "C") -> Dict[str, Any]:
         rc, data = _run_fr("f3", base_hang, jank_missing_bucket)
         rec_fault("FR_F3_JANK_MISSING_BUCKET", "FR", rc != 0 and bool(data and data.get("pass") is False), f"rc={rc}")
 
-    if phase_norm == "C":
+    if phase_norm in ("C", "D"):
         gates_doc = json.loads(REAL_GATES.read_text(encoding="utf-8"))
         s00_spec = gates_doc["shards"][0]
 
@@ -828,8 +835,408 @@ def run_suite(phase: str = "C") -> Dict[str, Any]:
                 f"mut_ok={shim_mut_ok}",
             )
 
-    min_faults = 42 if phase_norm == "C" else 34
-    min_pos = 8 if phase_norm == "C" else 7
+    if phase_norm == "D":
+        # === 10. L1-Mac Phase D & Plan Verifier Positive + 4 Faults ===
+        with tempfile.TemporaryDirectory(prefix="fi_l1d_") as td:
+            d = pathlib.Path(td)
+
+            def _wjd(name: str, obj: Dict[str, Any]) -> pathlib.Path:
+                p = d / name
+                p.write_text(json.dumps(obj), encoding="utf-8")
+                return p
+
+            smoke_ok_d = d / "smoke_86.log"
+            _make_smoke_log(smoke_ok_d, 86, 86)
+            base_elf_d: Dict[str, Any] = {
+                "sve": 0,
+                "mops": 0,
+                "cssc": 0,
+                "bionic_collisions": 0,
+                "unresolved_weak_L_syms": 0,
+                "aot_orig_count": 120,
+                "crt_runtime_overrides": 5,
+                "rage_fixes_hooks": 18,
+                "build_id_present": True,
+                "build_id_match": True,
+                "pass": True,
+            }
+            base_tso_d: Dict[str, Any] = {
+                "pass": True,
+                "mac_litmus_pass": True,
+                "spin_hoist_pass": True,
+                "strict_tso_sb_iriw_pass": True,
+            }
+            base_fpcr_d: Dict[str, Any] = {
+                "pass": True,
+                "fpcr_host_leak_count": 0,
+                "fpcr_nested_hle_pass": True,
+                "wri_rounding_pass": True,
+                "seh_unwind_pass": True,
+                "xmm_context_roundtrip_pass": True,
+                "safeseh_invalid_rejected": True,
+            }
+            base_neon_d: Dict[str, Any] = {"pass": True, "rc": 0}
+            base_metal_d: Dict[str, Any] = {"pass": True, "rc": 0}
+            base_bolt_d: Dict[str, Any] = {"pass": True, "ndk_llvm_bolt_present": True}
+            base_apk_d: Dict[str, Any] = {
+                "pass": True,
+                "apk_packaging_ready": True,
+                "signature_verified": True,
+                "version_code": 5,
+            }
+
+            def _run_l1d(tag: str, apk_obj: Dict[str, Any]) -> tuple[int, Optional[Dict[str, Any]]]:
+                out = d / f"{tag}.json"
+                proc = subprocess.run(
+                    [
+                        sys.executable, str(MAC_GATES_SCRIPT),
+                        "--levels", "L1", "--phase", "D",
+                        "--gates", str(REAL_GATES),
+                        "--smoke-log", str(smoke_ok_d), "--smoke-rc", "0",
+                        "--elf-json", str(_wjd(f"{tag}_elf.json", base_elf_d)),
+                        "--tso-json", str(_wjd(f"{tag}_tso.json", base_tso_d)),
+                        "--fpcr-json", str(_wjd(f"{tag}_fpcr.json", base_fpcr_d)),
+                        "--neon-json", str(_wjd(f"{tag}_neon.json", base_neon_d)),
+                        "--metal-boot-json", str(_wjd(f"{tag}_metal.json", base_metal_d)),
+                        "--bolt-json", str(_wjd(f"{tag}_bolt.json", base_bolt_d)),
+                        "--apk-json", str(_wjd(f"{tag}_apk.json", apk_obj)),
+                        "--json", str(out),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                data = json.loads(out.read_text(encoding="utf-8")) if out.is_file() else None
+                return proc.returncode, data
+
+            rc_l1d, data_l1d = _run_l1d("pos", base_apk_d)
+            real_pd_rc, real_pd_rep = vpc.run_audit(
+                plan_path=REAL_PHASE_D_PLAN,
+                gates_path=REAL_GATES,
+                evidence_dir=REPO_ROOT / "docs" / "phases" / "evidence" / "phaseD",
+                repo_root=REPO_ROOT,
+                scope="ALL",
+                strict=False,
+                phase="D",
+            )
+            rec_pos(
+                "L1D_POS_CLEAN",
+                "L1_D",
+                rc_l1d == 0
+                and bool(data_l1d and data_l1d["l1"]["status"] == "PASS")
+                and real_pd_rc == 0
+                and real_pd_rep.get("total_checkboxes") == 15
+                and bool(real_pd_rep.get("registry_bijection_ok")),
+                f"rc={rc_l1d} pd_rc={real_pd_rc} total={real_pd_rep.get('total_checkboxes')}",
+            )
+
+            # L1D_F1: Phase D requires APK version_code == 5
+            rc_vc4, data_vc4 = _run_l1d("f1_vc4", {**base_apk_d, "version_code": 4})
+            rec_fault(
+                "L1D_F1_APK_VERSION_CODE_4",
+                "L1_D",
+                rc_vc4 != 0 and bool(data_vc4 and data_vc4["l1"]["status"] == "FAIL"),
+                f"rc={rc_vc4}",
+            )
+
+            # L1D_F2: Phase D registry bijection mismatch
+            ev_dir_d = d / "ev_d"
+            ev_dir_d.mkdir()
+            g_tmp_d = d / "gates_d.json"
+            g_tmp_d.write_text(REAL_GATES.read_text(encoding="utf-8"), encoding="utf-8")
+            bad_bij_d = d / "PHASED_BIJ.md"
+            bad_bij_d.write_text(
+                "- [ ] `MD.0.1` [MAC-HOST] item\n\n"
+                "```json phaseD-registry\n"
+                + json.dumps(
+                    {
+                        "MD.0.1": {"tag": "MAC-HOST", "required_files": [], "json_assertions": []},
+                        "MD.9.9": {"tag": "EXIT-GATE", "required_files": [], "json_assertions": []},
+                    }
+                )
+                + "\n```\n",
+                encoding="utf-8",
+            )
+            rc_bij_d, rep_bij_d = vpc.run_audit(
+                plan_path=bad_bij_d, gates_path=g_tmp_d, evidence_dir=ev_dir_d, repo_root=d, phase="D"
+            )
+            rec_fault(
+                "L1D_F2_PHASE_D_BIJECTION_MISMATCH",
+                "L1_D",
+                rc_bij_d == 1 and not rep_bij_d["registry_bijection_ok"],
+                f"rc={rc_bij_d}",
+            )
+
+            # L1D_F3: MD.6.2 sha256sums.txt tampering
+            proof_d = ev_dir_d / "d01.json"
+            proof_d.write_text('{"total_checkboxes": 15}\n', encoding="utf-8")
+            good_hash_d = vpc.hashlib.sha256(proof_d.read_bytes()).hexdigest()
+            (ev_dir_d / "sha256sums.txt").write_text(f"{good_hash_d}  ev_d/d01.json\n", encoding="utf-8")
+            proof_d.write_text('{"total_checkboxes": 14}\n', encoding="utf-8")
+            plan_sha_d = d / "PHASED_SHA.md"
+            plan_sha_d.write_text(
+                "- [x] `MD.6.2` [EXIT-GATE] sums\n\n"
+                "```json phaseD-registry\n"
+                + json.dumps({"MD.6.2": {"tag": "EXIT-GATE", "required_files": ["ev_d/sha256sums.txt"], "json_assertions": []}})
+                + "\n```\n",
+                encoding="utf-8",
+            )
+            rc_sha_d, rep_sha_d = vpc.run_audit(
+                plan_path=plan_sha_d, gates_path=g_tmp_d, evidence_dir=ev_dir_d, repo_root=d, scope="ALL", strict=True, phase="D"
+            )
+            rec_fault(
+                "L1D_F3_PHASE_D_SHA256_TAMPER",
+                "L1_D",
+                rc_sha_d == 1 and len(rep_sha_d["sha256_mismatches"]) == 1,
+                f"rc={rc_sha_d}",
+            )
+
+            # L1D_F4: --strict with unchecked MD.6.3 MUST exit 2
+            plan_unc_d = d / "PHASED_UNC.md"
+            plan_unc_d.write_text(
+                "- [ ] `MD.6.3` [EXIT-GATE] strict\n\n"
+                "```json phaseD-registry\n"
+                + json.dumps({"MD.6.3": {"tag": "EXIT-GATE", "required_files": [], "json_assertions": []}})
+                + "\n```\n",
+                encoding="utf-8",
+            )
+            rc_unc_d, rep_unc_d = vpc.run_audit(
+                plan_path=plan_unc_d, gates_path=g_tmp_d, evidence_dir=ev_dir_d, repo_root=d, scope="ALL", strict=True, phase="D"
+            )
+            rec_fault(
+                "L1D_F4_PHASE_D_STRICT_UNCHECKED",
+                "L1_D",
+                rc_unc_d == 2 and bool(rep_unc_d.get("registry_bijection_ok")),
+                f"rc={rc_unc_d}",
+            )
+
+        # === 11. Phase D Domain Auditors Positive + 10 Faults ===
+        with tempfile.TemporaryDirectory(prefix="fi_pd_") as td:
+            d = pathlib.Path(td)
+            dsound_src = (REPO_ROOT / "runtime" / "audio" / "dsound_openal_shim.c").read_text(encoding="utf-8")
+            fr_c_src = (REPO_ROOT / "runtime" / "core" / "flight_recorder.c").read_text(encoding="utf-8")
+            k32_src = (REPO_ROOT / "runtime" / "win32" / "kernel32_shim.c").read_text(encoding="utf-8")
+            cry_src = (REPO_ROOT / "runtime" / "win32" / "crypt_wintrust_ws2_shim.c").read_text(encoding="utf-8")
+            off_src = (REPO_ROOT / "runtime" / "win32" / "offline_trilogy_shim.c").read_text(encoding="utf-8")
+            msc_src = (REPO_ROOT / "runtime" / "win32" / "misc_win32_shim.c").read_text(encoding="utf-8")
+            drv_src = (REPO_ROOT / "android" / "app" / "src" / "main" / "cpp" / "adreno_driver.cpp").read_text(encoding="utf-8")
+            jni_src = (REPO_ROOT / "android" / "app" / "src" / "main" / "cpp" / "jni_bridge.cpp").read_text(encoding="utf-8")
+            cfg_kt_src = (REPO_ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "gta4recomp" / "TouchControlConfig.kt").read_text(encoding="utf-8")
+            ov_kt_src = (REPO_ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "gta4recomp" / "TouchOverlayView.kt").read_text(encoding="utf-8")
+            main_kt_src = (REPO_ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "gta4recomp" / "MainActivity.kt").read_text(encoding="utf-8")
+            kt_dir = REPO_ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "gta4recomp"
+            all_kt_src = {p.name: p.read_text(encoding="utf-8") for p in kt_dir.glob("*.kt")}
+            ui_ergo_path = REPO_ROOT / "tools" / "qa" / "ui_ergonomics_audit.py"
+
+            brand_files = {
+                "runtime/win32/kernel32_shim.c": k32_src,
+                "runtime/win32/crypt_wintrust_ws2_shim.c": cry_src,
+                "runtime/win32/offline_trilogy_shim.c": off_src,
+                "runtime/win32/misc_win32_shim.c": msc_src,
+                "android/app/src/main/cpp/adreno_driver.cpp": drv_src,
+            }
+            drv_files = {
+                "android/app/src/main/cpp/adreno_driver.cpp": drv_src,
+                "android/app/src/main/cpp/jni_bridge.cpp": jni_src,
+            }
+
+            dsound_clean = aah.strip_c_comments(dsound_src)
+            c11_ok_d, _ = aah.check_pure_c11_headers(REPO_ROOT)
+            audio_clean_ok = (
+                c11_ok_d
+                and ("setBufferCapacityInFrames" not in dsound_clean)
+                and (("ASSISTANCE_" + "SONIFICATION") not in dsound_src)
+            )
+            crash_out_ok, _ = aor.eval_crashes_outside_saves_static(fr_c_src)
+            brand_ok, _ = aor.eval_brand_hits_0_static(brand_files)
+            bak5_ok, _ = aor.eval_bak5_atomic_static(k32_src)
+            inset_ok, _ = atd.audit_inset_ge_28px(cfg_kt_src, ov_kt_src)
+            stdlib_ok = bool(uea.audit_self_stdlib_only(ui_ergo_path).get("stdlib_only_ok"))
+            wait_idle_ok, _ = asp.eval_no_timeout_wait_idle_static(jni_src)
+            drv840_ok, _ = asp.eval_adreno840_driver_static(drv_files)
+            cur_avg_ok, _ = auw.audit_current_avg_0(main_kt_src, all_kt_src)
+            recv_ok, _ = auw.audit_receiver_not_exported(main_kt_src, all_kt_src)
+            byog_ok, _ = auw.audit_byog_switch_saf_trim(main_kt_src)
+
+            rec_pos(
+                "PD_POS_CLEAN",
+                "PHASE_D",
+                all(
+                    (
+                        audio_clean_ok,
+                        crash_out_ok,
+                        brand_ok,
+                        bak5_ok,
+                        inset_ok,
+                        stdlib_ok,
+                        wait_idle_ok,
+                        drv840_ok,
+                        cur_avg_ok,
+                        recv_ok,
+                        byog_ok,
+                    )
+                ),
+                (
+                    f"aud={audio_clean_ok} crash={crash_out_ok} brand={brand_ok} bak5={bak5_ok} "
+                    f"inset={inset_ok} stdlib={stdlib_ok} win={wait_idle_ok} drv={drv840_ok} "
+                    f"cur={cur_avg_ok} recv={recv_ok} byog={byog_ok}"
+                ),
+            )
+
+            # PD_F1: ASSISTANCE_SONIFICATION introduced in MainActivity.kt audio focus attributes
+            bad_usage = "AudioAttributes.USAGE_" + "ASSISTANCE_" + "SONIFICATION"
+            mut_main_f1 = main_kt_src.replace("AudioAttributes.USAGE_GAME", bad_usage, 1)
+            mut_all_f1 = {**all_kt_src, "MainActivity.kt": mut_main_f1}
+            recv_mut_ok, _ = auw.audit_receiver_not_exported(mut_main_f1, mut_all_f1)
+            rec_fault(
+                "PD_F1_AUDIO_ASSISTANCE_SONIFICATION",
+                "PHASE_D",
+                (mut_main_f1 != main_kt_src) and (not recv_mut_ok),
+                f"mut_ok={recv_mut_ok}",
+            )
+
+            # PD_F2: Hardcoded setBufferCapacityInFrames(768) re-introduced in dsound_openal_shim.c
+            # Verified via real audit_audio_haptics.evaluate_all_gates() in an isolated repo copy.
+            mut_audio_repo = d / "mut_audio_repo"
+            audio_copy_rels = (
+                "runtime/audio/audio_backend.h",
+                "runtime/audio/dsound_openal_shim.c",
+                "runtime/audio/wmvcore_ffmpeg_shim.c",
+                "runtime/input/sdl_rp6_input.c",
+                "runtime/vcomp/sched_rp6.h",
+                "runtime/vcomp/sched_rp6.c",
+                "runtime/d3d9_bridge/d3d9_shim.c",
+                "runtime/d3d9_bridge/rp6_glyphs.h",
+                "runtime/d3d9_bridge/rp6_glyphs.c",
+                "tests/audio_limiter_af_test.c",
+            )
+            for rel_copy in audio_copy_rels:
+                dst_f = mut_audio_repo / rel_copy
+                dst_f.parent.mkdir(parents=True, exist_ok=True)
+                dst_f.write_text((REPO_ROOT / rel_copy).read_text(encoding="utf-8"), encoding="utf-8")
+            dsound_dst = mut_audio_repo / "runtime/audio/dsound_openal_shim.c"
+            cap_inj = "AAudioStreamBuilder_setChannelCount(builder, 2); AAudioStreamBuilder_" + "setBufferCapacityInFrames(builder, 768);"
+            mut_dsound = dsound_src.replace("AAudioStreamBuilder_setChannelCount(builder, 2);", cap_inj, 1)
+            dsound_dst.write_text(mut_dsound, encoding="utf-8")
+            aah_mut_res = aah.evaluate_all_gates(mut_audio_repo)
+            rec_fault(
+                "PD_F2_AUDIO_HARDCODED_CAP_768",
+                "PHASE_D",
+                (mut_dsound != dsound_src)
+                and (aah_mut_res.get("pass") is False)
+                and ("stream_music" not in aah_mut_res.get("gates", [])),
+                f"pass={aah_mut_res.get('pass')}",
+            )
+
+            # PD_F3: Crash dump directory mutated to write inside saves/
+            mut_fr_f3 = fr_c_src.replace('"%s/crashes"', '"%s/sav' + 'es/crashes"', 1)
+            crash_mut_ok, _ = aor.eval_crashes_outside_saves_static(mut_fr_f3)
+            rec_fault(
+                "PD_F3_OPS_CRASH_INSIDE_SAVES",
+                "PHASE_D",
+                (mut_fr_f3 != fr_c_src) and (not crash_mut_ok),
+                f"mut_ok={crash_mut_ok}",
+            )
+
+            # PD_F4: Legacy Adreno 740 brand string leaked in offline_trilogy_shim.c & adreno_driver.cpp
+            legacy_a740 = "Adreno " + "740"
+            mut_off_f4 = off_src.replace('"Adreno (TM) 840"', f'"{legacy_a740}"', 1)
+            mut_brand_f4 = {**brand_files, "runtime/win32/offline_trilogy_shim.c": mut_off_f4}
+            brand_mut_ok, _ = aor.eval_brand_hits_0_static(mut_brand_f4)
+            mut_drv_f4 = drv_src.replace("Adreno (TM) 840", legacy_a740, 1)
+            drv_mut_ok, _ = asp.eval_adreno840_driver_static({**drv_files, "android/app/src/main/cpp/adreno_driver.cpp": mut_drv_f4})
+            rec_fault(
+                "PD_F4_OPS_BRAND_ADRENO740_LEAK",
+                "PHASE_D",
+                (mut_off_f4 != off_src) and (mut_drv_f4 != drv_src) and (not brand_mut_ok) and (not drv_mut_ok),
+                f"brand_ok={brand_mut_ok} drv_ok={drv_mut_ok}",
+            )
+
+            # PD_F5: kernel32_shim.c renames target_path directly to .bak.1 instead of atomic copy
+            mut_k32_f5 = k32_src.replace(
+                "copy_file_atomic_under_wrlock(target_path, bak1_path)",
+                "rename(target_path, bak1_path)",
+                1,
+            )
+            bak5_mut_ok, _ = aor.eval_bak5_atomic_static(mut_k32_f5)
+            rec_fault(
+                "PD_F5_OPS_BAK1_RENAME_TARGET",
+                "PHASE_D",
+                (mut_k32_f5 != k32_src) and (not bak5_mut_ok),
+                f"mut_ok={bak5_mut_ok}",
+            )
+
+            # PD_F6: TouchControlConfig.kt safe corner inset dropped below 28px
+            mut_cfg_f6 = cfg_kt_src.replace(
+                "const val MIN_SAFE_CORNER_INSET_PX = 28",
+                "const val MIN_SAFE_CORNER_INSET_PX = 16",
+                1,
+            )
+            inset_mut_ok, _ = atd.audit_inset_ge_28px(mut_cfg_f6, ov_kt_src)
+            rec_fault(
+                "PD_F6_TOUCH_INSET_UNDER_28PX",
+                "PHASE_D",
+                (mut_cfg_f6 != cfg_kt_src) and (not inset_mut_ok),
+                f"mut_ok={inset_mut_ok}",
+            )
+
+            # PD_F7: Non-stdlib import injected into ui_ergonomics_audit.py sandbox copy
+            mut_ui_ergo = d / "ui_ergonomics_audit_mut.py"
+            mut_ui_ergo.write_text(
+                ui_ergo_path.read_text(encoding="utf-8") + "\nimport " + "num" + "py\n",
+                encoding="utf-8",
+            )
+            stdlib_mut_ok = bool(uea.audit_self_stdlib_only(mut_ui_ergo).get("stdlib_only_ok"))
+            rec_fault(
+                "PD_F7_UI_ERGO_STDLIB_VIOLATION",
+                "PHASE_D",
+                not stdlib_mut_ok,
+                f"stdlib_ok={stdlib_mut_ok}",
+            )
+
+            # PD_F8: jni_bridge.cpp calls wait_idle_for_surface_loss() unconditionally even on timeout
+            mut_jni_f8 = jni_src.replace(
+                "if (!defer_old_win_cleanup && old_win)",
+                "if (old_win)",
+                1,
+            )
+            wait_idle_mut_ok, _ = asp.eval_no_timeout_wait_idle_static(mut_jni_f8)
+            rec_fault(
+                "PD_F8_SURFACE_TIMEOUT_WAIT_IDLE",
+                "PHASE_D",
+                (mut_jni_f8 != jni_src) and (not wait_idle_mut_ok),
+                f"mut_ok={wait_idle_mut_ok}",
+            )
+
+            # PD_F9: MainActivity.kt falls back to BATTERY_PROPERTY_CURRENT_AVERAGE
+            bad_cur_prop = "BatteryManager.BATTERY_PROPERTY_" + "CURRENT_" + "AVERAGE"
+            mut_main_f9 = main_kt_src.replace("BatteryManager.BATTERY_PROPERTY_CURRENT_NOW", bad_cur_prop, 1)
+            mut_all_f9 = {**all_kt_src, "MainActivity.kt": mut_main_f9}
+            cur_avg_mut_ok, _ = auw.audit_current_avg_0(mut_main_f9, mut_all_f9)
+            rec_fault(
+                "PD_F9_POWER_CURRENT_AVERAGE_FALLBACK",
+                "PHASE_D",
+                (mut_main_f9 != main_kt_src) and (not cur_avg_mut_ok),
+                f"mut_ok={cur_avg_mut_ok}",
+            )
+
+            # PD_F10: migrateLegacyRp6PrefsIfNeeded moved after handleVaultIntentAndSetup in onCreate()
+            mig_line = "UserDataVault.migrateLegacyRp6PrefsIfNeeded(this)"
+            vault_line = "if (handleVaultIntentAndSetup(intent, isNewIntent = false)) return"
+            mut_main_f10 = main_kt_src.replace(
+                f"        {mig_line}\n        {vault_line}",
+                f"        {vault_line}\n        {mig_line}",
+                1,
+            )
+            byog_mut_ok, _ = auw.audit_byog_switch_saf_trim(mut_main_f10)
+            rec_fault(
+                "PD_F10_PREFS_MIGRATE_AFTER_VAULT_SETUP",
+                "PHASE_D",
+                (mut_main_f10 != main_kt_src) and (not byog_mut_ok),
+                f"mut_ok={byog_mut_ok}",
+            )
+
+    min_faults = 60 if phase_norm == "D" else (42 if phase_norm == "C" else 34)
+    min_pos = 10 if phase_norm == "D" else (8 if phase_norm == "C" else 7)
     caught = sum(1 for f in faults if f["caught"])
     pos_passed = sum(1 for p in positives if p["pass"])
     all_caught = (caught == len(faults)) and (len(faults) >= min_faults)
@@ -853,8 +1260,10 @@ def run_suite(phase: str = "C") -> Dict[str, Any]:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Run phase-aware fault-injection gate suite (B:>=34/7, C:>=42/8)")
-    parser.add_argument("--phase", default="C", choices=("B", "C"))
+    parser = argparse.ArgumentParser(
+        description="Run phase-aware fault-injection gate suite (B:>=34/7, C:>=42/8, D:>=60/10)"
+    )
+    parser.add_argument("--phase", default="D", choices=("B", "C", "D"))
     parser.add_argument("--json", dest="json_out", type=pathlib.Path)
     args = parser.parse_args(argv)
 

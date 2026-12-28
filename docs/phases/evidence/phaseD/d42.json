@@ -1,0 +1,716 @@
+{
+  "schema_version": "2.1.0",
+  "milestone": "MD.4.2",
+  "phase": "D",
+  "pass": true,
+  "mac_gates_exit_code": 0,
+  "mac_gates_status": "PASS",
+  "fault_injection_executed": true,
+  "fault_injection_exit_code": 0,
+  "all_caught": true,
+  "fault_cases_total": 64,
+  "positive_controls_total": 11,
+  "positive_controls_passed": true,
+  "pending_b_count": 0,
+  "smoke_passed": 86,
+  "neon_override_test_pass": true,
+  "metal_host_boot_verify_pass": true,
+  "ndk_llvm_bolt_present": true,
+  "apk_packaging_ready": true,
+  "mac_gates": {
+    "schema_version": "2.1.0",
+    "phase": "D",
+    "levels": [
+      "L0",
+      "L1"
+    ],
+    "status": "PASS",
+    "exit_code": 0,
+    "l0": {
+      "status": "PASS",
+      "exit_code": 0,
+      "report": {
+        "schema_version": "2.1.0",
+        "phase": "D",
+        "gates_file_schema_version": "2.1.0",
+        "gates_valid": true,
+        "tracked_secret_hits": 0,
+        "tracked_secret_details": [],
+        "tracked_new_secret_hits": 0,
+        "bash4_syntax_hits": 0,
+        "bash4_details": [],
+        "bash4_new_hits": 0,
+        "darwin_linuxism_hits": 0,
+        "linuxism_details": [],
+        "new_darwin_linuxism_hits": 0,
+        "hardcoded_pass_hits": 0,
+        "hardcoded_pass_details": [],
+        "third_party_notices_present": true,
+        "ffmpeg_gpl_flags": 0,
+        "env_sh_adb_alias_present": true,
+        "forbidden_tracked_corpus_files": [],
+        "pending_items": [
+          {
+            "id": "S00..S35_shards",
+            "status": "PENDING owner=F"
+          },
+          {
+            "id": "TBoGT_ge7_shards",
+            "status": "PENDING owner=F"
+          },
+          {
+            "id": "golden_baselines",
+            "status": "PENDING owner=F"
+          }
+        ],
+        "pass": true
+      },
+      "checks": [
+        {
+          "id": "l0_static_ci",
+          "status": "PASS",
+          "owner_phase": "A",
+          "detail": "run_l0_ci.sh rc=0"
+        }
+      ]
+    },
+    "l1": {
+      "status": "PASS",
+      "exit_code": 0,
+      "smoke_expected": 86,
+      "smoke_passed": 86,
+      "smoke_rc": 0,
+      "smoke_summary_present": true,
+      "smoke_status": "PASS",
+      "elf_status": "PASS",
+      "elf": {
+        "schema_version": "2.1.0",
+        "phase": "C",
+        "expected_version_code": 4,
+        "build_all": false,
+        "with_vvl_variant": false,
+        "macos_targets_rebuilt": false,
+        "input": "/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/build/android_arm64/gta4-recomp-y700.apk",
+        "input_kind": "apk",
+        "version_code": 5,
+        "version_name": "2.1-phaseD-ux-audio-ops",
+        "prod_has_vvl_so": false,
+        "prod_debuggable": false,
+        "prod_cert_sha256": "53e2431b37f1f685e508a9efc50e7d985eb962c1c323bb5e125e5956f7c182da",
+        "vvl_apk": "",
+        "vvl_version_code": null,
+        "vvl_version_name": "",
+        "vvl_has_vvl_so": false,
+        "vvl_debuggable": false,
+        "vvl_cert_sha256": "",
+        "vvl_build_id": "",
+        "vvl_same_build_id": false,
+        "vvl_so_isa_clean": false,
+        "vvl_so_isa_output": "",
+        "same_signing_cert": false,
+        "so_member": "lib/arm64-v8a/libgta4recomp.so",
+        "so_bytes": 53341056,
+        "symbols_path": "/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/build/android_arm64/symbols/libgta4recomp.so",
+        "symbols_exists": true,
+        "symbols_bytes": 80818464,
+        "android_ident_api": 35,
+        "build_id_present": true,
+        "build_id": "1a51e6b46e99f58d6723ce57f65d70a3bade5509",
+        "symbols_build_id": "1a51e6b46e99f58d6723ce57f65d70a3bade5509",
+        "build_id_match": true,
+        "isa_script": "tools/qa/check_y700_arm64_isa.sh",
+        "isa_exit_code": 0,
+        "isa_output": "[PASS] libgta4recomp.so: SVE=0 MOPS=0 CSSC=0 (insns=11933597)",
+        "insn_count": 11933597,
+        "sve": 0,
+        "mops": 0,
+        "cssc": 0,
+        "defined_dynamic_symbols": 244,
+        "defined_static_symbols": 57155,
+        "bionic_collisions": 0,
+        "bionic_collision_symbols": [],
+        "unresolved_weak_L_syms": 0,
+        "unresolved_weak_L_symbols": [],
+        "aot_orig_count": 120,
+        "has_L_012AC1E0_orig": true,
+        "crt_runtime_overrides": 5,
+        "crt_runtime_override_symbols": [
+          "gta4_crt_native_memmove",
+          "gta4_crt_native_memset",
+          "gta4_crt_qsort_override",
+          "gta4_crt_strcmp_override",
+          "gta4_crt_strlen_override"
+        ],
+        "missing_crt_runtime_overrides": [],
+        "rage_fixes_hooks": 18,
+        "rage_fixes_hook_symbols": [
+          "override_CBike_ProcessPhysics",
+          "override_CCamAimWeapon_Process",
+          "override_CCamFinal_ProcessVirtual",
+          "override_CCamFpsWeapon_Process",
+          "override_CCamScripted_Process",
+          "override_CMenuManager_DrawHelperText",
+          "override_CMenuManager_RenderHelperQueued",
+          "override_CMenuManager_RenderMenuMain",
+          "override_CMenuManager_RenderMenuOverlay",
+          "override_CObject_ProcessControl",
+          "override_CObject_ProcessPhysics",
+          "override_CViewportMobilePhone_ResetWindow",
+          "override_DRAW_SPRITE",
+          "override_DRAW_SPRITE_WITH_UV",
+          "override_GET_MOUSE_INPUT",
+          "override_GET_POSITION_OF_ANALOGUE_STICKS",
+          "override_IS_BUTTON_JUST_PRESSED",
+          "override_IS_CONTROL_JUST_PRESSED"
+        ],
+        "missing_rage_fixes_hooks": [],
+        "pass": true
+      },
+      "pending_b_count": 0,
+      "neon_override_test_pass": true,
+      "metal_host_boot_verify_pass": true,
+      "ndk_llvm_bolt_present": true,
+      "apk_packaging_ready": true,
+      "checks": [
+        {
+          "id": "l1_macos_smoke",
+          "status": "PASS",
+          "owner_phase": "A",
+          "detail": "rc=0 pass_lines=86/86 summary=True",
+          "value": 86,
+          "threshold": 86
+        },
+        {
+          "id": "l1_android_elf_isa",
+          "status": "PASS",
+          "owner_phase": "A",
+          "detail": "target=gta4-recomp-y700.apk sve=0 mops=0 cssc=0 bionic=0"
+        },
+        {
+          "id": "tso_litmus",
+          "status": "PASS",
+          "owner_phase": "B",
+          "detail": "rc=0 chunks=256 mac_litmus=True spin_hoist=True strict_sb_iriw=True"
+        },
+        {
+          "id": "unresolved_weak_L_syms",
+          "status": "PASS",
+          "owner_phase": "B",
+          "detail": "unresolved_weak_L_syms=0 <= 0",
+          "value": 0,
+          "threshold": 0
+        },
+        {
+          "id": "aot_orig_120",
+          "status": "PASS",
+          "owner_phase": "B",
+          "detail": "aot_orig=120==120 crt=5==5 rage=18==18 build_id_present=True build_id_match=True",
+          "value": 120,
+          "threshold": 120
+        },
+        {
+          "id": "fpcr_host_leak",
+          "status": "PASS",
+          "owner_phase": "B",
+          "detail": "leaks=0<=0 nested_hle=True wri_round=True seh_unwind=True xmm_ctx=True safeseh_rej=True",
+          "value": 0,
+          "threshold": 0
+        },
+        {
+          "id": "neon_override_test",
+          "status": "PASS",
+          "owner_phase": "B",
+          "detail": "rc=0 suites_passed=63 has_fail=False",
+          "value": 63
+        },
+        {
+          "id": "metal_host_boot_verify",
+          "status": "PASS",
+          "owner_phase": "B",
+          "detail": "rc=0 boot_complete=True report_ok=True"
+        },
+        {
+          "id": "ndk_llvm_bolt_present",
+          "status": "PASS",
+          "owner_phase": "B",
+          "detail": "path=/Users/mysterio/Library/Android/sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-bolt executable=True"
+        },
+        {
+          "id": "apk_packaging_ready",
+          "status": "PASS",
+          "owner_phase": "B",
+          "detail": "sig_verified=True version_code=5==5",
+          "value": 5,
+          "threshold": 5
+        }
+      ]
+    }
+  },
+  "fault_injection": {
+    "schema_version": "2.1.0",
+    "phase": "D",
+    "total": 64,
+    "caught": 64,
+    "min_faults_required": 60,
+    "all_caught": true,
+    "positive_controls_total": 11,
+    "positive_controls_passed": 11,
+    "min_positive_controls_required": 10,
+    "all_positive_controls_passed": true,
+    "pass": true,
+    "faults": [
+      {
+        "id": "L0_F1_SECRET_LITERAL",
+        "family": "L0",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "L0_F2_TRACKED_JKS",
+        "family": "L0",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "L0_F3_BASH4_SYNTAX",
+        "family": "L0",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "L0_F4_DARWIN_LINUXISM",
+        "family": "L0",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "L0_F5_HARDCODED_PASS",
+        "family": "L0",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "L0_F6_SCHEMA_2_0_0",
+        "family": "L0",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "L0_F7_MISSING_NOTICES",
+        "family": "L0",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "L0_F8_FFMPEG_GPL_FLAG",
+        "family": "L0",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "L1_F1_ALL_85_RC0",
+        "family": "L1",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "L1_F2_ALL_86_RC1",
+        "family": "L1",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "L1_F3_MISSING_SMOKE_LOG",
+        "family": "L1",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "L1_F4_SVE_NONZERO",
+        "family": "L1",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "L2_F1_CREATE_IMAGE_FAIL",
+        "family": "L2",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "L2_F2_SIGSEGV",
+        "family": "L2",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "L2_F3_SUBRECT_CLIP",
+        "family": "L2",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "L2_F4_LOW_SSIM",
+        "family": "L2",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "L2_F5_EST_WATTS",
+        "family": "L2",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "L2_F6_TIMED_OUT",
+        "family": "L2",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "L2_F7_NONZERO_RC",
+        "family": "L2",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "TRILOGY_F1_EP_MISMATCH",
+        "family": "TRILOGY",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "TRILOGY_F2_MISSING_SAVES",
+        "family": "TRILOGY",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "VAULT_F1_HASH_MISMATCH",
+        "family": "VAULT",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "VAULT_F2_MISSING_FILE",
+        "family": "VAULT",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "VAULT_F3_ROTATE_DRYRUN_NO_EVIDENCE",
+        "family": "VAULT",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "L1B_F1_UNRESOLVED_WEAK_L_SYMS",
+        "family": "L1_B",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "L1B_F2_AOT_ORIG_NOT_120",
+        "family": "L1_B",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "L1B_F3_BUILD_ID_MISMATCH",
+        "family": "L1_B",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "L1B_F4_TSO_LITMUS_FAIL",
+        "family": "L1_B",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "L1B_F5_FPCR_HOST_LEAK",
+        "family": "L1_B",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "L1B_F6_NEON_OVERRIDE_FAIL",
+        "family": "L1_B",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "L1B_F7_METAL_BOOT_FAIL",
+        "family": "L1_B",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "L1B_F8_BOLT_MISSING",
+        "family": "L1_B",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "L1B_F9_APK_VERSION_CODE_2",
+        "family": "L1_B",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "FR_F1_HANG_MISSING_BUILD_ID",
+        "family": "FR",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "FR_F2_HANG_STALL_BELOW_2000MS",
+        "family": "FR",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "FR_F3_JANK_MISSING_BUCKET",
+        "family": "FR",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "L1C_F1_APK_VERSION_CODE_3",
+        "family": "L1_C",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "L1C_F2_VVL_MISSING_SYNC_FIELD",
+        "family": "L1_C",
+        "caught": true,
+        "detail": "vvl=FAIL"
+      },
+      {
+        "id": "L1C_F3_VVL_SYNC_ACTIVE_ZERO",
+        "family": "L1_C",
+        "caught": true,
+        "detail": "vvl=FAIL"
+      },
+      {
+        "id": "L1C_F4_VVL_ZERO_CALLBACKS",
+        "family": "L1_C",
+        "caught": true,
+        "detail": "vvl=FAIL"
+      },
+      {
+        "id": "L1C_F5_VVL_ERROR_NONZERO",
+        "family": "L1_C",
+        "caught": true,
+        "detail": "vvl=FAIL"
+      },
+      {
+        "id": "L1C_F6_VVL_UNKNOWN_STRUCT_NONZERO",
+        "family": "L1_C",
+        "caught": true,
+        "detail": "vvl=FAIL"
+      },
+      {
+        "id": "PC_F1_PLAN_BIJECTION_MISMATCH",
+        "family": "PHASE_C",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "PC_F2_MC62_SHA256_TAMPER",
+        "family": "PHASE_C",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "PC_F3_TBDR_MISSING_TILE_PROPERTIES",
+        "family": "PHASE_C",
+        "caught": true,
+        "detail": "mut_ok=False"
+      },
+      {
+        "id": "PC_F4_FDM_PSO_BIT3_MISMATCH",
+        "family": "PHASE_C",
+        "caught": true,
+        "detail": "mut_ok=False"
+      },
+      {
+        "id": "PC_F5_G4VK_MV_BUDGET_REGRESSION",
+        "family": "PHASE_C",
+        "caught": true,
+        "detail": "saved=0 bounds=False"
+      },
+      {
+        "id": "PC_F6_G4VK_RAW_SPSC_SB_PTR",
+        "family": "PHASE_C",
+        "caught": true,
+        "detail": "mut_ok=False"
+      },
+      {
+        "id": "PC_F7_SHADOW_BROKEN_MONOTONICITY",
+        "family": "PHASE_C",
+        "caught": true,
+        "detail": "ok=False"
+      },
+      {
+        "id": "PC_F8_FUSIONFIX_D3D9_SB_REGRESSION",
+        "family": "PHASE_C",
+        "caught": true,
+        "detail": "mut_ok=False"
+      },
+      {
+        "id": "L1D_F1_APK_VERSION_CODE_4",
+        "family": "L1_D",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "L1D_F2_PHASE_D_BIJECTION_MISMATCH",
+        "family": "L1_D",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "L1D_F3_PHASE_D_SHA256_TAMPER",
+        "family": "L1_D",
+        "caught": true,
+        "detail": "rc=1"
+      },
+      {
+        "id": "L1D_F4_PHASE_D_STRICT_UNCHECKED",
+        "family": "L1_D",
+        "caught": true,
+        "detail": "rc=2"
+      },
+      {
+        "id": "PD_F1_AUDIO_ASSISTANCE_SONIFICATION",
+        "family": "PHASE_D",
+        "caught": true,
+        "detail": "mut_ok=False"
+      },
+      {
+        "id": "PD_F2_AUDIO_HARDCODED_CAP_768",
+        "family": "PHASE_D",
+        "caught": true,
+        "detail": "pass=False"
+      },
+      {
+        "id": "PD_F3_OPS_CRASH_INSIDE_SAVES",
+        "family": "PHASE_D",
+        "caught": true,
+        "detail": "mut_ok=False"
+      },
+      {
+        "id": "PD_F4_OPS_BRAND_ADRENO740_LEAK",
+        "family": "PHASE_D",
+        "caught": true,
+        "detail": "brand_ok=False drv_ok=False"
+      },
+      {
+        "id": "PD_F5_OPS_BAK1_RENAME_TARGET",
+        "family": "PHASE_D",
+        "caught": true,
+        "detail": "mut_ok=False"
+      },
+      {
+        "id": "PD_F6_TOUCH_INSET_UNDER_28PX",
+        "family": "PHASE_D",
+        "caught": true,
+        "detail": "mut_ok=False"
+      },
+      {
+        "id": "PD_F7_UI_ERGO_STDLIB_VIOLATION",
+        "family": "PHASE_D",
+        "caught": true,
+        "detail": "stdlib_ok=False"
+      },
+      {
+        "id": "PD_F8_SURFACE_TIMEOUT_WAIT_IDLE",
+        "family": "PHASE_D",
+        "caught": true,
+        "detail": "mut_ok=False"
+      },
+      {
+        "id": "PD_F9_POWER_CURRENT_AVERAGE_FALLBACK",
+        "family": "PHASE_D",
+        "caught": true,
+        "detail": "mut_ok=False"
+      },
+      {
+        "id": "PD_F10_PREFS_MIGRATE_AFTER_VAULT_SETUP",
+        "family": "PHASE_D",
+        "caught": true,
+        "detail": "mut_ok=False"
+      }
+    ],
+    "positive_controls": [
+      {
+        "id": "L0_POS_CLEAN",
+        "family": "L0",
+        "pass": true,
+        "detail": "rc=0"
+      },
+      {
+        "id": "L1_POS_CLEAN",
+        "family": "L1",
+        "pass": true,
+        "detail": "rc=0"
+      },
+      {
+        "id": "L2_POS_CLEAN",
+        "family": "L2",
+        "pass": true,
+        "detail": "rc=0"
+      },
+      {
+        "id": "TRILOGY_POS_CLEAN",
+        "family": "TRILOGY",
+        "pass": true,
+        "detail": "rc=0"
+      },
+      {
+        "id": "VAULT_POS_CLEAN",
+        "family": "VAULT",
+        "pass": true,
+        "detail": "rc=0"
+      },
+      {
+        "id": "L1B_POS_CLEAN",
+        "family": "L1_B",
+        "pass": true,
+        "detail": "rc=0"
+      },
+      {
+        "id": "FR_POS_CLEAN",
+        "family": "FR",
+        "pass": true,
+        "detail": "rc=0"
+      },
+      {
+        "id": "L1C_POS_CLEAN",
+        "family": "L1_C",
+        "pass": true,
+        "detail": "rc=0 vvl=PASS"
+      },
+      {
+        "id": "PC_POS_CLEAN",
+        "family": "PHASE_C",
+        "pass": true,
+        "detail": "tp=True fdm=True bit3=True mv_saved=23629312 sh=True shim=True"
+      },
+      {
+        "id": "L1D_POS_CLEAN",
+        "family": "L1_D",
+        "pass": true,
+        "detail": "rc=0 pd_rc=0 total=15"
+      },
+      {
+        "id": "PD_POS_CLEAN",
+        "family": "PHASE_D",
+        "pass": true,
+        "detail": "aud=True crash=True brand=True bak5=True inset=True stdlib=True win=True drv=True cur=True recv=True byog=True"
+      }
+    ]
+  }
+}
