@@ -15,6 +15,7 @@
  */
 #define _POSIX_C_SOURCE 200809L
 #include "d3d9_ctab.h"
+#include "constant_ranges.h"
 #include "d3d9_backend.h"
 #include "dxvk_backend.h"
 #include "rp6_glyphs.h"
@@ -850,54 +851,8 @@ static void flush_dirty_float_bank(int is_ps, float regs[][4], uint64_t dirty[4]
 #endif
         return;
     }
-    uint32_t reg = 0u;
-    while (reg < max_regs) {
-        uint32_t w = reg >> 6;
-        uint32_t b = reg & 63u;
-        uint64_t dw = d[w] & (~0ull << b);
-        while (!dw) {
-            w++;
-            if (w >= 4u || (w << 6) >= max_regs) return;
-            dw = d[w];
-        }
-        uint32_t start_reg = (w << 6) + (uint32_t)__builtin_ctzll(dw);
-        if (start_reg >= max_regs) return;
-
-        uint32_t end_reg = start_reg + 1u;
-        uint32_t dirty_end = end_reg;
-        while (end_reg < max_regs) {
-            uint32_t cw = end_reg >> 6;
-            uint32_t cb = end_reg & 63u;
-            uint64_t cur_d = d[cw] >> cb;
-            if (cur_d & 1ull) {
-                uint32_t run = (cur_d == ~0ull) ? (64u - cb) : (uint32_t)__builtin_ctzll(~cur_d);
-                if (end_reg + run > max_regs) run = max_regs - end_reg;
-                end_reg += run;
-                dirty_end = end_reg;
-            } else {
-                uint32_t max_gap = 4u - (end_reg - dirty_end);
-                if (max_gap == 0u) break;
-                uint32_t look = 0u;
-                int bridged = 0;
-                while (look < max_gap && (end_reg + look) < max_regs) {
-                    uint32_t lw = (end_reg + look) >> 6;
-                    uint32_t lb = (end_reg + look) & 63u;
-                    uint64_t lm = 1ull << lb;
-                    if (d[lw] & lm) {
-                        end_reg += look;
-                        dirty_end = end_reg + 1u;
-                        end_reg = dirty_end;
-                        bridged = 1;
-                        break;
-                    }
-                    if (!(valid[lw] & lm)) {
-                        break;
-                    }
-                    look++;
-                }
-                if (!bridged) break;
-            }
-        }
+    uint32_t reg = 0u, start_reg, dirty_end;
+    while (gta4_next_float_range(d, valid, max_regs, reg, &start_reg, &dirty_end)) {
         uint32_t count = dirty_end - start_reg;
         if (count > 0u) {
             be->set_shader_const_f(is_ps, start_reg, &regs[start_reg][0], count);
@@ -983,7 +938,7 @@ static int d3d9_sb_try_record_const(int kind, uint32_t start_reg,
 static inline void set_shader_const_f_rt_fast(int is_ps, uint32_t start_reg, const float *data, uint32_t vec4_count) {
     uint32_t limit = is_ps ? 224u : 256u;
     if (__builtin_expect(start_reg >= limit, 0)) return;
-    if (__builtin_expect(start_reg + vec4_count > limit, 0)) vec4_count = limit - start_reg;
+    if (__builtin_expect(vec4_count > limit - start_reg, 0)) vec4_count = limit - start_reg;
 
     float    (*dst)[4] = is_ps ? g_cc.ps_f       : g_cc.vs_f;
     uint64_t *dirty    = is_ps ? g_cc.ps_dirty_f : g_cc.vs_dirty_f;
@@ -1064,7 +1019,7 @@ void gta4_d3d9_set_shader_const_f(int is_ps, uint32_t start_reg, const float *da
     if (!data || vec4_count == 0u) return;
     uint32_t limit = is_ps ? 224u : 256u;
     if (start_reg >= limit) return;
-    if (start_reg + vec4_count > limit) vec4_count = limit - start_reg;
+    if (vec4_count > limit - start_reg) vec4_count = limit - start_reg;
 
     if (__builtin_expect(d3d9_sc_is_sb_recording() || !is_sc_render_thread(), 0)) {
         if (d3d9_sc_is_sb_recording() && is_sc_render_thread() &&
@@ -1160,7 +1115,7 @@ void gta4_d3d9_get_shader_const_f(int is_ps, uint32_t start_reg, float *out, uin
     if (!out || vec4_count == 0u) return;
     uint32_t limit = is_ps ? 224u : 256u;
     if (start_reg >= limit) return;
-    if (start_reg + vec4_count > limit) vec4_count = limit - start_reg;
+    if (vec4_count > limit - start_reg) vec4_count = limit - start_reg;
     const float (*src)[4] = is_ps ? g_cc.ps_f : g_cc.vs_f;
     memcpy(out, src[start_reg], (size_t)vec4_count * 16u);
 }
