@@ -139,9 +139,262 @@ void gta4_ui_phase_PreRenderViewport(CPU *c) {
     }
 }
 
+static gta4_lifted_fn g_orig_L_0129A2E0 = NULL;
+static gta4_lifted_fn g_orig_L_00F7E370 = NULL;
+
+static inline int is_cfont_heap_poison_at(uint32_t va) {
+    if (!gta4_va_readable(va, 2u)) {
+        return 1;
+    }
+    const uint16_t c0 = rd16(GVA(va));
+    if ((c0 >= 0xD800u && c0 <= 0xDFFFu) || c0 == 0xFFFEu || c0 == 0xFFFFu) {
+        return 1;
+    }
+    if (c0 == 0xCDCDu || c0 == 0xFDFDu || c0 == 0xFEEEu ||
+        c0 == 0xEEEEu || c0 == 0xCCCCu || c0 == 0xABABu) {
+        if (!gta4_va_readable(va, 4u) || rd16(GVA(va + 2u)) == c0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static inline void scrub_uninit_hud_text_components(void) {
+    uint32_t count = 0u;
+    if (!gta4_safe_rd32(0x01B1E920u, &count) || count == 0u) {
+        return;
+    }
+    if (count > 74u) {
+        count = 74u;
+    }
+    for (uint32_t i = 0u; i < count; ++i) {
+        uint32_t comp = 0u;
+        if (!gta4_safe_rd32(0x01B1E7F8u + i * 4u, &comp) || comp < 0x00400000u) {
+            continue;
+        }
+        const uint32_t text_va = comp + 0x6Cu;
+        if (gta4_va_readable(text_va, 2u) && is_cfont_heap_poison_at(text_va)) {
+            if (gta4_va_writable(text_va, 2u)) {
+                wr16(GVA(text_va), 0u);
+            }
+        }
+    }
+}
+
+/*
+ * Exact L_012AC150 slot formula + CFont::m_RenderBuffer[0..1] cursor validation:
+ *   slot 0: 0x01B2BFC8..0x01B2C7C7 (flush limit 0x01B2C750, cursor @ 0x01B2CFC8)
+ *   slot 1: 0x01B2C7C8..0x01B2CFC7 (flush limit 0x01B2CF50, cursor @ 0x01B2CFCC)
+ * Returns the maximum safe token byte length (<= 1024 B) or 0 if the slot/cursor
+ * cannot safely accept tokens.
+ */
+static uint32_t resolve_cfont_render_buffer_byte_cap(CPU *c) {
+    uint32_t slot = 0u;
+    if (gta4_safe_rd32(0x019C45DCu, &slot)) {
+        if (slot == 0xFFFFFFFFu) {
+            uint32_t tls_idx = 0u;
+            slot = 0u;
+            if (c && gta4_safe_rd32(0x0213BA14u, &tls_idx) && tls_idx < 1088u) {
+                const uint32_t tls_arr = FS_RD32(c, 0x2Cu);
+                uint32_t tls_ptr = 0u;
+                uint32_t flags = 0u;
+                if (tls_arr >= 0x00010000u &&
+                    gta4_safe_rd32(tls_arr + tls_idx * 4u, &tls_ptr) &&
+                    tls_ptr >= 0x00010000u &&
+                    gta4_safe_rd32(tls_ptr + 0x8D0u, &flags)) {
+                    slot = (flags >> 2u) & 1u;
+                }
+            }
+        }
+        if (slot >= 2u) {
+            return 0u;
+        }
+        const uint32_t buf_start    = 0x01B2BFC8u + slot * 0x800u;
+        const uint32_t buf_limit    = 0x01B2C750u + slot * 0x800u;
+        const uint32_t buf_hard_end = buf_start + 0x800u;
+        const uint32_t cursor_va    = 0x01B2CFC8u + slot * 4u;
+        uint32_t cursor = 0u;
+        if (gta4_safe_rd32(cursor_va, &cursor) && cursor != 0u) {
+            if (cursor < buf_start || cursor >= buf_hard_end || (cursor & 1u) != 0u) {
+                if (!gta4_va_writable(cursor_va, 4u)) {
+                    return 0u;
+                }
+                wr32(GVA(cursor_va), buf_start);
+                cursor = buf_start;
+            }
+            /*
+             * When cursor < buf_limit - byte_len, L_012B3A30 appends (0x38 + byte_len + 6)
+             * bytes in place without calling L_012B3950; when cursor >= buf_limit - byte_len,
+             * L_012B3950 flushes and resets cursor = buf_start. Ensure remaining hard-end
+             * headroom is >= 0x48 bytes in both paths.
+             */
+            if (cursor > buf_limit && cursor + 0x48u > buf_hard_end) {
+                if (!gta4_va_writable(cursor_va, 4u)) {
+                    return 0u;
+                }
+                wr32(GVA(cursor_va), buf_start);
+            }
+        }
+    }
+    return 1024u;
+}
+
+static uint32_t sanitize_cfont_token_span(CPU *c, uint32_t start_va, uint32_t orig_end_va) {
+    if (start_va < 0x00010000u || orig_end_va <= start_va) {
+        return 0u;
+    }
+    const uint32_t cap_bytes = resolve_cfont_render_buffer_byte_cap(c);
+    if (cap_bytes < 2u) {
+        return 0u;
+    }
+    uint32_t max_bytes = orig_end_va - start_va;
+    if (max_bytes > cap_bytes) {
+        max_bytes = cap_bytes;
+    }
+    max_bytes &= ~1u;
+    if (max_bytes < 2u) {
+        return 0u;
+    }
+
+    const int span_readable = gta4_va_readable(start_va, max_bytes);
+    uint32_t clean_bytes = 0u;
+    while (clean_bytes < max_bytes) {
+        const uint32_t cur_va = start_va + clean_bytes;
+        if (!span_readable && !gta4_va_readable(cur_va, 2u)) {
+            break;
+        }
+        const uint16_t ch = rd16(GVA(cur_va));
+        if (ch == 0u) {
+            break;
+        }
+        if (__builtin_expect(
+                (ch >= 0xD800u && ch <= 0xDFFFu) || ch == 0xFFFEu || ch == 0xFFFFu ||
+                ch == 0xCDCDu || ch == 0xFDFDu || ch == 0xFEEEu ||
+                ch == 0xEEEEu || ch == 0xCCCCu || ch == 0xABABu, 0) &&
+            is_cfont_heap_poison_at(cur_va)) {
+            if (gta4_va_writable(cur_va, 2u)) {
+                wr16(GVA(cur_va), 0u);
+            }
+            break;
+        }
+        /*
+         * L_012B3A30 calls L_012B0B50 (CFont::ParseToken) on 0x007E / 0x807E ('~'),
+         * and L_012B0FA0 scans unboundedly past end_va AND past NUL until it sees
+         * another 0x007E / 0x807E! Guarantee every '~' inside [start_va, end_va)
+         * has a valid printable-ASCII closing '~' strictly within max_bytes.
+         */
+        if (ch == 0x007Eu || ch == 0x807Eu) {
+            uint32_t tag_off = clean_bytes + 2u;
+            const uint32_t tag_limit = (clean_bytes + 98u < max_bytes) ? (clean_bytes + 98u) : max_bytes;
+            int closed = 0;
+            int hit_non_tag_char = 0;
+            while (tag_off < tag_limit) {
+                const uint32_t tva = start_va + tag_off;
+                if (!span_readable && !gta4_va_readable(tva, 2u)) {
+                    hit_non_tag_char = 1;
+                    break;
+                }
+                const uint16_t tch = rd16(GVA(tva));
+                if (tch == 0x007Eu || tch == 0x807Eu) {
+                    if (tag_off > clean_bytes + 2u) {
+                        closed = 1;
+                    } else {
+                        hit_non_tag_char = 1;
+                    }
+                    break;
+                }
+                if (tch < 0x0020u || tch > 0x007Du) {
+                    hit_non_tag_char = 1;
+                    break;
+                }
+                tag_off += 2u;
+            }
+            if (closed) {
+                clean_bytes = tag_off + 2u;
+                continue;
+            }
+            /*
+             * If '~' was used as literal punctuation (e.g. Chinese dialogue "喂~" or
+             * "50~100") rather than sliced at the 1024 B clamp boundary, heal it in
+             * place to '-' (0x002D) so the rest of the line still renders cleanly;
+             * otherwise truncate strictly BEFORE the opening '~'.
+             */
+            if ((hit_non_tag_char || orig_end_va <= start_va + max_bytes) &&
+                gta4_va_writable(cur_va, 2u)) {
+                wr16(GVA(cur_va), 0x002Du);
+                clean_bytes += 2u;
+                continue;
+            }
+            break;
+        }
+        clean_bytes += 2u;
+    }
+    return clean_bytes;
+}
+
+static void gta4_hook_cfont_emit_token_line(CPU *c) {
+    if (!c || !gta4_va_readable(c->esp + 4u, 20u)) {
+        return;
+    }
+    const uint32_t start_va    = rd32(c->esp + 0x0Cu);
+    const uint32_t orig_end_va = rd32(c->esp + 0x10u);
+    const uint32_t clean_bytes = sanitize_cfont_token_span(c, start_va, orig_end_va);
+
+    if (clean_bytes == 0u) {
+        if (c->ecx >= 0x00400000u && gta4_va_writable(c->ecx + 0x0Cu, 4u)) {
+            wr32(GVA(c->ecx + 0x0Cu), rd32(GVA(c->ecx + 0x0Cu)) + 1u);
+        }
+        SET8L(c->eax, 0u);
+        c->esp += 24u;
+        return;
+    }
+
+    const uint32_t clamped_end_va = start_va + clean_bytes;
+    if (clamped_end_va != orig_end_va && gta4_va_writable(c->esp + 0x10u, 4u)) {
+        wr32(GVA(c->esp + 0x10u), clamped_end_va);
+    }
+
+    if (g_orig_L_0129A2E0) {
+        crt_call_lifted_x28(g_orig_L_0129A2E0, c);
+    } else {
+        if (c->ecx >= 0x00400000u && gta4_va_writable(c->ecx + 0x0Cu, 4u)) {
+            wr32(GVA(c->ecx + 0x0Cu), rd32(GVA(c->ecx + 0x0Cu)) + 1u);
+        }
+        SET8L(c->eax, 1u);
+        c->esp += 24u;
+    }
+}
+
+/* 0x00F7E370: WHM HTML text sink (__thiscall, 4 stack dwords = 0x10 B, start=[esp+8], end=[esp+0xC]) */
+static void gta4_hook_whm_emit_token_line(CPU *c) {
+    if (!c || !gta4_va_readable(c->esp + 4u, 16u)) {
+        return;
+    }
+    const uint32_t start_va    = rd32(c->esp + 0x08u);
+    const uint32_t orig_end_va = rd32(c->esp + 0x0Cu);
+    const uint32_t clean_bytes = sanitize_cfont_token_span(c, start_va, orig_end_va);
+
+    if (clean_bytes == 0u) {
+        c->esp += 20u;
+        return;
+    }
+
+    const uint32_t clamped_end_va = start_va + clean_bytes;
+    if (clamped_end_va != orig_end_va && gta4_va_writable(c->esp + 0x0Cu, 4u)) {
+        wr32(GVA(c->esp + 0x0Cu), clamped_end_va);
+    }
+
+    if (g_orig_L_00F7E370) {
+        crt_call_lifted_x28(g_orig_L_00F7E370, c);
+    } else {
+        c->esp += 20u;
+    }
+}
+
 void gta4_ui_phase_CRenderPhaseHudOverlay(CPU *c) {
     int pushed_hud_phase = 0;
     if (gta4_override_allowed_by_bisect(GTA4_VA_RP_HUD_OVERLAY)) {
+        scrub_uninit_hud_text_components();
         if (gta4_d3d9_begin_ui_phase) {
             gta4_d3d9_begin_ui_phase();
         }
@@ -456,6 +709,19 @@ void gta4_register_native_overrides(void) {
     }
 
     /* Simplified Chinese (MiSans) native CFont overrides */
+    {
+        gta4_lifted_fn cur_emit = gta4_dispatch_lookup(0x0129A2E0u);
+        if (cur_emit && cur_emit != gta4_hook_cfont_emit_token_line) {
+            g_orig_L_0129A2E0 = cur_emit;
+        }
+        register_override_bisect(0x0129A2E0u, gta4_hook_cfont_emit_token_line);
+
+        gta4_lifted_fn cur_whm_emit = gta4_dispatch_lookup(0x00F7E370u);
+        if (cur_whm_emit && cur_whm_emit != gta4_hook_whm_emit_token_line) {
+            g_orig_L_00F7E370 = cur_whm_emit;
+        }
+        register_override_bisect(0x00F7E370u, gta4_hook_whm_emit_token_line);
+    }
     register_override_bisect(0x012AF0F0u, gta4_native_CFont_Initialise);
     register_override_bisect(0x012B2BB0u, gta4_native_CFont_ReloadFonts);
     register_override_bisect(0x012AF920u, gta4_native_CFont_IsAsianCodepoint);

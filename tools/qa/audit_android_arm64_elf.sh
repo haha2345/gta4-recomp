@@ -97,8 +97,21 @@ done
 
 MACOS_TARGETS_REBUILT=0
 if [[ "$BUILD_ALL" -eq 1 ]]; then
-    echo "=== [MB.5.1 1/3] Rebuilding Android ARM64 lifted archive (android-35) ==="
-    bash "$REPO_ROOT/tools/android/build_android_arm64.sh"
+    echo "=== [MB.5.1 / MC.4.1 1/3] Checking/Rebuilding Android ARM64 lifted archive (android-35) ==="
+    ANDROID_ARCHIVE="$REPO_ROOT/build/android_arm64/libgta4_lifted_arm64.a"
+    ANDROID_LIFTED_STALE=0
+    if [[ ! -f "$ANDROID_ARCHIVE" ]]; then
+        ANDROID_LIFTED_STALE=1
+    elif [[ "$REPO_ROOT/tools/android/build_android_arm64.sh" -nt "$ANDROID_ARCHIVE" ]]; then
+        ANDROID_LIFTED_STALE=1
+    elif [[ -n "$(find "$REPO_ROOT/generated/chunks" "$REPO_ROOT/runtime/core" -maxdepth 1 \( -name 'gta4_*.c' -o -name '*.h' \) -newer "$ANDROID_ARCHIVE" -print -quit 2>/dev/null)" ]]; then
+        ANDROID_LIFTED_STALE=1
+    fi
+    if [[ "$ANDROID_LIFTED_STALE" -eq 1 ]]; then
+        bash "$REPO_ROOT/tools/android/build_android_arm64.sh"
+    else
+        echo "[INFO] Android ARM64 lifted archive is up-to-date: $ANDROID_ARCHIVE"
+    fi
 
     echo ""
     echo "=== [MB.5.1 / MC.4.1 2/3] Building signed Y700 APK(s) + archived unstripped symbols ==="

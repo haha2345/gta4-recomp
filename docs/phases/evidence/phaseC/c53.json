@@ -1,0 +1,141 @@
+{
+  "milestone": "MC.5.3",
+  "schema_version": "2.1.0",
+  "timestamp_utc": "2026-12-28T04:50:33.927496+00:00",
+  "pass": true,
+  "cooldown_gate_pass": true,
+  "cooldown": {
+    "schema_version": "2.1.0",
+    "model": "TB323FU",
+    "batt_c": 23.9,
+    "batt_c_max": 31.0,
+    "soc_c": 35.2,
+    "soc_c_max": 42.0,
+    "pass": true
+  },
+  "facial_shadow_striping_eliminated": true,
+  "cross_config_ab_compared": true,
+  "frames_aligned": true,
+  "capture_frames": {
+    "bias_off": 3120,
+    "bias_on": 3120,
+    "bias_spread": 0,
+    "fdm_off": 1320,
+    "fdm_on": 1320,
+    "fdm_spread": 0
+  },
+  "fdm_toggle_verified": true,
+  "fdm_passes_by_run": {
+    "fdm_off": 0,
+    "fdm_on": 1260
+  },
+  "all_smokes_3d": true,
+  "subrect_clip": false,
+  "min_ssim": 0.968191,
+  "min_psnr_db": 30.9859,
+  "min_frames_rendered": 1153,
+  "crash_count": 0,
+  "hang_count": 0,
+  "vk_tile_demote": 0,
+  "player_untouched": true,
+  "bias_ab": {
+    "scene": "star_junction_day_zero_traffic_locked_cam",
+    "measurement_resolution": "native_3040x1904",
+    "sunlit_roi": [
+      0.33,
+      0.44,
+      0.58,
+      0.92
+    ],
+    "striping_ratio_off": 2e-06,
+    "striping_ratio_on": 7e-06,
+    "world_roi_striping_off": 4.4e-05,
+    "world_roi_striping_on": 3.1e-05,
+    "nonzero_diff_pixels": 357407,
+    "compare": {
+      "actual_size": [
+        3040,
+        1904
+      ],
+      "compared_size": [
+        760,
+        476
+      ],
+      "active_bbox": [
+        0,
+        0,
+        760,
+        476
+      ],
+      "golden_bbox": [
+        0,
+        0,
+        760,
+        476
+      ],
+      "subrect_clip": false,
+      "clip_reason": "active bbox matches golden",
+      "ssim": 0.450333,
+      "psnr_db": 15.5848,
+      "ssim_min": 0.92,
+      "psnr_min": 28.0,
+      "visual_pass": false
+    }
+  },
+  "fdm_ab": {
+    "scene": "iv_sgta412_static_locked_drs56",
+    "nonzero_diff_pixels": 140514,
+    "compare": {
+      "actual_size": [
+        3040,
+        1904
+      ],
+      "compared_size": [
+        760,
+        476
+      ],
+      "active_bbox": [
+        0,
+        0,
+        760,
+        476
+      ],
+      "golden_bbox": [
+        0,
+        0,
+        760,
+        476
+      ],
+      "subrect_clip": false,
+      "clip_reason": "active bbox matches golden",
+      "ssim": 0.968191,
+      "psnr_db": 30.9859,
+      "ssim_min": 0.92,
+      "psnr_min": 28.0,
+      "visual_pass": true
+    }
+  },
+  "trilogy_smoke": [
+    {
+      "episode": "iv",
+      "frames_rendered": 1153,
+      "has_bb3d_3d_frame": true,
+      "crash_count": 0,
+      "vk_tile_demote": 0
+    },
+    {
+      "episode": "tlad",
+      "frames_rendered": 1200,
+      "has_bb3d_3d_frame": true,
+      "crash_count": 0,
+      "vk_tile_demote": 0
+    },
+    {
+      "episode": "tbogt",
+      "frames_rendered": 1211,
+      "has_bb3d_3d_frame": true,
+      "crash_count": 0,
+      "vk_tile_demote": 0
+    }
+  ]
+}

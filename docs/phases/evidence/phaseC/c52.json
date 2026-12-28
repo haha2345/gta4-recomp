@@ -1,0 +1,88 @@
+{
+  "milestone": "MC.5.2",
+  "schema_version": "2.1.0",
+  "timestamp_utc": "2026-12-28T04:55:58.502358+00:00",
+  "pass": true,
+  "cooldown_gate_pass": true,
+  "cooldown": {
+    "schema_version": "2.1.0",
+    "model": "TB323FU",
+    "batt_c": 25.7,
+    "batt_c_max": 31.0,
+    "soc_c": 40.3,
+    "soc_c_max": 42.0,
+    "pass": true
+  },
+  "prod_apk_active": true,
+  "qcom_tile_mask_50pct": 3,
+  "qcom_tile_mask_tier0": 1,
+  "fdm_passes": 323,
+  "mv_bytes_saved": 23629312,
+  "create_image_fail": 0,
+  "vk_tile_demote": 0,
+  "player_untouched": true,
+  "summary_samples_50pct": [
+    {
+      "drs_pct": 50,
+      "qcom_tile_mask_dec": 0,
+      "qcom_mask_50pct": 0,
+      "qcom_mask_tier0": 0,
+      "fdm_passes": 0,
+      "mv_bytes_saved": 0,
+      "create_image_fail": 0,
+      "vk_tile_demote": 0
+    },
+    {
+      "drs_pct": 50,
+      "qcom_tile_mask_dec": 3,
+      "qcom_mask_50pct": 3,
+      "qcom_mask_tier0": 0,
+      "fdm_passes": 99,
+      "mv_bytes_saved": 23629312,
+      "create_image_fail": 0,
+      "vk_tile_demote": 0
+    },
+    {
+      "drs_pct": 50,
+      "qcom_tile_mask_dec": 3,
+      "qcom_mask_50pct": 3,
+      "qcom_mask_tier0": 0,
+      "fdm_passes": 279,
+      "mv_bytes_saved": 23629312,
+      "create_image_fail": 0,
+      "vk_tile_demote": 0
+    }
+  ],
+  "summary_samples_tier0": [
+    {
+      "drs_pct": 56,
+      "qcom_tile_mask_dec": 0,
+      "qcom_mask_50pct": 0,
+      "qcom_mask_tier0": 0,
+      "fdm_passes": 0,
+      "mv_bytes_saved": 0,
+      "create_image_fail": 0,
+      "vk_tile_demote": 0
+    },
+    {
+      "drs_pct": 56,
+      "qcom_tile_mask_dec": 1,
+      "qcom_mask_50pct": 0,
+      "qcom_mask_tier0": 1,
+      "fdm_passes": 143,
+      "mv_bytes_saved": 23629312,
+      "create_image_fail": 0,
+      "vk_tile_demote": 0
+    },
+    {
+      "drs_pct": 56,
+      "qcom_tile_mask_dec": 1,
+      "qcom_mask_50pct": 0,
+      "qcom_mask_tier0": 1,
+      "fdm_passes": 323,
+      "mv_bytes_saved": 23629312,
+      "create_image_fail": 0,
+      "vk_tile_demote": 0
+    }
+  ]
+}

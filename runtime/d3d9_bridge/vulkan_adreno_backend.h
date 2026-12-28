@@ -226,6 +226,8 @@ typedef struct VkValidationFeaturesEXT {
 namespace gta4::vk {
 
 static constexpr uint32_t kFrameSlots          = 3u;
+static constexpr uint32_t kAcquireSemSlots     = 8u;
+static constexpr uint32_t kVvlSeenIdSlots      = 64u;
 static constexpr uint32_t kOccQueryPoolCap     = 4096u;
 static constexpr VkDeviceSize kFrameRingSz     = 64ull * 1024ull * 1024ull;
 static constexpr VkDeviceSize kConstRingSz     = 32ull * 1024ull * 1024ull;
@@ -654,6 +656,14 @@ public:
     std::atomic<uint64_t> stat_vvl_errors{0};
     std::atomic<uint64_t> stat_vvl_sync_hazards{0};
     std::atomic<uint64_t> stat_vvl_unknown_structs{0};
+    mutable std::mutex    vvl_log_mtx;
+    uint64_t              vvl_seen_hashes[kVvlSeenIdSlots]{};
+    uint32_t              vvl_seen_counts[kVvlSeenIdSlots]{};
+    uint32_t              vvl_unique_ids = 0u;
+    VkSemaphore           acq_sem_pool[kAcquireSemSlots]{};
+    int32_t               acq_sem_inflight_slot[kAcquireSemSlots]{};
+    bool                  acq_sem_unsubmitted[kAcquireSemSlots]{};
+    uint32_t              acq_sem_cursor = 0u;
     VkPhysicalDevice  phys_dev        = VK_NULL_HANDLE;
     VkDevice          device         = VK_NULL_HANDLE;
     VkQueue           gfx_queue      = VK_NULL_HANDLE;

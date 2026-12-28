@@ -14,6 +14,7 @@
 #endif
 #include "win32_common.h"
 #include "../core/dispatch.h"
+#include "../core/flight_recorder.h"
 #include "../core/mem.h"
 #include "../d3d9_bridge/dxvk_backend.h"
 
@@ -942,6 +943,57 @@ static void rgsc_qa_orient_camera_level(CPU *c, uint32_t ped_va) {
     }
 }
 
+static void rgsc_qa_apply_density_override(float density_mult) {
+    if (fabsf(density_mult - 1.0f) <= 0.01f) {
+        return;
+    }
+    static const uint32_t kMultAddrs[] = {
+        0x019C2354u, 0x019C234Cu, /* Ped density */
+        0x019D00CCu,              /* Scenario ped density */
+        0x019CFFACu, 0x019CFFB0u  /* Random & parked car density */
+    };
+    for (size_t i = 0; i < sizeof(kMultAddrs) / sizeof(kMultAddrs[0]); ++i) {
+        if (qa_mem_writable(kMultAddrs[i], 4u)) {
+            wrss(GVA(kMultAddrs[i]), density_mult);
+        }
+    }
+    if (density_mult <= 0.01f) {
+        if (qa_mem_writable(0x01AF0E80u + 0x1Cu, 4u)) wr32(GVA(0x01AF0E80u + 0x1Cu), 0u);
+        if (qa_mem_writable(0x01AF128Cu + 0x1Cu, 4u)) wr32(GVA(0x01AF128Cu + 0x1Cu), 0u);
+        if (qa_mem_writable(0x02246DBCu + 0x1Cu, 4u)) wr32(GVA(0x02246DBCu + 0x1Cu), 0u);
+    } else if (density_mult > 1.01f) {
+        if (qa_mem_writable(0x01AF0E80u + 0x1Cu, 4u) && rd32(GVA(0x01AF0E80u + 0x1Cu)) < 65u) {
+            wr32(GVA(0x01AF0E80u + 0x1Cu), 65u);
+        }
+        if (qa_mem_writable(0x02246DBCu + 0x1Cu, 4u) && rd32(GVA(0x02246DBCu + 0x1Cu)) < 65u) {
+            wr32(GVA(0x02246DBCu + 0x1Cu), 65u);
+        }
+    }
+}
+
+static void rgsc_qa_pin_ped_xy_heading_north(uint32_t ped_va, float target_x, float target_y) {
+    if (!qa_mem_readable(ped_va + 0x20u, 4u)) {
+        return;
+    }
+    const uint32_t mat_va = rd32(GVA(ped_va + 0x20u));
+    if (mat_va >= 0x00400000u && qa_mem_writable(mat_va, 0x3Cu)) {
+        wrss(GVA(mat_va + 0x00u), 1.0f);
+        wrss(GVA(mat_va + 0x04u), 0.0f);
+        wrss(GVA(mat_va + 0x08u), 0.0f);
+        wrss(GVA(mat_va + 0x10u), 0.0f);
+        wrss(GVA(mat_va + 0x14u), 1.0f);
+        wrss(GVA(mat_va + 0x18u), 0.0f);
+        wrss(GVA(mat_va + 0x20u), 0.0f);
+        wrss(GVA(mat_va + 0x24u), 0.0f);
+        wrss(GVA(mat_va + 0x28u), 1.0f);
+        wrss(GVA(mat_va + 0x30u), target_x);
+        wrss(GVA(mat_va + 0x34u), target_y);
+    } else if (qa_mem_writable(ped_va + 0x10u, 8u)) {
+        wrss(GVA(ped_va + 0x10u), target_x);
+        wrss(GVA(ped_va + 0x14u), target_y);
+    }
+}
+
 static int g_qa_outdoor_steady = 0;
 int gta4_qa_is_outdoor_steady(void) {
     return __atomic_load_n(&g_qa_outdoor_steady, __ATOMIC_ACQUIRE);
@@ -950,6 +1002,7 @@ int gta4_qa_is_outdoor_steady(void) {
 static void rgsc_qa_tick_scene_warp(CPU *c, uint32_t cur_frame) {
     static int      s_qa_parsed = 0;
     static int      s_qa_enabled = 0;
+    static int      s_lock_camera = 0;
     static char     s_qa_name[64] = "";
     static float    s_target_x = 0.0f, s_target_y = 0.0f, s_target_z = 0.0f;
     static uint32_t s_hour = 21u, s_minute = 30u, s_weather = 0u;
@@ -1019,11 +1072,14 @@ static void rgsc_qa_tick_scene_warp(CPU *c, uint32_t cur_frame) {
         if (dm && dm[0]) {
             float v = strtof(dm, NULL);
             if (isfinite(v)) {
-                if (v < 0.5f) v = 0.5f;
+                if (v < 0.0f) v = 0.0f;
                 if (v > 4.0f) v = 4.0f;
                 s_density_mult = v;
             }
         }
+        const char *lc = getenv("GTA4_QA_LOCK_CAMERA");
+        s_lock_camera = (lc && lc[0] && strcmp(lc, "0") != 0 &&
+                         strcasecmp(lc, "false") != 0) ? 1 : 0;
     }
     if (!s_qa_enabled) return;
 
@@ -1031,20 +1087,13 @@ static void rgsc_qa_tick_scene_warp(CPU *c, uint32_t cur_frame) {
     if (cur_frame != 0u && cur_frame == s_qa_last_frame) return;
     s_qa_last_frame = cur_frame;
 
-    /* Per-tick density, clock & weather keep-alive once warped */
+    /* Apply density override before AND after warp so LoadScene spawns 0 traffic when mult=0.0 */
+    rgsc_qa_apply_density_override(s_density_mult);
+
+    /* Per-tick clock & weather keep-alive once warped */
     if (s_qa_warp_stage >= 1) {
-        if (fabsf(s_density_mult - 1.0f) > 0.01f) {
-            static const uint32_t kMultAddrs[] = {
-                0x019C2354u, 0x019C234Cu, /* Ped density */
-                0x019D00CCu,              /* Scenario ped density */
-                0x019CFFACu, 0x019CFFB0u  /* Random & parked car density */
-            };
-            for (size_t i = 0; i < sizeof(kMultAddrs) / sizeof(kMultAddrs[0]); ++i) {
-                if (qa_mem_writable(kMultAddrs[i], 4u)) {
-                    wrss(GVA(kMultAddrs[i]), s_density_mult);
-                }
-            }
-        }
+        if (qa_mem_writable(0x01C25848u, 4u)) wr32(GVA(0x01C25848u), s_hour);
+        if (qa_mem_writable(0x01C2584Cu, 4u)) wr32(GVA(0x01C2584Cu), s_minute);
         if (qa_mem_writable(0x01C25854u, 4u)) wr32(GVA(0x01C25854u), s_hour);
         if (qa_mem_writable(0x01C25858u, 4u)) wr32(GVA(0x01C25858u), s_minute);
         if (qa_mem_writable(0x01C6DE80u, 4u)) wr32(GVA(0x01C6DE80u), s_weather);
@@ -1109,17 +1158,13 @@ static void rgsc_qa_tick_scene_warp(CPU *c, uint32_t cur_frame) {
         if (qa_mem_writable(0x01C6DE84u, 4u)) wr32(GVA(0x01C6DE84u), s_weather);
         if (qa_mem_writable(0x01C6DE88u, 4u)) wr32(GVA(0x01C6DE88u), s_weather);
         if (qa_mem_writable(0x01C6DE94u, 4u)) wrss(GVA(0x01C6DE94u), 0.0f);
-        if (fabsf(s_density_mult - 1.0f) > 0.01f) {
-            if (qa_mem_writable(0x01AF0E80u + 0x1Cu, 4u) && rd32(GVA(0x01AF0E80u + 0x1Cu)) < 65u) {
-                wr32(GVA(0x01AF0E80u + 0x1Cu), 65u);
-            }
-            if (qa_mem_writable(0x02246DBCu + 0x1Cu, 4u) && rd32(GVA(0x02246DBCu + 0x1Cu)) < 65u) {
-                wr32(GVA(0x02246DBCu + 0x1Cu), 65u);
-            }
-        }
+        rgsc_qa_apply_density_override(s_density_mult);
 
         /* 1. Detach from safehouse interior room */
         rgsc_qa_invoke_clear_room(c, ped_handle);
+
+        /* Pause 2s present-stall watchdog solely across synchronous cross-island scene streaming */
+        gta4_fr_set_paused(1);
 
         /* 2. Stream target scene */
         gta4_lifted_fn fn_load_scene = gta4_dispatch_lookup(0x015479E0u);
@@ -1147,6 +1192,8 @@ static void rgsc_qa_tick_scene_warp(CPU *c, uint32_t cur_frame) {
             rgsc_cpu_restore(c, &saved);
         }
 
+        gta4_fr_set_paused(0);
+
         /* 4. Teleport player CPed outdoors, clear interior portal association, and orient camera level North */
         rgsc_qa_invoke_teleport(c, ped_va, s_target_x, s_target_y, s_target_z);
         rgsc_qa_invoke_clear_room(c, ped_handle);
@@ -1155,10 +1202,10 @@ static void rgsc_qa_tick_scene_warp(CPU *c, uint32_t cur_frame) {
 
         fprintf(stderr,
                 "[rgsc/QA] Scene warp complete: scene='%s' pos=(%.1f,%.1f,%.1f) "
-                "clock=%02u:%02u weather=%u mult=%.2f ped=0x%08X handle=0x%08X "
+                "clock=%02u:%02u weather=%u mult=%.2f lock_cam=%d ped=0x%08X handle=0x%08X "
                 "fdraws=%u attempt=%d frame=#%u\n",
                 s_qa_name, s_target_x, s_target_y, s_target_z,
-                s_hour, s_minute, s_weather, s_density_mult,
+                s_hour, s_minute, s_weather, s_density_mult, s_lock_camera,
                 ped_va, ped_handle, fdraws, s_qa_warp_attempts, cur_frame);
         fflush(stderr);
     } else if (s_qa_warp_stage == 1) {
@@ -1178,6 +1225,7 @@ static void rgsc_qa_tick_scene_warp(CPU *c, uint32_t cur_frame) {
         if (pz < (s_target_z - 3.0f) && s_qa_post_ticks < 600u) {
             s_qa_settle_ticks = 0u;
             if ((s_qa_post_ticks % 20u) == 0u) {
+                gta4_fr_set_paused(1);
                 gta4_lifted_fn fn_req_col = gta4_dispatch_lookup(0x01547C20u);
                 if (fn_req_col) {
                     rgsc_cpu_saved_t saved;
@@ -1189,11 +1237,15 @@ static void rgsc_qa_tick_scene_warp(CPU *c, uint32_t cur_frame) {
                     fn_req_col(c);
                     rgsc_cpu_restore(c, &saved);
                 }
+                gta4_fr_set_paused(0);
                 rgsc_qa_invoke_teleport(c, ped_va, s_target_x, s_target_y, s_target_z + 1.0f);
             }
             return;
         }
-        if (s_qa_post_ticks == 60u || s_qa_post_ticks == 300u || s_qa_post_ticks == 900u) {
+        if (s_lock_camera) {
+            rgsc_qa_pin_ped_xy_heading_north(ped_va, s_target_x, s_target_y);
+            rgsc_qa_orient_camera_level(c, ped_va);
+        } else if (s_qa_post_ticks == 60u || s_qa_post_ticks == 300u || s_qa_post_ticks == 900u) {
             rgsc_qa_orient_camera_level(c, ped_va);
         }
         if (++s_qa_settle_ticks < 1800u && s_qa_post_ticks < 1980u) {
@@ -1207,6 +1259,10 @@ static void rgsc_qa_tick_scene_warp(CPU *c, uint32_t cur_frame) {
                 s_qa_name, px, py, pz, fdraws, cur_frame);
         fflush(stderr);
     } else if (s_qa_warp_stage == 2) {
+        if (s_lock_camera) {
+            rgsc_qa_pin_ped_xy_heading_north(ped_va, s_target_x, s_target_y);
+            rgsc_qa_orient_camera_level(c, ped_va);
+        }
         if (++s_qa_guard_ticks >= 90u) {
             s_qa_guard_ticks = 0u;
             float px = 0.0f, py = 0.0f, pz = 0.0f;

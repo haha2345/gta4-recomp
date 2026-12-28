@@ -264,6 +264,7 @@ def audit_fdm_pool(ops_src: str) -> Tuple[bool, Dict[str, Any]]:
     legacy_globals = re.findall(r"\bg_fdm_(?:img|mem|view|layout|target_w|target_h)\b", ops_src)
     ensure_slot_fn = _extract_function_body(ops_src, "static FdmPoolSlot *ensure_fdm_bucket_slot(")
     retire_slot_fn = _extract_function_body(ops_src, "static void retire_fdm_pool_slot(")
+    destroy_pool_fn = _extract_function_body(ops_src, "static void destroy_fdm_pool_after_idle()")
     flush_fn = _extract_function_body(ops_src, "static void flush_pending_uploads() {")
     rp_fn = _extract_function_body(ops_src, "static bool begin_render_pass_for_current(")
     fused_fn = _extract_function_body(ops_src, "static bool begin_fused_gbuf_pass(")
@@ -281,6 +282,11 @@ def audit_fdm_pool(ops_src: str) -> Tuple[bool, Dict[str, Any]]:
     independent_layout_ptr = (
         "fup.fdm_layout_ptr = &slot.layout;" in ensure_slot_fn
         and "lp = up.fdm_layout_ptr;" in flush_fn
+    )
+    reset_upload_prune_and_live_guard = (
+        "u.is_fdm" in destroy_pool_fn
+        and "g_pending_img_uploads.erase(" in destroy_pool_fn
+        and "fs.img != up.image" in flush_fn
     )
     # Eviction inside ensure_fdm_bucket_slot must retire via retire_fdm_pool_slot (3-frame deferred), never DestroyImageView
     deferred_eviction_only = (
@@ -307,6 +313,7 @@ def audit_fdm_pool(ops_src: str) -> Tuple[bool, Dict[str, Any]]:
         and preserves_95x60_grid
         and center_aligned_active
         and independent_layout_ptr
+        and reset_upload_prune_and_live_guard
         and deferred_eviction_only
         and unfused_blockers_lifted
         and cross_size_fused_excluded
@@ -316,6 +323,7 @@ def audit_fdm_pool(ops_src: str) -> Tuple[bool, Dict[str, Any]]:
         "preserves_95x60_grid": preserves_95x60_grid,
         "center_aligned_active": center_aligned_active,
         "independent_layout_ptr": independent_layout_ptr,
+        "reset_upload_prune_and_live_guard": reset_upload_prune_and_live_guard,
         "deferred_eviction_only": deferred_eviction_only,
         "unfused_blockers_lifted": unfused_blockers_lifted,
         "cross_size_fused_excluded": cross_size_fused_excluded,

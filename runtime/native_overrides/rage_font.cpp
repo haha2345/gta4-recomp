@@ -12,6 +12,7 @@
  */
 #include "native_overrides.h"
 #include "../core/dispatch.h"
+#include "../core/gta4_symbols.h"
 #include "../core/mem.h"
 
 #include <algorithm>
@@ -1455,38 +1456,115 @@ static inline bool is_cfont_zero_width_tag(const char *tag) {
     return (strncmp(tag, "HC_", 3) == 0 || strncmp(tag, "HUD_COLOUR_", 11) == 0);
 }
 
+static inline bool is_cfont_suspect_poison_u16(uint16_t c0) {
+    return (c0 >= 0xD800u && c0 <= 0xDFFFu) ||
+           c0 == 0xFFFEu || c0 == 0xFFFFu ||
+           c0 == 0xCDCDu || c0 == 0xFDFDu || c0 == 0xFEEEu ||
+           c0 == 0xEEEEu || c0 == 0xCCCCu || c0 == 0xABABu;
+}
+
+static inline bool scrub_cfont_uninit_poison_at(uint32_t va) {
+    if (va < 0x00010000u || va > 0xEFFFFFFEu || !gta4_va_readable(va, 2u)) {
+        return true;
+    }
+    const uint16_t c0 = rd16(va);
+    bool is_poison = (c0 >= 0xD800u && c0 <= 0xDFFFu) || c0 == 0xFFFEu || c0 == 0xFFFFu;
+    if (!is_poison &&
+        (c0 == 0xCDCDu || c0 == 0xFDFDu || c0 == 0xFEEEu ||
+         c0 == 0xEEEEu || c0 == 0xCCCCu || c0 == 0xABABu)) {
+        is_poison = (!gta4_va_readable(va, 4u) || rd16(va + 2u) == c0);
+    }
+    if (is_poison) {
+        if (gta4_va_writable(va, 2u)) {
+            wr16(va, 0u);
+        }
+        return true;
+    }
+    return false;
+}
+
+/*
+ * Verifies that tilde_va ('~' = 0x007E or 0x807E) starts a balanced printable-ASCII
+ * GXT control token (~r~, ~PAD_A~, ~BLIP_52~, etc.). If unclosed or followed by
+ * non-ASCII dialogue text (e.g. Chinese "喂~" or "50~100"), heals writable guest
+ * RAM in place to fullwidth '～' (0xFF5E) or '-' (0x002D) so L_012B22A0 / L_012B3A30
+ * never enter L_012B0B50's unbounded scan past NUL.
+ */
+static bool validate_or_heal_cfont_tilde_tag(uint32_t tilde_va, char *out_tag,
+                                             size_t out_tag_cap, uint32_t *out_closing_va) {
+    if (out_tag && out_tag_cap > 0u) {
+        out_tag[0] = '\0';
+    }
+    uint32_t q_va = tilde_va + 2u;
+    size_t tlen = 0u;
+    bool closed = false;
+    for (int k = 0; k < 48; ++k) {
+        if (!gta4_va_readable(q_va, 2u)) {
+            break;
+        }
+        const uint16_t uc = rd16(q_va);
+        if (uc == 0x007Eu || uc == 0x807Eu) {
+            if (k > 0) {
+                closed = true;
+            }
+            break;
+        }
+        if (uc < 0x0020u || uc > 0x007Du) {
+            break;
+        }
+        if (out_tag && tlen + 1u < out_tag_cap) {
+            out_tag[tlen++] = static_cast<char>(uc);
+        }
+        q_va += 2u;
+    }
+    if (out_tag && out_tag_cap > 0u) {
+        out_tag[tlen] = '\0';
+    }
+    if (closed) {
+        if (out_closing_va) {
+            *out_closing_va = q_va;
+        }
+        return true;
+    }
+    if (gta4_va_writable(tilde_va, 2u)) {
+        const uint16_t repl =
+            (gta4_font_is_ready() && gta4_font_lookup_utf16(0xFF5Eu) != GTA4_FONT_INVALID_SLOT)
+                ? 0xFF5Eu
+                : 0x002Du;
+        wr16(tilde_va, repl);
+    }
+    return false;
+}
+
 static uint32_t cfont_find_next_word_end_va(uint32_t s_va) {
-    if (!s_va) return 0u;
+    if (!s_va || s_va < 0x00010000u || s_va > 0xEFFFFFFEu || !gta4_va_readable(s_va, 2u)) {
+        return s_va;
+    }
 
     uint16_t c0 = rd16(s_va);
+    if (__builtin_expect(is_cfont_suspect_poison_u16(c0), 0) && scrub_cfont_uninit_poison_at(s_va)) {
+        return s_va;
+    }
     if (c0 == 0u || c0 == 0x0020u || c0 == 0x000Au) {
         return s_va;
     }
 
     uint32_t p_va = s_va;
     for (int t = 0; t < 16; ++t) {
+        if (!gta4_va_readable(p_va, 2u)) {
+            return p_va;
+        }
         uint16_t tc = rd16(p_va);
         if (tc != 0x007Eu && tc != 0x807Eu) break;
 
-        uint32_t q_va = p_va + 2u;
         char tag[48];
-        size_t tlen = 0u;
-        bool closed = false;
-        for (int k = 0; k < 48; ++k) {
-            uint16_t uc = rd16(q_va);
-            if (uc == 0u) break;
-            if (uc == 0x007Eu || uc == 0x807Eu) {
-                closed = true;
+        uint32_t q_va = p_va;
+        if (!validate_or_heal_cfont_tilde_tag(p_va, tag, sizeof(tag), &q_va)) {
+            /* If writable, p_va is now '～' or '-'; fall through to measure/advance it! */
+            uint16_t healed = rd16(p_va);
+            if (healed != 0x007Eu && healed != 0x807Eu) {
                 break;
             }
-            if (tlen + 1u < sizeof(tag)) {
-                tag[tlen++] = (uc < 0x80u) ? static_cast<char>(uc) : '?';
-            }
-            q_va += 2u;
-        }
-        tag[tlen] = '\0';
-
-        if (!closed) {
             return (p_va == s_va) ? s_va : p_va;
         }
 
@@ -1499,7 +1577,13 @@ static uint32_t cfont_find_next_word_end_va(uint32_t s_va) {
         return (p_va == s_va) ? tag_end : p_va;
     }
 
+    if (!gta4_va_readable(p_va, 2u)) {
+        return p_va;
+    }
     uint16_t ch = rd16(p_va);
+    if (__builtin_expect(is_cfont_suspect_poison_u16(ch), 0) && scrub_cfont_uninit_poison_at(p_va)) {
+        return p_va;
+    }
     if (ch == 0u || ch == 0x0020u || ch == 0x000Au) {
         return p_va;
     }
@@ -1537,7 +1621,13 @@ static uint32_t cfont_find_next_word_end_va(uint32_t s_va) {
     }
 
     for (int k = 0; k < 256; ++k) {
+        if (__builtin_expect((p_va & 0xFFFu) == 0u, 0) && !gta4_va_readable(p_va, 2u)) {
+            break;
+        }
         uint16_t nxt = rd16(p_va);
+        if (__builtin_expect(is_cfont_suspect_poison_u16(nxt), 0) && scrub_cfont_uninit_poison_at(p_va)) {
+            break;
+        }
         if (nxt == 0u || nxt == 0x0020u || nxt == 0x000Au ||
             nxt == 0x007Eu || nxt == 0x807Eu) {
             break;
@@ -1683,7 +1773,13 @@ void gta4_native_CFont_GetStringWidth(CPU *c) {
     uint32_t str_va      = rd32(c->esp + 4u);
     uint8_t  measure_all = static_cast<uint8_t>(rd32(c->esp + 8u));
 
-    if (!str_va) {
+    if (!str_va || str_va < 0x00010000u || str_va > 0xEFFFFFFEu || !gta4_va_readable(str_va, 2u)) {
+        fpush(c, 0.0);
+        c->esp += 4u;
+        return;
+    }
+    if (__builtin_expect(is_cfont_suspect_poison_u16(rd16(str_va)), 0) &&
+        scrub_cfont_uninit_poison_at(str_va)) {
         fpush(c, 0.0);
         c->esp += 4u;
         return;
@@ -1692,13 +1788,31 @@ void gta4_native_CFont_GetStringWidth(CPU *c) {
     uint32_t slot = cfont_get_active_slot(c);
 
     if (measure_all != 0u) {
+        bool has_cjk = false;
         for (uint32_t i = 0u; i < 2048u; ++i) {
-            uint16_t ch = rd16(str_va + i * 2u);
-            if (ch == 0u) break;
-            if (is_cjk_codepoint_u16(ch)) {
-                wr8(GVA(0x01B2BF18u + slot * 0x48u + 0x44u), 1u);
+            const uint32_t cur_va = str_va + i * 2u;
+            if (!gta4_va_readable(cur_va, 2u)) break;
+            uint16_t ch = rd16(cur_va);
+            if (__builtin_expect(is_cfont_suspect_poison_u16(ch), 0) &&
+                scrub_cfont_uninit_poison_at(cur_va)) {
                 break;
             }
+            if (ch == 0u) break;
+            if (ch == 0x007Eu || ch == 0x807Eu) {
+                uint32_t closing_va = cur_va;
+                if (validate_or_heal_cfont_tilde_tag(cur_va, nullptr, 0u, &closing_va) &&
+                    closing_va > cur_va) {
+                    i += (closing_va - cur_va) >> 1;
+                    continue;
+                }
+                ch = rd16(cur_va);
+            }
+            if (is_cjk_codepoint_u16(ch)) {
+                has_cjk = true;
+            }
+        }
+        if (has_cjk) {
+            wr8(GVA(0x01B2BF18u + slot * 0x48u + 0x44u), 1u);
         }
         if (L_012AC1E0_orig) {
             L_012AC1E0_orig(c);

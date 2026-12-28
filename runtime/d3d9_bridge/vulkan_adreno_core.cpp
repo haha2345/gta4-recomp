@@ -122,10 +122,44 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL vvl_debug_utils_cb(
 
     const bool is_sync = (std::strncmp(id_name, "SYNC-", 5) == 0) ||
                          (std::strstr(msg, "SYNC-HAZARD-") != nullptr);
+    auto should_log_dedup = [&](uint64_t global_cnt, uint32_t *out_uniq_idx, uint32_t *out_id_cnt) -> bool {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        const char *key_s = (id_name && id_name[0]) ? id_name : msg;
+        for (size_t i = 0u; key_s[i] != '\0' && i < 96u; ++i) {
+            h ^= static_cast<uint8_t>(key_s[i]);
+            h *= 0x100000001b3ULL;
+        }
+        if (h == 0ull) h = 1ull;
+        std::lock_guard<std::mutex> lk(ctx->vvl_log_mtx);
+        uint32_t slot = static_cast<uint32_t>(h) & (kVvlSeenIdSlots - 1u);
+        for (uint32_t p = 0u; p < kVvlSeenIdSlots; ++p) {
+            if (ctx->vvl_seen_hashes[slot] == 0ull) {
+                ctx->vvl_seen_hashes[slot] = h;
+                ctx->vvl_seen_counts[slot] = 1u;
+                ++ctx->vvl_unique_ids;
+                *out_uniq_idx = ctx->vvl_unique_ids;
+                *out_id_cnt = 1u;
+                return true;
+            }
+            if (ctx->vvl_seen_hashes[slot] == h) {
+                const uint32_t c = ++ctx->vvl_seen_counts[slot];
+                *out_uniq_idx = slot + 1u;
+                *out_id_cnt = c;
+                return (c <= 4u) || (global_cnt <= 16u);
+            }
+            slot = (slot + 1u) & (kVvlSeenIdSlots - 1u);
+        }
+        *out_uniq_idx = kVvlSeenIdSlots;
+        *out_id_cnt = static_cast<uint32_t>(global_cnt);
+        return global_cnt <= 32u;
+    };
+
     if (is_sync) {
         const uint64_t sc = ctx->stat_vvl_sync_hazards.fetch_add(1u, std::memory_order_relaxed) + 1u;
-        if (sc <= 32u) {
-            VK_LOGE("[VK_VVL_SYNC] #%llu id=%s msg=%s", static_cast<unsigned long long>(sc), id_name, msg);
+        uint32_t u_idx = 0u, id_cnt = 0u;
+        if (should_log_dedup(sc, &u_idx, &id_cnt)) {
+            VK_LOGE("[VK_VVL_SYNC] #%llu (u=%u n=%u) id=%s msg=%s",
+                    static_cast<unsigned long long>(sc), u_idx, id_cnt, id_name, msg);
         }
         return VK_FALSE;
     }
@@ -136,8 +170,10 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL vvl_debug_utils_cb(
         std::strncmp(id_name, "UNASSIGNED-", 11) == 0;
     if (is_vuid_or_err) {
         const uint64_t ec = ctx->stat_vvl_errors.fetch_add(1u, std::memory_order_relaxed) + 1u;
-        if (ec <= 32u) {
-            VK_LOGE("[VK_VVL_ERR] #%llu id=%s msg=%s", static_cast<unsigned long long>(ec), id_name, msg);
+        uint32_t u_idx = 0u, id_cnt = 0u;
+        if (should_log_dedup(ec, &u_idx, &id_cnt)) {
+            VK_LOGE("[VK_VVL_ERR] #%llu (u=%u n=%u) id=%s msg=%s",
+                    static_cast<unsigned long long>(ec), u_idx, id_cnt, id_name, msg);
         }
     }
     return VK_FALSE;
@@ -1911,6 +1947,15 @@ bool VkAdrenoContext::init_frame_slices() {
             return false;
         }
     }
+    VkSemaphoreCreateInfo asci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, nullptr, 0};
+    for (uint32_t k = 0; k < kAcquireSemSlots; ++k) {
+        acq_sem_inflight_slot[k] = -1;
+        acq_sem_unsubmitted[k] = false;
+        if (vk.CreateSemaphore(device, &asci, nullptr, &acq_sem_pool[k]) != VK_SUCCESS) {
+            return false;
+        }
+    }
+    acq_sem_cursor = 0u;
     return true;
 }
 
@@ -3413,6 +3458,16 @@ void VkAdrenoContext::recreate_frame_acquire_semaphores() {
         }
         vk.CreateSemaphore(device, &sci, nullptr, &f.render_done_sem);
     }
+    for (uint32_t k = 0; k < kAcquireSemSlots; ++k) {
+        if (acq_sem_pool[k]) {
+            vk.DestroySemaphore(device, acq_sem_pool[k], nullptr);
+            acq_sem_pool[k] = VK_NULL_HANDLE;
+        }
+        vk.CreateSemaphore(device, &sci, nullptr, &acq_sem_pool[k]);
+        acq_sem_inflight_slot[k] = -1;
+        acq_sem_unsubmitted[k] = false;
+    }
+    acq_sem_cursor = 0u;
 }
 
 bool VkAdrenoContext::create_or_recreate_swapchain(void *native_win, uint32_t req_w, uint32_t req_h) {
@@ -3455,11 +3510,59 @@ bool VkAdrenoContext::create_or_recreate_swapchain(void *native_win, uint32_t re
     if (cap_r != VK_SUCCESS) {
         return false;
     }
+    uint32_t fcnt = 0u;
+    VkFormat chosen_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+    VkColorSpaceKHR chosen_cs = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    if (vk.GetPhysicalDeviceSurfaceFormatsKHR) {
+        vk.GetPhysicalDeviceSurfaceFormatsKHR(phys_dev, sc.surface, &fcnt, nullptr);
+        std::vector<VkSurfaceFormatKHR> fmts(fcnt);
+        if (fcnt > 0u) vk.GetPhysicalDeviceSurfaceFormatsKHR(phys_dev, sc.surface, &fcnt, fmts.data());
+        if (!fmts.empty() && fmts[0].format != VK_FORMAT_UNDEFINED) {
+            chosen_fmt = fmts[0].format;
+            chosen_cs = fmts[0].colorSpace;
+            for (const auto &sf : fmts) {
+                if (sf.format == VK_FORMAT_R8G8B8A8_UNORM &&
+                    sf.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+                    chosen_fmt = sf.format;
+                    chosen_cs = sf.colorSpace;
+                    break;
+                }
+            }
+            if (chosen_fmt != VK_FORMAT_R8G8B8A8_UNORM) {
+                for (const auto &sf : fmts) {
+                    if (sf.format == VK_FORMAT_R8G8B8A8_UNORM) {
+                        chosen_fmt = sf.format;
+                        chosen_cs = sf.colorSpace;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     uint32_t img_cnt = std::max(scaps.minImageCount, 4u);
     if (scaps.maxImageCount > 0u) img_cnt = std::min(img_cnt, scaps.maxImageCount);
     VkExtent2D ext = scaps.currentExtent;
     if (ext.width == UINT32_MAX || ext.height == UINT32_MAX) {
-        ext.width = req_w; ext.height = req_h;
+        ext.width = std::clamp(req_w ? req_w : 3040u, scaps.minImageExtent.width, scaps.maxImageExtent.width);
+        ext.height = std::clamp(req_h ? req_h : 1904u, scaps.minImageExtent.height, scaps.maxImageExtent.height);
+    }
+
+    /* Respect surface-advertised compositeAlpha (TB323FU Android ANativeWindow supports
+     * VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR only -> prevents VUID-VkSwapchainCreateInfoKHR-compositeAlpha-01280). */
+    VkCompositeAlphaFlagBitsKHR alpha_bit = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    if (!(scaps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)) {
+        const VkCompositeAlphaFlagBitsKHR fallbacks[] = {
+            VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
+            VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
+            VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR,
+        };
+        for (VkCompositeAlphaFlagBitsKHR fb : fallbacks) {
+            if (scaps.supportedCompositeAlpha & fb) {
+                alpha_bit = fb;
+                break;
+            }
+        }
     }
 
     VkSwapchainKHR old_sc = sc.swapchain;
@@ -3467,8 +3570,8 @@ bool VkAdrenoContext::create_or_recreate_swapchain(void *native_win, uint32_t re
     swci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
     swci.surface = sc.surface;
     swci.minImageCount = img_cnt;
-    swci.imageFormat = VK_FORMAT_R8G8B8A8_UNORM;
-    swci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    swci.imageFormat = chosen_fmt;
+    swci.imageColorSpace = chosen_cs;
     swci.imageExtent = ext;
     swci.imageArrayLayers = 1u;
     swci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -3479,7 +3582,7 @@ bool VkAdrenoContext::create_or_recreate_swapchain(void *native_win, uint32_t re
     swci.preTransform = (scaps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
         ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
         : scaps.currentTransform;
-    swci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    swci.compositeAlpha = alpha_bit;
     swci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
     swci.clipped = VK_TRUE;
     swci.oldSwapchain = old_sc;
@@ -3822,6 +3925,14 @@ void VkAdrenoContext::shutdown() {
             spv_disk_map.clear();
             spv_appended_keys.clear();
             spv_pending_wal_keys.clear();
+        }
+        for (uint32_t k = 0; k < kAcquireSemSlots; ++k) {
+            if (acq_sem_pool[k]) {
+                vk.DestroySemaphore(device, acq_sem_pool[k], nullptr);
+                acq_sem_pool[k] = VK_NULL_HANDLE;
+            }
+            acq_sem_inflight_slot[k] = -1;
+            acq_sem_unsubmitted[k] = false;
         }
         for (auto &f : frames) {
             destroy_linear_ring(&f.frame_ring);

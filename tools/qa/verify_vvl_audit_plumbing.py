@@ -91,6 +91,62 @@ def audit_feedback_scratch_hazards(ops_source: str) -> Dict[str, Any]:
             if re.search(r"ro_ds_mask\s*\|=", ov_body):
                 hazards.append("fb_override_sets_ro_ds_mask")
 
+    # 6. VUID-09555 / VUID-01181 guard: begin_render_pass_for_current must emit img_barrier ONLY AFTER
+    # the active-pass reuse return (`if (same)`) and final `end_render_pass();`.
+    brp_m = re.search(
+        r"static\s+bool\s+begin_render_pass_for_current\s*\([^)]*\)\s*\{(.*?)\n\}",
+        code,
+        flags=re.DOTALL,
+    )
+    if not brp_m:
+        hazards.append("missing_begin_render_pass_for_current")
+    else:
+        brp_body = brp_m.group(1)
+        same_m = re.search(r"if\s*\(\s*same\s*\)", brp_body)
+        if not same_m:
+            hazards.append("missing_same_pass_reuse_check")
+        else:
+            pre_same = brp_body[: same_m.start()]
+            post_same = brp_body[same_m.end() :]
+            if "img_barrier(" in pre_same:
+                hazards.append("img_barrier_inside_active_render_pass_before_same_check_09555_01181")
+            end_pos = post_same.find("end_render_pass();")
+            bar_pos = post_same.find("img_barrier(")
+            if end_pos < 0 or (bar_pos >= 0 and bar_pos < end_pos):
+                hazards.append("img_barrier_before_end_render_pass_09555_01181")
+
+    # 7. VUID-01779 guard: acquire_sc_if_needed must call ensure_frame_recording() before AcquireNextImageKHR.
+    acq_m = re.search(
+        r"static\s+bool\s+acquire_sc_if_needed\s*\(\s*\)\s*\{(.*?)\n\}",
+        code,
+        flags=re.DOTALL,
+    )
+    if not acq_m:
+        hazards.append("missing_acquire_sc_if_needed")
+    else:
+        acq_body = acq_m.group(1)
+        ens_pos = acq_body.find("ensure_frame_recording();")
+        ani_pos = acq_body.find("AcquireNextImageKHR(")
+        if ens_pos < 0 or ani_pos < 0 or ens_pos >= ani_pos:
+            hazards.append("acquire_next_image_before_ensure_frame_recording_01779")
+
+    # 8. 3D SyncVal WAW discard guard: map_src(VK_IMAGE_LAYOUT_UNDEFINED) in img_barrier must include write access.
+    ib_m = re.search(
+        r"static\s+void\s+img_barrier\s*\([^)]*\)\s*\{(.*?)\n\}",
+        code,
+        flags=re.DOTALL,
+    )
+    if not ib_m:
+        hazards.append("missing_img_barrier")
+    else:
+        undef_m = re.search(
+            r"case\s+static_cast<int32_t>\(VK_IMAGE_LAYOUT_UNDEFINED\)\s*:(.*?)break;",
+            ib_m.group(1),
+            flags=re.DOTALL,
+        )
+        if not undef_m or "VK_ACCESS_2_MEMORY_WRITE_BIT" not in undef_m.group(1):
+            hazards.append("undef_layout_transition_missing_write_access_waw_sync")
+
     return {
         "feedback_ro_ds_hazard_sites": len(hazards),
         "hazards": hazards,
@@ -210,6 +266,22 @@ def run_self_tests(repo_root: pathlib.Path, ops_source: str, core_source: str, h
     )
     if mut_core_no_layer_enum == core_source or audit_vvl_core_plumbing(mut_core_no_layer_enum, header_source)["core_plumbing_ok"]:
         mutation_failures.append("mut5_missing_layer_ext_enum_not_caught")
+
+    mut6 = ops_source.replace(
+        "ac = VK_ACCESS_2_MEMORY_WRITE_BIT;",
+        "ac = 0ull;",
+        1,
+    )
+    if mut6 == ops_source or audit_feedback_scratch_hazards(mut6)["feedback_ro_ds_hazard_sites"] == 0:
+        mutation_failures.append("mut6_undef_layout_waw_sync_not_caught")
+
+    mut7 = ops_source.replace(
+        "    if (g_sc_acquired) return true;\n    /* Wait on current frame slice fence BEFORE acquiring WSI semaphore (fixes VUID-01779). */\n    ensure_frame_recording();",
+        "    if (g_sc_acquired) return true;",
+        1,
+    )
+    if mut7 == ops_source or audit_feedback_scratch_hazards(mut7)["feedback_ro_ds_hazard_sites"] == 0:
+        mutation_failures.append("mut7_acquire_sem_fence_order_01779_not_caught")
 
     # --- Behavioral shard runner VVL parser tests ---
     parser_cases: List[Dict[str, Any]] = []

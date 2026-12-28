@@ -45,6 +45,7 @@
     "preserves_95x60_grid": true,
     "center_aligned_active": true,
     "independent_layout_ptr": true,
+    "reset_upload_prune_and_live_guard": true,
     "deferred_eviction_only": true,
     "unfused_blockers_lifted": true,
     "cross_size_fused_excluded": true
