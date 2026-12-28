@@ -31,6 +31,18 @@ if str(SCRIPT_DIR) not in sys.path:
 import gates_lib as gl  # noqa: E402
 
 
+_PHASE_VERSION_CODE: Dict[str, int] = {
+    "B": 3,
+    "C": 4,
+}
+
+
+def _expected_version_code(phase: str) -> int:
+    if phase in _PHASE_VERSION_CODE:
+        return _PHASE_VERSION_CODE[phase]
+    return 4 if gl.phase_rank(phase) >= gl.phase_rank("C") else 3
+
+
 def _is_nonbool_int(val: Any) -> bool:
     return not isinstance(val, bool) and isinstance(val, int)
 
@@ -130,7 +142,7 @@ def run_l0_section(
     with tempfile.TemporaryDirectory(prefix="gta4_l0_") as td:
         out_p = pathlib.Path(td) / "l0.json"
         proc = subprocess.run(
-            ["bash", str(l0_script), "--repo-root", str(repo_root), "--phase", phase if phase in ("0", "A", "B") else "A", "--json", str(out_p)],
+            ["bash", str(l0_script), "--repo-root", str(repo_root), "--phase", phase if phase in ("0", "A", "B", "C") else "A", "--json", str(out_p)],
             capture_output=True,
             text=True,
         )
@@ -781,7 +793,7 @@ def run_l1_section(
         neon_chk = _eval_neon_check(repo_root, game_dir, neon_json_override)
         metal_chk = _eval_metal_boot_check(repo_root, game_dir, metal_boot_json_override)
         bolt_chk = _eval_bolt_check(repo_root, env_info, bolt_json_override)
-        apk_chk = _eval_apk_check(repo_root, env_info, 3, apk_json_override)
+        apk_chk = _eval_apk_check(repo_root, env_info, _expected_version_code(phase), apk_json_override)
         checks.extend([neon_chk, metal_chk, bolt_chk, apk_chk])
 
         neon_pass = neon_chk["status"] == gl.STATUS_PASS

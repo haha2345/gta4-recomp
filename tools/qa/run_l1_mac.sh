@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # tools/qa/run_l1_mac.sh
 #
-# Phase B (MB.5.2 / D-B7) zero-fake-PASS L0/L1 Mac gate runner wrapper.
-# Executes tools/qa/run_mac_gates.py --levels L0,L1 --phase B and optionally
+# Zero-fake-PASS L0/L1 Mac gate runner wrapper for Phase B (MB.5.2) & Phase C (MC.4.2).
+# Executes tools/qa/run_mac_gates.py --levels L0,L1 --phase <B|C> and optionally
 # tools/qa/run_gate_fault_injection.py, emitting a combined JSON report matching
-# phaseB-registry MB.5.2 assertions.
+# the active phase registry assertions.
+# Note: run_gate_fault_injection.py does not accept --phase yet; MC.4.2 extends it
+# to >=42 negative + >=8 positive cases, and this wrapper fails closed for C until then.
 #
 # Pure macOS /bin/bash 3.2 & BSD userland compatible.
 
@@ -12,11 +14,20 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+PHASE="B"
 WITH_FI=0
 JSON_OUT=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --phase)
+            if [[ $# -lt 2 ]]; then
+                echo "[ERROR] --phase requires B or C" >&2
+                exit 2
+            fi
+            PHASE="$2"
+            shift 2
+            ;;
         --with-fault-injection)
             WITH_FI=1
             shift
@@ -38,7 +49,7 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         -h|--help)
-            echo "Usage: $(basename "$0") [--with-fault-injection] [--repo-root <dir>] [--json <output.json>]"
+            echo "Usage: $(basename "$0") [--phase <B|C>] [--with-fault-injection] [--repo-root <dir>] [--json <output.json>]"
             exit 0
             ;;
         *)
@@ -47,6 +58,14 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+case "$PHASE" in
+    B|C) ;;
+    *)
+        echo "[ERROR] Unsupported --phase '$PHASE' (expected B or C)" >&2
+        exit 2
+        ;;
+esac
 
 # shellcheck disable=SC1090
 source "$REPO_ROOT/tools/android/_env.sh"
@@ -66,7 +85,7 @@ FI_JSON="$TMP_DIR/fault_injection.json"
 MAC_RC=0
 if python3 "$REPO_ROOT/tools/qa/run_mac_gates.py" \
     --levels L0,L1 \
-    --phase B \
+    --phase "$PHASE" \
     --repo-root "$REPO_ROOT" \
     --game-dir "$GTA4_GAME_DIR" \
     --json "$MAC_JSON"; then
@@ -85,7 +104,7 @@ if [[ "$WITH_FI" -eq 1 ]]; then
     fi
 fi
 
-python3 - "$MAC_JSON" "$MAC_RC" "$WITH_FI" "$FI_JSON" "$FI_RC" "$JSON_OUT" "$REPO_ROOT" <<'PYEOF'
+python3 - "$MAC_JSON" "$MAC_RC" "$WITH_FI" "$FI_JSON" "$FI_RC" "$JSON_OUT" "$REPO_ROOT" "$PHASE" <<'PYEOF'
 import json
 import pathlib
 import sys
@@ -97,6 +116,7 @@ fi_path = pathlib.Path(sys.argv[4])
 fi_rc = int(sys.argv[5])
 json_out = sys.argv[6]
 repo_root = pathlib.Path(sys.argv[7]).resolve()
+phase = sys.argv[8]
 
 mac_data = json.loads(mac_path.read_text(encoding="utf-8")) if mac_path.is_file() else {}
 fi_data = json.loads(fi_path.read_text(encoding="utf-8")) if (with_fi and fi_path.is_file()) else None
@@ -119,6 +139,9 @@ else:
     fault_cases_total = 0
     pos_controls_ok = False
 
+min_fi_cases = 42 if phase == "C" else 34
+milestone = "MC.4.2" if phase == "C" else "MB.5.2"
+
 mac_ok = (
     mac_rc == 0
     and mac_data.get("status") == "PASS"
@@ -128,13 +151,13 @@ mac_ok = (
     and bolt_ok
     and apk_ok
 )
-fi_ok = (not with_fi) or (fi_rc == 0 and all_caught and fault_cases_total >= 34 and pos_controls_ok)
+fi_ok = (not with_fi) or (fi_rc == 0 and all_caught and fault_cases_total >= min_fi_cases and pos_controls_ok)
 overall_pass = mac_ok and fi_ok
 
 report = {
     "schema_version": "2.1.0",
-    "milestone": "MB.5.2",
-    "phase": "B",
+    "milestone": milestone,
+    "phase": phase,
     "pass": overall_pass,
     "mac_gates_exit_code": mac_rc,
     "mac_gates_status": mac_data.get("status", "ERROR"),
@@ -162,9 +185,9 @@ if json_out:
     out_p.write_text(rendered + "\n", encoding="utf-8")
 
 print(
-    f"[L1-MAC] pass={overall_pass} mac_rc={mac_rc} smoke={smoke_passed} "
+    f"[L1-MAC] phase={phase} pass={overall_pass} mac_rc={mac_rc} smoke={smoke_passed} "
     f"pending_b={pending_b_count} neon={neon_ok} metal={metal_ok} "
-    f"bolt={bolt_ok} apk={apk_ok} fi_total={fault_cases_total} "
+    f"bolt={bolt_ok} apk={apk_ok} fi_total={fault_cases_total}/{min_fi_cases} "
     f"all_caught={all_caught} pos_ok={pos_controls_ok}"
 )
 
