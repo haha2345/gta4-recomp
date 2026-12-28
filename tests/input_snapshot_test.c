@@ -15,20 +15,26 @@ int gta4_mem_query(uint32_t va, uint32_t *base, uint32_t *size, int *prot) {
 static atomic_int started, done;
 
 static void *produce(void *unused) {
-    (void)unused;
+    int touch = unused != NULL;
     while (!atomic_load(&started)) {}
     for (int i = 1; i <= 100000; ++i)
-        gta4_input_inject_pad_button(0, 4, i & 1);
+        if (touch)
+            gta4_input_touch_set((i & 1) ? GTA4_XINPUT_LEFT_SHOULDER : 0, 0, 0, 0, 0, 0, 0);
+        else
+            gta4_input_inject_pad_button(0, 4, i & 1);
     atomic_store(&done, 1);
     return NULL;
 }
 
-int main(void) {
+static int check_lane(int touch) {
+    atomic_store(&started, 0);
+    atomic_store(&done, 0);
+    gta4_input_set_touch_active(touch);
     gta4_xinput_state_t initial, state;
     gta4_input_inject_pad_button(0, 4, 0);
     assert(gta4_sdl_get_xinput_state(0, &initial));
     pthread_t writer;
-    int rc = pthread_create(&writer, NULL, produce, NULL);
+    int rc = pthread_create(&writer, NULL, produce, touch ? &touch : NULL);
     if (rc) return 1;
     atomic_store(&started, 1);
     do {
@@ -40,5 +46,10 @@ int main(void) {
     assert(gta4_sdl_get_xinput_state(0, &state));
     assert(state.packet_number - initial.packet_number == 100000u);
     assert(!(state.buttons & GTA4_XINPUT_LEFT_SHOULDER));
-    puts("Injected XInput snapshot: PASS");
+    return 0;
+}
+
+int main(void) {
+    if (check_lane(0) || check_lane(1)) return 1;
+    puts("Injected and touch XInput snapshots: PASS");
 }
