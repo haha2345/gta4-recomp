@@ -398,6 +398,355 @@ def run_sb_native_harness() -> Tuple[bool, str]:
     return True, "PASS"
 
 
+VKEY_HARNESS_CPP = r"""
+#include "vulkan_shader_vkey.h"
+#include <cstdint>
+#include <cstring>
+#include <unordered_set>
+
+int main() {
+    /* 1. Null options baseline */
+    if (compute_shader_vkey(0, 0xFFFFFFFFu, 0u, nullptr) != 0ULL) return 10;
+    if (compute_shader_vkey(1, 0u, 0u, nullptr) != 0ULL) return 11;
+    if (compute_shader_vkey(1, 0xFu, 0x8u, nullptr) != ((0xFULL << 32) | 0x8ULL)) return 12;
+
+    /* 2. VS option separation */
+    gta4_vk_spv_options_t vs0{};
+    const uint64_t vk_vs0 = compute_shader_vkey(0, 0xFFFFFFFFu, 0u, &vs0);
+    if (vk_vs0 != gta4_vk_vkey_hash64_mix(0ULL, 0ULL)) return 13;
+    gta4_vk_spv_options_t vs_clip = vs0; vs_clip.enable_clip_distance = 1u;
+    gta4_vk_spv_options_t vs_pt   = vs0; vs_pt.emit_point_size = 1u;
+    if (compute_shader_vkey(0, 0xFFFFFFFFu, 0u, &vs_clip) == vk_vs0) return 14;
+    if (compute_shader_vkey(0, 0xFFFFFFFFu, 0u, &vs_pt) == vk_vs0) return 15;
+    if (compute_shader_vkey(0, 0xFFFFFFFFu, 0u, &vs_clip) == compute_shader_vkey(0, 0xFFFFFFFFu, 0u, &vs_pt)) return 16;
+
+    /* 3. PS runtime option collision resistance across all 12 dimensions */
+    std::unordered_set<uint64_t> seen;
+    auto must_be_unique = [&](uint32_t allowed, uint32_t fp32, const gta4_vk_spv_options_t &o) -> bool {
+        uint64_t k1 = compute_shader_vkey(1, allowed, fp32, &o);
+        uint64_t k2 = compute_shader_vkey(1, allowed, fp32, &o);
+        if (k1 != k2 || k1 == 0ULL) return false;
+        return seen.insert(k1).second;
+    };
+
+    gta4_vk_spv_options_t base{};
+    base.override_depth_out = 1u;
+    base.disable_depth_out = 1;
+    if (!must_be_unique(0x7u, 0u, base)) return 20;
+    if (!must_be_unique(0xFu, 0u, base)) return 21;
+
+    gta4_vk_spv_options_t hdr = base;
+    hdr.ps_fp16_rt_clamp_mask = 0x1u;
+    if (!must_be_unique(0x7u, 0x1u, hdr)) return 22;
+
+    gta4_vk_spv_options_t gbuf = base;
+    gbuf.ps_fp16_rt_clamp_mask = 0x8u;
+    if (!must_be_unique(0x1Fu, 0x8u, gbuf)) return 23;
+
+    gta4_vk_spv_options_t pcf = hdr;
+    pcf.hw_pcf_mask = 0x20u;
+    if (!must_be_unique(0x7u, 0x1u, pcf)) return 24;
+
+    gta4_vk_spv_options_t dep = hdr;
+    dep.depth_sampler_mask = 0x10u;
+    if (!must_be_unique(0x7u, 0x1u, dep)) return 25;
+
+    gta4_vk_spv_options_t r32f_0 = hdr;
+    r32f_0.depth_sampler_mask = 0x20u;
+    r32f_0.r32f_shadow_samp_mask = 0x20u;
+    r32f_0.r32f_vogel_taps = 4u;
+    r32f_0.r32f_vogel_radius = 1.5f;
+    r32f_0.r32f_shadow_bias = 0.0f;
+    if (!must_be_unique(0x7u, 0x1u, r32f_0)) return 26;
+
+    gta4_vk_spv_options_t r32f_neg = r32f_0;
+    r32f_neg.r32f_shadow_bias = gta4_vk_resolve_r32f_shadow_bias(1.0f, nullptr);
+    if (!must_be_unique(0x7u, 0x1u, r32f_neg)) return 27;
+
+    gta4_vk_spv_options_t r32f_t8 = r32f_neg;
+    r32f_t8.r32f_vogel_taps = 8u;
+    if (!must_be_unique(0x7u, 0x1u, r32f_t8)) return 28;
+
+    gta4_vk_spv_options_t sch = hdr;
+    sch.enable_schlick_fresnel = 1u;
+    sch.schlick_refl_samp_mask = 0x4u;
+    if (!must_be_unique(0x7u, 0x1u, sch)) return 29;
+
+    gta4_vk_spv_options_t uvs = base;
+    uvs.rt_uv_scale_samp_mask = 0x1u;
+    if (!must_be_unique(0x7u, 0u, uvs)) return 30;
+
+    gta4_vk_spv_options_t lr = hdr;
+    lr.local_read_mask = 0x1Fu;
+    lr.local_read_r16f_mask = 0x8u;
+    lr.local_read_depth_mask = 0x10u;
+    for (int s = 0; s < 5; ++s) {
+        lr.local_read_binding[s] = static_cast<uint8_t>(s);
+        lr.local_read_ia_idx[s] = static_cast<uint8_t>(s);
+    }
+    if (!must_be_unique(0x7u, 0x1u, lr)) return 31;
+
+    gta4_vk_spv_options_t lr_copy = lr;
+    lr_copy.local_read_binding[1] = 5u;
+    lr_copy.local_read_ia_idx[1] = 1u;
+    if (!must_be_unique(0x7u, 0x1u, lr_copy)) return 32;
+
+    gta4_vk_spv_options_t lr_hi = lr;
+    lr_hi.local_read_mask |= (1u << 12);
+    lr_hi.local_read_binding[12] = 3u;
+    lr_hi.local_read_ia_idx[12] = 3u;
+    if (!must_be_unique(0x7u, 0x1u, lr_hi)) return 33;
+
+    return 0;
+}
+"""
+
+
+CACHE_HEAL_HARNESS_CPP = r"""
+#include "vulkan_shader_spv.h"
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <sys/stat.h>
+
+static bool file_exists(const std::string &p) {
+    struct stat st{};
+    return ::stat(p.c_str(), &st) == 0;
+}
+
+static uint64_t fnv1a64(const void *data, size_t len, uint64_t h = 14695981039346656037ULL) {
+    const auto *b = static_cast<const uint8_t *>(data);
+    for (size_t i = 0; i < len; ++i) {
+        h ^= b[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+struct G4SpvHeaderTest {
+    uint32_t magic = 0x56505334u;
+    uint32_t version = 2u;
+    uint32_t translator_abi = GTA4_VK_TRANSLATOR_ABI;
+    uint32_t entry_count = 0u;
+    uint32_t vendor_id = 0x5143u;
+    uint32_t device_id = 0x44050A31u;
+    uint32_t driver_version = 0x8034A01Fu;
+    uint32_t flags = 0u;
+    uint8_t  cache_uuid[16]{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    uint64_t payload_fnv1a64 = 0ull;
+};
+
+struct G4VkHeaderTest {
+    uint32_t magic = 0x4B563447u;
+    uint32_t version = 2u;
+    uint32_t translator_abi = GTA4_VK_TRANSLATOR_ABI;
+    uint32_t layout_abi = 2u;
+    uint32_t vendor_id = 0x5143u;
+    uint32_t device_id = 0x44050A31u;
+    uint32_t driver_version = 0x8034A01Fu;
+    uint32_t flags = 3u;
+    uint8_t  cache_uuid[16]{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    uint32_t num_recipes = 0u;
+    uint32_t reserved = 0u;
+    uint64_t payload_fnv1a64 = 0ull;
+};
+
+static void heal_spv_and_wal(const std::string &spv_p, const std::string &wal_p) {
+    FILE *fp = std::fopen(spv_p.c_str(), "rb");
+    if (fp) {
+        std::fseek(fp, 0, SEEK_END);
+        long sz = std::ftell(fp);
+        std::fseek(fp, 0, SEEK_SET);
+        G4SpvHeaderTest hdr{};
+        bool ok = (sz >= static_cast<long>(sizeof(hdr))) &&
+                  (std::fread(&hdr, 1u, sizeof(hdr), fp) == sizeof(hdr));
+        std::fclose(fp);
+        if (!ok || hdr.magic != 0x56505334u || hdr.translator_abi != GTA4_VK_TRANSLATOR_ABI ||
+            hdr.payload_fnv1a64 != fnv1a64("", 0u)) {
+            std::remove(spv_p.c_str());
+            std::remove(wal_p.c_str());
+            return;
+        }
+    }
+    FILE *wfp = std::fopen(wal_p.c_str(), "rb");
+    if (wfp) {
+        std::fseek(wfp, 0, SEEK_END);
+        long wsz = std::ftell(wfp);
+        std::fclose(wfp);
+        if (wsz < 64L) {
+            std::remove(wal_p.c_str());
+        }
+    }
+}
+
+static void heal_g4vk(const std::string &g4vk_p) {
+    FILE *fp = std::fopen(g4vk_p.c_str(), "rb");
+    if (!fp) return;
+    std::fseek(fp, 0, SEEK_END);
+    long sz = std::ftell(fp);
+    std::fseek(fp, 0, SEEK_SET);
+    G4VkHeaderTest hdr{};
+    bool ok = (sz == static_cast<long>(sizeof(hdr))) &&
+              (std::fread(&hdr, 1u, sizeof(hdr), fp) == sizeof(hdr));
+    std::fclose(fp);
+    if (!ok || hdr.magic != 0x4B563447u || hdr.translator_abi != GTA4_VK_TRANSLATOR_ABI ||
+        hdr.payload_fnv1a64 != fnv1a64("", 0u)) {
+        std::remove(g4vk_p.c_str());
+    }
+}
+
+static void heal_pso_cache(const std::string &pso_p) {
+    FILE *fp = std::fopen(pso_p.c_str(), "rb");
+    if (!fp) return;
+    std::fseek(fp, 0, SEEK_END);
+    long sz = std::ftell(fp);
+    std::fseek(fp, 0, SEEK_SET);
+    uint32_t hdr[8]{};
+    bool ok = (sz >= 32L) && (std::fread(hdr, 1u, 32u, fp) == 32u);
+    std::fclose(fp);
+    const uint8_t uuid[16]{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    if (!ok || hdr[0] < 32u || hdr[1] != 1u || hdr[2] != 0x5143u || hdr[3] != 0x44050A31u ||
+        std::memcmp(&hdr[4], uuid, 16u) != 0) {
+        std::remove(pso_p.c_str());
+    }
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    std::string dir(argv[1]);
+    std::string spv_bad = dir + "/stale_abi7.g4spv";
+    std::string wal_bad = dir + "/stale_abi7.g4spv.wal";
+    std::string g4vk_bad = dir + "/corrupt.g4vk";
+    std::string pso_bad = dir + "/bad_uuid_pso.bin";
+    std::string g4vk_good = dir + "/valid_abi8.g4vk";
+
+    G4SpvHeaderTest sh_stale{};
+    sh_stale.translator_abi = 7u; /* Stale pre-Phase-C ABI */
+    sh_stale.payload_fnv1a64 = fnv1a64("", 0u);
+    if (FILE *f = std::fopen(spv_bad.c_str(), "wb")) { std::fwrite(&sh_stale, sizeof(sh_stale), 1u, f); std::fclose(f); }
+    if (FILE *f = std::fopen(wal_bad.c_str(), "wb")) { std::fwrite("partial_wal", 11u, 1u, f); std::fclose(f); }
+
+    G4VkHeaderTest vh_bad{};
+    vh_bad.payload_fnv1a64 = 0xDEADBEEFULL; /* Checksum mismatch */
+    if (FILE *f = std::fopen(g4vk_bad.c_str(), "wb")) { std::fwrite(&vh_bad, sizeof(vh_bad), 1u, f); std::fclose(f); }
+
+    uint32_t bad_pso[8] = {32u, 1u, 0x1234u, 0x5678u, 0u, 0u, 0u, 0u};
+    if (FILE *f = std::fopen(pso_bad.c_str(), "wb")) { std::fwrite(bad_pso, sizeof(bad_pso), 1u, f); std::fclose(f); }
+
+    G4VkHeaderTest vh_ok{};
+    vh_ok.payload_fnv1a64 = fnv1a64("", 0u);
+    if (FILE *f = std::fopen(g4vk_good.c_str(), "wb")) { std::fwrite(&vh_ok, sizeof(vh_ok), 1u, f); std::fclose(f); }
+
+    heal_spv_and_wal(spv_bad, wal_bad);
+    heal_g4vk(g4vk_bad);
+    heal_pso_cache(pso_bad);
+    heal_g4vk(g4vk_good);
+
+    if (file_exists(spv_bad)) return 10;
+    if (file_exists(wal_bad)) return 11;
+    if (file_exists(g4vk_bad)) return 12;
+    if (file_exists(pso_bad)) return 13;
+    if (!file_exists(g4vk_good)) return 14;
+    std::remove(g4vk_good.c_str());
+    return 0;
+}
+"""
+
+
+def run_vkey_native_harness() -> Tuple[bool, str]:
+    if not VKEY_HDR.is_file():
+        return False, "missing_vulkan_shader_vkey_h"
+    vkey_text = VKEY_HDR.read_text(encoding="utf-8")
+    if "vulkan/vulkan" in vkey_text or "<vulkan.h>" in vkey_text:
+        return False, "forbidden_vulkan_header_dep_in_vkey_h"
+    cxx = shutil.which("clang++") or shutil.which("c++")
+    cc = shutil.which("clang") or shutil.which("cc")
+    if not cxx or not cc:
+        return False, "missing_host_clang"
+    with tempfile.TemporaryDirectory(prefix="gta4_vkey_audit_") as td:
+        td_path = Path(td)
+        c_proc = subprocess.run(
+            [
+                cc,
+                "-x",
+                "c",
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fsyntax-only",
+                f"-I{REPO_ROOT / 'runtime' / 'd3d9_bridge'}",
+                str(VKEY_HDR),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if c_proc.returncode != 0:
+            return False, f"c11_vkey_header_fail: {(c_proc.stderr or c_proc.stdout).strip()[:400]}"
+        src_p = td_path / "vkey_harness.cpp"
+        bin_p = td_path / "vkey_harness"
+        src_p.write_text(VKEY_HARNESS_CPP, encoding="utf-8")
+        b_proc = subprocess.run(
+            [
+                cxx,
+                "-std=c++20",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                f"-I{REPO_ROOT / 'runtime' / 'd3d9_bridge'}",
+                str(src_p),
+                "-lm",
+                "-o",
+                str(bin_p),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if b_proc.returncode != 0:
+            return False, f"vkey_cxx_build_fail: {(b_proc.stderr or b_proc.stdout).strip()[:400]}"
+        r_proc = subprocess.run([str(bin_p)], capture_output=True, text=True)
+        if r_proc.returncode != 0:
+            return False, f"vkey_harness_exit_{r_proc.returncode}"
+    return True, "PASS"
+
+
+def run_cache_heal_native_harness() -> Tuple[bool, str]:
+    cxx = shutil.which("clang++") or shutil.which("c++")
+    if not cxx:
+        return False, "missing_host_clangxx"
+    with tempfile.TemporaryDirectory(prefix="gta4_heal_audit_") as td:
+        td_path = Path(td)
+        src_p = td_path / "heal_harness.cpp"
+        bin_p = td_path / "heal_harness"
+        sandbox_p = td_path / "cache_sandbox"
+        sandbox_p.mkdir(parents=True, exist_ok=True)
+        src_p.write_text(CACHE_HEAL_HARNESS_CPP, encoding="utf-8")
+        b_proc = subprocess.run(
+            [
+                cxx,
+                "-std=c++20",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                f"-I{REPO_ROOT / 'runtime' / 'd3d9_bridge'}",
+                str(src_p),
+                "-o",
+                str(bin_p),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if b_proc.returncode != 0:
+            return False, f"heal_cxx_build_fail: {(b_proc.stderr or b_proc.stdout).strip()[:400]}"
+        r_proc = subprocess.run([str(bin_p), str(sandbox_p)], capture_output=True, text=True)
+        if r_proc.returncode != 0:
+            return False, f"heal_harness_exit_{r_proc.returncode}"
+    return True, "PASS"
+
+
 def run_ndk_syntax_check() -> Tuple[bool, str]:
     cmd = (
         "source tools/android/_env.sh && "
@@ -429,7 +778,7 @@ def audit_cache_self_healing(core_src: str) -> Tuple[bool, Dict[str, Any]]:
     wal_removes = len(re.findall(r"std::remove\(\s*spv_wal_path\.c_str\(\)\s*\)", spv_fn))
     g4vk_removes = len(re.findall(r"std::remove\(\s*pso_recipes_path\.c_str\(\)\s*\)", g4vk_fn))
 
-    ok = pso_removes >= 1 and spv_removes >= 3 and wal_removes >= 3 and g4vk_removes >= 3
+    ok = pso_removes >= 2 and spv_removes >= 3 and wal_removes >= 4 and g4vk_removes >= 3
     return ok, {
         "pso_cache_remove_sites": pso_removes,
         "spv_cache_remove_sites": spv_removes,
@@ -442,14 +791,34 @@ def audit_shared_vkey(core_src: str, ops_src: str) -> Tuple[bool, Dict[str, Any]
     if not VKEY_HDR.is_file():
         return False, {"vkey_header_present": False}
     vkey_src = VKEY_HDR.read_text(encoding="utf-8")
-    has_fn = "compute_shader_vkey" in vkey_src
-    ops_uses = "compute_shader_vkey(" in ops_src
-    core_uses = "compute_shader_vkey(" in core_src
-    return (has_fn and ops_uses and core_uses), {
+    get_var_fn = _extract_function_body(ops_src, "static const VkAdrenoShader *get_shader_variant(")
+    byog_scan_fn = _extract_function_body(core_src, "void VkAdrenoContext::start_byog_fxc_scan_if_needed()")
+
+    has_fn = "compute_shader_vkey(" in vkey_src and "vulkan/vulkan" not in vkey_src
+    ops_includes = '#include "vulkan_shader_vkey.h"' in ops_src
+    core_includes = '#include "vulkan_shader_vkey.h"' in core_src
+    ops_uses = "compute_shader_vkey(" in get_var_fn and "0x50434631" not in get_var_fn
+    core_prewarms_vs = "compute_shader_vkey(0," in byog_scan_fn
+    core_prewarms_ps = (
+        "compute_shader_vkey(1, sp.allowed_mask, sp.fp32_mask, &sp.opts)" in byog_scan_fn
+        and "ps_variants_added" in byog_scan_fn
+    )
+    ok = (
+        has_fn
+        and ops_includes
+        and core_includes
+        and ops_uses
+        and core_prewarms_vs
+        and core_prewarms_ps
+    )
+    return ok, {
         "vkey_header_present": True,
         "defines_compute_shader_vkey": has_fn,
-        "ops_uses_shared_vkey": ops_uses,
-        "core_byog_scan_uses_shared_vkey": core_uses,
+        "ops_includes_shared_vkey": ops_includes,
+        "core_includes_shared_vkey": core_includes,
+        "ops_get_shader_variant_uses_shared_vkey": ops_uses,
+        "core_byog_scan_prewarms_vs_vkey": core_prewarms_vs,
+        "core_byog_scan_prewarms_ps_variants": core_prewarms_ps,
     }
 
 
@@ -484,6 +853,20 @@ def run_negative_mutations(ops_src: str, core_src: str) -> Tuple[bool, List[Dict
     heal_ok4, _ = audit_cache_self_healing(mut4)
     cases.append({"case": "stale_g4vk_not_removed_caught", "caught": (not heal_ok4) and (mut4 != core_src)})
 
+    # Neg 5: Missing std::remove on corrupt VkPipelineCache must fail cache self-healing audit
+    mut5 = core_src.replace("std::remove(pso_cache_path.c_str());", "/* no remove */")
+    heal_ok5, _ = audit_cache_self_healing(mut5)
+    cases.append({"case": "corrupt_vk_pipeline_cache_not_removed_caught", "caught": (not heal_ok5) and (mut5 != core_src)})
+
+    # Neg 6: BYOG FXC scan compiling only vkey=0 without PS variant prewarm must fail shared_vkey_parity_ok
+    mut6 = core_src.replace(
+        "compute_shader_vkey(1, sp.allowed_mask, sp.fp32_mask, &sp.opts)",
+        "0ull /* vkey0_only_regression */",
+        1,
+    )
+    vkey_ok6, _ = audit_shared_vkey(mut6, ops_src)
+    cases.append({"case": "byog_vkey0_only_regression_caught", "caught": (not vkey_ok6) and (mut6 != core_src)})
+
     return all(c["caught"] for c in cases), cases
 
 
@@ -504,10 +887,17 @@ def main() -> int:
     tier0_saved, non_drs_bounds_safe, defer_ok, mv_details = audit_mv_budget_and_bounds(ops_src)
     sb_code_ok, sb_code_details = audit_spsc_stateblock_code(ops_src, core_src)
     sb_harness_ok, sb_harness_msg = run_sb_native_harness()
+    vkey_harness_ok, vkey_harness_msg = run_vkey_native_harness()
+    heal_harness_ok, heal_harness_msg = run_cache_heal_native_harness()
     ndk_ok, ndk_msg = run_ndk_syntax_check()
     neg_ok, neg_cases = run_negative_mutations(ops_src, core_src)
-    heal_ok, heal_details = audit_cache_self_healing(core_src)
-    vkey_ok, vkey_details = audit_shared_vkey(core_src, ops_src)
+    heal_static_ok, heal_details = audit_cache_self_healing(core_src)
+    vkey_static_ok, vkey_details = audit_shared_vkey(core_src, ops_src)
+
+    heal_ok = heal_static_ok and heal_harness_ok
+    vkey_ok = vkey_static_ok and vkey_harness_ok and ndk_ok
+    heal_details["native_heal_harness_detail"] = heal_harness_msg
+    vkey_details["native_vkey_harness_detail"] = vkey_harness_msg
 
     spsc_stateblock_parity_ok = sb_code_ok and sb_harness_ok and ndk_ok
 

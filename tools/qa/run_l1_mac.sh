@@ -3,10 +3,8 @@
 #
 # Zero-fake-PASS L0/L1 Mac gate runner wrapper for Phase B (MB.5.2) & Phase C (MC.4.2).
 # Executes tools/qa/run_mac_gates.py --levels L0,L1 --phase <B|C> and optionally
-# tools/qa/run_gate_fault_injection.py, emitting a combined JSON report matching
-# the active phase registry assertions.
-# Note: run_gate_fault_injection.py does not accept --phase yet; MC.4.2 extends it
-# to >=42 negative + >=8 positive cases, and this wrapper fails closed for C until then.
+# tools/qa/run_gate_fault_injection.py --phase <B|C>, emitting a combined JSON
+# report matching the active phase registry assertions.
 #
 # Pure macOS /bin/bash 3.2 & BSD userland compatible.
 
@@ -97,6 +95,7 @@ fi
 FI_RC=0
 if [[ "$WITH_FI" -eq 1 ]]; then
     if python3 "$REPO_ROOT/tools/qa/run_gate_fault_injection.py" \
+        --phase "$PHASE" \
         --json "$FI_JSON"; then
         FI_RC=0
     else

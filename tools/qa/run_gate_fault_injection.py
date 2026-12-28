@@ -3,8 +3,9 @@
 tools/qa/run_gate_fault_injection.py
 
 Bidirectional zero-fake-PASS gate verification harness:
-  - 36 real sandboxed fault-injection cases (L0:8, L1:4, L1_B:9, FR:3, L2:7, Trilogy:2, Vault:3)
-  - 7 clean positive-control cases (1 per gate family)
+  - >=48 real sandboxed fault-injection cases (L0:8, L1:4, L1_B:9, FR:3, L2:7,
+    Trilogy:2, Vault:3, L1_C:6, PHASE_C:8)
+  - >=9 clean positive-control cases (1 per gate family)
 
 Calls the REAL repository gate scripts inside isolated TemporaryDirectory()
 sandboxes. Builds all test hazard strings from short fragments so tracked
@@ -29,10 +30,17 @@ REPO_ROOT = SCRIPT_DIR.parents[1]
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import audit_fusionfix_parity as aff  # noqa: E402
+import audit_g4vk_cache as agc  # noqa: E402
+import audit_shadow_striping as ass  # noqa: E402
+import audit_tbdr_fdm_contract as atf  # noqa: E402
 import img_compare as ic  # noqa: E402
+import mac_y700_shard_runner as sr  # noqa: E402
 import userdata_vault_manifest as uvm  # noqa: E402
+import verify_phase_completion as vpc  # noqa: E402
 
 REAL_GATES = REPO_ROOT / "docs" / "y700_gates_v2.json"
+REAL_PHASE_C_PLAN = REPO_ROOT / "docs" / "phases" / "PHASEC_实施方案与里程碑清单.md"
 L0_SCRIPT = REPO_ROOT / "tools" / "qa" / "run_l0_ci.sh"
 MAC_GATES_SCRIPT = REPO_ROOT / "tools" / "qa" / "run_mac_gates.py"
 SHARD_SCRIPT = REPO_ROOT / "tools" / "qa" / "mac_y700_shard_runner.py"
@@ -143,7 +151,10 @@ def _make_fake_tce_save(path: pathlib.Path, unk8: int) -> None:
     path.write_bytes(bytes(hdr))
 
 
-def run_suite() -> Dict[str, Any]:
+def run_suite(phase: str = "C") -> Dict[str, Any]:
+    phase_norm = phase.strip().upper()
+    if phase_norm not in ("B", "C"):
+        raise ValueError(f"Unsupported phase {phase!r}; expected 'B' or 'C'")
     faults: List[Dict[str, Any]] = []
     positives: List[Dict[str, Any]] = []
 
@@ -526,18 +537,314 @@ def run_suite() -> Dict[str, Any]:
         rc, data = _run_fr("f3", base_hang, jank_missing_bucket)
         rec_fault("FR_F3_JANK_MISSING_BUCKET", "FR", rc != 0 and bool(data and data.get("pass") is False), f"rc={rc}")
 
+    if phase_norm == "C":
+        gates_doc = json.loads(REAL_GATES.read_text(encoding="utf-8"))
+        s00_spec = gates_doc["shards"][0]
+
+        # === 8. L1-Mac Phase C & VVL Shard Parser Positive + 6 Faults ===
+        with tempfile.TemporaryDirectory(prefix="fi_l1c_") as td:
+            d = pathlib.Path(td)
+
+            def _wj(name: str, obj: Dict[str, Any]) -> pathlib.Path:
+                p = d / name
+                p.write_text(json.dumps(obj), encoding="utf-8")
+                return p
+
+            smoke_ok = d / "smoke_86.log"
+            _make_smoke_log(smoke_ok, 86, 86)
+            base_elf_c: Dict[str, Any] = {
+                "sve": 0,
+                "mops": 0,
+                "cssc": 0,
+                "bionic_collisions": 0,
+                "unresolved_weak_L_syms": 0,
+                "aot_orig_count": 120,
+                "crt_runtime_overrides": 5,
+                "rage_fixes_hooks": 18,
+                "build_id_present": True,
+                "build_id_match": True,
+                "pass": True,
+            }
+            base_tso_c: Dict[str, Any] = {
+                "pass": True,
+                "mac_litmus_pass": True,
+                "spin_hoist_pass": True,
+                "strict_tso_sb_iriw_pass": True,
+            }
+            base_fpcr_c: Dict[str, Any] = {
+                "pass": True,
+                "fpcr_host_leak_count": 0,
+                "fpcr_nested_hle_pass": True,
+                "wri_rounding_pass": True,
+                "seh_unwind_pass": True,
+                "xmm_context_roundtrip_pass": True,
+                "safeseh_invalid_rejected": True,
+            }
+            base_neon_c: Dict[str, Any] = {"pass": True, "rc": 0}
+            base_metal_c: Dict[str, Any] = {"pass": True, "rc": 0}
+            base_bolt_c: Dict[str, Any] = {"pass": True, "ndk_llvm_bolt_present": True}
+            base_apk_c: Dict[str, Any] = {
+                "pass": True,
+                "apk_packaging_ready": True,
+                "signature_verified": True,
+                "version_code": 4,
+            }
+
+            def _run_l1c(tag: str, apk_obj: Dict[str, Any]) -> tuple[int, Optional[Dict[str, Any]]]:
+                out = d / f"{tag}.json"
+                proc = subprocess.run(
+                    [
+                        sys.executable, str(MAC_GATES_SCRIPT),
+                        "--levels", "L1", "--phase", "C",
+                        "--gates", str(REAL_GATES),
+                        "--smoke-log", str(smoke_ok), "--smoke-rc", "0",
+                        "--elf-json", str(_wj(f"{tag}_elf.json", base_elf_c)),
+                        "--tso-json", str(_wj(f"{tag}_tso.json", base_tso_c)),
+                        "--fpcr-json", str(_wj(f"{tag}_fpcr.json", base_fpcr_c)),
+                        "--neon-json", str(_wj(f"{tag}_neon.json", base_neon_c)),
+                        "--metal-boot-json", str(_wj(f"{tag}_metal.json", base_metal_c)),
+                        "--bolt-json", str(_wj(f"{tag}_bolt.json", base_bolt_c)),
+                        "--apk-json", str(_wj(f"{tag}_apk.json", apk_obj)),
+                        "--json", str(out),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                data = json.loads(out.read_text(encoding="utf-8")) if out.is_file() else None
+                return proc.returncode, data
+
+            def _eval_vvl(tag: str, text: str) -> Dict[str, Any]:
+                lp = d / f"{tag}.log"
+                lp.write_text(text, encoding="utf-8")
+                return sr.evaluate_y700_shard(shard_spec=s00_spec, gates=gates_doc, log_path=lp, vvl_variant=True)
+
+            rc, data = _run_l1c("pos", base_apk_c)
+            vvl_pos = _eval_vvl(
+                "vvl_pos",
+                "[VK_VVL_AUDIT] phase=shutdown VVL_LAYER_ACTIVE=1 VVL_SYNC_ACTIVE=1 "
+                "DEBUG_UTILS_CALLBACK_COUNT=2 VVL_ERRORS=0 VVL_SYNC_HAZARDS=0 VVL_UNKNOWN_STRUCTS=0\n",
+            )
+            rec_pos(
+                "L1C_POS_CLEAN",
+                "L1_C",
+                rc == 0
+                and bool(data and data["l1"]["status"] == "PASS")
+                and vvl_pos["status"] == "PASS"
+                and vvl_pos["vvl_status"] == "PASS",
+                f"rc={rc} vvl={vvl_pos['vvl_status']}",
+            )
+
+            rc, data = _run_l1c("f1_vc3", {**base_apk_c, "version_code": 3})
+            rec_fault(
+                "L1C_F1_APK_VERSION_CODE_3",
+                "L1_C",
+                rc != 0 and bool(data and data["l1"]["status"] == "FAIL"),
+                f"rc={rc}",
+            )
+
+            vvl_fault_logs = [
+                (
+                    "L1C_F2_VVL_MISSING_SYNC_FIELD",
+                    "[VK_VVL_AUDIT] phase=shutdown VVL_LAYER_ACTIVE=1 VVL_SYNC_ACTIVE=1 "
+                    "DEBUG_UTILS_CALLBACK_COUNT=2 VVL_ERRORS=0 VVL_UNKNOWN_STRUCTS=0\n",
+                ),
+                (
+                    "L1C_F3_VVL_SYNC_ACTIVE_ZERO",
+                    "[VK_VVL_AUDIT] phase=shutdown VVL_LAYER_ACTIVE=1 VVL_SYNC_ACTIVE=0 "
+                    "DEBUG_UTILS_CALLBACK_COUNT=2 VVL_ERRORS=0 VVL_SYNC_HAZARDS=0 VVL_UNKNOWN_STRUCTS=0\n",
+                ),
+                (
+                    "L1C_F4_VVL_ZERO_CALLBACKS",
+                    "[VK_VVL_AUDIT] phase=shutdown VVL_LAYER_ACTIVE=1 VVL_SYNC_ACTIVE=1 "
+                    "DEBUG_UTILS_CALLBACK_COUNT=0 VVL_ERRORS=0 VVL_SYNC_HAZARDS=0 VVL_UNKNOWN_STRUCTS=0\n",
+                ),
+                (
+                    "L1C_F5_VVL_ERROR_NONZERO",
+                    "[VK_VVL_AUDIT] phase=shutdown VVL_LAYER_ACTIVE=1 VVL_SYNC_ACTIVE=1 "
+                    "DEBUG_UTILS_CALLBACK_COUNT=3 VVL_ERRORS=1 VVL_SYNC_HAZARDS=0 VVL_UNKNOWN_STRUCTS=0\n",
+                ),
+                (
+                    "L1C_F6_VVL_UNKNOWN_STRUCT_NONZERO",
+                    "[VK_VVL_AUDIT] phase=shutdown VVL_LAYER_ACTIVE=1 VVL_SYNC_ACTIVE=1 "
+                    "DEBUG_UTILS_CALLBACK_COUNT=3 VVL_ERRORS=0 VVL_SYNC_HAZARDS=0 VVL_UNKNOWN_STRUCTS=1\n",
+                ),
+            ]
+            for cid, log_txt in vvl_fault_logs:
+                vr = _eval_vvl(cid, log_txt)
+                rec_fault(cid, "L1_C", vr["status"] == "FAIL" and vr["vvl_status"] == "FAIL", f"vvl={vr['vvl_status']}")
+
+        # === 9. Phase C Domain Auditors & Plan Verifier Positive + 8 Faults ===
+        with tempfile.TemporaryDirectory(prefix="fi_pc_") as td:
+            d = pathlib.Path(td)
+            hdr_src = (REPO_ROOT / "runtime" / "d3d9_bridge" / "vulkan_adreno_backend.h").read_text(encoding="utf-8")
+            core_src = (REPO_ROOT / "runtime" / "d3d9_bridge" / "vulkan_adreno_core.cpp").read_text(encoding="utf-8")
+            ops_src = (REPO_ROOT / "runtime" / "d3d9_bridge" / "vulkan_adreno_ops.cpp").read_text(encoding="utf-8")
+            shim_src = (REPO_ROOT / "runtime" / "d3d9_bridge" / "d3d9_shim.c").read_text(encoding="utf-8")
+
+            tp_ok, _ = atf.audit_tile_properties_dep(hdr_src, core_src)
+            fdm_ok, _ = atf.audit_fdm_pool(ops_src)
+            bit3_ok, _ = atf.audit_fdm_pso_bit3(ops_src, core_src)
+            mv_saved, mv_bounds, _, _ = agc.audit_mv_budget_and_bounds(ops_src)
+            sb_spsc_ok, _ = agc.audit_spsc_stateblock_code(ops_src, core_src)
+            sh_res = ass.audit_shadow_sources(REPO_ROOT)
+            shim_ok, _ = aff.audit_d3d9_shim_stateblock(shim_src)
+            real_pc_rc, real_pc_rep = vpc.run_audit(
+                plan_path=REAL_PHASE_C_PLAN,
+                gates_path=REAL_GATES,
+                evidence_dir=REPO_ROOT / "docs" / "phases" / "evidence" / "phaseC",
+                repo_root=REPO_ROOT,
+                scope="ALL",
+                strict=False,
+                phase="C",
+            )
+            rec_pos(
+                "PC_POS_CLEAN",
+                "PHASE_C",
+                tp_ok
+                and fdm_ok
+                and bit3_ok
+                and mv_saved >= 19922944
+                and mv_bounds
+                and sb_spsc_ok
+                and sh_res.get("ok") is True
+                and shim_ok
+                and real_pc_rc == 0
+                and bool(real_pc_rep.get("registry_bijection_ok")),
+                f"tp={tp_ok} fdm={fdm_ok} bit3={bit3_ok} mv_saved={mv_saved} sh={sh_res.get('ok')} shim={shim_ok}",
+            )
+
+            # PC_F1: Phase C registry bijection mismatch
+            ev_dir = d / "ev"
+            ev_dir.mkdir()
+            g_tmp = d / "gates.json"
+            g_tmp.write_text(REAL_GATES.read_text(encoding="utf-8"), encoding="utf-8")
+            bad_bij = d / "PHASEC_BIJ.md"
+            bad_bij.write_text(
+                "- [ ] `MC.0.1` [MAC-HOST] item\n\n"
+                "```json phaseC-registry\n"
+                + json.dumps(
+                    {
+                        "MC.0.1": {"tag": "MAC-HOST", "required_files": [], "json_assertions": []},
+                        "MC.9.9": {"tag": "EXIT-GATE", "required_files": [], "json_assertions": []},
+                    }
+                )
+                + "\n```\n",
+                encoding="utf-8",
+            )
+            rc_bij, rep_bij = vpc.run_audit(
+                plan_path=bad_bij, gates_path=g_tmp, evidence_dir=ev_dir, repo_root=d, phase="C"
+            )
+            rec_fault("PC_F1_PLAN_BIJECTION_MISMATCH", "PHASE_C", rc_bij == 1 and not rep_bij["registry_bijection_ok"], f"rc={rc_bij}")
+
+            # PC_F2: MC.6.2 sha256sums.txt tampering
+            proof = ev_dir / "c01.json"
+            proof.write_text('{"total_checkboxes": 15}\n', encoding="utf-8")
+            good_hash = vpc.hashlib.sha256(proof.read_bytes()).hexdigest()
+            (ev_dir / "sha256sums.txt").write_text(f"{good_hash}  ev/c01.json\n", encoding="utf-8")
+            proof.write_text('{"total_checkboxes": 14}\n', encoding="utf-8")
+            plan_sha = d / "PHASEC_SHA.md"
+            plan_sha.write_text(
+                "- [x] `MC.6.2` [EXIT-GATE] sums\n\n"
+                "```json phaseC-registry\n"
+                + json.dumps({"MC.6.2": {"tag": "EXIT-GATE", "required_files": ["ev/sha256sums.txt"], "json_assertions": []}})
+                + "\n```\n",
+                encoding="utf-8",
+            )
+            rc_sha, rep_sha = vpc.run_audit(
+                plan_path=plan_sha, gates_path=g_tmp, evidence_dir=ev_dir, repo_root=d, scope="ALL", strict=True, phase="C"
+            )
+            rec_fault("PC_F2_MC62_SHA256_TAMPER", "PHASE_C", rc_sha == 1 and len(rep_sha["sha256_mismatches"]) == 1, f"rc={rc_sha}")
+
+            # PC_F3: Missing VK_QCOM_tile_properties dependency
+            mut_core_tp = core_src.replace(
+                "avail_ts = avail_tp &&",
+                "avail_ts = true &&",
+                1,
+            )
+            tp_mut_ok, _ = atf.audit_tile_properties_dep(hdr_src, mut_core_tp)
+            rec_fault("PC_F3_TBDR_MISSING_TILE_PROPERTIES", "PHASE_C", (mut_core_tp != core_src) and (not tp_mut_ok), f"mut_ok={tp_mut_ok}")
+
+            # PC_F4: Broken FDM PSO bit3 invariant
+            mut_ops_bit3 = ops_src.replace("(g_rp_has_fdm ? 8u : 0u)", "8u", 1)
+            bit3_mut_ok, _ = atf.audit_fdm_pso_bit3(mut_ops_bit3, core_src)
+            rec_fault("PC_F4_FDM_PSO_BIT3_MISMATCH", "PHASE_C", (mut_ops_bit3 != ops_src) and (not bit3_mut_ok), f"mut_ok={bit3_mut_ok}")
+
+            # PC_F5: SGSRv2 MV budget regression (drop max(tier_cap_w, b3_src_w))
+            mut_ops_mv = ops_src.replace(
+                "const uint32_t mv_w = std::max(tier_cap_w, b3_src_w);",
+                "const uint32_t mv_w = g_alloc_w;",
+                1,
+            )
+            mv_mut_saved, mv_mut_bounds, _, _ = agc.audit_mv_budget_and_bounds(mut_ops_mv)
+            rec_fault(
+                "PC_F5_G4VK_MV_BUDGET_REGRESSION",
+                "PHASE_C",
+                (mut_ops_mv != ops_src) and (mv_mut_saved < 19922944 or not mv_mut_bounds),
+                f"saved={mv_mut_saved} bounds={mv_mut_bounds}",
+            )
+
+            # PC_F6: Raw StateBlock pointer pushed over SPSC
+            mut_ops_sb = ops_src.replace(
+                "spsc_push_pod(VKS_APPLY_SB, 0u, &clone, sizeof(clone));",
+                "spsc_push_pod(VKS_APPLY_SB, 0u, &sb->snap, sizeof(sb->snap));",
+                1,
+            )
+            sb_mut_ok, _ = agc.audit_spsc_stateblock_code(mut_ops_sb, core_src)
+            rec_fault("PC_F6_G4VK_RAW_SPSC_SB_PTR", "PHASE_C", (mut_ops_sb != ops_src) and (not sb_mut_ok), f"mut_ok={sb_mut_ok}")
+
+            # PC_F7: Shadow quality monotonicity broken in temporary repo copy
+            mut_repo = d / "mut_shadow_repo"
+            for rel_copy in (
+                "runtime/rage_fixes/rage_fixes.h",
+                "runtime/rage_fixes/rage_fixes.cpp",
+                "android/app/src/main/cpp/jni_bridge.cpp",
+                "runtime/native_overrides/rage_hotspots_neon.cpp",
+                "runtime/d3d9_bridge/vulkan_shader_spv.h",
+                "runtime/d3d9_bridge/vulkan_shader_spv.cpp",
+                "README.md",
+            ):
+                dst_f = mut_repo / rel_copy
+                dst_f.parent.mkdir(parents=True, exist_ok=True)
+                dst_f.write_text((REPO_ROOT / rel_copy).read_text(encoding="utf-8"), encoding="utf-8")
+            rf_cpp = mut_repo / "runtime/rage_fixes/rage_fixes.cpp"
+            rf_txt = rf_cpp.read_text(encoding="utf-8")
+            rf_mut = rf_txt.replace("gta4_resolve_shadow_quality(", "0 /* dropped */ + (", 1)
+            rf_cpp.write_text(rf_mut, encoding="utf-8")
+            sh_mut_res = ass.audit_shadow_sources(mut_repo)
+            rec_fault(
+                "PC_F7_SHADOW_BROKEN_MONOTONICITY",
+                "PHASE_C",
+                (rf_mut != rf_txt) and (sh_mut_res.get("ok") is False),
+                f"ok={sh_mut_res.get('ok')}",
+            )
+
+            # PC_F8: d3d9_shim.c StateBlock STREAM_FREQ capture regression
+            mut_shim = shim_src.replace("case GTA4_SB_OP_STREAM_FREQ:", "case 0xDEADBEEFu:")
+            shim_mut_ok, _ = aff.audit_d3d9_shim_stateblock(mut_shim)
+            rec_fault(
+                "PC_F8_FUSIONFIX_D3D9_SB_REGRESSION",
+                "PHASE_C",
+                (mut_shim != shim_src) and (not shim_mut_ok),
+                f"mut_ok={shim_mut_ok}",
+            )
+
+    min_faults = 42 if phase_norm == "C" else 34
+    min_pos = 8 if phase_norm == "C" else 7
     caught = sum(1 for f in faults if f["caught"])
     pos_passed = sum(1 for p in positives if p["pass"])
-    all_caught = (caught == len(faults)) and (len(faults) >= 34)
-    all_pos = (pos_passed == len(positives)) and (len(positives) >= 7)
+    all_caught = (caught == len(faults)) and (len(faults) >= min_faults)
+    all_pos = (pos_passed == len(positives)) and (len(positives) >= min_pos)
 
     return {
         "schema_version": "2.1.0",
+        "phase": phase_norm,
         "total": len(faults),
         "caught": caught,
+        "min_faults_required": min_faults,
         "all_caught": all_caught,
         "positive_controls_total": len(positives),
         "positive_controls_passed": pos_passed,
+        "min_positive_controls_required": min_pos,
         "all_positive_controls_passed": all_pos,
         "pass": all_caught and all_pos,
         "faults": faults,
@@ -546,11 +853,12 @@ def run_suite() -> Dict[str, Any]:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Run >=34-fault + >=7-positive-control gate injection suite")
+    parser = argparse.ArgumentParser(description="Run phase-aware fault-injection gate suite (B:>=34/7, C:>=42/8)")
+    parser.add_argument("--phase", default="C", choices=("B", "C"))
     parser.add_argument("--json", dest="json_out", type=pathlib.Path)
     args = parser.parse_args(argv)
 
-    report = run_suite()
+    report = run_suite(phase=args.phase)
     rendered = json.dumps(report, ensure_ascii=False, indent=2)
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)

@@ -17,6 +17,7 @@
 
 #include "vulkan_adreno_backend.h"
 #include "vulkan_sb_snapshot.h"
+#include "vulkan_shader_vkey.h"
 #include "d3d9_api_telem.h"
 #include "dxvk_backend.h"
 #include "rp6_glyphs.h"
@@ -5845,56 +5846,8 @@ static const VkAdrenoShader *get_shader_variant(VkShaderObj *sh, uint32_t ps_all
                                                 const gta4_vk_spv_options_t *lr_opts = nullptr,
                                                 uint64_t *out_vkey = nullptr) {
     if (!sh || sh->bytecode.empty()) return nullptr;
-    uint64_t vkey = sh->is_ps
-        ? ((static_cast<uint64_t>(ps_allowed_mask) << 32) | ps_fp32_mask)
-        : 0ull;
-    if (sh->is_ps && lr_opts) {
-        vkey = hash64_mix(vkey, (static_cast<uint64_t>(lr_opts->ps_fp16_rt_clamp_mask) << 16) |
-                                (static_cast<uint64_t>(lr_opts->point_sprite_enable) << 8) |
-                                (static_cast<uint64_t>(lr_opts->override_depth_out) << 1) |
-                                (lr_opts->disable_depth_out ? 1u : 0u));
-        if (lr_opts->hw_pcf_mask != 0u) {
-            vkey = hash64_mix(vkey, static_cast<uint64_t>(lr_opts->hw_pcf_mask) | (0x50434631ull << 32));
-        }
-        if (lr_opts->depth_sampler_mask != 0u) {
-            vkey = hash64_mix(vkey, static_cast<uint64_t>(lr_opts->depth_sampler_mask) | (0x44455054ull << 32));
-        }
-        if (lr_opts->r32f_shadow_samp_mask != 0u || lr_opts->r32f_vogel_taps != 0u) {
-            uint32_t rq = static_cast<uint32_t>(std::lround(lr_opts->r32f_vogel_radius * 100.0f));
-            uint32_t bq = gta4_vk_quantize_r32f_shadow_bias(lr_opts->r32f_shadow_bias);
-            vkey = hash64_mix(vkey, static_cast<uint64_t>(lr_opts->r32f_shadow_samp_mask) |
-                                    (static_cast<uint64_t>(lr_opts->r32f_vogel_taps) << 32) |
-                                    (0x52333246ull << 40));
-            vkey = hash64_mix(vkey, (static_cast<uint64_t>(rq) << 32) | bq);
-        }
-        if (lr_opts->enable_schlick_fresnel != 0u || lr_opts->schlick_refl_samp_mask != 0u) {
-            vkey = hash64_mix(vkey, static_cast<uint64_t>(lr_opts->schlick_refl_samp_mask) |
-                                    (static_cast<uint64_t>(lr_opts->enable_schlick_fresnel) << 32) |
-                                    (0x5343484Cull << 40));
-        }
-        if (lr_opts->rt_uv_scale_samp_mask != 0u) {
-            vkey = hash64_mix(vkey, static_cast<uint64_t>(lr_opts->rt_uv_scale_samp_mask) | (0x55565343ull << 32));
-        }
-    } else if (!sh->is_ps && lr_opts) {
-        vkey = hash64_mix(vkey, (static_cast<uint64_t>(lr_opts->enable_clip_distance) << 1) |
-                                (lr_opts->emit_point_size ? 1u : 0u));
-    }
-    if (sh->is_ps && lr_opts && lr_opts->local_read_mask != 0u) {
-        vkey = hash64_mix(vkey, (static_cast<uint64_t>(lr_opts->local_read_mask) << 32) |
-                                (static_cast<uint64_t>(lr_opts->local_read_depth_mask) << 16) |
-                                lr_opts->local_read_r16f_mask);
-        uint64_t bm0 = 0u, bm1 = 0u;
-        for (int s = 0; s < 16; ++s) {
-            if ((lr_opts->local_read_mask >> s) & 1u) {
-                uint64_t code = (static_cast<uint64_t>(lr_opts->local_read_binding[s] & 0xFu) << 4) |
-                                (lr_opts->local_read_ia_idx[s] & 0xFu);
-                if (s < 8) bm0 |= (code << (s * 8));
-                else       bm1 |= (code << ((s - 8) * 8));
-            }
-        }
-        vkey = hash64_mix(vkey, bm0);
-        vkey = hash64_mix(vkey, bm1);
-    }
+    /* Shared vkey parity with BYOG pre-scanner (hashes gta4_vk_quantize_r32f_shadow_bias(lr_opts->r32f_shadow_bias)). */
+    const uint64_t vkey = compute_shader_vkey(sh->is_ps ? 1 : 0, ps_allowed_mask, ps_fp32_mask, lr_opts);
     if (out_vkey) *out_vkey = vkey;
     if (sh->rt_last_var && sh->rt_last_vkey == vkey) return sh->rt_last_var;
     {

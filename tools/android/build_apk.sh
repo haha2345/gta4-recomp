@@ -29,6 +29,7 @@ if [[ "${GTA4_USE_TURNIP:-0}" == "1" ]]; then
 fi
 OUT_APK_OVERRIDE=""
 DO_DEPLOY=0
+SKIP_NATIVE=0
 DEPLOY_ARGS=()
 
 while [[ $# -gt 0 ]]; do
@@ -40,6 +41,7 @@ while [[ $# -gt 0 ]]; do
             fi
             APK_VARIANT="$2"
             shift 2 ;;
+        --skip-native) SKIP_NATIVE=1; shift ;;
         --deploy)    DO_DEPLOY=1; shift ;;
         --debug)     BUILD_TYPE="debug"; shift ;;
         --release)   BUILD_TYPE="release"; shift ;;
@@ -62,7 +64,7 @@ while [[ $# -gt 0 ]]; do
         --push-byog|--skip-launch|--no-tail|--tail)
             DEPLOY_ARGS+=("$1"); shift ;;
         -h|--help)
-            echo "Usage: $0 [--variant <y700Prod|y700VvlAudit>] [--deploy] [--serial <id>] [--debug|--release] [--out <apk_path>] [--push-byog] [--skip-launch] [--no-tail]"
+            echo "Usage: $0 [--variant <y700Prod|y700VvlAudit>] [--skip-native] [--deploy] [--serial <id>] [--debug|--release] [--out <apk_path>] [--push-byog] [--skip-launch] [--no-tail]"
             exit 0 ;;
         *)
             echo "[ERR] Unknown argument: $1" >&2
@@ -226,64 +228,73 @@ for dep in "${REQ_DEPS[@]}"; do
     fi
 done
 
-# 2. Build libgta4recomp.so via NDK CMake+Ninja
-echo "[1/6] Building libgta4recomp.so (ThinLTO=$ENABLE_THINLTO, type=$CMAKE_BUILD_TYPE)..."
-mkdir -p "$WORK_ROOT"
+# 2. Build libgta4recomp.so via NDK CMake+Ninja (or reuse archived Release .so when --skip-native)
+SYMBOLS_DIR="$BUILD_ROOT/symbols"
+mkdir -p "$WORK_ROOT" "$SYMBOLS_DIR"
 
 CMAKE_ENABLE_BOLT="ON"
 if [[ "${GTA4_ENABLE_BOLT:-1}" == "0" || "${GTA4_ENABLE_BOLT:-1}" == "OFF" ]]; then
     CMAKE_ENABLE_BOLT="OFF"
 fi
 
-if [[ -f "$CMAKE_DIR/CMakeCache.txt" ]] && ! grep -q '^ANDROID_PLATFORM:.*=android-35$' "$CMAKE_DIR/CMakeCache.txt"; then
-    echo "    [CMake] Refreshing stale ANDROID_PLATFORM cache in $CMAKE_DIR (-> android-35)..."
-    rm -rf "$CMAKE_DIR"
+if [[ "$SKIP_NATIVE" -eq 1 ]]; then
+    if [[ ! -s "$SYMBOLS_DIR/libgta4recomp.so" && ! -s "$CMAKE_DIR/libgta4recomp.so" ]]; then
+        echo "[ERR] --skip-native requested, but neither $SYMBOLS_DIR/libgta4recomp.so nor $CMAKE_DIR/libgta4recomp.so exists!" >&2
+        exit 1
+    fi
+    echo "[1/6] Skipping native CMake rebuild (--skip-native; reusing archived Release libgta4recomp.so)..."
+else
+    echo "[1/6] Building libgta4recomp.so (ThinLTO=$ENABLE_THINLTO, type=$CMAKE_BUILD_TYPE)..."
+    if [[ -f "$CMAKE_DIR/CMakeCache.txt" ]] && ! grep -q '^ANDROID_PLATFORM:.*=android-35$' "$CMAKE_DIR/CMakeCache.txt"; then
+        echo "    [CMake] Refreshing stale ANDROID_PLATFORM cache in $CMAKE_DIR (-> android-35)..."
+        rm -rf "$CMAKE_DIR"
+    fi
+
+    CMAKE_ARGS=(
+        -G Ninja
+        -S "$REPO_ROOT/android/app/src/main/cpp"
+        -B "$CMAKE_DIR"
+        -DCMAKE_TOOLCHAIN_FILE="$NDK_HOME/build/cmake/android.toolchain.cmake"
+        -DCMAKE_BUILD_TYPE="$CMAKE_BUILD_TYPE"
+        -DANDROID_ABI=arm64-v8a
+        -DANDROID_PLATFORM=android-35
+        -DANDROID_STL=c++_shared
+        -DGTA4_LINK_RUNTIME=ON
+        -DGTA4_LINK_LIFTED_ARCHIVE=ON
+        -DGTA4_ENABLE_SDL2=ON
+        -DGTA4_ENABLE_OPENAL=ON
+        -DGTA4_ENABLE_DXVK_NATIVE=ON
+        -DGTA4_ENABLE_FFMPEG=ON
+        -DGTA4_ENABLE_ZLIB_NG=ON
+        -DGTA4_ENABLE_THINLTO="$ENABLE_THINLTO"
+        -DGTA4_ARM64_ISA_FLAGS="${GTA4_ARM64_ISA_FLAGS:--march=armv9.2-a+crypto+fp16+dotprod+rcpc3+i8mm+bf16+nosve -mtune=cortex-x4}"
+        -DGTA4_PGO_MODE="${GTA4_PGO_MODE:-}"
+        -DGTA4_PGO_PROFDATA="${GTA4_PGO_PROFDATA:-}"
+        -DGTA4_ENABLE_BOLT="$CMAKE_ENABLE_BOLT"
+        -DGTA4_ENABLE_ADRENOTOOLS=OFF
+        -DGTA4_ADRENOTOOLS_DIR=
+    )
+
+    cmake "${CMAKE_ARGS[@]}"
+    cmake --build "$CMAKE_DIR" -j "$JOBS"
 fi
-
-CMAKE_ARGS=(
-    -G Ninja
-    -S "$REPO_ROOT/android/app/src/main/cpp"
-    -B "$CMAKE_DIR"
-    -DCMAKE_TOOLCHAIN_FILE="$NDK_HOME/build/cmake/android.toolchain.cmake"
-    -DCMAKE_BUILD_TYPE="$CMAKE_BUILD_TYPE"
-    -DANDROID_ABI=arm64-v8a
-    -DANDROID_PLATFORM=android-35
-    -DANDROID_STL=c++_shared
-    -DGTA4_LINK_RUNTIME=ON
-    -DGTA4_LINK_LIFTED_ARCHIVE=ON
-    -DGTA4_ENABLE_SDL2=ON
-    -DGTA4_ENABLE_OPENAL=ON
-    -DGTA4_ENABLE_DXVK_NATIVE=ON
-    -DGTA4_ENABLE_FFMPEG=ON
-    -DGTA4_ENABLE_ZLIB_NG=ON
-    -DGTA4_ENABLE_THINLTO="$ENABLE_THINLTO"
-    -DGTA4_ARM64_ISA_FLAGS="${GTA4_ARM64_ISA_FLAGS:--march=armv9.2-a+crypto+fp16+dotprod+rcpc3+i8mm+bf16+nosve -mtune=cortex-x4}"
-    -DGTA4_PGO_MODE="${GTA4_PGO_MODE:-}"
-    -DGTA4_PGO_PROFDATA="${GTA4_PGO_PROFDATA:-}"
-    -DGTA4_ENABLE_BOLT="$CMAKE_ENABLE_BOLT"
-    -DGTA4_ENABLE_ADRENOTOOLS=OFF
-    -DGTA4_ADRENOTOOLS_DIR=
-)
-
-cmake "${CMAKE_ARGS[@]}"
-cmake --build "$CMAKE_DIR" -j "$JOBS"
 
 # 3. Compile Android resources and link manifest via aapt2
 echo "[2/6] Compiling resources & AndroidManifest.xml with aapt2..."
 rm -rf "$APK_WORK"
 mkdir -p "$APK_WORK/res_flat" "$APK_WORK/gen_java" "$APK_WORK/classes" "$APK_WORK/dex" "$APK_WORK/stage/lib/arm64-v8a"
 
-python3 - "$REPO_ROOT/android/app/src/main/AndroidManifest.xml" "$APK_WORK/AndroidManifest.xml" "$APK_VARIANT" <<'PY'
+python3 - "$REPO_ROOT/android/app/src/main/AndroidManifest.xml" "$APK_WORK/AndroidManifest.xml" "$APK_VARIANT" "$BUILD_TYPE" <<'PY'
 import re
 import sys
 from pathlib import Path
 
-src, dst, variant = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+src, dst, variant, build_type = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4]
 text = src.read_text(encoding="utf-8")
 if 'package="' not in text:
     text = text.replace('<manifest ', '<manifest package="com.gta4recomp" ', 1)
 text = re.sub(r'\s*android:debuggable="(?:true|false)"', '', text)
-dbg_attr = 'true' if variant == 'y700VvlAudit' else 'false'
+dbg_attr = 'true' if (variant == 'y700VvlAudit' or build_type == 'debug') else 'false'
 text = text.replace('<application', f'<application\n        android:debuggable="{dbg_attr}"', 1)
 dst.write_text(text, encoding="utf-8")
 PY
@@ -354,21 +365,22 @@ echo "[5/6] Packaging arm64-v8a .so libs + baked assets, zipaligning, and signin
 LIBCPP_SHARED="$NDK_PREBUILT_DIR/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
 ABI_DIR="$APK_WORK/stage/lib/arm64-v8a"
 
-cp -f "$CMAKE_DIR/libgta4recomp.so"            "$ABI_DIR/"
+if [[ "$SKIP_NATIVE" -eq 1 && -s "$SYMBOLS_DIR/libgta4recomp.so" ]]; then
+    cp -f "$SYMBOLS_DIR/libgta4recomp.so"      "$ABI_DIR/libgta4recomp.so"
+else
+    cp -f "$CMAKE_DIR/libgta4recomp.so"        "$ABI_DIR/"
+fi
 cp -f "$DEPS_DIR/dxvk/lib/libdxvk_d3d9.so"     "$ABI_DIR/"
 cp -f "$DEPS_DIR/sdl2/lib/libSDL2.so"          "$ABI_DIR/"
 cp -f "$DEPS_DIR/openal-soft/lib/libopenal.so" "$ABI_DIR/"
 cp -f "$LIBCPP_SHARED"                         "$ABI_DIR/"
 
-SYMBOLS_DIR="$BUILD_ROOT/symbols"
-mkdir -p "$SYMBOLS_DIR"
-
 if [[ "$BUILD_TYPE" == "release" && -x "$STRIP_BIN" ]]; then
-    if [[ -f "$CMAKE_DIR/libgta4recomp.so" ]]; then
-        bash "$REPO_ROOT/tools/qa/check_y700_arm64_isa.sh" "$CMAKE_DIR/libgta4recomp.so"
+    if [[ -f "$ABI_DIR/libgta4recomp.so" ]]; then
+        bash "$REPO_ROOT/tools/qa/check_y700_arm64_isa.sh" "$ABI_DIR/libgta4recomp.so"
     fi
 
-    if [[ "$APK_VARIANT" == "y700VvlAudit" && -s "$SYMBOLS_DIR/libgta4recomp.so" && ! "$CMAKE_DIR/libgta4recomp.so" -nt "$SYMBOLS_DIR/libgta4recomp.so" ]]; then
+    if [[ -s "$SYMBOLS_DIR/libgta4recomp.so" ]] && [[ "$SKIP_NATIVE" -eq 1 || ( "$APK_VARIANT" == "y700VvlAudit" && ! "$CMAKE_DIR/libgta4recomp.so" -nt "$SYMBOLS_DIR/libgta4recomp.so" ) ]]; then
         echo "    [VVL-AUDIT] Reusing archived post-BOLT Release libgta4recomp.so (exact same GNU build-id as y700Prod)..."
         cp -f "$SYMBOLS_DIR/libgta4recomp.so" "$ABI_DIR/libgta4recomp.so"
         "$STRIP_BIN" --strip-unneeded "$ABI_DIR"/*.so

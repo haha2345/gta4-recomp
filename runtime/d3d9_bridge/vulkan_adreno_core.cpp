@@ -12,6 +12,7 @@
 #ifdef GTA4_ENABLE_VULKAN_BACKEND
 
 #include "vulkan_adreno_backend.h"
+#include "vulkan_shader_vkey.h"
 #include "sm3_ir.h"
 #include "../core/flight_recorder.h"
 #include "../vcomp/sched_rp6.h"
@@ -1815,7 +1816,17 @@ bool VkAdrenoContext::init_layouts_and_helpers() {
     pcci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
     pcci.initialDataSize = cache_bytes.size();
     pcci.pInitialData = cache_bytes.empty() ? nullptr : cache_bytes.data();
-    vk.CreatePipelineCache(device, &pcci, nullptr, &pipeline_cache);
+    if (vk.CreatePipelineCache(device, &pcci, nullptr, &pipeline_cache) != VK_SUCCESS && !cache_bytes.empty()) {
+        VK_LOGW("Removing driver-rejected VkPipelineCache payload (%zu B)", cache_bytes.size());
+        if (!pso_cache_path.empty()) {
+            std::remove(pso_cache_path.c_str());
+        }
+        cache_bytes.clear();
+        loaded_pso_cache_bytes = 0u;
+        pcci.initialDataSize = 0u;
+        pcci.pInitialData = nullptr;
+        vk.CreatePipelineCache(device, &pcci, nullptr, &pipeline_cache);
+    }
 
     mod_vs_rhw     = make_builtin_mod(this, GTA4_VK_BUILTIN_VS_PASSTHRU_RHW);
     mod_vs_quad    = make_builtin_mod(this, GTA4_VK_BUILTIN_VS_FULLSCREEN_QUAD);
@@ -2385,9 +2396,15 @@ void VkAdrenoContext::load_spv_cache() {
             }
             std::fclose(wfp);
             if (need_truncate) {
-                if (::truncate(spv_wal_path.c_str(), static_cast<off_t>(valid_end_off)) == 0) {
+                if (valid_end_off == 0u) {
+                    std::remove(spv_wal_path.c_str());
+                    VK_LOGW("[VK_SPV_WAL] Removed corrupt/empty WAL %s", spv_wal_path.c_str());
+                } else if (::truncate(spv_wal_path.c_str(), static_cast<off_t>(valid_end_off)) == 0) {
                     VK_LOGW("[VK_SPV_WAL] Truncated corrupt/partial WAL tail to %zu bytes", valid_end_off);
                 }
+            } else if (wal_replayed == 0u && wsz > 0) {
+                std::remove(spv_wal_path.c_str());
+                VK_LOGW("[VK_SPV_WAL] Removed stale/ABI-mismatched WAL %s", spv_wal_path.c_str());
             }
             if (wal_replayed > 0u) {
                 spv_wal_dirty.store(true, std::memory_order_release);
@@ -2689,7 +2706,71 @@ void VkAdrenoContext::start_byog_fxc_scan_if_needed() {
             "TLAD/common/shaders/win32_30_atidx10",
             "TBoGT/common/shaders/win32_30_atidx10",
         };
-        uint32_t files_scanned = 0u, unique_added = 0u, skipped_dup = 0u;
+        uint32_t files_scanned = 0u, unique_added = 0u, skipped_dup = 0u, ps_variants_added = 0u;
+        const char *bias_unit_env = std::getenv("GTA4_VK_R32F_BIAS_UNIT");
+        const float prewarm_r32f_bias = gta4_vk_resolve_r32f_shadow_bias(1.0f, bias_unit_env);
+
+        auto has_spv_key = [this](const G4SpvKey &k) -> bool {
+            std::lock_guard<std::mutex> lk(spv_cache_mtx);
+            return spv_disk_map.find(k) != spv_disk_map.end();
+        };
+
+        auto store_spv_entry = [this, &unique_added](const G4SpvKey &k, G4SpvDiskEntry &&de, bool is_ps_var) -> bool {
+            std::lock_guard<std::mutex> lk(spv_cache_mtx);
+            if (spv_disk_map.find(k) != spv_disk_map.end()) return false;
+            spv_disk_map.emplace(k, std::move(de));
+            spv_pending_wal_keys.push_back(k);
+            spv_dirty.store(true, std::memory_order_release);
+            spv_dirty_count.fetch_add(1u, std::memory_order_relaxed);
+            ++unique_added;
+            (void)is_ps_var;
+            return true;
+        };
+
+        auto make_disk_entry = [](uint64_t h, int stage, const uint32_t *bc, uint32_t dwc,
+                                  const gta4_vk_shader_info_t &info) -> G4SpvDiskEntry {
+            VkAdrenoShader tmp_sh{};
+            tmp_sh.hash64 = h;
+            tmp_sh.is_ps = (stage == 1);
+            tmp_sh.ubo_vec4_count = info.ubo_vec4_count;
+            tmp_sh.sampler_mask = info.sampler_mask;
+            tmp_sh.cube_sampler_mask = info.cube_sampler_mask;
+            tmp_sh.vol_sampler_mask = info.vol_sampler_mask;
+            tmp_sh.vs_out_loc = info.vs_out_loc_mask;
+            tmp_sh.ps_in_loc = info.ps_in_loc_mask;
+            tmp_sh.writes_depth = info.writes_depth != 0;
+            tmp_sh.stripped_depth = (info.writes_depth != 0 && info.emitted_depth_out == 0);
+            tmp_sh.uses_psize = info.uses_psize != 0;
+            tmp_sh.local_vpos_samp_mask = info.local_vpos_samp_mask;
+            std::memcpy(tmp_sh.vpos_uv_scale_reg, info.vpos_uv_scale_reg, sizeof(info.vpos_uv_scale_reg));
+            std::memcpy(tmp_sh.vpos_uv_scale_cx, info.vpos_uv_scale_cx, sizeof(info.vpos_uv_scale_cx));
+            std::memcpy(tmp_sh.vpos_uv_scale_cy, info.vpos_uv_scale_cy, sizeof(info.vpos_uv_scale_cy));
+            std::memcpy(tmp_sh.direct_uv_loc, info.direct_uv_loc, sizeof(info.direct_uv_loc));
+            tmp_sh.vs_screen_uv_loc_mask = info.vs_screen_uv_loc_mask;
+            if (stage == 0) {
+                gta4::sm3::ParsedShader ps_ir;
+                std::string perr;
+                if (gta4::sm3::parse_bytecode(bc, dwc, 0, ps_ir, perr)) {
+                    tmp_sh.vs_in_mask = ps_ir.input_mask;
+                    for (uint32_t ii = 0; ii < 16u; ++ii) {
+                        if (ps_ir.in_decls[ii].declared) {
+                            tmp_sh.vs_in_usage[ii] = static_cast<uint8_t>(ps_ir.in_decls[ii].usage);
+                            tmp_sh.vs_in_uindex[ii] = static_cast<uint8_t>(ps_ir.in_decls[ii].uindex);
+                        }
+                    }
+                }
+            }
+            G4SpvDiskEntry de{};
+            fill_meta_from_shader(tmp_sh, &de.meta);
+            de.spv_words.assign(info.spv_words, info.spv_words + info.spv_word_count);
+            return de;
+        };
+
+        gta4_vk_spv_options_t def_vs_opts{};
+        def_vs_opts.enable_clip_distance = 0u;
+        def_vs_opts.emit_point_size = 0u;
+        const uint64_t def_vs_vkey = compute_shader_vkey(0, 0xFFFFFFFFu, 0u, &def_vs_opts);
+
         for (const char *sub : kSubDirs) {
             if (pso_stop.load(std::memory_order_acquire)) return;
             std::string dir = game_dir + "/" + sub;
@@ -2716,10 +2797,17 @@ void VkAdrenoContext::start_byog_fxc_scan_if_needed() {
                 std::fclose(fp);
                 if (got != data.size() || std::memcmp(data.data(), "rgxa", 4u) != 0) continue;
                 ++files_scanned;
+                std::vector<uint32_t> fxc_vs_allowed_masks;
+                const bool is_def_light_fxc = (fname.find("deferred_lighting") != std::string::npos);
+                const bool is_cascade_fxc = (fname.find("cascade") != std::string::npos);
+                const bool is_postfx_fxc = (fname.find("postfx") != std::string::npos ||
+                                            fname.find("hdr") != std::string::npos ||
+                                            fname.find("gta_im") != std::string::npos);
                 size_t p = 4u;
                 for (int stage = 0; stage < 2 && p < data.size(); ++stage) {
                     const uint8_t cnt = data[p++];
                     for (uint8_t k = 0; k < cnt && p < data.size(); ++k) {
+                        if (pso_stop.load(std::memory_order_acquire)) return;
                         const uint8_t nvars = data[p++];
                         for (uint8_t v = 0; v < nvars && p + 5u <= data.size(); ++v) {
                             p += 4u;
@@ -2736,67 +2824,180 @@ void VkAdrenoContext::start_byog_fxc_scan_if_needed() {
                             std::vector<uint32_t> dws(dwc);
                             std::memcpy(dws.data(), data.data() + p, bc_len);
                             const uint64_t h = hash_sm3_bc(dws.data(), dwc);
-                            G4SpvKey gk{h, 0ull, static_cast<uint32_t>(stage), 0u};
-                            bool exists = false;
-                            {
-                                std::lock_guard<std::mutex> lk(spv_cache_mtx);
-                                exists = (spv_disk_map.find(gk) != spv_disk_map.end());
-                            }
-                            if (exists) {
-                                ++skipped_dup;
+                            const G4SpvKey gk0{h, 0ull, static_cast<uint32_t>(stage), 0u};
+
+                            if (stage == 0) {
+                                uint32_t vs_mask = 0u;
+                                G4SpvDiskEntry vs_clone{};
+                                bool have_gk0 = false;
+                                {
+                                    std::lock_guard<std::mutex> lk(spv_cache_mtx);
+                                    auto it = spv_disk_map.find(gk0);
+                                    if (it != spv_disk_map.end()) {
+                                        have_gk0 = true;
+                                        vs_mask = it->second.meta.vs_out_loc | 0x3u;
+                                        if (spv_disk_map.find(G4SpvKey{h, def_vs_vkey, 0u, 0u}) == spv_disk_map.end()) {
+                                            vs_clone = it->second;
+                                        }
+                                    }
+                                }
+                                if (have_gk0) {
+                                    ++skipped_dup;
+                                    if (!vs_clone.spv_words.empty()) {
+                                        store_spv_entry(G4SpvKey{h, def_vs_vkey, 0u, 0u}, std::move(vs_clone), false);
+                                    }
+                                } else {
+                                    gta4_vk_spv_options_t opts{};
+                                    opts.ps_allowed_loc_mask = 0xFFFFFFFFu;
+                                    opts.disable_depth_out = caps.keep_odepth_env ? 0 : 1;
+                                    opts.disable_fp16 = caps.disable_fp16_env ? 1 : 0;
+                                    opts.strict_fp16_taint = caps.relaxed_fp16_env ? 0 : 1;
+                                    gta4_vk_shader_info_t info{};
+                                    if (gta4_vk_translate_sm3_to_spv(dws.data(), dwc, 0, &opts, &info, nullptr, 0u) == 0 &&
+                                        info.spv_words && info.spv_word_count > 0u) {
+                                        vs_mask = info.vs_out_loc_mask | 0x3u;
+                                        G4SpvDiskEntry de = make_disk_entry(h, 0, dws.data(), dwc, info);
+                                        G4SpvDiskEntry de_def = de;
+                                        store_spv_entry(gk0, std::move(de), false);
+                                        store_spv_entry(G4SpvKey{h, def_vs_vkey, 0u, 0u}, std::move(de_def), false);
+                                    }
+                                    gta4_vk_free_shader_info(&info);
+                                }
+                                if (vs_mask != 0u && fxc_vs_allowed_masks.size() < 4u &&
+                                    std::find(fxc_vs_allowed_masks.begin(), fxc_vs_allowed_masks.end(), vs_mask) ==
+                                        fxc_vs_allowed_masks.end()) {
+                                    fxc_vs_allowed_masks.push_back(vs_mask);
+                                }
                             } else {
-                                gta4_vk_spv_options_t opts{};
-                                opts.ps_allowed_loc_mask = 0xFFFFFFFFu;
-                                opts.disable_depth_out = caps.keep_odepth_env ? 0 : 1;
-                                opts.disable_fp16 = caps.disable_fp16_env ? 1 : 0;
-                                opts.strict_fp16_taint = caps.relaxed_fp16_env ? 0 : 1;
-                                gta4_vk_shader_info_t info{};
-                                if (gta4_vk_translate_sm3_to_spv(dws.data(), dwc, stage, &opts, &info, nullptr, 0u) == 0 &&
-                                    info.spv_words && info.spv_word_count > 0u) {
-                                    VkAdrenoShader tmp_sh{};
-                                    tmp_sh.hash64 = h;
-                                    tmp_sh.is_ps = (stage == 1);
-                                    tmp_sh.ubo_vec4_count = info.ubo_vec4_count;
-                                    tmp_sh.sampler_mask = info.sampler_mask;
-                                    tmp_sh.cube_sampler_mask = info.cube_sampler_mask;
-                                    tmp_sh.vol_sampler_mask = info.vol_sampler_mask;
-                                    tmp_sh.vs_out_loc = info.vs_out_loc_mask;
-                                    tmp_sh.ps_in_loc = info.ps_in_loc_mask;
-                                    tmp_sh.writes_depth = info.writes_depth != 0;
-                                    tmp_sh.stripped_depth = (info.writes_depth != 0 && info.emitted_depth_out == 0);
-                                    tmp_sh.uses_psize = info.uses_psize != 0;
-                                    tmp_sh.local_vpos_samp_mask = info.local_vpos_samp_mask;
-                                    std::memcpy(tmp_sh.vpos_uv_scale_reg, info.vpos_uv_scale_reg, sizeof(info.vpos_uv_scale_reg));
-                                    std::memcpy(tmp_sh.vpos_uv_scale_cx, info.vpos_uv_scale_cx, sizeof(info.vpos_uv_scale_cx));
-                                    std::memcpy(tmp_sh.vpos_uv_scale_cy, info.vpos_uv_scale_cy, sizeof(info.vpos_uv_scale_cy));
-                                    std::memcpy(tmp_sh.direct_uv_loc, info.direct_uv_loc, sizeof(info.direct_uv_loc));
-                                    tmp_sh.vs_screen_uv_loc_mask = info.vs_screen_uv_loc_mask;
-                                    if (stage == 0) {
-                                        gta4::sm3::ParsedShader ps_ir;
-                                        std::string perr;
-                                        if (gta4::sm3::parse_bytecode(dws.data(), dwc, 0, ps_ir, perr)) {
-                                            tmp_sh.vs_in_mask = ps_ir.input_mask;
-                                            for (uint32_t ii = 0; ii < 16u; ++ii) {
-                                                if (ps_ir.in_decls[ii].declared) {
-                                                    tmp_sh.vs_in_usage[ii] = static_cast<uint8_t>(ps_ir.in_decls[ii].usage);
-                                                    tmp_sh.vs_in_uindex[ii] = static_cast<uint8_t>(ps_ir.in_decls[ii].uindex);
+                                /* Stage 1 (PS): baseline vkey=0 + high-frequency runtime variants via compute_shader_vkey */
+                                const bool had_gk0 = has_spv_key(gk0);
+                                if (had_gk0) {
+                                    ++skipped_dup;
+                                } else {
+                                    gta4_vk_spv_options_t base_opts{};
+                                    base_opts.ps_allowed_loc_mask = 0xFFFFFFFFu;
+                                    base_opts.disable_depth_out = caps.keep_odepth_env ? 0 : 1;
+                                    base_opts.disable_fp16 = caps.disable_fp16_env ? 1 : 0;
+                                    base_opts.strict_fp16_taint = caps.relaxed_fp16_env ? 0 : 1;
+                                    gta4_vk_shader_info_t info{};
+                                    if (gta4_vk_translate_sm3_to_spv(dws.data(), dwc, 1, &base_opts, &info, nullptr, 0u) == 0 &&
+                                        info.spv_words && info.spv_word_count > 0u) {
+                                        store_spv_entry(gk0, make_disk_entry(h, 1, dws.data(), dwc, info), false);
+
+                                        /* Pair PS against VS output masks in this .fxc (fallback: ps_in_loc | 0x3u) */
+                                        uint32_t cand_masks[2]{};
+                                        uint32_t cand_cnt = 0u;
+                                        for (uint32_t vm : fxc_vs_allowed_masks) {
+                                            if ((vm & info.ps_in_loc_mask) == info.ps_in_loc_mask && cand_cnt < 2u) {
+                                                cand_masks[cand_cnt++] = vm;
+                                            }
+                                        }
+                                        if (cand_cnt == 0u) {
+                                            cand_masks[cand_cnt++] = info.ps_in_loc_mask | 0x3u;
+                                        }
+
+                                        struct PsPrewarmSpec {
+                                            uint32_t allowed_mask;
+                                            uint32_t fp32_mask;
+                                            gta4_vk_spv_options_t opts;
+                                        };
+                                        std::vector<PsPrewarmSpec> specs;
+                                        specs.reserve(8u);
+
+                                        gta4_vk_spv_options_t rt_base{};
+                                        rt_base.disable_fp16 = caps.disable_fp16_env ? 1 : 0;
+                                        rt_base.strict_fp16_taint = caps.relaxed_fp16_env ? 0 : 1;
+                                        rt_base.override_depth_out = 1u;
+                                        rt_base.disable_depth_out = caps.keep_odepth_env ? 0 : 1;
+
+                                        const uint32_t s2d_mask =
+                                            info.sampler_mask & 0xFFFFu & ~info.cube_sampler_mask & ~info.vol_sampler_mask;
+
+                                        for (uint32_t mi = 0u; mi < cand_cnt; ++mi) {
+                                            const uint32_t am = cand_masks[mi];
+                                            if ((info.output_mask & 0xFu) == 0xFu) {
+                                                /* 4-MRT G-Buffer pass (GBR0..2 A2R10G10B10 + GBR3 R16F) */
+                                                gta4_vk_spv_options_t gb = rt_base;
+                                                gb.ps_fp16_rt_clamp_mask = 0x8u;
+                                                specs.push_back(PsPrewarmSpec{am, 0x8u, gb});
+                                            } else {
+                                                /* 1-RT LDR and HDR passes */
+                                                specs.push_back(PsPrewarmSpec{am, 0u, rt_base});
+                                                gta4_vk_spv_options_t hdr = rt_base;
+                                                hdr.ps_fp16_rt_clamp_mask = 0x1u;
+                                                specs.push_back(PsPrewarmSpec{am, 0x1u, hdr});
+
+                                                /* Fused local_read deferred lighting + daytime R32F cascade Vogel PCF */
+                                                if (is_def_light_fxc && (info.sampler_mask & 0x1Fu) != 0u) {
+                                                    const uint32_t lr_m = info.sampler_mask & 0x1Fu;
+                                                    gta4_vk_spv_options_t lr = hdr;
+                                                    lr.local_read_mask = lr_m;
+                                                    lr.local_read_r16f_mask = lr_m & (1u << 3u);
+                                                    lr.local_read_depth_mask = lr_m & (1u << 4u);
+                                                    lr.depth_sampler_mask = lr.local_read_depth_mask;
+                                                    for (uint32_t s = 0u; s < 5u; ++s) {
+                                                        if ((lr_m >> s) & 1u) {
+                                                            lr.local_read_binding[s] = static_cast<uint8_t>(s);
+                                                            lr.local_read_ia_idx[s] = static_cast<uint8_t>(s);
+                                                        }
+                                                    }
+                                                    specs.push_back(PsPrewarmSpec{am, 0x1u, lr});
+
+                                                    const uint32_t rem_2d = s2d_mask & ~0x1Fu;
+                                                    if (rem_2d != 0u) {
+                                                        const uint32_t r32f_bit = rem_2d & (~rem_2d + 1u);
+                                                        gta4_vk_spv_options_t lr_sh = lr;
+                                                        lr_sh.depth_sampler_mask |= r32f_bit;
+                                                        lr_sh.r32f_shadow_samp_mask = r32f_bit;
+                                                        lr_sh.r32f_vogel_taps = 4u;
+                                                        lr_sh.r32f_vogel_radius = 1.5f;
+                                                        lr_sh.r32f_shadow_bias = prewarm_r32f_bias;
+                                                        specs.push_back(PsPrewarmSpec{am, 0x1u, lr_sh});
+                                                    }
+                                                }
+
+                                                /* Post-FX / cascade DRS sub-rect UV scaling & FP32 depth sampling */
+                                                if (!info.uses_vpos && (s2d_mask & 0x1u) != 0u && (is_postfx_fxc || is_cascade_fxc)) {
+                                                    if (is_postfx_fxc) {
+                                                        gta4_vk_spv_options_t uv_ldr = rt_base;
+                                                        uv_ldr.rt_uv_scale_samp_mask = 0x1u;
+                                                        specs.push_back(PsPrewarmSpec{am, 0u, uv_ldr});
+                                                        gta4_vk_spv_options_t uv_hdr = hdr;
+                                                        uv_hdr.rt_uv_scale_samp_mask = 0x1u;
+                                                        specs.push_back(PsPrewarmSpec{am, 0x1u, uv_hdr});
+                                                    }
+                                                    if (is_cascade_fxc) {
+                                                        gta4_vk_spv_options_t cas = rt_base;
+                                                        cas.depth_sampler_mask = s2d_mask & 0x3u;
+                                                        specs.push_back(PsPrewarmSpec{am, 0x1u, cas});
+                                                    }
                                                 }
                                             }
                                         }
+
+                                        for (auto &sp : specs) {
+                                            if (pso_stop.load(std::memory_order_acquire)) {
+                                                gta4_vk_free_shader_info(&info);
+                                                return;
+                                            }
+                                            const uint64_t var_vkey =
+                                                compute_shader_vkey(1, sp.allowed_mask, sp.fp32_mask, &sp.opts);
+                                            const G4SpvKey vgk{h, var_vkey, 1u, 0u};
+                                            if (has_spv_key(vgk)) continue;
+                                            sp.opts.ps_allowed_loc_mask = sp.allowed_mask;
+                                            sp.opts.ps_fp32_rt_mask = sp.fp32_mask;
+                                            gta4_vk_shader_info_t vinfo{};
+                                            if (gta4_vk_translate_sm3_to_spv(dws.data(), dwc, 1, &sp.opts, &vinfo, nullptr, 0u) == 0 &&
+                                                vinfo.spv_words && vinfo.spv_word_count > 0u) {
+                                                if (store_spv_entry(vgk, make_disk_entry(h, 1, dws.data(), dwc, vinfo), true)) {
+                                                    ++ps_variants_added;
+                                                }
+                                            }
+                                            gta4_vk_free_shader_info(&vinfo);
+                                        }
                                     }
-                                    G4SpvDiskEntry de{};
-                                    fill_meta_from_shader(tmp_sh, &de.meta);
-                                    de.spv_words.assign(info.spv_words, info.spv_words + info.spv_word_count);
-                                    std::lock_guard<std::mutex> lk(spv_cache_mtx);
-                                    if (spv_disk_map.find(gk) == spv_disk_map.end()) {
-                                        spv_disk_map.emplace(gk, std::move(de));
-                                        spv_pending_wal_keys.push_back(gk);
-                                        spv_dirty.store(true, std::memory_order_release);
-                                        spv_dirty_count.fetch_add(1u, std::memory_order_relaxed);
-                                        ++unique_added;
-                                    }
+                                    gta4_vk_free_shader_info(&info);
                                 }
-                                gta4_vk_free_shader_info(&info);
                             }
                         }
                         p += bc_len;
@@ -2810,7 +3011,8 @@ void VkAdrenoContext::start_byog_fxc_scan_if_needed() {
             std::lock_guard<std::mutex> slk(pso_save_mtx);
             save_spv_cache(true);
         }
-        VK_LOGI("[VK_SPV_SCAN] Complete: files=%u added=%u dup=%u", files_scanned, unique_added, skipped_dup);
+        VK_LOGI("[VK_SPV_SCAN] Complete: files=%u added=%u (ps_variants=%u) dup=%u",
+                files_scanned, unique_added, ps_variants_added, skipped_dup);
     });
 }
 

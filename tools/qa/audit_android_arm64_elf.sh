@@ -30,15 +30,17 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 source "$REPO_ROOT/tools/android/_env.sh"
 
 BUILD_ALL=0
+WITH_VVL_VARIANT=0
 INPUT_PATH=""
+VVL_APK_PATH=""
 SYMBOLS_PATH=""
 JSON_OUT=""
 
 usage() {
     cat <<EOF
 Usage:
-  $(basename "$0") --build-all [--symbols <path>] [--json <out.json>]
-  $(basename "$0") <path.apk|libgta4recomp.so> [--symbols <path>] [--json <out.json>]
+  $(basename "$0") --build-all [--with-vvl-variant] [--symbols <path>] [--json <out.json>]
+  $(basename "$0") <path.apk|libgta4recomp.so> [--with-vvl-variant] [--vvl-apk <path>] [--symbols <path>] [--json <out.json>]
 EOF
 }
 
@@ -47,6 +49,19 @@ while [[ $# -gt 0 ]]; do
         --build-all)
             BUILD_ALL=1
             shift
+            ;;
+        --with-vvl-variant)
+            WITH_VVL_VARIANT=1
+            shift
+            ;;
+        --vvl-apk)
+            if [[ $# -lt 2 ]]; then
+                echo "[ERROR] --vvl-apk requires a file path" >&2
+                exit 2
+            fi
+            VVL_APK_PATH="$2"
+            WITH_VVL_VARIANT=1
+            shift 2
             ;;
         --symbols)
             if [[ $# -lt 2 ]]; then
@@ -86,12 +101,23 @@ if [[ "$BUILD_ALL" -eq 1 ]]; then
     bash "$REPO_ROOT/tools/android/build_android_arm64.sh"
 
     echo ""
-    echo "=== [MB.5.1 2/3] Building signed Y700 APK + archived unstripped symbols ==="
+    echo "=== [MB.5.1 / MC.4.1 2/3] Building signed Y700 APK(s) + archived unstripped symbols ==="
     DEFAULT_EXT_KS="$HOME/.gta4recomp/keystore/gta4_y700_local.jks"
     if [[ -z "${GTA4_KEYSTORE_PATH:-}" && "${GTA4_DISABLE_KEYCHAIN:-0}" != "1" && -f "$DEFAULT_EXT_KS" ]]; then
         export GTA4_KEYSTORE_PATH="$DEFAULT_EXT_KS"
     fi
-    bash "$REPO_ROOT/tools/android/build_apk.sh"
+    bash "$REPO_ROOT/tools/android/build_apk.sh" --variant y700Prod
+
+    if [[ "$WITH_VVL_VARIANT" -eq 1 ]]; then
+        VVL_STAGE_SO="$REPO_ROOT/build/third_party/khronos_vvl/arm64-v8a/libVkLayer_khronos_validation.so"
+        if [[ ! -s "$VVL_STAGE_SO" ]]; then
+            echo "[INFO] Fetching prebuilt Khronos Android arm64-v8a VVL layer..."
+            bash "$REPO_ROOT/tools/android/fetch_khronos_vvl_android.sh" --fetch
+        fi
+        echo ""
+        echo "=== [MC.4.1 2b/3] Building signed y700VvlAudit APK (reusing exact Release libgta4recomp.so) ==="
+        bash "$REPO_ROOT/tools/android/build_apk.sh" --variant y700VvlAudit --skip-native
+    fi
 
     echo ""
     echo "=== [MB.5.1 3/3] Rebuilding macOS lifted archive (if stale) + host/lifted targets ==="
@@ -143,10 +169,17 @@ if [[ "$BUILD_ALL" -eq 1 ]]; then
     if [[ -z "$INPUT_PATH" ]]; then
         INPUT_PATH="$REPO_ROOT/build/android_arm64/gta4-recomp-y700.apk"
     fi
+    if [[ "$WITH_VVL_VARIANT" -eq 1 && -z "$VVL_APK_PATH" ]]; then
+        VVL_APK_PATH="$REPO_ROOT/build/android_arm64/gta4-recomp-y700-vvl-audit.apk"
+    fi
     if [[ -z "$SYMBOLS_PATH" ]]; then
         SYMBOLS_PATH="$REPO_ROOT/build/android_arm64/symbols/libgta4recomp.so"
     fi
     echo ""
+fi
+
+if [[ "$WITH_VVL_VARIANT" -eq 1 && -z "$VVL_APK_PATH" ]]; then
+    VVL_APK_PATH="$REPO_ROOT/build/android_arm64/gta4-recomp-y700-vvl-audit.apk"
 fi
 
 if [[ -z "$INPUT_PATH" ]]; then
@@ -240,17 +273,89 @@ else
     : > "$NOTES_SYMBOLS"
 fi
 
+# 4. APK badging, signing certificates & y700VvlAudit dual-APK audit (MC.4.1 / D-C1)
+AAPT2_BIN="$SDK_HOME/build-tools/$GTA4_BUILD_TOOLS_VER/aapt2"
+APKSIGNER_BIN="$SDK_HOME/build-tools/$GTA4_BUILD_TOOLS_VER/apksigner"
+PROD_BADGING_TXT="$TMP_DIR/prod_badging.txt"
+PROD_CERTS_TXT="$TMP_DIR/prod_certs.txt"
+VVL_BADGING_TXT="$TMP_DIR/vvl_badging.txt"
+VVL_CERTS_TXT="$TMP_DIR/vvl_certs.txt"
+VVL_NOTES_APP="$TMP_DIR/vvl_notes_app.txt"
+: > "$PROD_BADGING_TXT"
+: > "$PROD_CERTS_TXT"
+: > "$VVL_BADGING_TXT"
+: > "$VVL_CERTS_TXT"
+: > "$VVL_NOTES_APP"
+
+PROD_SIG_RC=1
+VVL_SIG_RC=1
+VVL_ISA_RC=-1
+VVL_ISA_OUT=""
+
+if [[ "$INPUT_KIND" == "apk" && -x "$AAPT2_BIN" && -x "$APKSIGNER_BIN" ]]; then
+    set +e
+    "$AAPT2_BIN" dump badging "$INPUT_PATH" > "$PROD_BADGING_TXT" 2>&1
+    "$APKSIGNER_BIN" verify --print-certs "$INPUT_PATH" > "$PROD_CERTS_TXT" 2>&1
+    PROD_SIG_RC=$?
+    set -e
+fi
+
+if [[ "$WITH_VVL_VARIANT" -eq 1 ]]; then
+    if [[ ! -f "$VVL_APK_PATH" ]]; then
+        echo "[ERROR] Missing y700VvlAudit APK: $VVL_APK_PATH" >&2
+        exit 1
+    fi
+    if [[ ! -x "$AAPT2_BIN" || ! -x "$APKSIGNER_BIN" ]]; then
+        echo "[ERROR] Missing Android build-tools aapt2/apksigner under $SDK_HOME/build-tools/$GTA4_BUILD_TOOLS_VER" >&2
+        exit 2
+    fi
+    set +e
+    "$AAPT2_BIN" dump badging "$VVL_APK_PATH" > "$VVL_BADGING_TXT" 2>&1
+    "$APKSIGNER_BIN" verify --print-certs "$VVL_APK_PATH" > "$VVL_CERTS_TXT" 2>&1
+    VVL_SIG_RC=$?
+    set -e
+
+    VVL_APP_SO="$TMP_DIR/vvl_app_libgta4recomp.so"
+    VVL_LAYER_SO="$TMP_DIR/vvl_libVkLayer_khronos_validation.so"
+    python3 - "$VVL_APK_PATH" "$VVL_APP_SO" "$VVL_LAYER_SO" <<'PYEOF'
+import sys, zipfile
+apk_p, app_out, layer_out = sys.argv[1], sys.argv[2], sys.argv[3]
+with zipfile.ZipFile(apk_p, "r") as zf:
+    names = set(zf.namelist())
+    if "lib/arm64-v8a/libgta4recomp.so" in names:
+        with zf.open("lib/arm64-v8a/libgta4recomp.so") as src, open(app_out, "wb") as dst:
+            dst.write(src.read())
+    if "lib/arm64-v8a/libVkLayer_khronos_validation.so" in names:
+        with zf.open("lib/arm64-v8a/libVkLayer_khronos_validation.so") as src, open(layer_out, "wb") as dst:
+            dst.write(src.read())
+PYEOF
+    if [[ -f "$VVL_APP_SO" ]]; then
+        "$READELF_BIN" -n "$VVL_APP_SO" > "$VVL_NOTES_APP" 2>/dev/null || : > "$VVL_NOTES_APP"
+    fi
+    if [[ -f "$VVL_LAYER_SO" ]]; then
+        set +e
+        VVL_ISA_OUT="$(bash "$REPO_ROOT/tools/qa/check_y700_arm64_isa.sh" "$VVL_LAYER_SO" 2>&1)"
+        VVL_ISA_RC=$?
+        set -e
+    fi
+fi
+
 python3 - \
     "$INPUT_PATH" "$INPUT_KIND" "$SO_BYTES" \
     "$ISA_RC" "$ISA_OUT" \
     "$NM_DYN_DEF" "$NM_DYN_UND" "$NOTES_STRIPPED" \
     "$SYMBOLS_PATH" "$SYMBOLS_EXISTS" "$SYMBOLS_BYTES" \
     "$NM_SYM_DEF" "$NM_SYM_UND" "$NOTES_SYMBOLS" \
-    "$BUILD_ALL" "$MACOS_TARGETS_REBUILT" "$JSON_OUT" <<'PYEOF'
+    "$BUILD_ALL" "$MACOS_TARGETS_REBUILT" "$JSON_OUT" \
+    "$WITH_VVL_VARIANT" "$VVL_APK_PATH" \
+    "$PROD_BADGING_TXT" "$PROD_CERTS_TXT" "$PROD_SIG_RC" \
+    "$VVL_BADGING_TXT" "$VVL_CERTS_TXT" "$VVL_SIG_RC" \
+    "$VVL_NOTES_APP" "$VVL_ISA_RC" "$VVL_ISA_OUT" <<'PYEOF'
 import json
 import pathlib
 import re
 import sys
+import zipfile
 
 (
     input_path,
@@ -270,7 +375,18 @@ import sys
     build_all_s,
     macos_rebuilt_s,
     json_out,
-) = sys.argv[1:18]
+    with_vvl_s,
+    vvl_apk_path,
+    prod_badging_path,
+    prod_certs_path,
+    prod_sig_rc_s,
+    vvl_badging_path,
+    vvl_certs_path,
+    vvl_sig_rc_s,
+    vvl_notes_app_path,
+    vvl_isa_rc_s,
+    vvl_isa_out,
+) = sys.argv[1:29]
 
 so_bytes = int(so_bytes_s)
 isa_rc = int(isa_rc_s)
@@ -278,6 +394,10 @@ symbols_exists = int(symbols_exists_s) == 1
 symbols_bytes = int(symbols_bytes_s)
 build_all = int(build_all_s) == 1
 macos_rebuilt = int(macos_rebuilt_s) == 1
+with_vvl_variant = int(with_vvl_s) == 1
+prod_sig_rc = int(prod_sig_rc_s)
+vvl_sig_rc = int(vvl_sig_rc_s)
+vvl_isa_rc = int(vvl_isa_rc_s)
 
 m_isa = re.search(r"SVE=(\d+)\s+MOPS=(\d+)\s+CSSC=(\d+)", isa_out)
 if m_isa:
@@ -435,6 +555,72 @@ has_012ac1e0_orig = "L_012AC1E0_orig" in aot_orig_syms
 missing_crt = sorted(EXPECTED_CRT_OVERRIDES - found_crt_overrides)
 missing_rage_hooks = sorted(EXPECTED_RAGE_FIXES_HOOKS - found_rage_hooks)
 
+
+def apk_has_member(apk_p: str, member: str) -> bool:
+    p = pathlib.Path(apk_p)
+    if not p.is_file():
+        return False
+    with zipfile.ZipFile(p, "r") as zf:
+        return member in zf.namelist()
+
+
+def parse_badging(path_str: str):
+    txt = pathlib.Path(path_str).read_text(encoding="utf-8", errors="ignore")
+    m_vc = re.search(r"versionCode='(\d+)'", txt)
+    m_vn = re.search(r"versionName='([^']+)'", txt)
+    vc = int(m_vc.group(1)) if m_vc else -1
+    vn = m_vn.group(1) if m_vn else ""
+    debuggable = "application-debuggable" in txt
+    return vc, vn, debuggable
+
+
+def parse_cert_sha256(path_str: str) -> str:
+    txt = pathlib.Path(path_str).read_text(encoding="utf-8", errors="ignore")
+    m = re.search(r"Signer #1 certificate SHA-256 digest:\s*([0-9a-fA-F]{64})", txt)
+    return m.group(1).lower() if m else ""
+
+
+VVL_MEMBER = "lib/arm64-v8a/libVkLayer_khronos_validation.so"
+version_code = -1
+version_name = ""
+prod_has_vvl_so = False
+prod_debuggable = False
+prod_cert_sha256 = ""
+if input_kind == "apk":
+    version_code, version_name, prod_debuggable = parse_badging(prod_badging_path)
+    prod_has_vvl_so = apk_has_member(input_path, VVL_MEMBER)
+    if prod_sig_rc == 0:
+        prod_cert_sha256 = parse_cert_sha256(prod_certs_path)
+
+vvl_version_code = -1
+vvl_version_name = ""
+vvl_has_vvl_so = False
+vvl_debuggable = False
+vvl_cert_sha256 = ""
+vvl_build_id = ""
+vvl_same_build_id = False
+vvl_sve, vvl_mops, vvl_cssc = -1, -1, -1
+vvl_so_isa_clean = False
+same_signing_cert = False
+
+if with_vvl_variant:
+    vvl_version_code, vvl_version_name, vvl_debuggable = parse_badging(vvl_badging_path)
+    vvl_has_vvl_so = apk_has_member(vvl_apk_path, VVL_MEMBER)
+    if vvl_sig_rc == 0:
+        vvl_cert_sha256 = parse_cert_sha256(vvl_certs_path)
+    vvl_build_id, _ = extract_build_id_and_api(vvl_notes_app_path)
+    vvl_same_build_id = bool(stripped_build_id and vvl_build_id and stripped_build_id == vvl_build_id)
+    m_visa = re.search(r"SVE=(\d+)\s+MOPS=(\d+)\s+CSSC=(\d+)", vvl_isa_out)
+    if m_visa:
+        vvl_sve, vvl_mops, vvl_cssc = int(m_visa.group(1)), int(m_visa.group(2)), int(m_visa.group(3))
+    vvl_so_isa_clean = (vvl_isa_rc == 0 and vvl_sve == 0 and vvl_mops == 0 and vvl_cssc == 0)
+    same_signing_cert = bool(
+        prod_sig_rc == 0
+        and vvl_sig_rc == 0
+        and prod_cert_sha256
+        and prod_cert_sha256 == vvl_cert_sha256
+    )
+
 passed = (
     isa_rc == 0
     and sve == 0
@@ -451,12 +637,43 @@ passed = (
     and len(found_rage_hooks) == 18
 )
 
+if with_vvl_variant:
+    passed = (
+        passed
+        and version_code == 4
+        and vvl_version_code == version_code
+        and prod_has_vvl_so is False
+        and prod_debuggable is False
+        and vvl_has_vvl_so is True
+        and vvl_debuggable is True
+        and vvl_so_isa_clean is True
+        and same_signing_cert is True
+        and vvl_same_build_id is True
+    )
+
 report = {
     "schema_version": "2.1.0",
     "build_all": build_all,
+    "with_vvl_variant": with_vvl_variant,
     "macos_targets_rebuilt": macos_rebuilt,
     "input": input_path,
     "input_kind": input_kind,
+    "version_code": version_code,
+    "version_name": version_name,
+    "prod_has_vvl_so": prod_has_vvl_so,
+    "prod_debuggable": prod_debuggable,
+    "prod_cert_sha256": prod_cert_sha256,
+    "vvl_apk": vvl_apk_path if with_vvl_variant else "",
+    "vvl_version_code": vvl_version_code if with_vvl_variant else None,
+    "vvl_version_name": vvl_version_name if with_vvl_variant else "",
+    "vvl_has_vvl_so": vvl_has_vvl_so,
+    "vvl_debuggable": vvl_debuggable,
+    "vvl_cert_sha256": vvl_cert_sha256,
+    "vvl_build_id": vvl_build_id,
+    "vvl_same_build_id": vvl_same_build_id,
+    "vvl_so_isa_clean": vvl_so_isa_clean,
+    "vvl_so_isa_output": vvl_isa_out.strip() if with_vvl_variant else "",
+    "same_signing_cert": same_signing_cert,
     "so_member": "lib/arm64-v8a/libgta4recomp.so" if input_kind == "apk" else pathlib.Path(input_path).name,
     "so_bytes": so_bytes,
     "symbols_path": symbols_path,
@@ -498,11 +715,12 @@ if json_out:
     out_p.write_text(rendered + "\n", encoding="utf-8")
 
 print(
-    f"[ELF-AUDIT] sve={sve} mops={mops} cssc={cssc} "
+    f"[ELF-AUDIT] vc={version_code} sve={sve} mops={mops} cssc={cssc} "
     f"bionic_collisions={len(collisions)} unresolved_weak_L_syms={len(unresolved_L_list)} "
     f"aot_orig_count={len(aot_orig_syms)} crt={len(found_crt_overrides)} "
     f"rage_fixes={len(found_rage_hooks)} build_id={stripped_build_id or 'MISSING'} "
-    f"build_id_match={build_id_match} api={report['android_ident_api']} pass={passed}"
+    f"build_id_match={build_id_match} vvl_audit={with_vvl_variant} "
+    f"same_cert={same_signing_cert} vvl_isa_clean={vvl_so_isa_clean} pass={passed}"
 )
 if not passed:
     print(rendered, file=sys.stderr)

@@ -10,7 +10,7 @@
   "up_img_deferred_retire_ok": true,
   "spsc_stateblock_parity_ok": true,
   "corrupt_files_removed_on_heal": true,
-  "shared_vkey_parity_ok": false,
+  "shared_vkey_parity_ok": true,
   "sb_native_harness_detail": "PASS",
   "ndk_arm64_syntax_ok": true,
   "ndk_arm64_syntax_detail": "PASS",
@@ -142,13 +142,21 @@
     "spv_seam_wired": true
   },
   "cache_heal_details": {
-    "pso_cache_remove_sites": 1,
+    "pso_cache_remove_sites": 2,
     "spv_cache_remove_sites": 4,
-    "spv_wal_remove_sites": 4,
-    "g4vk_recipes_remove_sites": 4
+    "spv_wal_remove_sites": 6,
+    "g4vk_recipes_remove_sites": 4,
+    "native_heal_harness_detail": "PASS"
   },
   "shared_vkey_details": {
-    "vkey_header_present": false
+    "vkey_header_present": true,
+    "defines_compute_shader_vkey": true,
+    "ops_includes_shared_vkey": true,
+    "core_includes_shared_vkey": true,
+    "ops_get_shader_variant_uses_shared_vkey": true,
+    "core_byog_scan_prewarms_vs_vkey": true,
+    "core_byog_scan_prewarms_ps_variants": true,
+    "native_vkey_harness_detail": "PASS"
   },
   "negative_self_tests": [
     {
@@ -165,6 +173,14 @@
     },
     {
       "case": "stale_g4vk_not_removed_caught",
+      "caught": true
+    },
+    {
+      "case": "corrupt_vk_pipeline_cache_not_removed_caught",
+      "caught": true
+    },
+    {
+      "case": "byog_vkey0_only_regression_caught",
       "caught": true
     }
   ],
