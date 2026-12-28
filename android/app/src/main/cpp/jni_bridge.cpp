@@ -2677,6 +2677,8 @@ Java_com_gta4recomp_MainActivity_nativeUpdateUiConfig(
     (void)pillBackdrop; (void)hwRetroMode; (void)userSwap;
     (void)gyroEnabled; (void)gyroSens;
 #endif
+    GTA4_JNI_LOGI("[Y700_LIVE_CTRL] ui_config preset=%d aa=%d shadow=%d gyro=%d gyro_sens=%.2f",
+                  preset_clamped, aa, shf, gyroEnabled == JNI_TRUE ? 1 : 0, static_cast<float>(gyroSens));
 }
 
 // 4. Y700 tablet lifecycle: < 20 ms ANativeWindow swapchain hot-recreate & surface destruction.
@@ -2900,6 +2902,17 @@ Java_com_gta4recomp_MainActivity_nativePause(
     }
 #endif
 
+    if (paused) {
+        size_t retired_sz = 0u;
+        {
+            std::lock_guard<std::mutex> lk(g_state_mutex);
+            retired_sz = g_retired_windows.size();
+        }
+        GTA4_JNI_LOGI("[Y700_SURFACE_STATS] event=pause retired_pending=%zu active_presents=%u gen=%u",
+                      retired_sz,
+                      g_active_presents.load(std::memory_order_acquire),
+                      g_surface_generation.load(std::memory_order_acquire));
+    }
     if (!paused) {
         g_last_frame_end_ns.store(0, std::memory_order_release);
         g_affinity_needs_refresh.store(true, std::memory_order_release);
@@ -3944,6 +3957,8 @@ Java_com_gta4recomp_MainActivity_nativeSetActualDisplayHz(
     }
 }
 
+extern "C" uint32_t gta4_d3d9_get_max_af_generation(void);
+
 JNIEXPORT void JNICALL
 Java_com_gta4recomp_MainActivity_nativeSetQualityTier(
     JNIEnv * /*env*/, jobject /*thiz*/, jint tier) {
@@ -3951,9 +3966,12 @@ Java_com_gta4recomp_MainActivity_nativeSetQualityTier(
     g_quality_tier.store(clamped_tier, std::memory_order_release);
     g_preset_mode.store(clamped_tier, std::memory_order_release);
 
+    const uint32_t af_cap = (clamped_tier >= 2) ? 16u : 8u;
+    uint32_t af_gen = 0u;
 #ifdef GTA4_LINK_RUNTIME
     setenv("GTA4_MAX_AF", (clamped_tier >= 2) ? "16" : "8", 1);
     gta4_d3d9_set_max_anisotropy_cap((clamped_tier >= 2) ? 16u : 8u);
+    af_gen = gta4_d3d9_get_max_af_generation();
     gta4_d3d9_set_drs_tier(clamped_tier);
     ApplyPresetToFixes(
         clamped_tier,
@@ -3984,8 +4002,8 @@ Java_com_gta4recomp_MainActivity_nativeSetQualityTier(
         gta4_d3d9_notify_display_rate_changed();
     }
 #endif
-    GTA4_JNI_LOGI("nativeSetQualityTier -> tier=%d (preferPowerEfficiency=%d)",
-                  clamped_tier, (clamped_tier == 0) ? 1 : 0);
+    GTA4_JNI_LOGI("nativeSetQualityTier -> tier=%d max_af=%u af_gen=%u (preferPowerEfficiency=%d)",
+                  clamped_tier, af_cap, af_gen, (clamped_tier == 0) ? 1 : 0);
 }
 
 JNIEXPORT jint JNICALL
@@ -4074,6 +4092,8 @@ Java_com_gta4recomp_MainActivity_nativeSetDisplayConfig(
         ApplyNativeWindowFrameRate(win_ref);
         ANativeWindow_release(win_ref);
     }
+    GTA4_JNI_LOGI("[Y700_LIVE_CTRL] display_config scale=%d upscaler=%d target_fps=%d out=%ux%u",
+                  clamped_scale, clamped_upscaler, clamped_fps, out_w, out_h);
 }
 
 JNIEXPORT jlong JNICALL
@@ -4486,6 +4506,10 @@ Java_com_gta4recomp_MainActivity_nativeSetCrashDir(
     EnsureDir(crash_dir);
 #ifdef GTA4_LINK_RUNTIME
     gta4_fr_set_crash_dir(crash_dir.c_str());
+    static std::atomic<bool> s_audio_early_inited{false};
+    if (!s_audio_early_inited.exchange(true, std::memory_order_acq_rel)) {
+        (void)gta4_al_ensure_initialized();
+    }
 #endif
     GTA4_JNI_LOGI("[CRASH_GUARD] nativeSetCrashDir -> '%s'", crash_dir.c_str());
 }

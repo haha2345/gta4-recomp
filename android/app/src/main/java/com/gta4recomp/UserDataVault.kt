@@ -414,6 +414,10 @@ class UserDataVault {
         fun migrateLegacyRp6PrefsIfNeeded(context: Context): SharedPreferences {
             val targetPrefs = context.getSharedPreferences(Y700_PREFS_NAME, Context.MODE_PRIVATE)
             if (targetPrefs.getBoolean(PREFS_MIGRATED_MARKER_KEY, false)) {
+                Log.i(
+                    TAG,
+                    "$LOG_PREFIX PREFS_MIGRATE_Y700 ok=true already_migrated=true keys=${targetPrefs.all.size}"
+                )
                 return targetPrefs
             }
             val legacyPrefs = context.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE)

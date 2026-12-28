@@ -1,0 +1,94 @@
+{
+  "schema_version": "2.1.0",
+  "milestone": "MD.5.2",
+  "step": "ux-input-trilogy",
+  "pass": true,
+  "safe_inset_px": 29,
+  "screenshot_dims": "3040x1904",
+  "clean_pids": 3,
+  "pids": {
+    "iv": "30923",
+    "tlad": "32191",
+    "tbogt": "32398"
+  },
+  "switch_iv_to_tlad_ms": 1745.0,
+  "switch_tlad_to_tbogt_ms": 1953.0,
+  "switch_max_ms": 1953.0,
+  "host_wall_switch_ms": {
+    "iv_to_tlad": 3220.0,
+    "tlad_to_tbogt": 2708.0
+  },
+  "switch_reaped_records": [
+    {
+      "reaped": true,
+      "wait_ms": 133
+    },
+    {
+      "reaped": true,
+      "wait_ms": 20
+    }
+  ],
+  "af_events": [
+    [
+      16,
+      2
+    ],
+    [
+      16,
+      2
+    ],
+    [
+      16,
+      2
+    ],
+    [
+      8,
+      5
+    ],
+    [
+      16,
+      6
+    ],
+    [
+      16,
+      2
+    ],
+    [
+      16,
+      2
+    ],
+    [
+      16,
+      2
+    ],
+    [
+      16,
+      2
+    ]
+  ],
+  "wtd5_hashes_registered": 13,
+  "keypad_visible": true,
+  "keypad_tapped": true,
+  "mp3_vault_bytes": 1678,
+  "cooldown": {
+    "schema_version": "2.1.0",
+    "model": "TB323FU",
+    "batt_c": 24.1,
+    "batt_c_max": 31.0,
+    "soc_c": 30.6,
+    "soc_c_max": 42.0,
+    "pass": true
+  },
+  "player_untouched": true,
+  "gates": [
+    "cooldown_ok",
+    "corner_clips_0",
+    "null_cursor",
+    "live_af",
+    "controls_live",
+    "haptic_compose",
+    "wtd5",
+    "keypad_3x4",
+    "mp3_ok"
+  ]
+}

@@ -1,0 +1,83 @@
+{
+  "schema_version": "2.1.0",
+  "milestone": "MD.5.3",
+  "step": "ops-resilience-smoke",
+  "pass": true,
+  "peak_pss_mib": 1663.78,
+  "ufs_f2fs_seq_mb_s": 3616.67,
+  "ufs_f2fs_rand_p99_ms": 0.1852,
+  "fuse_seq_mb_s": 8629.0,
+  "fuse_rand_p99_ms": 0.0094,
+  "min_frames": 1245,
+  "episodes": {
+    "iv": {
+      "frames": 1245,
+      "bb3d": 2,
+      "peak_pss_mib": 1657.01,
+      "hangs": 0
+    },
+    "tlad": {
+      "frames": 1320,
+      "bb3d": 2,
+      "peak_pss_mib": 1628.38,
+      "hangs": 0
+    },
+    "tbogt": {
+      "frames": 1347,
+      "bb3d": 2,
+      "peak_pss_mib": 1663.78,
+      "hangs": 0
+    }
+  },
+  "crash_count": 0,
+  "hang_count": 0,
+  "brand_hits": 0,
+  "saves_crash_hits": 0,
+  "qa_crash_pc_rel": "0x0000000000536728",
+  "qa_crash_build_id": "5a8f48c026dbe21acc2609a6a9c7d36ac33213ff",
+  "addr2line_symbol": "gta4_qa_trigger_simulated_sigsegv\n/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/android/app/src/main/cpp/jni_bridge.cpp:2145",
+  "bak5_probe": {
+    "ok": true,
+    "bak_matched": 5,
+    "recovered": true
+  },
+  "cold_io": {
+    "f2fs_rc": 0,
+    "f2fs_bytes": 268435456,
+    "f2fs_seq_mb_s": 3616.67,
+    "f2fs_rand_p99_ms": 0.1852,
+    "fuse_rc": 0,
+    "fuse_bytes": 268435456,
+    "fuse_seq_mb_s": 8629.0,
+    "fuse_rand_p99_ms": 0.0094
+  },
+  "final_installed_pkg": {
+    "version_code": 5,
+    "debuggable": false,
+    "has_vvl_so": false
+  },
+  "cooldown": {
+    "schema_version": "2.1.0",
+    "model": "TB323FU",
+    "batt_c": 24.1,
+    "batt_c_max": 31.0,
+    "soc_c": 34.1,
+    "soc_c_max": 42.0,
+    "pass": true
+  },
+  "player_untouched": true,
+  "gates": [
+    "cooldown_ok",
+    "cold_read",
+    "fuse_logged",
+    "hang_0",
+    "brand_0",
+    "addr2line",
+    "exit_info",
+    "trim_mem",
+    "uuid_heal",
+    "bak5",
+    "prefs_ok",
+    "prod_apk"
+  ]
+}

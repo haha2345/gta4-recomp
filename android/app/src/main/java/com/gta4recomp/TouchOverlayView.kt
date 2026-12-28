@@ -414,6 +414,7 @@ class TouchOverlayView(
     private var phoneKeypadCursorCol = 0
     private var phoneKeypadPressedIdx = -1
     private var phoneKeypadPressedUntilMs = 0L
+    private var phoneKeypadLoggedVisible = false
     private val phoneKeypadToggleRect = RectF()
     private val phoneKeypadPanelRect = RectF()
     private val phoneKeypadCellRects = Array(TouchConstants.PHONE_KEYPAD_ROWS * TouchConstants.PHONE_KEYPAD_COLS) { RectF() }
@@ -3047,6 +3048,11 @@ class TouchOverlayView(
                 phoneKeypadCursorCol = targetCol
                 phoneKeypadPressedIdx = idx
                 phoneKeypadPressedUntilMs = now + 180L
+                android.util.Log.i(
+                    "GTA4Touch",
+                    "[Y700_KEYPAD_3X4] tap=true key=${TouchConstants.PHONE_KEYPAD_KEYS[idx]} " +
+                        "row=$targetRow col=$targetCol steps=${steps.size}"
+                )
                 triggerHaptic()
                 return
             }
@@ -3471,6 +3477,15 @@ class TouchOverlayView(
         canvas.drawText(togLabel, phoneKeypadToggleRect.centerX(), phoneKeypadToggleRect.centerY() + dp(3.8f), textPaint)
 
         if (!phoneKeypadExpanded || ctx.isPhoneRinging) return
+
+        if (!phoneKeypadLoggedVisible) {
+            phoneKeypadLoggedVisible = true
+            android.util.Log.i(
+                "GTA4Touch",
+                "[Y700_KEYPAD_3X4] visible=true state=${ctx.state} cells=${TouchConstants.PHONE_KEYPAD_KEYS.size} " +
+                    "inset_px=$safeCornerInsetPx panel=${phoneKeypadPanelRect.left.toInt()},${phoneKeypadPanelRect.top.toInt()},${phoneKeypadPanelRect.right.toInt()},${phoneKeypadPanelRect.bottom.toInt()}"
+            )
+        }
 
         // Panel backdrop
         fillPaint.color = Color.argb(196, 12, 17, 26)

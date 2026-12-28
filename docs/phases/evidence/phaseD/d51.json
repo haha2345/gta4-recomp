@@ -1,0 +1,61 @@
+{
+  "schema_version": "2.1.0",
+  "milestone": "MD.5.1",
+  "step": "lifecycle-audio-power",
+  "pass": true,
+  "stress_cycles": 50,
+  "cycle_breakdown": {
+    "home_app": 34,
+    "screen_off_on": 10,
+    "display_resize": 6
+  },
+  "stress_elapsed_s": 57,
+  "crash_count": 0,
+  "anr_count": 0,
+  "e2e_hot_resume_p95_ms": 3.0,
+  "e2e_hot_resume_p50_ms": 2.0,
+  "e2e_samples_count": 10,
+  "e2e_swapchain_samples_count": 10,
+  "hot_present_e2e_p95_ms": 7210.882,
+  "vk_recreate_p95_ms": 3.18,
+  "jni_resume_p95_ms": 0.22,
+  "noisy_mute_ms": 0.004,
+  "noisy_unmute_ok": true,
+  "audio_dma_samples": 42,
+  "max_underruns": 0,
+  "max_clips": 0,
+  "max_peak_f32": 0.2046,
+  "max_peak_i16": 6705,
+  "aaudio_stream": {
+    "fmt": "I16",
+    "rate": 48000,
+    "burst": 96,
+    "buf": 192,
+    "cap": 1536,
+    "perfMode": 12,
+    "usage": 14,
+    "content": 4
+  },
+  "telem_samples": 68,
+  "surface_stats_samples": 46,
+  "cooldown": {
+    "schema_version": "2.1.0",
+    "model": "TB323FU",
+    "batt_c": 21.9,
+    "batt_c_max": 31.0,
+    "soc_c": 27.9,
+    "soc_c_max": 42.0,
+    "pass": true
+  },
+  "player_untouched": true,
+  "gates": [
+    "cooldown_ok",
+    "underruns_0",
+    "clips_0",
+    "aaudio_fast",
+    "noisy_unmute",
+    "est_blocked",
+    "adpf_on",
+    "win_leaks_0"
+  ]
+}

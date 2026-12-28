@@ -31,9 +31,9 @@ flowchart LR
 - [x] `MD.3.2` [MAC-HOST] `D-D1,3..8` `MainActivity`/`:switch`/SAF: `python3 tools/qa/audit_ui_wiring.py --json docs/phases/evidence/phaseD/d32.json`
 - [x] `MD.4.1` [MAC-HOST] `D-D8,9` `vc=5` 双APK/ISA: `bash tools/qa/audit_android_arm64_elf.sh --phase D --build-all --with-vvl-variant --json docs/phases/evidence/phaseD/d41.json`
 - [x] `MD.4.2` [MAC-HOST] `D-D9` `L1-Mac`+`>=60`负/`>=10`正: `bash tools/qa/run_l1_mac.sh --phase D --with-fault-injection --json docs/phases/evidence/phaseD/d42.json && python3 -m unittest tests/test_gates_fault_injection.py`
-- [ ] `MD.5.1` [Y700-DEVICE] `D-D1..3` 50x(`<20ms`)/`<100ms`断耳: `bash tools/android/run_y700_phaseD_verify.sh --step lifecycle-audio-power --json docs/phases/evidence/phaseD/d51.json`
-- [ ] `MD.5.2` [Y700-DEVICE] `D-D4..6` 3K圆角/震动/SAF/`:switch`: `bash tools/android/run_y700_phaseD_verify.sh --step ux-input-trilogy --json docs/phases/evidence/phaseD/d52.json`
-- [ ] `MD.5.3` [Y700-DEVICE] `D-D7,8` 崩溃/Trim/UFS/冒烟: `bash tools/android/run_y700_phaseD_verify.sh --step ops-resilience-smoke --json docs/phases/evidence/phaseD/d53.json`
+- [x] `MD.5.1` [Y700-DEVICE] `D-D1..3` 50x(`<20ms`)/`<100ms`断耳: `bash tools/android/run_y700_phaseD_verify.sh --step lifecycle-audio-power --json docs/phases/evidence/phaseD/d51.json`
+- [x] `MD.5.2` [Y700-DEVICE] `D-D4..6` 3K圆角/震动/SAF/`:switch`: `bash tools/android/run_y700_phaseD_verify.sh --step ux-input-trilogy --json docs/phases/evidence/phaseD/d52.json`
+- [x] `MD.5.3` [Y700-DEVICE] `D-D7,8` 崩溃/Trim/UFS/冒烟: `bash tools/android/run_y700_phaseD_verify.sh --step ops-resilience-smoke --json docs/phases/evidence/phaseD/d53.json`
 - [ ] `MD.6.1` [EXIT-GATE] `finalize_phaseD.py`: `python3 tools/qa/finalize_phaseD.py --out docs/phases/evidence/phaseD/d61.json --decision-log docs/phases/evidence/phaseD/phaseD_decision_log.json`
 - [ ] `MD.6.2` [EXIT-GATE] `sha256sums.txt`: `(cd docs/phases/evidence/phaseD && find . -type f ! -name 'sha256sums.txt' ! -name 'phaseD_audit_final.json' | LC_ALL=C sort | xargs shasum -a 256 > sha256sums.txt && shasum -a 256 -c sha256sums.txt >/dev/null)`
 - [ ] `MD.6.3` [EXIT-GATE] `--strict`+`v2.1-phaseD-exit`: `python3 tools/qa/verify_phase_completion.py --phase D --plan docs/phases/PHASED_实施方案与里程碑清单.md --gates docs/y700_gates_v2.json --scope ALL --strict --json-out docs/phases/evidence/phaseD/phaseD_audit_final.json && git rev-parse --verify refs/tags/v2.1-phaseD-exit >/dev/null`

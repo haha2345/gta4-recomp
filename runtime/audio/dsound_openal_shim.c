@@ -461,6 +461,8 @@ static uint64_t       g_dma_rms_samples = 0ull;
 static double         g_dma_last_rms_dbfs = -120.0;
 static uint32_t       g_dma_last_q_depth = 0u;
 static uint64_t       g_dma_last_log_ns = 0ull;
+static uint64_t       g_dma_resume_grace_until_ns = 0ull;
+static uint64_t       dma_now_ns(void);
 
 /* Shared AL stream tracking for XRun stats */
 struct gta4_al_stream {
@@ -745,6 +747,7 @@ static int                           g_aaudio_reopening          = 0;
 static int                           g_aaudio_sample_rate        = 48000;
 static int32_t                       g_aaudio_burst_frames       = 192;
 static int                           g_aaudio_is_i16             = 0;
+static int                           g_aaudio_is_low_latency     = 0;
 
 static void openal_loopback_chunk_cb(float *dst_stereo, uint32_t frames, void *ctx) {
     ALCdevice *dev = (ALCdevice *)ctx;
@@ -829,33 +832,44 @@ static AAudioStream *open_direct_aaudio_stream(int req_rate, int *out_actual_rat
     int32_t       best_burst  = INT32_MAX;
     int           best_fast   = 0;
 
-    for (size_t r = 0u; r < 3u && !best_fast; ++r) {
-        for (size_t f = 0u; f < 2u; ++f) {
-            const aaudio_format_t fmt = k_fmts[f];
-            const int cand_i16 = (fmt == AAUDIO_FORMAT_PCM_I16) ? 1 : 0;
-            AAudioStream *cand = try_open_aaudio_combo(
-                req_rate, k_routes[r].usage, k_routes[r].content_type, fmt);
-            if (!cand) continue;
+    for (int attempt = 0; attempt < 2 && !best_fast; ++attempt) {
+        if (attempt > 0) {
+            if (best_stream) {
+                AAudioStream_close(best_stream);
+                best_stream = NULL;
+                best_burst = INT32_MAX;
+            }
+            struct timespec retry_ts = { 0, 150000000L }; /* 150 ms settle for transient system chime */
+            nanosleep(&retry_ts, NULL);
+        }
+        for (size_t r = 0u; r < 3u && !best_fast; ++r) {
+            for (size_t f = 0u; f < 2u; ++f) {
+                const aaudio_format_t fmt = k_fmts[f];
+                const int cand_i16 = (fmt == AAUDIO_FORMAT_PCM_I16) ? 1 : 0;
+                AAudioStream *cand = try_open_aaudio_combo(
+                    req_rate, k_routes[r].usage, k_routes[r].content_type, fmt);
+                if (!cand) continue;
 
-            const int perf = (int)AAudioStream_getPerformanceMode(cand);
-            int32_t burst = AAudioStream_getFramesPerBurst(cand);
-            if (burst <= 0) burst = 192;
-            const int is_fast = (perf == (int)AAUDIO_PERFORMANCE_MODE_LOW_LATENCY) || (burst <= 240);
+                const int perf = (int)AAudioStream_getPerformanceMode(cand);
+                int32_t burst = AAudioStream_getFramesPerBurst(cand);
+                if (burst <= 0) burst = 192;
+                const int is_fast = (perf == (int)AAUDIO_PERFORMANCE_MODE_LOW_LATENCY) || (burst <= 240);
 
-            if (!best_stream || (is_fast && !best_fast) ||
-                (is_fast == best_fast && burst < best_burst)) {
-                if (best_stream) {
-                    AAudioStream_close(best_stream);
+                if (!best_stream || (is_fast && !best_fast) ||
+                    (is_fast == best_fast && burst < best_burst)) {
+                    if (best_stream) {
+                        AAudioStream_close(best_stream);
+                    }
+                    best_stream = cand;
+                    best_is_i16 = cand_i16;
+                    best_burst  = burst;
+                    best_fast   = is_fast;
+                    if (is_fast && perf == (int)AAUDIO_PERFORMANCE_MODE_LOW_LATENCY) {
+                        break;
+                    }
+                } else {
+                    AAudioStream_close(cand);
                 }
-                best_stream = cand;
-                best_is_i16 = cand_i16;
-                best_burst  = burst;
-                best_fast   = is_fast;
-                if (is_fast && perf == (int)AAUDIO_PERFORMANCE_MODE_LOW_LATENCY) {
-                    break;
-                }
-            } else {
-                AAudioStream_close(cand);
             }
         }
     }
@@ -907,10 +921,12 @@ static void *aaudio_reopen_thread_fn(void *arg) {
         g_aaudio_stream = ns;
         g_aaudio_burst_frames = burst;
         __atomic_store_n(&g_aaudio_is_i16, is_i16, __ATOMIC_RELEASE);
+        g_aaudio_is_low_latency =
+            ((int)AAudioStream_getPerformanceMode(ns) == (int)AAUDIO_PERFORMANCE_MODE_LOW_LATENCY) ? 1 : 0;
         __atomic_store_n(&g_aaudio_ready, 1, __ATOMIC_RELEASE);
         const int paused_now = (__atomic_load_n(&g_al_paused, __ATOMIC_ACQUIRE) != 0u) ? 1 : 0;
-        g_al_hw_paused_applied = paused_now;
-        if (!paused_now) {
+        g_al_hw_paused_applied = g_aaudio_is_low_latency ? 0 : paused_now;
+        if (!paused_now || g_aaudio_is_low_latency) {
             AAudioStream_requestStart(ns);
         }
         __android_log_print(ANDROID_LOG_INFO, "GTA4Audio",
@@ -985,17 +1001,23 @@ static int ensure_al_locked(void) {
                         g_aaudio_stream = stream;
                         g_aaudio_burst_frames = burst;
                         __atomic_store_n(&g_aaudio_is_i16, is_i16, __ATOMIC_RELEASE);
+                        const int perf_mode = (int)AAudioStream_getPerformanceMode(stream);
+                        g_aaudio_is_low_latency =
+                            (perf_mode == (int)AAUDIO_PERFORMANCE_MODE_LOW_LATENCY) ? 1 : 0;
                         snprintf(g_al_dev_name, sizeof(g_al_dev_name), "AAudio-FastMixer-Loopback");
                         init_efx_locked();
                         alDistanceModel(AL_INVERSE_DISTANCE_CLAMPED);
                         g_al_inited = 1;
                         __atomic_store_n(&g_aaudio_ready, 1, __ATOMIC_RELEASE);
                         const int paused_now = (__atomic_load_n(&g_al_paused, __ATOMIC_ACQUIRE) != 0u) ? 1 : 0;
-                        g_al_hw_paused_applied = paused_now;
-                        aaudio_result_t src = paused_now ? AAUDIO_OK : AAudioStream_requestStart(stream);
+                        /* Keep MMAP LOW_LATENCY streams STARTED (callback zero-fills in <2ms while paused)
+                         * so AudioHAL/ZUI game_mode transitions never disconnect the MMAP endpoint on pause/resume. */
+                        g_al_hw_paused_applied = g_aaudio_is_low_latency ? 0 : paused_now;
+                        aaudio_result_t src = (paused_now && !g_aaudio_is_low_latency)
+                            ? AAUDIO_OK
+                            : AAudioStream_requestStart(stream);
                         const int32_t buf_sz = AAudioStream_getBufferSizeInFrames(stream);
                         const int32_t cap = AAudioStream_getBufferCapacityInFrames(stream);
-                        const int perf_mode = (int)AAudioStream_getPerformanceMode(stream);
                         const int sharing = (int)AAudioStream_getSharingMode(stream);
                         const int usage = (int)AAudioStream_getUsage(stream);
                         const int ctype = (int)AAudioStream_getContentType(stream);
@@ -1087,14 +1109,25 @@ void gta4_audio_set_pause_bit(uint32_t bit, int set) {
     if (mask_bits == 0u) return;
 
     /* Update 4-bit atomic mask immediately so real-time AAudio callback zero-fills in <10 ms */
+    const uint32_t prev_mask = __atomic_load_n(&g_al_paused, __ATOMIC_ACQUIRE);
+    uint32_t new_mask = prev_mask;
     if (set) {
-        __atomic_or_fetch(&g_al_paused, mask_bits, __ATOMIC_ACQ_REL);
+        new_mask = __atomic_or_fetch(&g_al_paused, mask_bits, __ATOMIC_ACQ_REL);
     } else {
-        __atomic_and_fetch(&g_al_paused, ~mask_bits, __ATOMIC_ACQ_REL);
+        new_mask = __atomic_and_fetch(&g_al_paused, ~mask_bits, __ATOMIC_ACQ_REL);
     }
 
     pthread_mutex_lock(&g_al_lock);
     const int paused_now = (__atomic_load_n(&g_al_paused, __ATOMIC_ACQUIRE) != 0u) ? 1 : 0;
+    if (prev_mask != 0u && new_mask == 0u && !paused_now) {
+        uint64_t now_res = dma_now_ns();
+        __atomic_store_n(&g_dma_resume_grace_until_ns, now_res + 500000000ull, __ATOMIC_RELEASE);
+        for (uint32_t i = 0u; i < GTA4_DS_MAX_SECONDARY; ++i) {
+            if (g_ds_sec[i].used && g_ds_sec[i].is_dma_ring) {
+                g_ds_sec[i].dma_last_tick_ns = now_res;
+            }
+        }
+    }
     if (g_al_inited && g_al_device) {
         float host_gain = paused_now ? 0.0f : 1.0f;
 #ifdef __ANDROID__
@@ -1108,17 +1141,29 @@ void gta4_audio_set_pause_bit(uint32_t bit, int set) {
 #endif
         alListenerf(AL_GAIN, host_gain);
         if (g_al_hw_paused_applied != paused_now) {
-            g_al_hw_paused_applied = paused_now;
 #ifdef __ANDROID__
             if (g_aaudio_stream) {
-                if (paused_now) AAudioStream_requestPause(g_aaudio_stream);
-                else            AAudioStream_requestStart(g_aaudio_stream);
+                if (g_aaudio_is_low_latency) {
+                    /* MMAP LOW_LATENCY: zero-fill callback mutes/unmutes in <2 ms without
+                     * tearing down the hardware MMAP endpoint across pause/resume cycles. */
+                    if (!paused_now &&
+                        AAudioStream_getState(g_aaudio_stream) == AAUDIO_STREAM_STATE_DISCONNECTED) {
+                        trigger_aaudio_reopen_cas();
+                    }
+                } else {
+                    g_al_hw_paused_applied = paused_now;
+                    if (paused_now) AAudioStream_requestPause(g_aaudio_stream);
+                    else            AAudioStream_requestStart(g_aaudio_stream);
+                }
             } else
 #endif
-            if (paused_now && p_alcDevicePauseSOFT) {
-                p_alcDevicePauseSOFT(g_al_device);
-            } else if (!paused_now && p_alcDeviceResumeSOFT) {
-                p_alcDeviceResumeSOFT(g_al_device);
+            {
+                g_al_hw_paused_applied = paused_now;
+                if (paused_now && p_alcDevicePauseSOFT) {
+                    p_alcDevicePauseSOFT(g_al_device);
+                } else if (!paused_now && p_alcDeviceResumeSOFT) {
+                    p_alcDeviceResumeSOFT(g_al_device);
+                }
             }
         }
     }
@@ -1522,8 +1567,10 @@ static void dma_pull_one_slice_locked(ds_buffer_t *b, int allow_underrun_count) 
     } else {
         /* Smooth decay to silence; keep play_cursor / notify credits advancing so
          * the guest ring streamer never stalls waiting on a frozen cursor. */
-        if (allow_underrun_count && b->dma_primed_fresh) {
-            g_dma_underruns++;
+        if (b->dma_primed_fresh) {
+            if (allow_underrun_count) {
+                g_dma_underruns++;
+            }
             b->dma_need_fadein = 1;
         }
         uint32_t fade_n = (frames < GTA4_DMA_FADE_SAMPLES) ? frames : GTA4_DMA_FADE_SAMPLES;
@@ -1566,7 +1613,7 @@ static void dma_pull_one_slice_locked(ds_buffer_t *b, int allow_underrun_count) 
     b->play_cursor = b->dma_pull_pos;
     b->write_cursor = (b->play_cursor + b->dma_slice_bytes) % b->buf_bytes;
 
-    if (allow_underrun_count && b->dma_ring_count > 0u) {
+    if (b->dma_ring_count > 0u) {
         for (uint32_t n = 0u; n < b->dma_ring_count; ++n) {
             uint32_t off = b->dma_ring_notifies[n].offset;
             if (cursor_crossed(prev_play, b->play_cursor, off, b->buf_bytes)) {
@@ -1690,17 +1737,22 @@ static void *dma_thread_main(void *arg) {
                 double bytes_per_ns = ((double)b->sample_rate * (double)b->src_block_align * rate_scale) / 1e9;
                 b->dma_clock_bytes += (double)dt_ns * bytes_per_ns;
 
+                const uint64_t grace_until = __atomic_load_n(&g_dma_resume_grace_until_ns, __ATOMIC_ACQUIRE);
+                const int allow_ur = (now_ns >= grace_until) ? 1 : 0;
+
                 while (b->dma_clock_bytes >= (double)(b->dma_last_pull_bytes + b->dma_slice_bytes) &&
                        b->al_q_count < GTA4_DS_STREAM_QUEUE_BUFS - 1u) {
-                    dma_pull_one_slice_locked(b, 1);
+                    dma_pull_one_slice_locked(b, allow_ur);
                 }
 
                 if (b->al_source && b->al_q_count > 0u) {
                     ALint state = AL_STOPPED;
                     alGetSourcei(b->al_source, AL_SOURCE_STATE, &state);
                     if (state != AL_PLAYING) {
-                        if (state == AL_STOPPED && b->al_q_count < 6u) {
+                        if (allow_ur && state == AL_STOPPED && b->al_q_count < 6u) {
                             g_dma_underruns++;
+                            dma_prime_silence_locked(b, 6u - b->al_q_count);
+                        } else if (!allow_ur && state == AL_STOPPED && b->al_q_count < 6u) {
                             dma_prime_silence_locked(b, 6u - b->al_q_count);
                         }
                         if (b->al_q_count >= 4u) {
@@ -1733,14 +1785,21 @@ static void *dma_thread_main(void *arg) {
                 g_dma_rms_sum_sq = 0.0;
                 g_dma_rms_samples = 0ull;
             }
-            fprintf(stderr,
-                    "[audio/dma] rms_dbfs=%.1f q_depth=%u underruns=%llu out_of_order=%llu deadlocks=%llu al_err=%llu\n",
-                    g_dma_last_rms_dbfs,
-                    g_dma_last_q_depth,
-                    (unsigned long long)g_dma_underruns,
-                    (unsigned long long)g_dma_out_of_order,
-                    (unsigned long long)g_dma_deadlocks,
-                    (unsigned long long)g_dma_al_err);
+            {
+                gta4_audio_limiter_stats_t lstats;
+                gta4_audio_get_limiter_stats(&lstats);
+                fprintf(stderr,
+                        "[audio/dma] rms_dbfs=%.1f q_depth=%u underruns=%llu out_of_order=%llu deadlocks=%llu al_err=%llu clips=%llu peak_f32=%.4f peak_i16=%d\n",
+                        g_dma_last_rms_dbfs,
+                        g_dma_last_q_depth,
+                        (unsigned long long)g_dma_underruns,
+                        (unsigned long long)g_dma_out_of_order,
+                        (unsigned long long)g_dma_deadlocks,
+                        (unsigned long long)g_dma_al_err,
+                        (unsigned long long)lstats.clip_count,
+                        lstats.peak_abs_out,
+                        (int)lstats.peak_abs_i16);
+            }
         }
 
         if (cand_cnt > 0 && !g_dma_stop) {
@@ -3993,6 +4052,7 @@ void gta4_audio_shutdown(void) {
     }
 #ifdef __ANDROID__
     __atomic_store_n(&g_aaudio_ready, 0, __ATOMIC_RELEASE);
+    g_aaudio_is_low_latency = 0;
     if (g_aaudio_stream) {
         AAudioStream_requestStop(g_aaudio_stream);
         AAudioStream_close(g_aaudio_stream);

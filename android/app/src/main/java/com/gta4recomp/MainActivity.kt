@@ -3223,6 +3223,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             if (launchSkipIntroOverride != null) {
                 putExtra("skip_intro", launchSkipIntroOverride!!)
             }
+            if (launchLoadSaveOverride.isNotEmpty()) {
+                putExtra("load_save", launchLoadSaveOverride)
+            }
             if (launchDxvkEnvOverride.isNotEmpty()) {
                 putExtra("dxvk_env", launchDxvkEnvOverride)
             }

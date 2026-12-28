@@ -38,7 +38,7 @@
     "ran": true,
     "ok": true,
     "compiler": "aarch64-linux-android35-clang++",
-    "isa_check_output": "[PASS] jni_bridge.o: SVE=0 MOPS=0 CSSC=0 (insns=24058)\n[PASS] adreno_driver.o: SVE=0 MOPS=0 CSSC=0 (insns=6477)\n[PASS] power_telemetry_classifier.o: SVE=0 MOPS=0 CSSC=0 (insns=2488)",
+    "isa_check_output": "[PASS] jni_bridge.o: SVE=0 MOPS=0 CSSC=0 (insns=24114)\n[PASS] adreno_driver.o: SVE=0 MOPS=0 CSSC=0 (insns=6477)\n[PASS] power_telemetry_classifier.o: SVE=0 MOPS=0 CSSC=0 (insns=2488)",
     "error": ""
   },
   "gate_details": {
