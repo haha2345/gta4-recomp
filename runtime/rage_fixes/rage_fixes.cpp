@@ -8,7 +8,7 @@
  *     screen guard during CLoadingScreens::IsActive(), preventing 60+ FPS
  *     loading-screen softlocks/physics stalls while keeping gameplay at 60 FPS.
  *   - Pause freeze support (clamps effective dt to 0 while paused).
- *   - Console+ visual presets tuned for 1080p60 handheld/Adreno 740 budget:
+ *   - Console+ visual presets tuned for Y700 Adreno (TM) 840 @ 3040x1904 60/90Hz:
  *     Xbox 360 smooth Auto-Exposure, 4-tap rotated / optional 16-tap PCF soft
  *     cascaded shadows with the 5 high-cost shadow killers explicitly disabled,
  *     raindrop refraction fix, TreeAlphaConsole=4.0f, corona reflection
@@ -167,7 +167,7 @@ static void init_defaults_unlocked(gta4_rage_fixes_config_t *cfg)
 {
     memset(cfg, 0, sizeof(*cfg));
 
-    /* UI & Typography (RP6 5.5" 1080p default on Android; 1.0x on desktop) */
+    /* UI & Typography (Y700 8.8-inch 3040x1904 16:10 default on Android; 1.0x on desktop) */
 #if defined(__ANDROID__)
     cfg->ui_scale_mode              = GTA4_UI_SCALE_RP6_DEFAULT;
 #else
@@ -190,7 +190,7 @@ static void init_defaults_unlocked(gta4_rage_fixes_config_t *cfg)
     cfg->door_physics_fix           = 1;
     cfg->cursor_speed_fix           = 1;
 
-    /* Console+ visual restoration & Adreno 740 @ 1080p60 budget */
+    /* Console+ visual restoration & Adreno (TM) 840 @ 3040x1904 60/90Hz budget */
     cfg->fix_auto_exposure          = 1;
     cfg->override_cascade_ranges    = 1;
     cfg->shadow_blend_range         = 0.3f;
@@ -494,8 +494,59 @@ static inline int rf_is_cursor_scale_script(void)
     return (strncasecmp(name, "webbrowser", 10) == 0 ||
             strncasecmp(name, "computer", 8) == 0 ||
             strcasecmp(name, "darts") == 0 ||
+            strcasecmp(name, "tenpinbowl") == 0 ||
             strcasecmp(name, "bowling") == 0 ||
+            strcasecmp(name, "puzzle") == 0 ||
             strcasecmp(name, "qub3d") == 0);
+}
+
+uint32_t gta4_classify_minigame_sco(const char *name)
+{
+    if (!name || !name[0]) return GTA4_MINIGAME_NONE;
+    const char *base = name;
+    for (const char *p = name; *p != '\0'; ++p) {
+        if (*p == '/' || *p == '\\') {
+            base = p + 1;
+        }
+    }
+    while (*base == ' ' || *base == '\t') ++base;
+    if (!base[0]) return GTA4_MINIGAME_NONE;
+
+    char stem[32];
+    size_t len = 0u;
+    while (base[len] != '\0' && base[len] != ' ' && base[len] != '\t' &&
+           base[len] != '\r' && base[len] != '\n') {
+        if (len + 1u >= sizeof(stem)) {
+            return GTA4_MINIGAME_NONE;
+        }
+        stem[len] = base[len];
+        ++len;
+    }
+    stem[len] = '\0';
+    if (len > 4u && strcasecmp(stem + (len - 4u), ".sco") == 0) {
+        len -= 4u;
+        stem[len] = '\0';
+    }
+    if (len == 0u) return GTA4_MINIGAME_NONE;
+
+    /* Exact decrypted trilogy script.img .sco filenames (zero guesswork):
+     *   IV / TLAD / TBoGT: tenpinbowl.sco, pool_game.sco, darts.sco
+     *   TBoGT:             golf.sco, dancing.sco
+     *   TLAD:              arm_wrestling.sco */
+    if (strcasecmp(stem, "tenpinbowl") == 0)    return GTA4_MINIGAME_BOWLING;
+    if (strcasecmp(stem, "pool_game") == 0)     return GTA4_MINIGAME_POOL;
+    if (strcasecmp(stem, "darts") == 0)         return GTA4_MINIGAME_DARTS;
+    if (strcasecmp(stem, "golf") == 0)          return GTA4_MINIGAME_GOLF;
+    if (strcasecmp(stem, "arm_wrestling") == 0) return GTA4_MINIGAME_ARM_WRESTLING;
+    if (strcasecmp(stem, "dancing") == 0)       return GTA4_MINIGAME_CLUB_DANCE;
+    return GTA4_MINIGAME_NONE;
+}
+
+uint64_t gta4_pack_touch_context_minigame(uint64_t base_word, uint32_t minigame_id)
+{
+    uint64_t preserved = base_word & ~GTA4_TOUCH_CTX_MINIGAME_MASK;
+    uint32_t norm_id   = (minigame_id <= GTA4_MINIGAME_CLUB_DANCE) ? minigame_id : 0u;
+    return preserved | ((uint64_t)(norm_id & 0xFu) << GTA4_TOUCH_CTX_MINIGAME_SHIFT);
 }
 
 static gta4_lifted_fn s_orig_is_btn_just_pressed = NULL;
@@ -1815,19 +1866,81 @@ static void log_touch_ctx_transition(uint64_t state, uint32_t sentinel, uint8_t 
     }
 }
 
-static void update_touch_context_snapshot(void)
+static uint32_t safe_classify_scr_thread_va(SnapPageCache *cache, uint32_t thr_va, int require_live_id)
+{
+    if (thr_va < 0x00400000u || thr_va > 0xFFFF0000u) return GTA4_MINIGAME_NONE;
+    if (require_live_id) {
+        uint32_t tid = 0u;
+        if (!safe_guest_read32(cache, thr_va + 0x04u, &tid) || tid == 0u) {
+            return GTA4_MINIGAME_NONE;
+        }
+    }
+    uint32_t thr_state = 0u;
+    if (safe_guest_read32(cache, thr_va + 0x0Cu, &thr_state) && thr_state >= 2u) {
+        /* 2 = KILLED, 3 = PAUSED/ABORTED */
+        return GTA4_MINIGAME_NONE;
+    }
+    char name[25];
+    for (uint32_t i = 0u; i < 24u; ++i) {
+        uint8_t ch = 0u;
+        if (!safe_guest_read8(cache, thr_va + 0x70u + i, &ch)) {
+            name[i] = '\0';
+            break;
+        }
+        name[i] = (char)ch;
+        if (ch == 0u) break;
+    }
+    name[24] = '\0';
+    return gta4_classify_minigame_sco(name);
+}
+
+static uint32_t detect_active_minigame_id(SnapPageCache *cache)
+{
+    /* 1. Check scrThread::sm_CurrentThread (0x025454DC) */
+    uint32_t cur_thr = 0u;
+    if (safe_guest_read32(cache, 0x025454DCu, &cur_thr) && cur_thr >= 0x00400000u) {
+        uint32_t mg = safe_classify_scr_thread_va(cache, cur_thr, 0);
+        if (mg != GTA4_MINIGAME_NONE) {
+            return mg;
+        }
+    }
+
+    /* 2. Scan scrThread::sm_Threads atArray<scrThread*> (m_Elements=0x024DAF04, m_Count=0x024DAF08)
+     *    so minigame threads in state=1 (WAIT(0) between Present frames) are always detected. */
+    uint32_t elems_va = 0u;
+    uint16_t count    = 0u;
+    if (safe_guest_read32(cache, 0x024DAF04u, &elems_va) &&
+        safe_guest_read16(cache, 0x024DAF08u, &count) &&
+        elems_va >= 0x00400000u && count > 0u && count <= 256u) {
+        for (uint32_t i = 0u; i < (uint32_t)count; ++i) {
+            uint32_t thr_va = 0u;
+            if (!safe_guest_read32(cache, elems_va + i * 4u, &thr_va) || thr_va < 0x00400000u) {
+                continue;
+            }
+            uint32_t mg = safe_classify_scr_thread_va(cache, thr_va, 1);
+            if (mg != GTA4_MINIGAME_NONE) {
+                return mg;
+            }
+        }
+    }
+    return GTA4_MINIGAME_NONE;
+}
+
+static void update_touch_context_snapshot_impl(int force_refresh)
 {
     const uint64_t now_ns = monotonic_now_ns();
-    const uint64_t prev_ns = g_last_snapshot_ns.load(std::memory_order_acquire);
-    if (prev_ns != 0ull && (now_ns - prev_ns) < 16000000ULL) {
-        return;
+    if (!force_refresh) {
+        const uint64_t prev_ns = g_last_snapshot_ns.load(std::memory_order_acquire);
+        if (prev_ns != 0ull && (now_ns - prev_ns) < 16000000ULL) {
+            return;
+        }
     }
 
 #if defined(__cplusplus)
     std::lock_guard<std::mutex> lock(g_snapshot_mutex);
     const uint64_t locked_prev_ns = g_last_snapshot_ns.load(std::memory_order_relaxed);
     const uint64_t locked_now_ns = monotonic_now_ns();
-    if (locked_prev_ns != 0ull && (locked_now_ns - locked_prev_ns) < 16000000ULL) {
+    if (!force_refresh && locked_prev_ns != 0ull && (locked_now_ns - locked_prev_ns) < 16000000ULL) {
         return;
     }
     g_last_snapshot_ns.store(locked_now_ns, std::memory_order_release);
@@ -2051,6 +2164,8 @@ static void update_touch_context_snapshot(void)
         state = GTA4_CTX_AIM_OR_COVER;
     }
 
+    const uint32_t minigame_id = detect_active_minigame_id(&cache);
+
     uint64_t word = 0ull;
     word |= (state & 0xFull);
     word |= ((uint64_t)(episode & 0x3u) << 4);
@@ -2070,9 +2185,20 @@ static void update_touch_context_snapshot(void)
     word |= ((uint64_t)(cur_slot & 0xFu) << 20);
     word |= ((uint64_t)(cur_weapon_id & 0xFFu) << 24);
     word |= ((uint64_t)(owned_slots_mask & 0xFFFFu) << 32);
+    word |= ((uint64_t)(minigame_id & 0xFu) << 48);
 
     g_touch_context_word.store(word, std::memory_order_release);
     log_touch_ctx_transition(state, sentinel, pause_flag, pause_mode, pause_screen, is_pause_map_tab, pidx, pinfo_va, ped_va, veh_va, phone_vis, phone_cam, phone_flags);
+}
+
+static void update_touch_context_snapshot(void)
+{
+    update_touch_context_snapshot_impl(0);
+}
+
+void gta4_fixes_refresh_touch_context_now(void)
+{
+    update_touch_context_snapshot_impl(1);
 }
 
 static int parse_load_save_slot(const char *spec)

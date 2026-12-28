@@ -28,6 +28,7 @@
 #include <pthread/qos.h>
 #endif
 #include <setjmp.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -457,7 +458,7 @@ static int vfs_try_open_memory(const char *win_path, const char *host_path,
     }
 
     /* Built-in fallback pass-through for hud.dat / frontend_360.dat / RadioLogo.dat / fonts.dat
-     * when RP6 UI scaling is active and no external rage_fixes overlay has claimed it yet:
+     * when Y700 UI scaling is active and no external rage_fixes overlay has claimed it yet:
      * keep host disk read so disk modifications or non-hooked runs stay lossless. */
     (void)is_ui_dat_overlay_target;
     return 0;
@@ -650,12 +651,17 @@ static int is_atomic_sidecar_name(const char *name) {
     if (strcmp(name, ".DS_Store") == 0) return 1;
     if (name[0] == '.' && name[1] == '_') return 1;
     size_t len = strlen(name);
-    if (len >= 8u && strcasecmp(name + len - 8u, ".bak.tmp") == 0) return 1;
     if (len >= 4u && (strcasecmp(name + len - 4u, ".tmp") == 0 ||
                       strcasecmp(name + len - 4u, ".bak") == 0)) return 1;
     for (const char *p = name; *p; ++p) {
         if (strncasecmp(p, ".tmp.", 5) == 0 && is_atomic_tmp_seq_suffix(p + 5)) {
             return 1;
+        }
+        if (strncasecmp(p, ".bak", 4) == 0) {
+            char after = p[4];
+            if (after == '\0' || after == '.' || isdigit((unsigned char)after)) {
+                return 1;
+            }
         }
     }
     return 0;
@@ -1551,10 +1557,8 @@ int gta4_atomic_write_file(const char *target_path, const void *data, size_t siz
     }
 
     char tmp_path[1120];
-    char bak_path[1060];
     uint64_t tid = 0ull;
     make_unique_atomic_tmp_path(target_path, tmp_path, sizeof(tmp_path), &tid);
-    snprintf(bak_path, sizeof(bak_path), "%s.bak", target_path);
 
     uint64_t w_tok = atomic_writer_register(target_path, tmp_path, tid);
 
@@ -1591,12 +1595,26 @@ int gta4_atomic_write_file(const char *target_path, const void *data, size_t siz
         return -1;
     }
 
-    /* Steps 3 & 4: short path_rwlock write-lock ONLY around .bak rotation + rename + dir fsync */
+    /* Steps 3 & 4: short path_rwlock write-lock ONLY around 5-.bak rotation + copy + rename + dir fsync */
     uint32_t shard = atomic_path_shard(target_path);
     pthread_rwlock_wrlock(&g_atomic_path_rwlocks[shard]);
     struct stat st;
     if (stat(target_path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
-        (void)copy_file_atomic_under_wrlock(target_path, bak_path);
+        char bak_older[1064];
+        char bak_newer[1064];
+        /* Rotate .bak.4 -> .bak.5, .bak.3 -> .bak.4, .bak.2 -> .bak.3, .bak.1 -> .bak.2 */
+        for (int b = 4; b >= 1; --b) {
+            snprintf(bak_older, sizeof(bak_older), "%s.bak.%d", target_path, b + 1);
+            snprintf(bak_newer, sizeof(bak_newer), "%s.bak.%d", target_path, b);
+            struct stat st_b;
+            if (stat(bak_newer, &st_b) == 0 && S_ISREG(st_b.st_mode)) {
+                (void)rename(bak_newer, bak_older);
+            }
+        }
+        /* NEVER rename(target_path, .bak.1): copy atomically so target_path never disappears */
+        char bak1_path[1064];
+        snprintf(bak1_path, sizeof(bak1_path), "%s.bak.1", target_path);
+        (void)copy_file_atomic_under_wrlock(target_path, bak1_path);
     }
     int ren_rc = rename(tmp_path, target_path);
     if (ren_rc == 0) {
@@ -1627,7 +1645,45 @@ static int is_matching_target_tmp_entry(const char *d_name, const char *base_nam
     if (strncasecmp(tail, ".bak.tmp.", 9) == 0 && is_atomic_tmp_seq_suffix(tail + 9)) {
         return 1;
     }
+    if (strncasecmp(tail, ".bak.", 5) == 0 && isdigit((unsigned char)tail[5])) {
+        const char *btail = tail + 6;
+        while (isdigit((unsigned char)*btail)) ++btail;
+        if (strcasecmp(btail, ".tmp") == 0) return 1;
+        if (strncasecmp(btail, ".tmp.", 5) == 0 && is_atomic_tmp_seq_suffix(btail + 5)) {
+            return 1;
+        }
+    }
     return 0;
+}
+
+static int is_healthy_save_candidate_file(const char *cand_path) {
+    struct stat st_cand;
+    if (stat(cand_path, &st_cand) != 0 || !S_ISREG(st_cand.st_mode) || st_cand.st_size <= 0) {
+        return 0;
+    }
+    if (st_cand.st_size >= 8) {
+        int fd = open(cand_path, O_RDONLY);
+        if (fd < 0) return 0;
+        uint8_t hdr[16];
+        memset(hdr, 0, sizeof(hdr));
+        ssize_t nr = read(fd, hdr, sizeof(hdr));
+        close(fd);
+        if (nr >= 8 && memcmp(hdr, "GTA4RP6C", 8u) == 0) {
+            if (nr < 16) return 0;
+            uint32_t ver = (uint32_t)hdr[8] | ((uint32_t)hdr[9] << 8) |
+                           ((uint32_t)hdr[10] << 16) | ((uint32_t)hdr[11] << 24);
+            uint32_t pt_len = (uint32_t)hdr[12] | ((uint32_t)hdr[13] << 8) |
+                              ((uint32_t)hdr[14] << 16) | ((uint32_t)hdr[15] << 24);
+            uint64_t overhead = (ver == 1u) ? 64ull : ((ver == 2u) ? 80ull : 0ull);
+            if (overhead == 0ull || (uint64_t)st_cand.st_size <= overhead) return 0;
+            uint64_t ct_len = (uint64_t)st_cand.st_size - overhead;
+            if (ct_len == 0ull || (ct_len & 15ull) != 0ull ||
+                (uint64_t)pt_len >= ct_len || (ct_len - (uint64_t)pt_len) > 16ull) {
+                return 0;
+            }
+        }
+    }
+    return 1;
 }
 
 int gta4_atomic_recover_file(const char *target_path) {
@@ -1670,8 +1726,29 @@ int gta4_atomic_recover_file(const char *target_path) {
             }
             struct stat st_cand;
             if (stat(cand_full, &st_cand) == 0 && S_ISREG(st_cand.st_mode)) {
-                if (now > st_cand.st_mtime &&
-                    (now - st_cand.st_mtime) > (time_t)GTA4_ATOMIC_STALE_ORPHAN_SEC) {
+                const char *tmp_tag = strcasestr(ent->d_name + base_len, ".tmp.");
+                int can_reap = 0;
+                if (!tmp_tag) {
+                    /* Bare legacy <base>.tmp / <base>.bak.tmp (never produced by active unique writers) */
+                    can_reap = 1;
+                } else {
+                    char *endp = NULL;
+                    unsigned long owner_pid = strtoul(tmp_tag + 5, &endp, 10);
+                    if (endp != (tmp_tag + 5) && owner_pid > 0ul) {
+                        if ((pid_t)owner_pid == getpid()) {
+                            /* Same PID and not in g_active_writers -> orphaned */
+                            can_reap = 1;
+                        } else if (kill((pid_t)owner_pid, 0) != 0 && errno == ESRCH) {
+                            /* Owning process is dead -> safe to reap immediately */
+                            can_reap = 1;
+                        }
+                    }
+                    if (!can_reap && now > st_cand.st_mtime &&
+                        (now - st_cand.st_mtime) > (time_t)GTA4_ATOMIC_STALE_ORPHAN_SEC) {
+                        can_reap = 1;
+                    }
+                }
+                if (can_reap) {
                     (void)unlink(cand_full);
                 }
             }
@@ -1679,27 +1756,30 @@ int gta4_atomic_recover_file(const char *target_path) {
         closedir(d);
     }
 
-    /* 2. Fast check: if primary target exists and is non-empty, no .bak recovery needed */
-    struct stat st_target;
-    if (stat(target_path, &st_target) == 0 && S_ISREG(st_target.st_mode) && st_target.st_size > 0) {
+    /* 2. Fast check: if primary target exists and is healthy/non-empty, no .bak recovery needed */
+    if (is_healthy_save_candidate_file(target_path)) {
         return 0;
     }
 
-    /* 3. Under path_rwlock write-lock, re-verify primary missing/empty and restore from .bak */
-    char bak_path[1060];
-    snprintf(bak_path, sizeof(bak_path), "%s.bak", target_path);
+    /* 3. Under path_rwlock write-lock, re-verify primary and try .bak.1..5, .bak in order */
+    static const char *const kBakSuffixes[6] = {
+        ".bak.1", ".bak.2", ".bak.3", ".bak.4", ".bak.5", ".bak"
+    };
 
     uint32_t shard = atomic_path_shard(target_path);
     pthread_rwlock_wrlock(&g_atomic_path_rwlocks[shard]);
-    int has_target = (stat(target_path, &st_target) == 0 &&
-                      S_ISREG(st_target.st_mode) && st_target.st_size > 0);
+    int has_target = is_healthy_save_candidate_file(target_path);
     int rc = 0;
     if (!has_target) {
-        struct stat st_bak;
-        int has_bak = (stat(bak_path, &st_bak) == 0 &&
-                       S_ISREG(st_bak.st_mode) && st_bak.st_size > 0);
-        if (has_bak) {
-            rc = (copy_file_atomic_under_wrlock(bak_path, target_path) == 0) ? 1 : -1;
+        for (size_t bi = 0u; bi < 6u; ++bi) {
+            char bak_path[1064];
+            snprintf(bak_path, sizeof(bak_path), "%s%s", target_path, kBakSuffixes[bi]);
+            if (is_healthy_save_candidate_file(bak_path)) {
+                rc = (copy_file_atomic_under_wrlock(bak_path, target_path) == 0) ? 1 : -1;
+                if (rc == 1) {
+                    break;
+                }
+            }
         }
     }
     pthread_rwlock_unlock(&g_atomic_path_rwlocks[shard]);
@@ -4146,7 +4226,7 @@ static void k32_ExpandEnvironmentStringsA(CPU *c) {
                 const char *rep = NULL;
                 if (strcasecmp(var, "LOCALAPPDATA") == 0 || strcasecmp(var, "APPDATA") == 0 ||
                     strcasecmp(var, "USERPROFILE") == 0) {
-                    rep = "C:\\Users\\RP6\\AppData\\Local";
+                    rep = "C:\\Users\\Y700\\AppData\\Local";
                 } else if (strcasecmp(var, "TEMP") == 0 || strcasecmp(var, "TMP") == 0) {
                     rep = "C:\\Windows\\Temp";
                 } else if (strcasecmp(var, "WINDIR") == 0 || strcasecmp(var, "SYSTEMROOT") == 0) {

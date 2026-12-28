@@ -1,7 +1,7 @@
 /*
  * runtime/d3d9_bridge/rp6_glyphs.c
  *
- * Clean-room Retroid Pocket 6 button-prompt & font-atlas asset resolver:
+ * Clean-room Lenovo Legion Y700 Gen 5 button-prompt & font-atlas asset resolver:
  *   - [FW: Retro/Xbox] swap = userSwap xor hwRetroSwap
  *   - "RP6P" v1 PAK reader (zlib-ng inflate + IEEE CRC-32 check) for
  *     rp6_buttons.pak & rp6_fonts.pak
@@ -373,9 +373,11 @@ int gta4_rp6_extract_font_atlas_bgra(const char *entry_name,
 }
 
 /* ============================================================================
- * Button Texture Hash Registry (buttons_360.wtd / frontend_360.wtd / controller.dds)
+ * Button Texture Hash Registry (512-slot capacity across trilogy 5 WTDs)
  * ============================================================================ */
-#define GTA4_BTN_HASH_CAP 256u
+#ifndef GTA4_BTN_HASH_CAP
+#define GTA4_BTN_HASH_CAP 512u
+#endif
 
 typedef struct {
     uint32_t          width;
@@ -390,6 +392,10 @@ static uint32_t         g_btn_hash_cnt = 0;
 
 int gta4_rp6_has_button_hashes(void) {
     return __atomic_load_n(&g_btn_hash_cnt, __ATOMIC_ACQUIRE) > 0u;
+}
+
+uint32_t gta4_rp6_get_button_hash_count(void) {
+    return __atomic_load_n(&g_btn_hash_cnt, __ATOMIC_ACQUIRE);
 }
 
 uint64_t gta4_rp6_hash_rows(uint32_t rows, uint32_t row_bytes, uint32_t pitch, const void *pixels) {
@@ -931,6 +937,17 @@ static float sd_char(char ch, float px, float py, float cx, float cy, float hw, 
             if (d7 < d) d = d7;
             break;
         }
+        case '7': {
+            float d1 = sd_segment(x, y, -0.56f, -0.92f,  0.58f, -0.92f);
+            float d2 = sd_segment(x, y,  0.58f, -0.92f, -0.18f,  0.92f);
+            d = d1 < d2 ? d1 : d2;
+            break;
+        }
+        case '0': {
+            float d1 = sd_round_box(x, y, 0.0f, 0.0f, 0.56f, 0.92f, 0.52f);
+            d = fabsf(d1);
+            break;
+        }
         default: break;
     }
     return d * scale - stroke;
@@ -1017,7 +1034,7 @@ void gta4_rp6_render_sdf_fallback_bgra(gta4_rp6_btn_id_t btn, int layout,
     const bgra_u8_t kStickHi  = {235, 195,  96, 255};
 
     if (btn == GTA4_RP6_BTN_CONTROLLER || btn == GTA4_RP6_BTN_CONTROLLER_512) {
-        /* Procedural SDF Retroid Pocket 6 handheld diagram fallback */
+        /* Procedural SDF Legion Y700 tablet diagram fallback */
         for (uint32_t y = 0; y < height; ++y) {
             float py = (float)y + 0.5f;
             uint8_t *row = out_bgra + (size_t)y * (size_t)width * 4u;
@@ -1030,7 +1047,7 @@ void gta4_rp6_render_sdf_fallback_bgra(gta4_rp6_btn_id_t btn, int layout,
                 col = mix_bgra(col, kRimLight, smoothstep_aa(d_rim));
                 float d_scr = sd_round_box(px, py, cx, cy, fw * 0.19f, fh * 0.12f, s * 0.02f);
                 col = mix_bgra(col, kDrop, smoothstep_aa(d_scr));
-                float d_txt = sd_text("RP6", px, py, cx, cy, s * 0.045f, s * 0.06f, s * 0.01f, s * 0.008f);
+                float d_txt = sd_text("Y700", px, py, cx, cy, s * 0.045f, s * 0.06f, s * 0.01f, s * 0.008f);
                 col = mix_bgra(col, kRimLight, smoothstep_aa(d_txt));
 
                 /* Four ABXY circles on right side */
@@ -1212,6 +1229,47 @@ void gta4_rp6_render_sdf_fallback_bgra(gta4_rp6_btn_id_t btn, int layout,
             row[x * 4u + 1u] = col.g;
             row[x * 4u + 2u] = col.r;
             row[x * 4u + 3u] = col.a;
+        }
+    }
+}
+
+void gta4_rp6_render_sdf_text_bgra(const char *txt, uint32_t width, uint32_t height, uint8_t *out_bgra) {
+    if (!out_bgra || width == 0u || height == 0u) return;
+    memset(out_bgra, 0, (size_t)width * (size_t)height * 4u);
+    if (!txt || !txt[0]) return;
+
+    const float fw = (float)width;
+    const float fh = (float)height;
+    const float cx = fw * 0.5f;
+    const float cy = fh * 0.5f;
+    const size_t len = strlen(txt);
+    const float char_h = fh * 0.65f;
+    float char_w = char_h * 0.72f;
+    float spacing = char_w * 0.22f;
+    const float needed_w = (float)len * char_w + (float)(len > 1u ? (len - 1u) : 0u) * spacing;
+    if (needed_w > fw * 0.88f && needed_w > 1e-4f) {
+        const float scale = (fw * 0.88f) / needed_w;
+        char_w *= scale;
+        spacing *= scale;
+    }
+    const float stroke = (char_w < char_h ? char_w : char_h) * 0.14f;
+    const bgra_u8_t kWhite = {248, 248, 252, 255};
+
+    for (uint32_t y = 0; y < height; ++y) {
+        float py = (float)y + 0.5f;
+        uint8_t *row = out_bgra + (size_t)y * (size_t)width * 4u;
+        for (uint32_t x = 0; x < width; ++x) {
+            float px = (float)x + 0.5f;
+            float d = sd_text(txt, px, py, cx, cy, char_w, char_h, spacing, stroke);
+            float cov = smoothstep_aa(d);
+            if (cov > 0.001f) {
+                bgra_u8_t col = {0, 0, 0, 0};
+                col = mix_bgra(col, kWhite, cov);
+                row[x * 4u + 0u] = col.b;
+                row[x * 4u + 1u] = col.g;
+                row[x * 4u + 2u] = col.r;
+                row[x * 4u + 3u] = col.a;
+            }
         }
     }
 }

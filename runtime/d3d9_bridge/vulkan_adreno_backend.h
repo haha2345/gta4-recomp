@@ -31,6 +31,9 @@
 #define VK_USE_PLATFORM_ANDROID_KHR 1
 #endif
 #include <android/native_window.h>
+extern "C" __attribute__((weak)) ANativeWindow *gta4_android_acquire_native_window(uint32_t *out_gen);
+#else
+struct ANativeWindow;
 #endif
 #include <vulkan/vulkan.h>
 
@@ -565,6 +568,7 @@ struct VkAdrenoPsoJob {
     VkVertexInputAttributeDescription vtx_attrs[16]{};
     uint32_t                          vtx_attr_count = 0u;
     VkPipelineColorBlendAttachmentState blend_atts[6]{};
+    bool                              is_prewarm = false;
 };
 
 struct G4VkRecipeEntry {
@@ -582,7 +586,8 @@ struct G4VkRecipeEntry {
 };
 
 struct VkAdrenoSwapchain {
-    void                     *bound_window     = nullptr;
+    ANativeWindow            *bound_window     = nullptr;
+    uint32_t                  bound_gen        = 0u;
     VkSurfaceKHR              surface          = VK_NULL_HANDLE;
     VkSwapchainKHR            swapchain        = VK_NULL_HANDLE;
     VkFormat                  format           = VK_FORMAT_R8G8B8A8_UNORM;
@@ -757,6 +762,8 @@ public:
     std::mutex                                                      recipes_mtx;
     std::unordered_map<VkAdrenoPsoKey, G4VkRecipeEntry, VkAdrenoPsoKeyHash> pso_recipes;
     std::atomic<bool>                                               recipes_dirty{false};
+    bool                                                            sim_uuid_mismatch_active = false;
+    std::atomic<uint32_t>                                           stat_cache_uuid_heals{0u};
 
     bool init(const char *cache_dir);
     void shutdown();
@@ -794,7 +801,11 @@ public:
     void            dma_wait(uint64_t value);
 
     /* Swapchain lifecycle */
-    bool create_or_recreate_swapchain(void *native_win, uint32_t req_w, uint32_t req_h);
+    bool create_or_recreate_swapchain(ANativeWindow *native_win, uint32_t win_gen,
+                                      uint32_t req_w, uint32_t req_h);
+    bool create_or_recreate_swapchain(void *native_win, uint32_t req_w, uint32_t req_h) {
+        return create_or_recreate_swapchain(static_cast<ANativeWindow *>(native_win), 0u, req_w, req_h);
+    }
     void destroy_swapchain();
     void recreate_frame_acquire_semaphores();
 
@@ -854,10 +865,171 @@ void gta4_vulkan_set_visual_knobs(int filter_taps, float softness, float bias,
                                   float blend_range, float tree_alpha,
                                   int auto_exposure, int rain_fix, float corona_refl);
 void gta4_vulkan_set_reflection_cap(int max_dim);
+void gta4_vk_get_prewarm_progress(uint32_t *done_out, uint32_t *total_out);
 
 #ifdef __cplusplus
 }
 #endif
 
 #endif /* GTA4_ENABLE_VULKAN_BACKEND */
+
+#ifdef __cplusplus
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+namespace gta4::vk_cache_guard {
+
+struct G4CacheIdentity {
+    uint32_t translator_abi = 0u;
+    uint32_t vendor_id      = 0u;
+    uint32_t device_id      = 0u;
+    uint32_t driver_version = 0u;
+    uint8_t  pipeline_cache_uuid[16]{};
+};
+
+inline std::atomic<bool> &qa_uuid_mismatch_consumed_flag() {
+    static std::atomic<bool> s_consumed{false};
+    return s_consumed;
+}
+
+inline bool env_simulate_uuid_mismatch_requested() {
+    const char *v = std::getenv("GTA4_QA_SIMULATE_UUID_MISMATCH");
+    return v && v[0] && v[0] != '0';
+}
+
+/* One-shot per process consumption of GTA4_QA_SIMULATE_UUID_MISMATCH=1 */
+inline bool consume_qa_simulate_uuid_mismatch() {
+    if (!env_simulate_uuid_mismatch_requested()) {
+        return false;
+    }
+    return !qa_uuid_mismatch_consumed_flag().exchange(true, std::memory_order_acq_rel);
+}
+
+inline void reset_qa_simulate_uuid_mismatch_for_test() {
+    qa_uuid_mismatch_consumed_flag().store(false, std::memory_order_release);
+}
+
+inline void effective_validation_uuid(const uint8_t real_uuid[16],
+                                      bool sim_mismatch,
+                                      uint8_t out_uuid[16]) {
+    std::memcpy(out_uuid, real_uuid, 16u);
+    if (sim_mismatch) {
+        out_uuid[0] ^= 0xFFu;
+    }
+}
+
+inline bool check_g4_cache_identity(uint32_t got_abi,
+                                    uint32_t got_vendor,
+                                    uint32_t got_device,
+                                    uint32_t got_driver,
+                                    const uint8_t got_uuid[16],
+                                    const G4CacheIdentity &want,
+                                    bool sim_mismatch) {
+    uint8_t want_uuid[16];
+    effective_validation_uuid(want.pipeline_cache_uuid, sim_mismatch, want_uuid);
+    return got_abi == want.translator_abi &&
+           got_vendor == want.vendor_id &&
+           got_device == want.device_id &&
+           got_driver == want.driver_version &&
+           std::memcmp(got_uuid, want_uuid, 16u) == 0;
+}
+
+/* Portable disk-level .g4spv / .g4vk / VkPipelineCache validator & self-healer
+ * sharing exact binary header offsets with VkAdrenoContext (D-D7). */
+inline uint32_t validate_or_heal_cache_dir(const char *cache_dir,
+                                           const G4CacheIdentity &want,
+                                           bool sim_mismatch) {
+    if (!cache_dir || !cache_dir[0]) return 0u;
+    const std::string base(cache_dir);
+    const std::string spv_path = base + "/shaders_v1.g4spv";
+    const std::string wal_path = spv_path + ".wal";
+    const std::string vk_path  = base + "/gta4_vk_recipes_v1.g4vk";
+    const std::string pso_path = base + "/gta4_vk_pso_v7.cache";
+    uint32_t purged = 0u;
+
+    uint8_t want_uuid[16];
+    effective_validation_uuid(want.pipeline_cache_uuid, sim_mismatch, want_uuid);
+
+    /* 1. shaders_v1.g4spv (G4SpvHeader = 56 bytes: magic=0x56505334, ver=1) */
+    if (FILE *fp = std::fopen(spv_path.c_str(), "rb")) {
+        uint8_t hdr[56]{};
+        const size_t n = std::fread(hdr, 1u, sizeof(hdr), fp);
+        std::fclose(fp);
+        uint32_t magic = 0u, ver = 0u, abi = 0u, ven = 0u, dev = 0u, drv = 0u;
+        if (n == sizeof(hdr)) {
+            std::memcpy(&magic, hdr + 0u, 4u);
+            std::memcpy(&ver,   hdr + 4u, 4u);
+            std::memcpy(&abi,   hdr + 8u, 4u);
+            std::memcpy(&ven,   hdr + 16u, 4u);
+            std::memcpy(&dev,   hdr + 20u, 4u);
+            std::memcpy(&drv,   hdr + 24u, 4u);
+        }
+        const bool ok = (n == sizeof(hdr)) &&
+                        (magic == 0x56505334u) &&
+                        (ver == 1u) &&
+                        check_g4_cache_identity(abi, ven, dev, drv, hdr + 32u, want, sim_mismatch);
+        if (!ok) {
+            if (std::remove(spv_path.c_str()) == 0) ++purged;
+            (void)std::remove(wal_path.c_str());
+        }
+    }
+
+    /* 2. gta4_vk_recipes_v1.g4vk (G4VkHeader = 64 bytes: magic=0x4B563447, ver=1, layout=2) */
+    if (FILE *fp = std::fopen(vk_path.c_str(), "rb")) {
+        uint8_t hdr[64]{};
+        const size_t n = std::fread(hdr, 1u, sizeof(hdr), fp);
+        std::fclose(fp);
+        uint32_t magic = 0u, ver = 0u, abi = 0u, lay = 0u, ven = 0u, dev = 0u, drv = 0u;
+        if (n == sizeof(hdr)) {
+            std::memcpy(&magic, hdr + 0u, 4u);
+            std::memcpy(&ver,   hdr + 4u, 4u);
+            std::memcpy(&abi,   hdr + 8u, 4u);
+            std::memcpy(&lay,   hdr + 12u, 4u);
+            std::memcpy(&ven,   hdr + 16u, 4u);
+            std::memcpy(&dev,   hdr + 20u, 4u);
+            std::memcpy(&drv,   hdr + 24u, 4u);
+        }
+        const bool ok = (n == sizeof(hdr)) &&
+                        (magic == 0x4B563447u) &&
+                        (ver == 1u) &&
+                        (lay == 2u) &&
+                        check_g4_cache_identity(abi, ven, dev, drv, hdr + 32u, want, sim_mismatch);
+        if (!ok) {
+            if (std::remove(vk_path.c_str()) == 0) ++purged;
+        }
+    }
+
+    /* 3. VkPipelineCache HeaderVersionOne (32 bytes) */
+    if (FILE *fp = std::fopen(pso_path.c_str(), "rb")) {
+        uint8_t hdr[32]{};
+        const size_t n = std::fread(hdr, 1u, sizeof(hdr), fp);
+        std::fclose(fp);
+        uint32_t hlen = 0u, hver = 0u, ven = 0u, dev = 0u;
+        if (n == sizeof(hdr)) {
+            std::memcpy(&hlen, hdr + 0u, 4u);
+            std::memcpy(&hver, hdr + 4u, 4u);
+            std::memcpy(&ven,  hdr + 8u, 4u);
+            std::memcpy(&dev,  hdr + 12u, 4u);
+        }
+        const bool ok = (n == sizeof(hdr)) &&
+                        (hlen >= 32u) &&
+                        (hver == 1u) &&
+                        (ven == want.vendor_id) &&
+                        (dev == want.device_id) &&
+                        (std::memcmp(hdr + 16u, want_uuid, 16u) == 0);
+        if (!ok) {
+            if (std::remove(pso_path.c_str()) == 0) ++purged;
+        }
+    }
+
+    return purged;
+}
+
+} /* namespace gta4::vk_cache_guard */
+#endif /* __cplusplus */
+
 #endif /* GTA4_VULKAN_ADRENO_BACKEND_H */

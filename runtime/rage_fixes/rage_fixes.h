@@ -58,7 +58,7 @@ typedef struct {
     int   door_physics_fix;            /* 1 -> 30Hz push hold & substep guard */
     int   cursor_speed_fix;            /* 1 -> whm mouse deadzone bypass & stick scaling */
 
-    /* Console+ visual restoration & Adreno 740 @ 1080p60 budget */
+    /* Console+ visual restoration & Adreno (TM) 840 @ 3040x1904 60/90Hz budget */
     int   fix_auto_exposure;           /* 1 = Xbox 360 smooth adaptation */
     int   override_cascade_ranges;     /* 1 */
     float shadow_blend_range;          /* 0.3f */
@@ -145,6 +145,28 @@ float gta4_fixes_get_last_frame_dt(void);
 #define GTA4_CTX_PAUSE_MENU_MAP   7u
 #define GTA4_CTX_CUTSCENE_LOADING 8u
 #define GTA4_CTX_FRONTEND_MENU    9u
+
+/* Real trilogy script.img 6-minigame IDs packed into g_touch_context_word bits 48..51 (D-D5):
+ *   1 = tenpinbowl.sco    (IV / TLAD / TBoGT Bowling)
+ *   2 = pool_game.sco     (IV / TLAD / TBoGT Pool)
+ *   3 = darts.sco         (IV / TLAD / TBoGT Darts)
+ *   4 = golf.sco          (TBoGT Golf)
+ *   5 = arm_wrestling.sco (TLAD Arm Wrestling)
+ *   6 = dancing.sco       (TBoGT Club Dance) */
+#define GTA4_MINIGAME_NONE          0u
+#define GTA4_MINIGAME_BOWLING       1u
+#define GTA4_MINIGAME_POOL          2u
+#define GTA4_MINIGAME_DARTS         3u
+#define GTA4_MINIGAME_GOLF          4u
+#define GTA4_MINIGAME_ARM_WRESTLING 5u
+#define GTA4_MINIGAME_CLUB_DANCE    6u
+
+#define GTA4_TOUCH_CTX_MINIGAME_SHIFT 48u
+#define GTA4_TOUCH_CTX_MINIGAME_MASK  (0xFULL << GTA4_TOUCH_CTX_MINIGAME_SHIFT)
+
+uint32_t gta4_classify_minigame_sco(const char *name);
+uint64_t gta4_pack_touch_context_minigame(uint64_t base_word, uint32_t minigame_id);
+void     gta4_fixes_refresh_touch_context_now(void);
 
 uint64_t gta4_fixes_get_touch_context_word(void);
 

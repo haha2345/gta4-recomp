@@ -23,6 +23,9 @@
 #include <inttypes.h>
 #include <pthread.h>
 #include <signal.h>
+#ifndef __cplusplus
+#include <stdalign.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,10 +45,32 @@
 #include <mach-o/loader.h>
 #endif
 
+/* Weak fallback for standalone flight_recorder unit tests not linked with mem.c */
+#if defined(__APPLE__)
+__attribute__((weak)) uint8_t *g_gta4_mem_base = NULL;
+static inline uint8_t *fr_get_guest_mem_base(void) {
+    return __atomic_load_n(&g_gta4_mem_base, __ATOMIC_ACQUIRE);
+}
+#else
+__attribute__((weak)) extern uint8_t *g_gta4_mem_base;
+static inline uint8_t *fr_get_guest_mem_base(void) {
+    if (&g_gta4_mem_base == NULL) return NULL;
+    return __atomic_load_n(&g_gta4_mem_base, __ATOMIC_ACQUIRE);
+}
+#endif
+
+#if defined(__APPLE__) && defined(MINSIGSTKSZ) && (MINSIGSTKSZ > 16384)
+#define GTA4_FR_ALTSTACK_BYTES ((size_t)MINSIGSTKSZ)
+#else
+#define GTA4_FR_ALTSTACK_BYTES 16384u
+#endif
+
 /* ============================================================================
  * 1. Lock-Free 64-Slot Thread Diagnostic Registry & Cached Image Metadata
  * ============================================================================ */
 typedef struct {
+    alignas(16) uint8_t alt_stack[GTA4_FR_ALTSTACK_BYTES];
+    int       alt_stack_bound;
     int       alive;        /* 0 = free, 2 = initializing, 1 = active */
     int32_t   ktid;         /* Linux/Android SYS_gettid; macOS pthread_threadid_np low31 */
     uintptr_t os_thread;    /* Linux/Android ktid; macOS (uintptr_t)pthread_t */
@@ -372,8 +397,23 @@ static uint64_t          g_fr_bc_seq = 0ULL;
 static pthread_mutex_t   g_fr_cfg_mtx     = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t   g_fr_jank_io_mtx = PTHREAD_MUTEX_INITIALIZER;
 static char              g_fr_telem_dir[1024] = "";
+static char              g_fr_crash_dir[1024] = "";
+static int               g_fr_crash_dir_explicit = 0;
 static char              g_fr_jank_path[1152] = "";
 static int               g_fr_jank_fd         = -1;
+
+/* Pre-created non-blocking self-pipe & chained crash signal state (D-D7) */
+#define GTA4_FR_NUM_CRASH_SIGS 4
+static const int         k_fr_crash_sigs[GTA4_FR_NUM_CRASH_SIGS] = {
+    SIGSEGV, SIGABRT, SIGILL, SIGBUS
+};
+static struct sigaction  g_fr_prev_crash_sa[GTA4_FR_NUM_CRASH_SIGS];
+static int               g_fr_has_prev_crash_sa[GTA4_FR_NUM_CRASH_SIGS];
+static int               g_fr_crash_installed   = 0;
+static int               g_fr_crash_in_progress = 0;
+static int               g_fr_probe_pipe[2]     = { -1, -1 };
+static char              g_fr_crash_json_buf[32768];
+static char              g_fr_crash_path_buf[1280];
 
 static uint32_t          g_fr_present_stall_ms = GTA4_FR_DEFAULT_PRESENT_STALL_MS;
 static uint32_t          g_fr_startup_stall_ms = GTA4_FR_DEFAULT_STARTUP_STALL_MS;
@@ -509,8 +549,58 @@ static void fr_refresh_watch_anchor_if_active(int prev_gate, int new_gate) {
 }
 
 /* ============================================================================
- * 5. Thread Registry & Breadcrumb Operations
+ * 5. Thread Registry (with Per-Thread 16 KiB sigaltstack) & Breadcrumbs
  * ============================================================================ */
+static void fr_bind_thread_altstack(gta4_fr_thread_slot_t *slot) {
+    if (!slot) return;
+    stack_t cur_ss;
+    memset(&cur_ss, 0, sizeof(cur_ss));
+    if (sigaltstack(NULL, &cur_ss) == 0) {
+        if ((cur_ss.ss_flags & SS_ONSTACK) != 0) {
+            return;
+        }
+        if ((cur_ss.ss_flags & SS_DISABLE) == 0 &&
+            cur_ss.ss_sp == (void *)slot->alt_stack &&
+            cur_ss.ss_size == sizeof(slot->alt_stack)) {
+            slot->alt_stack_bound = 1;
+            return;
+        }
+    }
+    stack_t ss;
+    memset(&ss, 0, sizeof(ss));
+    ss.ss_sp    = (void *)slot->alt_stack;
+    ss.ss_size  = sizeof(slot->alt_stack);
+    ss.ss_flags = 0;
+    if (sigaltstack(&ss, NULL) == 0) {
+        slot->alt_stack_bound = 1;
+    }
+}
+
+static void fr_unbind_thread_altstack_if_self(gta4_fr_thread_slot_t *slot) {
+    if (!slot || !slot->alt_stack_bound) return;
+    int32_t   ktid  = 0;
+    uintptr_t os_th = 0u;
+    fr_current_thread_ids(&ktid, &os_th);
+#if defined(__ANDROID__) || defined(__linux__)
+    int same = (slot->ktid == ktid);
+#else
+    int same = (slot->os_thread == os_th);
+#endif
+    if (!same) return;
+
+    stack_t cur_ss;
+    memset(&cur_ss, 0, sizeof(cur_ss));
+    if (sigaltstack(NULL, &cur_ss) == 0 &&
+        (cur_ss.ss_flags & SS_ONSTACK) == 0 &&
+        cur_ss.ss_sp == (void *)slot->alt_stack) {
+        stack_t dis;
+        memset(&dis, 0, sizeof(dis));
+        dis.ss_flags = SS_DISABLE;
+        (void)sigaltstack(&dis, NULL);
+    }
+    slot->alt_stack_bound = 0;
+}
+
 int gta4_fr_register_thread(const char *name, CPU *cpu_ptr) {
     (void)pthread_once(&g_fr_image_once, fr_cache_image_info_once);
     (void)pthread_once(&g_fr_sig_once, fr_install_sigusr2_once);
@@ -536,6 +626,7 @@ int gta4_fr_register_thread(const char *name, CPU *cpu_ptr) {
                 strncpy(tmp_name, name, sizeof(tmp_name) - 1u);
                 memcpy(slot->name, tmp_name, sizeof(slot->name));
             }
+            fr_bind_thread_altstack(slot);
             return i;
         }
     }
@@ -547,8 +638,9 @@ int gta4_fr_register_thread(const char *name, CPU *cpu_ptr) {
                                          __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
             continue;
         }
-        slot->ktid         = ktid;
-        slot->os_thread    = os_th;
+        slot->ktid            = ktid;
+        slot->os_thread       = os_th;
+        slot->alt_stack_bound = 0;
         __atomic_store_n(&slot->cpu_ptr, cpu_ptr, __ATOMIC_RELAXED);
         memset(slot->name, 0, sizeof(slot->name));
         strncpy(slot->name, (name && name[0]) ? name : "GTA4_Thread", sizeof(slot->name) - 1u);
@@ -562,6 +654,7 @@ int gta4_fr_register_thread(const char *name, CPU *cpu_ptr) {
         slot->lr_rel       = 0ULL;
         slot->guest_eip_va = 0u;
         slot->sampled_ok   = 0;
+        fr_bind_thread_altstack(slot);
         __atomic_store_n(&slot->alive, 1, __ATOMIC_RELEASE);
         return i;
     }
@@ -588,6 +681,7 @@ int gta4_fr_ensure_current_thread_registered(const char *fallback_name) {
 void gta4_fr_unregister_thread(int slot_idx) {
     if (slot_idx < 0 || slot_idx >= GTA4_FR_MAX_THREADS) return;
     gta4_fr_thread_slot_t *slot = &g_thread_diag[slot_idx];
+    fr_unbind_thread_altstack_if_self(slot);
     /* Clear alive=0 and cpu_ptr=NULL BEFORE caller frees CPU* or exits pthread */
     __atomic_store_n(&slot->alive, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&slot->cpu_ptr, (CPU *)NULL, __ATOMIC_RELEASE);
@@ -1155,19 +1249,619 @@ void gta4_fr_on_present(void) {
 }
 
 /* ============================================================================
- * 9. Lifecycle, Setters & Getters
+ * 9. Async-Signal-Safe Fatal Crash Handler (D-D7: zero snprintf/malloc/stdio)
  * ============================================================================ */
+static int fr_ascii_tolower_raw(int c) {
+    return (c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c;
+}
+
+/* Async-signal-safe check forbidding any path inside a "saves" directory */
+static int fr_path_is_inside_saves_raw(const char *path) {
+    if (!path || !path[0]) return 0;
+    for (size_t i = 0u; path[i] != '\0'; ++i) {
+        int at_seg = (i == 0u || path[i - 1u] == '/' || path[i - 1u] == '\\');
+        if (!at_seg) continue;
+        if (fr_ascii_tolower_raw((unsigned char)path[i + 0u]) == 's' &&
+            fr_ascii_tolower_raw((unsigned char)path[i + 1u]) == 'a' &&
+            fr_ascii_tolower_raw((unsigned char)path[i + 2u]) == 'v' &&
+            fr_ascii_tolower_raw((unsigned char)path[i + 3u]) == 'e' &&
+            fr_ascii_tolower_raw((unsigned char)path[i + 4u]) == 's' &&
+            (path[i + 5u] == '\0' || path[i + 5u] == '/' || path[i + 5u] == '\\')) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void fr_ensure_probe_pipe(void) {
+    if (g_fr_probe_pipe[0] >= 0 && g_fr_probe_pipe[1] >= 0) {
+        return;
+    }
+    int fds[2] = { -1, -1 };
+#if defined(__ANDROID__) || defined(__linux__)
+    if (pipe2(fds, O_NONBLOCK | O_CLOEXEC) != 0) {
+        return;
+    }
+#else
+    if (pipe(fds) != 0) {
+        return;
+    }
+    for (int k = 0; k < 2; ++k) {
+        int fl = fcntl(fds[k], F_GETFL, 0);
+        if (fl >= 0) (void)fcntl(fds[k], F_SETFL, fl | O_NONBLOCK);
+        int fdfl = fcntl(fds[k], F_GETFD, 0);
+        if (fdfl >= 0) (void)fcntl(fds[k], F_SETFD, fdfl | FD_CLOEXEC);
+    }
+#endif
+    g_fr_probe_pipe[0] = fds[0];
+    g_fr_probe_pipe[1] = fds[1];
+}
+
+/* Fault-free kernel memory probe via non-blocking self-pipe (returns 1 on success, 0 on EFAULT) */
+static int fr_safe_probe_read(const void *src, void *dst, size_t len) {
+    if (!src || !dst || len == 0u || len > 64u) return 0;
+    int rfd = g_fr_probe_pipe[0];
+    int wfd = g_fr_probe_pipe[1];
+    if (rfd < 0 || wfd < 0) return 0;
+
+    uint8_t drain[64];
+    while (read(rfd, drain, sizeof(drain)) > 0) {}
+
+    ssize_t nw = write(wfd, src, len);
+    if (nw != (ssize_t)len) {
+        while (read(rfd, drain, sizeof(drain)) > 0) {}
+        return 0;
+    }
+    ssize_t nr = read(rfd, dst, len);
+    if (nr != (ssize_t)len) {
+        while (read(rfd, drain, sizeof(drain)) > 0) {}
+        return 0;
+    }
+    return 1;
+}
+
+typedef struct {
+    char  *buf;
+    size_t cap;
+    size_t len;
+} fr_as_buf_t;
+
+static void fr_as_putc(fr_as_buf_t *b, char c) {
+    if (b->len + 1u < b->cap) {
+        b->buf[b->len++] = c;
+        b->buf[b->len] = '\0';
+    }
+}
+
+static void fr_as_puts(fr_as_buf_t *b, const char *s) {
+    if (!s) return;
+    for (size_t i = 0u; s[i] != '\0'; ++i) {
+        if (b->len + 1u >= b->cap) break;
+        b->buf[b->len++] = s[i];
+    }
+    if (b->cap > 0u) b->buf[b->len] = '\0';
+}
+
+static void fr_as_put_json_str(fr_as_buf_t *b, const char *s, size_t max_chars) {
+    fr_as_putc(b, '"');
+    if (s) {
+        for (size_t i = 0u; i < max_chars && s[i] != '\0'; ++i) {
+            unsigned char ch = (unsigned char)s[i];
+            if (ch == '"' || ch == '\\') {
+                fr_as_putc(b, '\\');
+                fr_as_putc(b, (char)ch);
+            } else if (ch >= 0x20u && ch < 0x7Fu) {
+                fr_as_putc(b, (char)ch);
+            } else {
+                fr_as_putc(b, '_');
+            }
+        }
+    }
+    fr_as_putc(b, '"');
+}
+
+static void fr_as_put_u64(fr_as_buf_t *b, uint64_t val) {
+    char tmp[24];
+    size_t n = 0u;
+    if (val == 0ULL) {
+        fr_as_putc(b, '0');
+        return;
+    }
+    while (val > 0ULL && n < sizeof(tmp)) {
+        tmp[n++] = (char)('0' + (val % 10ULL));
+        val /= 10ULL;
+    }
+    while (n > 0u) {
+        fr_as_putc(b, tmp[--n]);
+    }
+}
+
+static void fr_as_put_i32(fr_as_buf_t *b, int32_t val) {
+    if (val < 0) {
+        fr_as_putc(b, '-');
+        uint64_t mag = (uint64_t)(-(int64_t)val);
+        fr_as_put_u64(b, mag);
+    } else {
+        fr_as_put_u64(b, (uint64_t)val);
+    }
+}
+
+static void fr_as_put_hex_fixed(fr_as_buf_t *b, uint64_t val, unsigned nibbles, int upper) {
+    static const char kLo[16] = {'0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f'};
+    static const char kHi[16] = {'0','1','2','3','4','5','6','7','8','9','A','B','C','D','E','F'};
+    const char *lut = upper ? kHi : kLo;
+    fr_as_putc(b, '"');
+    fr_as_putc(b, '0');
+    fr_as_putc(b, 'x');
+    for (unsigned i = 0u; i < nibbles; ++i) {
+        unsigned shift = (nibbles - 1u - i) * 4u;
+        unsigned nib = (shift < 64u) ? (unsigned)((val >> shift) & 0xFULL) : 0u;
+        fr_as_putc(b, lut[nib]);
+    }
+    fr_as_putc(b, '"');
+}
+
+static const char *fr_crash_sig_name(int sig) {
+    switch (sig) {
+        case SIGSEGV: return "SIGSEGV";
+        case SIGABRT: return "SIGABRT";
+        case SIGILL:  return "SIGILL";
+        case SIGBUS:  return "SIGBUS";
+        default:      return "SIGUNKNOWN";
+    }
+}
+
+static int fr_crash_sig_slot(int sig) {
+    for (int i = 0; i < GTA4_FR_NUM_CRASH_SIGS; ++i) {
+        if (k_fr_crash_sigs[i] == sig) return i;
+    }
+    return -1;
+}
+
+static void fr_crash_chain_or_reraise(int sig, siginfo_t *info, void *ucontext_raw) {
+    int idx = fr_crash_sig_slot(sig);
+    if (idx >= 0 && g_fr_has_prev_crash_sa[idx]) {
+        const struct sigaction *osa = &g_fr_prev_crash_sa[idx];
+        if ((osa->sa_flags & SA_SIGINFO) != 0) {
+            if (osa->sa_sigaction != NULL) {
+                osa->sa_sigaction(sig, info, ucontext_raw);
+            }
+        } else if (osa->sa_handler != SIG_DFL && osa->sa_handler != SIG_IGN &&
+                   osa->sa_handler != NULL) {
+            osa->sa_handler(sig);
+        }
+    }
+
+    struct sigaction dfl;
+    for (size_t z = 0u; z < sizeof(dfl); ++z) ((uint8_t *)&dfl)[z] = 0u;
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    (void)sigaction(sig, &dfl, NULL);
+
+    sigset_t unblk;
+    sigemptyset(&unblk);
+    sigaddset(&unblk, sig);
+    (void)sigprocmask(SIG_UNBLOCK, &unblk, NULL);
+
+#if defined(__ANDROID__) || defined(__linux__)
+    (void)syscall(SYS_tgkill, (int)getpid(), (int)syscall(SYS_gettid), sig);
+#else
+    (void)pthread_kill(pthread_self(), sig);
+#endif
+    _exit(128 + (sig & 0x7F));
+}
+
+static void fr_crash_sig_handler(int sig, siginfo_t *info, void *ucontext_raw) {
+    volatile uint8_t sp_probe = 0u;
+    int expected = 0;
+    if (!__atomic_compare_exchange_n(&g_fr_crash_in_progress, &expected, 1, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        fr_crash_chain_or_reraise(sig, info, ucontext_raw);
+        return;
+    }
+
+    if (g_fr_crash_dir[0] != '\0' && !fr_path_is_inside_saves_raw(g_fr_crash_dir)) {
+#if defined(__ANDROID__) || defined(__linux__)
+        int32_t self_ktid = (int32_t)syscall(SYS_gettid);
+        uintptr_t self_os = (uintptr_t)self_ktid;
+#elif defined(__APPLE__)
+        uintptr_t self_os = (uintptr_t)pthread_self();
+        int32_t self_ktid = (int32_t)getpid();
+#else
+        uintptr_t self_os = 0u;
+        int32_t self_ktid = (int32_t)getpid();
+#endif
+        const gta4_fr_thread_slot_t *cur_slot = NULL;
+        int on_altstack = 0;
+        for (int i = 0; i < GTA4_FR_MAX_THREADS; ++i) {
+            const gta4_fr_thread_slot_t *slot = &g_thread_diag[i];
+            if (__atomic_load_n(&slot->alive, __ATOMIC_ACQUIRE) != 1) continue;
+#if defined(__ANDROID__) || defined(__linux__)
+            if (slot->ktid != self_ktid) continue;
+#else
+            if (slot->os_thread != self_os) continue;
+#endif
+            cur_slot = slot;
+            self_ktid = slot->ktid;
+            uintptr_t sp_addr = (uintptr_t)&sp_probe;
+            uintptr_t as_lo = (uintptr_t)slot->alt_stack;
+            uintptr_t as_hi = as_lo + sizeof(slot->alt_stack);
+            if (sp_addr >= as_lo && sp_addr < as_hi) {
+                on_altstack = 1;
+            }
+            break;
+        }
+
+        uint64_t pc_val  = 0ULL;
+        uint64_t lr_val  = 0ULL;
+        uint64_t x28_val = 0ULL;
+        if (ucontext_raw != NULL) {
+            const ucontext_t *uc = (const ucontext_t *)ucontext_raw;
+#if (defined(__ANDROID__) || defined(__linux__)) && defined(__aarch64__)
+            pc_val  = (uint64_t)uc->uc_mcontext.pc;
+            lr_val  = (uint64_t)uc->uc_mcontext.regs[30];
+            x28_val = (uint64_t)uc->uc_mcontext.regs[28];
+#elif defined(__APPLE__) && defined(__aarch64__)
+            if (uc->uc_mcontext != NULL) {
+#if defined(__darwin_arm_thread_state64_get_pc)
+                pc_val = (uint64_t)__darwin_arm_thread_state64_get_pc(uc->uc_mcontext->__ss);
+                lr_val = (uint64_t)__darwin_arm_thread_state64_get_lr(uc->uc_mcontext->__ss);
+#else
+                pc_val = (uint64_t)uc->uc_mcontext->__ss.__pc;
+                lr_val = (uint64_t)uc->uc_mcontext->__ss.__lr;
+#endif
+                x28_val = (uint64_t)uc->uc_mcontext->__ss.__x[28];
+            }
+#elif (defined(__ANDROID__) || defined(__linux__)) && defined(__x86_64__)
+            pc_val  = (uint64_t)uc->uc_mcontext.gregs[REG_RIP];
+            lr_val  = (uint64_t)uc->uc_mcontext.gregs[REG_RBP];
+            x28_val = (uint64_t)uc->uc_mcontext.gregs[REG_R15];
+#endif
+        }
+
+        uintptr_t base = g_libgta4_base;
+        uintptr_t end  = g_libgta4_end;
+        uint64_t pc_rel = (base != 0u && pc_val >= (uint64_t)base && pc_val < (uint64_t)end)
+                              ? (pc_val - (uint64_t)base)
+                              : 0ULL;
+        uint64_t lr_rel = (base != 0u && lr_val >= (uint64_t)base && lr_val < (uint64_t)end)
+                              ? (lr_val - (uint64_t)base)
+                              : 0ULL;
+        uint64_t fault_addr = (info != NULL) ? (uint64_t)(uintptr_t)info->si_addr : 0ULL;
+
+        uint32_t guest_eip = 0u;
+        if (cur_slot != NULL) {
+            const CPU *c = __atomic_load_n(&cur_slot->cpu_ptr, __ATOMIC_ACQUIRE);
+            if (c != NULL) {
+                uint32_t probed_eip = 0u;
+                if (fr_safe_probe_read(&c->eip, &probed_eip, sizeof(probed_eip))) {
+                    guest_eip = probed_eip;
+                }
+            }
+        }
+
+        /* Fault-safe probe of active RAGE scrThread* at guest VA 0x025454DC */
+        uint32_t scr_thread_va = 0u;
+        uint32_t scr_thread_id = 0u;
+        char     scr_thread_name[25];
+        for (size_t k = 0u; k < sizeof(scr_thread_name); ++k) scr_thread_name[k] = '\0';
+
+        uint8_t *mem_base = fr_get_guest_mem_base();
+        if (mem_base != NULL) {
+            const uint32_t kCurScrThreadVa = 0x025454DCu;
+            if (kCurScrThreadVa >= 0x00D90000u && kCurScrThreadVa + 4u <= 0x02880000u) {
+                uint8_t raw4[4];
+                if (fr_safe_probe_read(mem_base + (uint64_t)kCurScrThreadVa, raw4, 4u)) {
+                    scr_thread_va = (uint32_t)raw4[0] |
+                                    ((uint32_t)raw4[1] << 8) |
+                                    ((uint32_t)raw4[2] << 16) |
+                                    ((uint32_t)raw4[3] << 24);
+                }
+            }
+            if (scr_thread_va >= 0x00010000u && scr_thread_va <= 0xFFFF0000u) {
+                uint8_t id4[4];
+                if (fr_safe_probe_read(mem_base + (uint64_t)scr_thread_va + 0x04ULL, id4, 4u)) {
+                    scr_thread_id = (uint32_t)id4[0] |
+                                    ((uint32_t)id4[1] << 8) |
+                                    ((uint32_t)id4[2] << 16) |
+                                    ((uint32_t)id4[3] << 24);
+                }
+                uint8_t nm24[24];
+                if (fr_safe_probe_read(mem_base + (uint64_t)scr_thread_va + 0x70ULL, nm24, 24u)) {
+                    for (size_t k = 0u; k < 24u && nm24[k] != 0u; ++k) {
+                        scr_thread_name[k] = (char)nm24[k];
+                    }
+                    scr_thread_name[24] = '\0';
+                }
+            }
+        }
+
+        struct timespec ts_now;
+        ts_now.tv_sec = 0;
+        ts_now.tv_nsec = 0;
+        (void)clock_gettime(CLOCK_REALTIME, &ts_now);
+        uint64_t epoch_ms = (uint64_t)ts_now.tv_sec * 1000ULL +
+                            (uint64_t)(ts_now.tv_nsec / 1000000L);
+
+        fr_as_buf_t jb;
+        jb.buf = g_fr_crash_json_buf;
+        jb.cap = sizeof(g_fr_crash_json_buf);
+        jb.len = 0u;
+        jb.buf[0] = '\0';
+
+        fr_as_puts(&jb, "{\n  \"schema_version\": \"2.1.0\",\n  \"timestamp_ms\": ");
+        fr_as_put_u64(&jb, epoch_ms);
+        fr_as_puts(&jb, ",\n  \"signal\": ");
+        fr_as_put_i32(&jb, (int32_t)sig);
+        fr_as_puts(&jb, ",\n  \"signal_name\": ");
+        fr_as_put_json_str(&jb, fr_crash_sig_name(sig), 16u);
+        fr_as_puts(&jb, ",\n  \"fault_addr\": ");
+        fr_as_put_hex_fixed(&jb, fault_addr, 16u, 0);
+        fr_as_puts(&jb, ",\n  \"ktid\": ");
+        fr_as_put_i32(&jb, self_ktid);
+        fr_as_puts(&jb, ",\n  \"thread_name\": ");
+        fr_as_put_json_str(&jb, cur_slot ? cur_slot->name : "unregistered", GTA4_FR_THREAD_NAME_CAP);
+        fr_as_puts(&jb, ",\n  \"on_altstack\": ");
+        fr_as_puts(&jb, on_altstack ? "true" : "false");
+        fr_as_puts(&jb, ",\n  \"guest_eip\": ");
+        fr_as_put_hex_fixed(&jb, (uint64_t)guest_eip, 8u, 1);
+        fr_as_puts(&jb, ",\n  \"scr_thread_va\": ");
+        fr_as_put_hex_fixed(&jb, (uint64_t)scr_thread_va, 8u, 1);
+        fr_as_puts(&jb, ",\n  \"scr_thread_id\": ");
+        fr_as_put_u64(&jb, (uint64_t)scr_thread_id);
+        fr_as_puts(&jb, ",\n  \"scr_thread_name\": ");
+        fr_as_put_json_str(&jb, scr_thread_name, 24u);
+        fr_as_puts(&jb, ",\n  \"arm64_pc\": ");
+        fr_as_put_hex_fixed(&jb, pc_val, 16u, 0);
+        fr_as_puts(&jb, ",\n  \"arm64_lr\": ");
+        fr_as_put_hex_fixed(&jb, lr_val, 16u, 0);
+        fr_as_puts(&jb, ",\n  \"arm64_x28\": ");
+        fr_as_put_hex_fixed(&jb, x28_val, 16u, 0);
+        fr_as_puts(&jb, ",\n  \"pc_rel\": ");
+        fr_as_put_hex_fixed(&jb, pc_rel, 16u, 0);
+        fr_as_puts(&jb, ",\n  \"lr_rel\": ");
+        fr_as_put_hex_fixed(&jb, lr_rel, 16u, 0);
+        fr_as_puts(&jb, ",\n  \"lib_base_hex\": ");
+        fr_as_put_hex_fixed(&jb, (uint64_t)base, 16u, 0);
+        fr_as_puts(&jb, ",\n  \"lib_end_hex\": ");
+        fr_as_put_hex_fixed(&jb, (uint64_t)end, 16u, 0);
+        fr_as_puts(&jb, ",\n  \"build_id\": ");
+        fr_as_put_json_str(&jb, g_libgta4_build_id, sizeof(g_libgta4_build_id));
+        fr_as_puts(&jb, ",\n  \"breadcrumbs\": [\n");
+
+        uint64_t bc_head  = __atomic_load_n(&g_fr_bc_seq, __ATOMIC_ACQUIRE);
+        uint64_t bc_count = (bc_head < (uint64_t)GTA4_FR_BREADCRUMB_CAP)
+                                ? bc_head
+                                : (uint64_t)GTA4_FR_BREADCRUMB_CAP;
+        uint64_t bc_start = bc_head - bc_count;
+        int emitted_bc = 0;
+        for (uint64_t b = 0ULL; b < bc_count; ++b) {
+            uint64_t target_seq = bc_start + b;
+            uint64_t expect_gen = (target_seq + 1ULL) << 1;
+            const gta4_fr_bc_slot_t *src = &g_fr_bc_ring[target_seq & (GTA4_FR_BREADCRUMB_CAP - 1u)];
+            uint64_t g1 = __atomic_load_n(&src->write_gen, __ATOMIC_ACQUIRE);
+            if (g1 != expect_gen) continue;
+            uint64_t b_seq  = src->seq;
+            uint64_t b_ts   = src->ts_mono_us;
+            int32_t  b_ktid = src->ktid;
+            uint32_t b_arg0 = src->arg0;
+            uint32_t b_arg1 = src->arg1;
+            char     b_tag[GTA4_FR_BREADCRUMB_TAG_CAP];
+            for (size_t k = 0u; k < GTA4_FR_BREADCRUMB_TAG_CAP; ++k) b_tag[k] = src->tag[k];
+            b_tag[GTA4_FR_BREADCRUMB_TAG_CAP - 1u] = '\0';
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            uint64_t g2 = __atomic_load_n(&src->write_gen, __ATOMIC_ACQUIRE);
+            if (g2 != expect_gen) continue;
+
+            if (emitted_bc > 0) {
+                fr_as_puts(&jb, ",\n");
+            }
+            fr_as_puts(&jb, "    {\"seq\": ");
+            fr_as_put_u64(&jb, b_seq);
+            fr_as_puts(&jb, ", \"ts_mono_us\": ");
+            fr_as_put_u64(&jb, b_ts);
+            fr_as_puts(&jb, ", \"ktid\": ");
+            fr_as_put_i32(&jb, b_ktid);
+            fr_as_puts(&jb, ", \"tag\": ");
+            fr_as_put_json_str(&jb, b_tag, GTA4_FR_BREADCRUMB_TAG_CAP - 1u);
+            fr_as_puts(&jb, ", \"arg0\": ");
+            fr_as_put_u64(&jb, (uint64_t)b_arg0);
+            fr_as_puts(&jb, ", \"arg1\": ");
+            fr_as_put_u64(&jb, (uint64_t)b_arg1);
+            fr_as_puts(&jb, ", \"arg0_hex\": ");
+            fr_as_put_hex_fixed(&jb, (uint64_t)b_arg0, 8u, 1);
+            fr_as_puts(&jb, ", \"arg1_hex\": ");
+            fr_as_put_hex_fixed(&jb, (uint64_t)b_arg1, 8u, 1);
+            fr_as_putc(&jb, '}');
+            ++emitted_bc;
+        }
+        if (emitted_bc > 0) {
+            fr_as_putc(&jb, '\n');
+        }
+        fr_as_puts(&jb, "  ]\n}\n");
+
+        fr_as_buf_t pb;
+        pb.buf = g_fr_crash_path_buf;
+        pb.cap = sizeof(g_fr_crash_path_buf);
+        pb.len = 0u;
+        pb.buf[0] = '\0';
+        fr_as_puts(&pb, g_fr_crash_dir);
+        if (pb.len > 0u && pb.buf[pb.len - 1u] != '/') {
+            fr_as_putc(&pb, '/');
+        }
+        fr_as_puts(&pb, "crash_");
+        fr_as_put_u64(&pb, epoch_ms);
+        fr_as_putc(&pb, '_');
+        fr_as_put_u64(&pb, (uint64_t)(uint32_t)getpid());
+        fr_as_puts(&pb, ".json");
+
+        int fd = open(pb.buf, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (fd >= 0) {
+            (void)fr_write_all(fd, jb.buf, jb.len);
+            (void)fsync(fd);
+            (void)close(fd);
+            int dfd = open(g_fr_crash_dir, O_RDONLY | O_CLOEXEC);
+            if (dfd >= 0) {
+                (void)fsync(dfd);
+                (void)close(dfd);
+            }
+        }
+    }
+
+    fr_crash_chain_or_reraise(sig, info, ucontext_raw);
+}
+
+int gta4_fr_install_crash_handlers(void) {
+    (void)pthread_once(&g_fr_image_once, fr_cache_image_info_once);
+    fr_ensure_probe_pipe();
+    __atomic_store_n(&g_fr_crash_in_progress, 0, __ATOMIC_RELEASE);
+
+    for (int i = 0; i < GTA4_FR_NUM_CRASH_SIGS; ++i) {
+        int sig = k_fr_crash_sigs[i];
+        struct sigaction cur_sa;
+        memset(&cur_sa, 0, sizeof(cur_sa));
+        if (sigaction(sig, NULL, &cur_sa) == 0) {
+            int is_ours = ((cur_sa.sa_flags & SA_SIGINFO) != 0 &&
+                           cur_sa.sa_sigaction == fr_crash_sig_handler);
+            if (!is_ours) {
+                int is_default = ((cur_sa.sa_flags & SA_SIGINFO) == 0 &&
+                                  (cur_sa.sa_handler == SIG_DFL || cur_sa.sa_handler == SIG_IGN));
+                if (!is_default) {
+                    g_fr_prev_crash_sa[i]     = cur_sa;
+                    g_fr_has_prev_crash_sa[i] = 1;
+                } else {
+                    memset(&g_fr_prev_crash_sa[i], 0, sizeof(g_fr_prev_crash_sa[i]));
+                    g_fr_has_prev_crash_sa[i] = 0;
+                }
+            }
+        }
+
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_sigaction = fr_crash_sig_handler;
+        sigemptyset(&sa.sa_mask);
+        for (int k = 0; k < GTA4_FR_NUM_CRASH_SIGS; ++k) {
+            sigaddset(&sa.sa_mask, k_fr_crash_sigs[k]);
+        }
+        sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+        if (sigaction(sig, &sa, NULL) != 0) {
+            return -1;
+        }
+    }
+    __atomic_store_n(&g_fr_crash_installed, 1, __ATOMIC_RELEASE);
+    return 0;
+}
+
+void gta4_fr_uninstall_crash_handlers(void) {
+    if (!__atomic_exchange_n(&g_fr_crash_installed, 0, __ATOMIC_ACQ_REL)) {
+        return;
+    }
+    for (int i = 0; i < GTA4_FR_NUM_CRASH_SIGS; ++i) {
+        int sig = k_fr_crash_sigs[i];
+        struct sigaction cur_sa;
+        memset(&cur_sa, 0, sizeof(cur_sa));
+        if (sigaction(sig, NULL, &cur_sa) == 0) {
+            int is_ours = ((cur_sa.sa_flags & SA_SIGINFO) != 0 &&
+                           cur_sa.sa_sigaction == fr_crash_sig_handler);
+            if (!is_ours) continue;
+        }
+        if (g_fr_has_prev_crash_sa[i]) {
+            (void)sigaction(sig, &g_fr_prev_crash_sa[i], NULL);
+        } else {
+            struct sigaction dfl;
+            memset(&dfl, 0, sizeof(dfl));
+            dfl.sa_handler = SIG_DFL;
+            sigemptyset(&dfl.sa_mask);
+            (void)sigaction(sig, &dfl, NULL);
+        }
+        g_fr_has_prev_crash_sa[i] = 0;
+    }
+}
+
+/* ============================================================================
+ * 10. Lifecycle, Setters & Getters
+ * ============================================================================ */
+static void fr_derive_default_crash_dir(const char *telem_dir, char *out, size_t cap) {
+    if (!out || cap == 0u) return;
+    out[0] = '\0';
+    if (!telem_dir || !telem_dir[0]) return;
+
+    char trimmed[1024];
+    size_t len = strlen(telem_dir);
+    if (len >= sizeof(trimmed)) len = sizeof(trimmed) - 1u;
+    memcpy(trimmed, telem_dir, len);
+    while (len > 1u && (trimmed[len - 1u] == '/' || trimmed[len - 1u] == '\\')) {
+        --len;
+    }
+    trimmed[len] = '\0';
+
+    const char *slash = strrchr(trimmed, '/');
+    if (slash != NULL && slash > trimmed) {
+        size_t plen = (size_t)(slash - trimmed);
+        char parent[1024];
+        if (plen >= sizeof(parent)) plen = sizeof(parent) - 1u;
+        memcpy(parent, trimmed, plen);
+        parent[plen] = '\0';
+        /* Never derive into saves/; step up one more level if parent is saves */
+        if (fr_path_is_inside_saves_raw(parent)) {
+            const char *pslash = strrchr(parent, '/');
+            if (pslash != NULL && pslash > parent) {
+                parent[(size_t)(pslash - parent)] = '\0';
+            }
+        }
+        snprintf(out, cap, "%s/crashes", parent);
+    } else {
+        snprintf(out, cap, "%s_crashes", trimmed);
+    }
+}
+
+static int fr_apply_crash_dir_locked(const char *cand, int is_explicit) {
+    if (!cand || !cand[0]) return -1;
+    if (fr_path_is_inside_saves_raw(cand)) {
+        return -1;
+    }
+    char cleaned[1024];
+    size_t len = strlen(cand);
+    if (len >= sizeof(cleaned)) return -1;
+    memcpy(cleaned, cand, len);
+    while (len > 1u && (cleaned[len - 1u] == '/' || cleaned[len - 1u] == '\\')) {
+        --len;
+    }
+    cleaned[len] = '\0';
+    snprintf(g_fr_crash_dir, sizeof(g_fr_crash_dir), "%s", cleaned);
+    g_fr_crash_dir_explicit = is_explicit ? 1 : 0;
+    fr_mkdir_p(g_fr_crash_dir);
+    return 0;
+}
+
 static void fr_configure_dir_locked(const char *dir) {
     if (!dir || !dir[0]) return;
     snprintf(g_fr_telem_dir, sizeof(g_fr_telem_dir), "%s", dir);
     fr_mkdir_p(g_fr_telem_dir);
     snprintf(g_fr_jank_path, sizeof(g_fr_jank_path), "%s/jank_spike_%" PRIu64 "_%d.jsonl",
              g_fr_telem_dir, fr_epoch_ms(), (int)getpid());
+    if (!g_fr_crash_dir_explicit || g_fr_crash_dir[0] == '\0') {
+        char derived[1024];
+        fr_derive_default_crash_dir(g_fr_telem_dir, derived, sizeof(derived));
+        (void)fr_apply_crash_dir_locked(derived, 0);
+    }
+}
+
+void gta4_fr_set_crash_dir(const char *crash_dir) {
+    if (!crash_dir || !crash_dir[0]) return;
+    pthread_mutex_lock(&g_fr_cfg_mtx);
+    (void)fr_apply_crash_dir_locked(crash_dir, 1);
+    pthread_mutex_unlock(&g_fr_cfg_mtx);
+}
+
+const char *gta4_fr_get_crash_dir(void) {
+    return g_fr_crash_dir;
 }
 
 int gta4_fr_init(const char *default_telemetry_dir) {
     (void)pthread_once(&g_fr_image_once, fr_cache_image_info_once);
     (void)pthread_once(&g_fr_sig_once, fr_install_sigusr2_once);
+    fr_ensure_probe_pipe();
 
     gta4_fr_stop_watchdog();
 
@@ -1189,9 +1883,24 @@ int gta4_fr_init(const char *default_telemetry_dir) {
 #endif
     }
 
+    const char *env_crash = getenv("GTA4_CRASH_DIR");
     pthread_mutex_lock(&g_fr_cfg_mtx);
+    g_fr_crash_dir_explicit = 0;
+    g_fr_crash_dir[0] = '\0';
     fr_configure_dir_locked(chosen_dir);
+    if (env_crash && env_crash[0]) {
+        (void)fr_apply_crash_dir_locked(env_crash, 1);
+    }
+    if (g_fr_crash_dir[0] == '\0') {
+#if defined(__ANDROID__)
+        (void)fr_apply_crash_dir_locked("/sdcard/Download/GTAIV/_y700_userdata/crashes", 0);
+#else
+        (void)fr_apply_crash_dir_locked("/tmp/gta4_crashes", 0);
+#endif
+    }
     pthread_mutex_unlock(&g_fr_cfg_mtx);
+
+    (void)gta4_fr_install_crash_handlers();
 
     const uint64_t now_ns = fr_mono_ns();
     __atomic_store_n(&g_fr_surface_active, 0, __ATOMIC_RELEASE);
@@ -1321,6 +2030,7 @@ void gta4_fr_stop_watchdog(void) {
 
 void gta4_fr_shutdown(void) {
     gta4_fr_stop_watchdog();
+    gta4_fr_uninstall_crash_handlers();
     __atomic_store_n(&g_fr_surface_active, 0, __ATOMIC_RELEASE);
     pthread_mutex_lock(&g_fr_jank_io_mtx);
     if (g_fr_jank_fd >= 0) {

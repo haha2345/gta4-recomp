@@ -4,7 +4,7 @@
  * RAGE D3D9 (Direct3DCreate9 / Direct3DCreate9Ex + IDirect3D9 / IDirect3DDevice9 /
  * IDirect3DSwapChain9 / resource COM objects) and d3dx9_43.dll (math + CTAB) bridge.
  *
- * Key RAGE / RP6 optimizations:
+ * Key RAGE / Y700 optimizations:
  *   - 10-slot IDirect3DSwapChain9 vtable (sc_Present at slot 3)
  *   - Deferred G-Buffer MRT (0..3) state tracking + CheckDeviceFormat FP16/INTZ/DF24/NULL
  *   - Thread-owned lock-free L1 state cache (g_sc) + lock-free MPSC g_sc_scrub_ring[256]
@@ -642,18 +642,33 @@ static int query_af16_enabled(void) {
 
 static uint32_t g_max_af_cached = 0u;
 static uint32_t g_max_af_override = 0u;
+static uint32_t g_max_af_gen = 1u;
 
-static uint32_t refresh_max_af_from_env(void) {
-    uint32_t max_af = 16u;
+uint32_t gta4_d3d9_get_max_anisotropy_cap(void);
+uint32_t gta4_d3d9_get_max_af_generation(void);
+
+static uint32_t resolve_effective_max_af(void) {
+    uint32_t ov = __atomic_load_n(&g_max_af_override, __ATOMIC_ACQUIRE);
+    if (ov >= 1u && ov <= 16u) {
+        return ov;
+    }
     const char *e = getenv("GTA4_MAX_AF");
     if (e && e[0]) {
         long v = strtol(e, NULL, 10);
-        if (v >= 1 && v <= 16) max_af = (uint32_t)v;
-    } else {
-        uint32_t ov = __atomic_load_n(&g_max_af_override, __ATOMIC_ACQUIRE);
-        if (ov >= 1u && ov <= 16u) max_af = ov;
+        if (v >= 1L && v <= 16L) {
+            return (uint32_t)v;
+        }
     }
+    return 16u;
+}
+
+static uint32_t refresh_max_af_from_env(void) {
+    uint32_t prev = __atomic_load_n(&g_max_af_cached, __ATOMIC_ACQUIRE);
+    uint32_t max_af = resolve_effective_max_af();
     __atomic_store_n(&g_max_af_cached, max_af, __ATOMIC_RELEASE);
+    if (prev != 0u && prev != max_af) {
+        __atomic_add_fetch(&g_max_af_gen, 1u, __ATOMIC_ACQ_REL);
+    }
     return max_af;
 }
 
@@ -667,8 +682,21 @@ static uint32_t query_max_af(void) {
 
 void gta4_d3d9_set_max_anisotropy_cap(uint32_t max_af) {
     uint32_t val = (max_af >= 1u && max_af <= 16u) ? max_af : 0u;
-    __atomic_store_n(&g_max_af_override, val, __ATOMIC_RELEASE);
-    (void)refresh_max_af_from_env();
+    uint32_t prev_ov = __atomic_exchange_n(&g_max_af_override, val, __ATOMIC_ACQ_REL);
+    uint32_t prev_eff = __atomic_load_n(&g_max_af_cached, __ATOMIC_ACQUIRE);
+    uint32_t new_eff = resolve_effective_max_af();
+    __atomic_store_n(&g_max_af_cached, new_eff, __ATOMIC_RELEASE);
+    if (prev_ov != val || (prev_eff != 0u && prev_eff != new_eff)) {
+        __atomic_add_fetch(&g_max_af_gen, 1u, __ATOMIC_ACQ_REL);
+    }
+}
+
+uint32_t gta4_d3d9_get_max_anisotropy_cap(void) {
+    return query_max_af();
+}
+
+uint32_t gta4_d3d9_get_max_af_generation(void) {
+    return __atomic_load_n(&g_max_af_gen, __ATOMIC_ACQUIRE);
 }
 
 void gta4_d3d9_refresh_env_config(void) {
@@ -1021,6 +1049,8 @@ typedef struct {
     uint64_t epoch;
     uint32_t dev_va;
     int      in_sb_recording;
+    uint32_t af_gen;
+    uint16_t ss_aniso_managed;
 
     uint64_t rs_valid[4];
     uint32_t rs_val[256];
@@ -1241,7 +1271,52 @@ static inline void d3d9_sc_invalidate_all_owner(uint32_t dev_va) {
     memset(&g_sc, 0, sizeof(g_sc));
     g_sc.dev_va = dev_va;
     g_sc.in_sb_recording = rec;
+    g_sc.af_gen = __atomic_load_n(&g_max_af_gen, __ATOMIC_ACQUIRE);
     g_sc.epoch = next_epoch ? next_epoch : 1ull;
+}
+
+static void d3d9_sc_sync_af_gen_owner(uint32_t dev_va) {
+    uint32_t cur_gen = __atomic_load_n(&g_max_af_gen, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(g_sc.af_gen == cur_gen, 1)) return;
+    uint32_t prev_gen = g_sc.af_gen;
+    g_sc.af_gen = cur_gen;
+    if (prev_gen == 0u || dev_va == 0u) return;
+
+    uint32_t max_af = query_max_af();
+    const gta4_d3d9_backend_ops_t *be = gta4_be_active_fast();
+    uint32_t blocked_mask = g_sc.tex_rt_or_ds_mask | g_sc.tex_single_mip_mask;
+
+    for (uint32_t s = 0u; s < 16u; ++s) {
+        uint16_t valid = g_sc.ss_valid[s];
+        int was_managed = ((g_sc.ss_aniso_managed & (uint16_t)(1u << s)) != 0u) ||
+                          ((valid & (uint16_t)(1u << GTA4_D3DSAMP_MAXANISOTROPY)) != 0u) ||
+                          (((valid & (uint16_t)(1u << GTA4_D3DSAMP_MINFILTER)) != 0u) &&
+                           g_sc.ss_val[s][GTA4_D3DSAMP_MINFILTER] == GTA4_D3DTEXF_ANISOTROPIC) ||
+                          (((valid & (uint16_t)(1u << GTA4_D3DSAMP_MAGFILTER)) != 0u) &&
+                           g_sc.ss_val[s][GTA4_D3DSAMP_MAGFILTER] == GTA4_D3DTEXF_ANISOTROPIC);
+        if (was_managed && (blocked_mask & (1u << s)) == 0u) {
+            uint32_t target_af = (max_af >= 1u) ? max_af : 1u;
+            if (be && be->dev_set_sampler_state) {
+                if (target_af <= 1u) {
+                    if ((valid & (uint16_t)(1u << GTA4_D3DSAMP_MINFILTER)) &&
+                        g_sc.ss_val[s][GTA4_D3DSAMP_MINFILTER] == GTA4_D3DTEXF_ANISOTROPIC) {
+                        (void)be->dev_set_sampler_state(dev_va, s, GTA4_D3DSAMP_MINFILTER, GTA4_D3DTEXF_LINEAR);
+                    }
+                    if ((valid & (uint16_t)(1u << GTA4_D3DSAMP_MAGFILTER)) &&
+                        g_sc.ss_val[s][GTA4_D3DSAMP_MAGFILTER] == GTA4_D3DTEXF_ANISOTROPIC) {
+                        (void)be->dev_set_sampler_state(dev_va, s, GTA4_D3DSAMP_MAGFILTER, GTA4_D3DTEXF_LINEAR);
+                    }
+                }
+                (void)be->dev_set_sampler_state(dev_va, s, GTA4_D3DSAMP_MAXANISOTROPY, target_af);
+            }
+            g_sc.ss_val[s][GTA4_D3DSAMP_MAXANISOTROPY] = target_af;
+        }
+        g_sc.ss_valid[s] = 0u;
+    }
+    for (uint32_t s = 16u; s < GTA4_SC_MAX_SAMPLERS; ++s) {
+        g_sc.ss_valid[s] = 0u;
+    }
+    g_sc.epoch++;
 }
 
 static inline int d3d9_sc_ready_owner(uint32_t dev_va) {
@@ -1250,6 +1325,8 @@ static inline int d3d9_sc_ready_owner(uint32_t dev_va) {
     if (__builtin_expect(g_sc.in_sb_recording != 0, 0)) return 0;
     if (__builtin_expect(g_sc.dev_va != dev_va, 0)) {
         d3d9_sc_invalidate_all_owner(dev_va);
+    } else {
+        d3d9_sc_sync_af_gen_owner(dev_va);
     }
     return 1;
 }
@@ -1433,6 +1510,9 @@ static void flush_dirty_bool_bank(int is_ps, uint32_t regs[16], uint16_t *dirty)
 }
 
 static inline void gta4_flush_dirty_shader_consts(void) {
+    if (is_sc_render_thread() && g_sc.dev_va != 0u && !g_sc.in_sb_recording) {
+        d3d9_sc_sync_af_gen_owner(g_sc.dev_va);
+    }
     if (__builtin_expect((g_cc.vs_dirty_f[0] | g_cc.vs_dirty_f[1] | g_cc.vs_dirty_f[2] | g_cc.vs_dirty_f[3]) != 0ull, 1)) {
         flush_dirty_float_bank(0, g_cc.vs_f, g_cc.vs_dirty_f, g_cc.vs_valid_f, 256u);
     }
@@ -1792,7 +1872,8 @@ void gta4_d3d9_set_frame_pacer(int enabled) {
 
 int gta4_d3d9_get_frame_pacer(void) {
     if (g_frame_pacer_mode >= 0) return g_frame_pacer_mode;
-    const char *env = getenv("GTA4_RP6_FRAME_PACER");
+    const char *env = getenv("GTA4_Y700_FRAME_PACER");
+    if (!env || !env[0]) env = getenv("GTA4_FRAME_PACER");
     if (env && env[0] == '0') return 0;
     return 1;
 }
@@ -1991,7 +2072,7 @@ void gta4_d3d9_get_telemetry(gta4_d3d9_telemetry_t *out) {
             if (cpu_duty > 1.0) cpu_duty = 1.0;
             double draw_factor = draws_pf / 800.0;
             if (draw_factor > 1.5) draw_factor = 1.5;
-            /* KGSL Turbo OFF (340-425 MHz Adreno 740) + Turnip GMEM D24S8 depth discard */
+            /* SM8850P Adreno 840 Eco-ADPF sweet-spot + TBDR transient depth discard */
             double gpu_w = 0.85 + 0.30 * draw_factor;
             out->rp6_modeled_board_watts = 1.05 + 2.10 * cpu_duty + gpu_w;
             double est_fps = 1000.0 / ((cpu_sd8_ms > 1.0) ? cpu_sd8_ms : 1.0);
@@ -2261,7 +2342,7 @@ uint32_t gta4_d3d9_upload_bgra_texture(uint32_t tex_va, const uint8_t *bgra_top_
 }
 
 /* ============================================================================
- * Retroid Pocket 6 Dynamic Button/Controller Glyph Texture Replacement Cache
+ * Y700 Dynamic Button/Controller Glyph Texture Replacement Cache
  * ============================================================================ */
 #define GTA4_RP6_TEX_CACHE_CAP 128u
 
@@ -2529,6 +2610,8 @@ static void d3d9_present_post_hook(uint32_t frame, uint32_t fdraws,
             }
         }
     }
+#else
+    (void)period_ns;
 #endif
     static uint64_t g_prev_adpf_cpu_ns = 0ull;
     static uint64_t g_prev_adpf_proc_cpu_ns = 0ull;
@@ -4665,10 +4748,14 @@ static void dev_GetDepthStencilSurface(CPU *c) {
 }
 
 static void dev_BeginScene(CPU *c) {
+    uint32_t self = GTA4_ARG(c, 0);
     claim_sc_render_thread();
     d3d9_sc_drain_scrub_ring();
+    if (self != 0u && !g_sc.in_sb_recording && g_sc.dev_va == self) {
+        d3d9_sc_sync_af_gen_owner(self);
+    }
     const gta4_d3d9_backend_ops_t *be = gta4_be_active_fast();
-    if (be) { GTA4_RET_STDCALL(c, 1, be->dev_begin_scene(GTA4_ARG(c, 0))); return; }
+    if (be) { GTA4_RET_STDCALL(c, 1, be->dev_begin_scene(self)); return; }
     GTA4_RET_STDCALL(c, 1, GTA4_S_OK);
 }
 static void dev_EndScene(CPU *c) {
@@ -5080,11 +5167,10 @@ static uint32_t d3d9_exec_set_sampler_state(uint32_t self, uint32_t samp, uint32
     int slot = d3d9_sc_map_sampler(samp);
     int can_cache = (slot >= 0) ? d3d9_sc_ready_owner(self) : 0;
     int inject_aniso = 0;
-    uint32_t max_af = 16u;
+    uint32_t max_af = query_max_af();
 
     /* Anisotropic Filtering for multi-mip 2D world samplers (preserve POINT, VTF, RT/DS & single-mip textures) */
     if (can_cache && slot >= 0 && samp < 16u) {
-        max_af = query_max_af();
         if ((g_sc.tex_rt_or_ds_mask | g_sc.tex_single_mip_mask) & (1u << (uint32_t)slot)) {
             if ((type == GTA4_D3DSAMP_MINFILTER || type == GTA4_D3DSAMP_MAGFILTER) &&
                 val == GTA4_D3DTEXF_ANISOTROPIC) {
@@ -5094,6 +5180,7 @@ static uint32_t d3d9_exec_set_sampler_state(uint32_t self, uint32_t samp, uint32
             }
         } else {
             if (type == GTA4_D3DSAMP_MAXANISOTROPY) {
+                g_sc.ss_aniso_managed |= (uint16_t)(1u << (uint32_t)slot);
                 if (val > max_af) {
                     val = max_af;
                 } else if (query_af16_enabled() && max_af > 1u && val != max_af) {
@@ -5102,20 +5189,33 @@ static uint32_t d3d9_exec_set_sampler_state(uint32_t self, uint32_t samp, uint32
             } else if (max_af <= 1u &&
                        (type == GTA4_D3DSAMP_MINFILTER || type == GTA4_D3DSAMP_MAGFILTER) &&
                        val == GTA4_D3DTEXF_ANISOTROPIC) {
+                g_sc.ss_aniso_managed |= (uint16_t)(1u << (uint32_t)slot);
                 val = GTA4_D3DTEXF_LINEAR;
             } else if (query_af16_enabled() && max_af > 1u &&
                        (type == GTA4_D3DSAMP_MINFILTER || type == GTA4_D3DSAMP_MAGFILTER) &&
-                       val == GTA4_D3DTEXF_LINEAR) {
+                       (val == GTA4_D3DTEXF_LINEAR || val == GTA4_D3DTEXF_ANISOTROPIC)) {
+                g_sc.ss_aniso_managed |= (uint16_t)(1u << (uint32_t)slot);
                 val = GTA4_D3DTEXF_ANISOTROPIC;
                 inject_aniso = 1;
+            } else if ((type == GTA4_D3DSAMP_MINFILTER || type == GTA4_D3DSAMP_MAGFILTER) &&
+                       val == GTA4_D3DTEXF_POINT) {
+                g_sc.ss_aniso_managed &= (uint16_t)~(1u << (uint32_t)slot);
             }
+        }
+    } else if (slot >= 0 && samp < 16u && type == GTA4_D3DSAMP_MAXANISOTROPY) {
+        if (val > max_af) {
+            val = max_af;
         }
     }
 
     if (can_cache && slot >= 0 && type < 16u) {
         g_stat_state_calls++;
         uint16_t mask = (uint16_t)(1u << type);
-        if ((g_sc.ss_valid[slot] & mask) && g_sc.ss_val[slot][type] == val) {
+        uint16_t amask = (uint16_t)(1u << GTA4_D3DSAMP_MAXANISOTROPY);
+        int aniso_matches = !inject_aniso ||
+                            ((g_sc.ss_valid[slot] & amask) &&
+                             g_sc.ss_val[slot][GTA4_D3DSAMP_MAXANISOTROPY] == max_af);
+        if ((g_sc.ss_valid[slot] & mask) && g_sc.ss_val[slot][type] == val && aniso_matches) {
             g_stat_state_hits++;
             return GTA4_S_OK;
         }
@@ -5958,9 +6058,9 @@ static void d3d9_GetAdapterIdentifier(CPU *c) {
         wr32(id_va + 1064, 0x106Bu);
         wr32(id_va + 1068, 0x0000u);
 #else
-        snprintf((char *)GTA4_PTR(id_va + 512), 512, "Adreno 740 (Turnip)");
+        snprintf((char *)GTA4_PTR(id_va + 512), 512, "Adreno (TM) 840");
         wr32(id_va + 1064, 0x5143u);
-        wr32(id_va + 1068, 0x0740u);
+        wr32(id_va + 1068, 0x44050A31u);
 #endif
     }
     GTA4_RET_STDCALL(c, 4, GTA4_S_OK);

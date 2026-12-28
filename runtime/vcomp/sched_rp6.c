@@ -1,11 +1,12 @@
 /*
  * runtime/vcomp/sched_rp6.c
  *
- * Retroid Pocket 6 (Snapdragon 8 Gen 2) tri-cluster scheduler:
- *   - Dynamic cpuinfo_max_freq discovery: Prime CPU 7 (0x80), Gold CPU 3-6 (0x78), Silver CPU 0-2 (0x07)
+ * Qualcomm SM8850P Oryon (2+6 dual-cluster) scheduler for Lenovo Legion Y700 Gen 5:
+ *   - Dynamic cpuinfo_max_freq discovery: Prime CPU 6-7 (0xC0), Perf CPU 0-5 (0x3F)
  *   - Main/Render priority PRIO_PROCESS = -4 + 10-frame Prime affinity self-healing
- *   - Android ADPF PerformanceHintSession hooks (12.00 ms @ 60Hz / 28.00 ms @ 30Hz)
- *   - Lock-free Silver-core GTA4_Rumble ring queue & ART-isolated worker thread
+ *   - Thermal Prime yield handing Main/Render placement to ADPF HintSession while preserving 0x3F workers
+ *   - Android ADPF PerformanceHintSession + AWorkDuration v2 hooks
+ *   - Lock-free GTA4_Rumble ring queue & ART-isolated worker thread
  */
 #define _GNU_SOURCE
 #include "sched_rp6.h"
@@ -48,6 +49,7 @@ static int32_t  g_vk_enc_tid               = 0;
 static int      g_split_active             = 0;
 static int      g_oryon_route              = GTA4_ORYON_ROUTE_PRIME;
 static int      g_oryon_route_logged       = -1;
+static int      g_thermal_yield_prime      = 0;
 #ifdef __APPLE__
 static pthread_t g_apple_main_pt;
 static int       g_apple_has_main_pt       = 0;
@@ -413,35 +415,65 @@ static int build_perf_cpus(int *out_cpus, int max_cpus) {
     return cnt;
 }
 
-static int build_worker_cpus(int *out_cpus, int max_cpus) {
+static int is_topo_oryon_2p6(const gta4_cpu_topo_t *t) {
+    return (t != NULL && t->heterogeneous && t->prime_count == 2 && t->gold_count >= 6);
+}
+
+static int build_all_online_cpus_for_topo(const gta4_cpu_topo_t *t, int *out_cpus, int max_cpus) {
     int cnt = 0;
-    if (is_oryon_2p6()) {
-        int route = __atomic_load_n(&g_oryon_route, __ATOMIC_ACQUIRE);
+    if (!t || !out_cpus || max_cpus <= 0) return 0;
+    for (int i = 0; i < t->gold_count && cnt < max_cpus; ++i) {
+        out_cpus[cnt++] = t->gold_cpus[i];
+    }
+    for (int i = 0; i < t->prime_count && cnt < max_cpus; ++i) {
+        out_cpus[cnt++] = t->prime_cpus[i];
+    }
+    for (int i = 0; i < t->silver_count && cnt < max_cpus; ++i) {
+        out_cpus[cnt++] = t->silver_cpus[i];
+    }
+    return cnt;
+}
+
+static int build_all_online_cpus(int *out_cpus, int max_cpus) {
+    return build_all_online_cpus_for_topo(&g_topo, out_cpus, max_cpus);
+}
+
+static int build_worker_cpus_for_topo(const gta4_cpu_topo_t *t, int route, int thermal_yield,
+                                      int32_t enc_tid, int *out_cpus, int max_cpus) {
+    int cnt = 0;
+    if (!t || !out_cpus || max_cpus <= 0) return 0;
+    if (is_topo_oryon_2p6(t) && !thermal_yield) {
         if (route == GTA4_ORYON_ROUTE_PERF) {
             int map[6] = {
-                g_topo.gold_cpus[0], g_topo.gold_cpus[1],
-                g_topo.gold_cpus[2], g_topo.gold_cpus[3],
-                g_topo.prime_cpus[0], g_topo.prime_cpus[1]
+                t->gold_cpus[0], t->gold_cpus[1],
+                t->gold_cpus[2], t->gold_cpus[3],
+                t->prime_cpus[0], t->prime_cpus[1]
             };
             for (int i = 0; i < 6 && cnt < max_cpus; ++i) out_cpus[cnt++] = map[i];
             return cnt;
         }
         if (route == GTA4_ORYON_ROUTE_HYBRID) {
             int map[6] = {
-                g_topo.gold_cpus[0], g_topo.gold_cpus[1],
-                g_topo.gold_cpus[2], g_topo.gold_cpus[3],
-                g_topo.gold_cpus[4], g_topo.prime_cpus[0]
+                t->gold_cpus[0], t->gold_cpus[1],
+                t->gold_cpus[2], t->gold_cpus[3],
+                t->gold_cpus[4], t->prime_cpus[0]
             };
             for (int i = 0; i < 6 && cnt < max_cpus; ++i) out_cpus[cnt++] = map[i];
             return cnt;
         }
     }
-    int32_t enc_tid = __atomic_load_n(&g_vk_enc_tid, __ATOMIC_ACQUIRE);
-    for (int i = 0; i < g_topo.gold_count && cnt < max_cpus; ++i) {
-        if (enc_tid > 0 && is_oryon_2p6() && i == 5) continue;
-        out_cpus[cnt++] = g_topo.gold_cpus[i];
+    for (int i = 0; i < t->gold_count && cnt < max_cpus; ++i) {
+        if (enc_tid > 0 && is_topo_oryon_2p6(t) && i == 5) continue;
+        out_cpus[cnt++] = t->gold_cpus[i];
     }
     return cnt;
+}
+
+static int build_worker_cpus(int *out_cpus, int max_cpus) {
+    int route = __atomic_load_n(&g_oryon_route, __ATOMIC_ACQUIRE);
+    int ty = __atomic_load_n(&g_thermal_yield_prime, __ATOMIC_ACQUIRE);
+    int32_t enc_tid = __atomic_load_n(&g_vk_enc_tid, __ATOMIC_ACQUIRE);
+    return build_worker_cpus_for_topo(&g_topo, route, ty, enc_tid, out_cpus, max_cpus);
 }
 
 static int build_rage_job_cpus(int *out_cpus, int max_cpus) {
@@ -691,12 +723,14 @@ void gta4_sched_get_stats(gta4_sched_stats_t *out) {
 
 int gta4_sched_pin_main_thread(void) {
     pthread_once(&g_topo_once, probe_topology_once);
+    const int thermal_yield = __atomic_load_n(&g_thermal_yield_prime, __ATOMIC_ACQUIRE);
 
 #ifdef __APPLE__
     g_apple_main_pt = pthread_self();
     __atomic_store_n(&g_apple_has_main_pt, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_main_on_prime, thermal_yield ? 0 : 1, __ATOMIC_RELEASE);
     (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-    return 1;
+    return thermal_yield ? 0 : 1;
 #else
 #if defined(SYS_gettid)
     int32_t cur_tid = (int32_t)syscall(SYS_gettid);
@@ -718,6 +752,16 @@ int gta4_sched_pin_main_thread(void) {
 #endif
 
     if (!g_topo.heterogeneous || g_topo.prime_count <= 0) {
+        return 0;
+    }
+
+    if (thermal_yield) {
+        __atomic_store_n(&g_main_on_prime, 0, __ATOMIC_RELEASE);
+        int all_cpus[GTA4_SCHED_MAX_CPUS];
+        int all_cnt = build_all_online_cpus(all_cpus, GTA4_SCHED_MAX_CPUS);
+        if (all_cnt > 0) {
+            (void)try_set_affinity_list(all_cpus, all_cnt);
+        }
         return 0;
     }
 
@@ -792,54 +836,67 @@ int gta4_sched_register_render_thread(void) {
     int ok_render = 0;
     if (g_topo.heterogeneous) {
         update_oryon_route_if_needed(main_tid, cur_tid, NULL);
-        const int main_cpu = get_primary_main_cpu();
-        const int sib_cpu  = get_sibling_prime_cpu();
-        if (g_topo.prime_count > 0) {
-            if (main_tid > 0) {
+        if (__atomic_load_n(&g_thermal_yield_prime, __ATOMIC_ACQUIRE) != 0) {
+            int all_cpus[GTA4_SCHED_MAX_CPUS];
+            int all_cnt = build_all_online_cpus(all_cpus, GTA4_SCHED_MAX_CPUS);
+            if (main_tid > 0 && all_cnt > 0) {
                 (void)setpriority(PRIO_PROCESS, (id_t)main_tid, -4);
-                if (main_cpu >= 0 && is_prime_cpu_unpaused(main_cpu)) {
-                    ok_prime = try_set_affinity_pid_list((pid_t)main_tid, &main_cpu, 1);
-                }
-                if (!ok_prime && g_topo.prime_count > 1) {
-                    ok_prime = try_set_affinity_pid_list((pid_t)main_tid, g_topo.prime_cpus, g_topo.prime_count);
-                }
-                if (!ok_prime) {
-                    if (g_topo.gold_count > 0) {
-                        (void)try_set_affinity_pid_list((pid_t)main_tid, g_topo.gold_cpus, g_topo.gold_count);
-                    } else {
-                        int perf_cpus[GTA4_SCHED_MAX_CPUS];
-                        int perf_cnt = build_perf_cpus(perf_cpus, GTA4_SCHED_MAX_CPUS);
-                        if (perf_cnt > 0) {
-                            (void)try_set_affinity_pid_list((pid_t)main_tid, perf_cpus, perf_cnt);
+                (void)try_set_affinity_pid_list((pid_t)main_tid, all_cpus, all_cnt);
+            }
+            if (all_cnt > 0) {
+                ok_render = try_set_affinity_pid_list(0, all_cpus, all_cnt);
+            }
+            __atomic_store_n(&g_main_on_prime, 0, __ATOMIC_RELEASE);
+        } else {
+            const int main_cpu = get_primary_main_cpu();
+            const int sib_cpu  = get_sibling_prime_cpu();
+            if (g_topo.prime_count > 0) {
+                if (main_tid > 0) {
+                    (void)setpriority(PRIO_PROCESS, (id_t)main_tid, -4);
+                    if (main_cpu >= 0 && is_prime_cpu_unpaused(main_cpu)) {
+                        ok_prime = try_set_affinity_pid_list((pid_t)main_tid, &main_cpu, 1);
+                    }
+                    if (!ok_prime && g_topo.prime_count > 1) {
+                        ok_prime = try_set_affinity_pid_list((pid_t)main_tid, g_topo.prime_cpus, g_topo.prime_count);
+                    }
+                    if (!ok_prime) {
+                        if (g_topo.gold_count > 0) {
+                            (void)try_set_affinity_pid_list((pid_t)main_tid, g_topo.gold_cpus, g_topo.gold_count);
+                        } else {
+                            int perf_cpus[GTA4_SCHED_MAX_CPUS];
+                            int perf_cnt = build_perf_cpus(perf_cpus, GTA4_SCHED_MAX_CPUS);
+                            if (perf_cnt > 0) {
+                                (void)try_set_affinity_pid_list((pid_t)main_tid, perf_cpus, perf_cnt);
+                            }
                         }
                     }
                 }
+                __atomic_store_n(&g_main_on_prime, ok_prime ? 1 : 0, __ATOMIC_RELEASE);
             }
-            __atomic_store_n(&g_main_on_prime, ok_prime ? 1 : 0, __ATOMIC_RELEASE);
-        }
 
-        if (sib_cpu >= 0 && is_prime_cpu_unpaused(sib_cpu)) {
-            ok_render = try_set_affinity_pid_list(0, &sib_cpu, 1);
-            int w_cpus[GTA4_SCHED_MAX_CPUS];
-            int w_cnt = build_worker_cpus(w_cpus, GTA4_SCHED_MAX_CPUS);
-            fprintf(stderr,
-                    "[sched_rp6] Oryon 2+6 %s split: GTA4_Main tid=%d -> CPU %d, Render tid=%d -> CPU %d (workers 0x%02X)\n",
-                    oryon_route_name(__atomic_load_n(&g_oryon_route, __ATOMIC_RELAXED)),
-                    main_tid, main_cpu, cur_tid, sib_cpu, cpu_list_mask(w_cpus, w_cnt));
-        } else {
-            if (g_topo.gold_count > 0) {
-                ok_render = try_set_affinity_pid_list(0, g_topo.gold_cpus, g_topo.gold_count);
+            if (sib_cpu >= 0 && is_prime_cpu_unpaused(sib_cpu)) {
+                ok_render = try_set_affinity_pid_list(0, &sib_cpu, 1);
+                int w_cpus[GTA4_SCHED_MAX_CPUS];
+                int w_cnt = build_worker_cpus(w_cpus, GTA4_SCHED_MAX_CPUS);
+                fprintf(stderr,
+                        "[sched_rp6] Oryon 2+6 %s split: GTA4_Main tid=%d -> CPU %d, Render tid=%d -> CPU %d (workers 0x%02X)\n",
+                        oryon_route_name(__atomic_load_n(&g_oryon_route, __ATOMIC_RELAXED)),
+                        main_tid, main_cpu, cur_tid, sib_cpu, cpu_list_mask(w_cpus, w_cnt));
             } else {
-                int perf_cpus[GTA4_SCHED_MAX_CPUS];
-                int perf_cnt = build_perf_cpus(perf_cpus, GTA4_SCHED_MAX_CPUS);
-                if (perf_cnt > 0) {
-                    ok_render = try_set_affinity_pid_list(0, perf_cpus, perf_cnt);
+                if (g_topo.gold_count > 0) {
+                    ok_render = try_set_affinity_pid_list(0, g_topo.gold_cpus, g_topo.gold_count);
+                } else {
+                    int perf_cpus[GTA4_SCHED_MAX_CPUS];
+                    int perf_cnt = build_perf_cpus(perf_cpus, GTA4_SCHED_MAX_CPUS);
+                    if (perf_cnt > 0) {
+                        ok_render = try_set_affinity_pid_list(0, perf_cpus, perf_cnt);
+                    }
                 }
-            }
 
-            fprintf(stderr,
-                    "[sched_rp6] Asymmetric split active: GTA4_Main tid=%d -> Prime CPU %d, Render tid=%d -> Gold (0x%02X)\n",
-                    main_tid, main_cpu, cur_tid, g_topo.gold_mask);
+                fprintf(stderr,
+                        "[sched_rp6] Asymmetric split active: GTA4_Main tid=%d -> Prime CPU %d, Render tid=%d -> Gold (0x%02X)\n",
+                        main_tid, main_cpu, cur_tid, g_topo.gold_mask);
+            }
         }
     }
 
@@ -901,6 +958,11 @@ int gta4_sched_pin_role_tid(int32_t tid, gta4_thread_role_t role) {
             }
             (void)setpriority(PRIO_PROCESS, (id_t)target_pid, -4);
             if (!g_topo.heterogeneous) return 0;
+            if (__atomic_load_n(&g_thermal_yield_prime, __ATOMIC_ACQUIRE) != 0) {
+                int all_cpus[GTA4_SCHED_MAX_CPUS];
+                int all_cnt = build_all_online_cpus(all_cpus, GTA4_SCHED_MAX_CPUS);
+                return (all_cnt > 0) ? try_set_affinity_pid_list(target_pid, all_cpus, all_cnt) : 0;
+            }
             {
                 const int main_cpu = get_primary_main_cpu();
                 if (main_cpu >= 0 && is_prime_cpu_unpaused(main_cpu) &&
@@ -931,6 +993,11 @@ int gta4_sched_pin_role_tid(int32_t tid, gta4_thread_role_t role) {
 #endif
             (void)setpriority(PRIO_PROCESS, (id_t)target_pid, -4);
             if (!g_topo.heterogeneous) return 0;
+            if (__atomic_load_n(&g_thermal_yield_prime, __ATOMIC_ACQUIRE) != 0) {
+                int all_cpus[GTA4_SCHED_MAX_CPUS];
+                int all_cnt = build_all_online_cpus(all_cpus, GTA4_SCHED_MAX_CPUS);
+                return (all_cnt > 0) ? try_set_affinity_pid_list(target_pid, all_cpus, all_cnt) : 0;
+            }
             if (role == GTA4_THREAD_DXVK_SUBMIT ||
                 (__atomic_load_n(&g_split_active, __ATOMIC_ACQUIRE) &&
                  effective_tid != __atomic_load_n(&g_main_tid, __ATOMIC_ACQUIRE))) {
@@ -1057,8 +1124,8 @@ int gta4_sched_pin_guest_affinity_tid(int32_t tid, uint32_t win32_mask) {
 
     /*
      * Restrict guest SetThreadAffinityMask strictly to disjoint worker cores
-     * (route-aware on SM8850P Oryon 2+6: 0x3F PRIME / 0xCF PERF / 0x5F HYBRID;
-     * 0x78 on SD8 Gen 2) so guest threads never steal Main/Render cores or Silver.
+     * (0x3F on SM8850P Oryon 2+6, preserved under thermal yield) so guest
+     * threads never steal Main/Render cores.
      */
     (void)win32_mask;
     {
@@ -1134,6 +1201,91 @@ int gta4_sched_is_main_on_prime(void) {
     return __atomic_load_n(&g_main_on_prime, __ATOMIC_ACQUIRE);
 }
 
+void gta4_sched_set_thermal_yield(int yield_prime) {
+    int want = yield_prime ? 1 : 0;
+    int prev = __atomic_exchange_n(&g_thermal_yield_prime, want, __ATOMIC_ACQ_REL);
+    if (prev != want) {
+        if (want) {
+            __atomic_store_n(&g_main_on_prime, 0, __ATOMIC_RELEASE);
+        }
+        (void)gta4_sched_refresh_main_affinity(1);
+    }
+}
+
+int gta4_sched_get_thermal_yield(void) {
+    return __atomic_load_n(&g_thermal_yield_prime, __ATOMIC_ACQUIRE);
+}
+
+uint32_t gta4_sched_compute_worker_cpu_mask(const gta4_cpu_topo_t *topo,
+                                            int oryon_route,
+                                            int thermal_yield) {
+    int cpus[GTA4_SCHED_MAX_CPUS];
+    int cnt = build_worker_cpus_for_topo(topo, oryon_route, thermal_yield ? 1 : 0, 0, cpus, GTA4_SCHED_MAX_CPUS);
+    return cpu_list_mask(cpus, cnt);
+}
+
+uint32_t gta4_sched_compute_role_cpu_mask(const gta4_cpu_topo_t *topo,
+                                          gta4_thread_role_t role,
+                                          int thermal_yield) {
+    if (!topo || !topo->heterogeneous) return 0u;
+    const int ty = thermal_yield ? 1 : 0;
+    int cpus[GTA4_SCHED_MAX_CPUS];
+    int cnt = 0;
+
+    switch (role) {
+        case GTA4_THREAD_MAIN:
+            if (ty) {
+                cnt = build_all_online_cpus_for_topo(topo, cpus, GTA4_SCHED_MAX_CPUS);
+                return cpu_list_mask(cpus, cnt);
+            }
+            if (topo->prime_count > 0) {
+                int c = topo->prime_cpus[topo->prime_count - 1];
+                return (c >= 0 && c < 32) ? (1u << c) : 0u;
+            }
+            return topo->gold_mask;
+
+        case GTA4_THREAD_RENDER:
+        case GTA4_THREAD_DXVK_SUBMIT:
+            if (ty) {
+                cnt = build_all_online_cpus_for_topo(topo, cpus, GTA4_SCHED_MAX_CPUS);
+                return cpu_list_mask(cpus, cnt);
+            }
+            if (topo->prime_count >= 2) {
+                int c = topo->prime_cpus[0];
+                return (c >= 0 && c < 32) ? (1u << c) : 0u;
+            }
+            if (topo->gold_count > 0) return topo->gold_mask;
+            return topo->prime_mask;
+
+        case GTA4_THREAD_AUDIO:
+            if (is_topo_oryon_2p6(topo)) {
+                cpus[0] = topo->gold_cpus[0];
+                cpus[1] = topo->gold_cpus[1];
+                return cpu_list_mask(cpus, 2);
+            }
+            return topo->gold_mask;
+
+        case GTA4_THREAD_ENGINE:
+        case GTA4_THREAD_PHYSICS:
+            cnt = build_worker_cpus_for_topo(topo, GTA4_ORYON_ROUTE_PRIME, ty, 0, cpus, GTA4_SCHED_MAX_CPUS);
+            return cpu_list_mask(cpus, cnt);
+
+        case GTA4_THREAD_STREAMER:
+        case GTA4_THREAD_DXVK_SHADER:
+        case GTA4_THREAD_RUMBLE:
+        case GTA4_THREAD_MEDIA:
+        case GTA4_THREAD_BACKGROUND:
+        default:
+            if (is_topo_oryon_2p6(topo)) {
+                cpus[0] = topo->gold_cpus[0];
+                cpus[1] = topo->gold_cpus[1];
+                return cpu_list_mask(cpus, 2);
+            }
+            if (topo->silver_count > 0) return topo->silver_mask;
+            return topo->gold_mask;
+    }
+}
+
 int gta4_sched_refresh_main_affinity(int force) {
 #if defined(__linux__) || defined(__ANDROID__)
     pthread_once(&g_topo_once, probe_topology_once);
@@ -1146,6 +1298,29 @@ int gta4_sched_refresh_main_affinity(int force) {
     int32_t mtid = __atomic_load_n(&g_main_tid, __ATOMIC_ACQUIRE);
 
     update_oryon_route_if_needed(mtid, rtid, &force);
+
+    /* Under thermal pressure, release Prime hard-pinning so ADPF HintSession governs
+     * Main/Render placement across all online cores while workers stay on soft 0x3F. */
+    if (__atomic_load_n(&g_thermal_yield_prime, __ATOMIC_ACQUIRE) != 0) {
+        if (force || __atomic_load_n(&g_main_on_prime, __ATOMIC_ACQUIRE) != 0) {
+            int all_cpus[GTA4_SCHED_MAX_CPUS];
+            int all_cnt = build_all_online_cpus(all_cpus, GTA4_SCHED_MAX_CPUS);
+            if (all_cnt > 0) {
+                if (split && rtid > 0) {
+                    (void)try_set_affinity_pid_list((pid_t)rtid, all_cpus, all_cnt);
+                }
+                if (!split || mtid > 0) {
+                    pid_t target_main = (mtid > 0) ? (pid_t)mtid : 0;
+                    (void)try_set_affinity_pid_list(target_main, all_cpus, all_cnt);
+                }
+            }
+            if (force) {
+                repin_oryon_runtime_threads(mtid, rtid);
+            }
+            __atomic_store_n(&g_main_on_prime, 0, __ATOMIC_RELEASE);
+        }
+        return 0;
+    }
 
     const int main_cpu = get_primary_main_cpu();
     const int sib_cpu  = get_sibling_prime_cpu();

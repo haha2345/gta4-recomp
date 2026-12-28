@@ -5,7 +5,7 @@
  *   - ADVAPI32.dll (6 imports)
  *   - SHELL32.dll  (4 imports + redirected save dir)
  *   - WINMM.dll    (9 imports: delegates to gta4_register_winmm_audio_shims when linked)
- *   - ole32.dll    (6 imports + WbemLocator "Adreno 740" + COM delegation hooks)
+ *   - ole32.dll    (6 imports + WbemLocator "Adreno (TM) 840" + COM delegation hooks)
  *   - VERSION.dll  (5 imports -> 1.2.0.59)
  *   - PSAPI.DLL    (2 imports)
  *   - POWRPROF.dll (1 import)
@@ -33,9 +33,21 @@
 #include <unistd.h>
 
 /* Optional audio subsystem hooks (resolved when runtime/audio/ is linked) */
+#ifdef __APPLE__
+__attribute__((weak)) void gta4_register_winmm_audio_shims(void) {}
+__attribute__((weak)) uint32_t gta4_dsound_create_com_instance(const uint8_t *riid_bytes) {
+    (void)riid_bytes;
+    return 0u;
+}
+__attribute__((weak)) uint32_t gta4_wmvcore_create_reader(int sync_mode) {
+    (void)sync_mode;
+    return 0u;
+}
+#else
 __attribute__((weak)) extern void gta4_register_winmm_audio_shims(void);
 __attribute__((weak)) extern uint32_t gta4_dsound_create_com_instance(const uint8_t *riid_bytes);
 __attribute__((weak)) extern uint32_t gta4_wmvcore_create_reader(int sync_mode);
+#endif
 
 /* ============================================================================
  * ADVAPI32.dll (6 imports) - in-memory registry store + CryptAcquireContextA
@@ -220,9 +232,9 @@ static void resolve_csidl_folder(uint32_t csidl, char *out_dir, size_t cap) {
         char local_dir[1040];
         snprintf(local_dir, sizeof(local_dir), "%s/LocalAppData", docs_dir);
         mkdir_p(local_dir);
-        snprintf(out_dir, cap, "C:\\Users\\rp6\\AppData\\Local");
+        snprintf(out_dir, cap, "C:\\Users\\Y700\\AppData\\Local");
     } else {
-        snprintf(out_dir, cap, "C:\\Users\\rp6\\Documents");
+        snprintf(out_dir, cap, "C:\\Users\\Y700\\Documents");
     }
 }
 
@@ -350,7 +362,7 @@ static void oleaut_VariantClear(CPU *c) {
 }
 
 /* ============================================================================
- * ole32.dll (6 imports) + COM Factory Delegation + WbemLocator ("Adreno 740")
+ * ole32.dll (6 imports) + COM Factory Delegation + WbemLocator ("Adreno (TM) 840")
  * ============================================================================ */
 #define GTA4_MAX_COM_FACTORIES 16
 typedef struct {
@@ -408,7 +420,7 @@ static const gta4_guid_t kCLSID_WMAsfReader = {
     0x187463a0u, 0x5bb7u, 0x11d3u, {0xac, 0xbe, 0x00, 0x80, 0xc7, 0x5e, 0x24, 0x6e}
 };
 
-/* ---- WbemLocator ("Adreno 740" / "Snapdragon 8 Gen 2") COM objects ---- */
+/* ---- WbemLocator ("Adreno (TM) 840" / "Snapdragon 8 Elite Gen 5") COM objects ---- */
 static uint32_t g_wbem_locator_vtbl = 0u;
 static uint32_t g_wbem_services_vtbl = 0u;
 static uint32_t g_wbem_enum_vtbl = 0u;
@@ -460,7 +472,7 @@ static void wbem_classobj_get(CPU *c) {
 
     if (strcasecmp(prop, "Name") == 0 || strcasecmp(prop, "Caption") == 0 ||
         strcasecmp(prop, "Description") == 0 || strcasecmp(prop, "VideoProcessor") == 0) {
-        const char *val = is_cpu ? "Snapdragon 8 Gen 2" : "Adreno 740";
+        const char *val = is_cpu ? "Snapdragon 8 Elite Gen 5" : "Adreno (TM) 840";
         uint32_t bstr = bstr_alloc_from_utf8(val);
         if (pval_va) { wr16(pval_va + 0u, 8u); wr32(pval_va + 8u, bstr); }
         if (ptype) wr32(ptype, 8u);
@@ -471,14 +483,14 @@ static void wbem_classobj_get(CPU *c) {
         if (pval_va) { wr16(pval_va + 0u, 3u); wr32(pval_va + 8u, 8u); }
         if (ptype) wr32(ptype, 3u);
     } else if (strcasecmp(prop, "MaxClockSpeed") == 0 || strcasecmp(prop, "CurrentClockSpeed") == 0) {
-        if (pval_va) { wr16(pval_va + 0u, 3u); wr32(pval_va + 8u, 3190u); }
+        if (pval_va) { wr16(pval_va + 0u, 3u); wr32(pval_va + 8u, 4608u); }
         if (ptype) wr32(ptype, 3u);
     } else if (strcasecmp(prop, "DriverVersion") == 0) {
         uint32_t bstr = bstr_alloc_from_utf8("25.3.0");
         if (pval_va) { wr16(pval_va + 0u, 8u); wr32(pval_va + 8u, bstr); }
         if (ptype) wr32(ptype, 8u);
     } else {
-        uint32_t bstr = bstr_alloc_from_utf8(is_cpu ? "Snapdragon 8 Gen 2" : "Adreno 740");
+        uint32_t bstr = bstr_alloc_from_utf8(is_cpu ? "Snapdragon 8 Elite Gen 5" : "Adreno (TM) 840");
         if (pval_va) { wr16(pval_va + 0u, 8u); wr32(pval_va + 8u, bstr); }
         if (ptype) wr32(ptype, 8u);
     }
@@ -790,9 +802,9 @@ static void powr_CallNtPowerInformation(CPU *c) {
         for (uint32_t i = 0u; i < n; ++i) {
             uint32_t p = out_va + i * 24u;
             wr32(p + 0u,  i);
-            wr32(p + 4u,  3190u); /* MaxMhz (SD8 Gen 2 Prime) */
-            wr32(p + 8u,  3190u); /* CurrentMhz */
-            wr32(p + 12u, 3190u); /* MhzLimit */
+            wr32(p + 4u,  4608u); /* MaxMhz (SM8850P Oryon Prime) */
+            wr32(p + 8u,  4608u); /* CurrentMhz */
+            wr32(p + 12u, 4608u); /* MhzLimit */
             wr32(p + 16u, 1u);
             wr32(p + 20u, 0u);
         }

@@ -1,0 +1,208 @@
+{
+  "schema_version": "2.1.0",
+  "milestone": "MD.1.2",
+  "pass": true,
+  "gates": [
+    "brand_hits_0",
+    "per_thread_altstack",
+    "no_snprintf",
+    "crashes_outside_saves",
+    "addr2line",
+    "vk_win_4sites",
+    "bak5_atomic",
+    "crypt_v1_v2",
+    "font_3k",
+    "sco_bits48_51",
+    "uuid_heal"
+  ],
+  "required_gates_count": 11,
+  "passed_gates_count": 11,
+  "c11_headers_clean": true,
+  "negative_self_checks_ok": true,
+  "ndk_arm64_syntax_check": {
+    "ran": true,
+    "ok": true
+  },
+  "native_tests": {
+    "ops_crash_save_font_test_pass": true,
+    "save_roundtrip_test_pass": true
+  },
+  "gate_details": {
+    "brand_hits_0": {
+      "static_ok": true,
+      "dynamic_ok": true,
+      "negative_self_check_ok": true,
+      "forbidden_hits_count": 0,
+      "forbidden_hits": [],
+      "missing_identities": [],
+      "pass": true
+    },
+    "per_thread_altstack": {
+      "static_ok": true,
+      "dynamic_ok": true,
+      "has_min_16k": true,
+      "has_slot_altstack": true,
+      "binds_sigaltstack": true,
+      "unbinds_sigaltstack": true,
+      "has_sa_onstack": true,
+      "uses_libc_sigaction": true,
+      "no_raw_rt_sigaction": true,
+      "all_4_signals": true,
+      "chains_old_sa": true,
+      "pass": true
+    },
+    "no_snprintf": {
+      "static_ok": true,
+      "dynamic_ok": true,
+      "reachable_crash_functions": [
+        "fr_crash_sig_handler",
+        "fr_crash_chain_or_reraise",
+        "fr_path_is_inside_saves_raw",
+        "fr_safe_probe_read",
+        "fr_get_guest_mem_base",
+        "fr_as_puts",
+        "fr_as_put_u64",
+        "fr_as_put_i32",
+        "fr_as_put_json_str",
+        "fr_crash_sig_name",
+        "fr_as_put_hex_fixed",
+        "fr_as_putc",
+        "fr_write_all",
+        "fr_crash_sig_slot",
+        "fr_ascii_tolower_raw"
+      ],
+      "violations": [],
+      "has_self_pipe_init": true,
+      "has_self_pipe_probe": true,
+      "probes_scr_025454dc": true,
+      "has_cas_reentrancy": true,
+      "pass": true
+    },
+    "crashes_outside_saves": {
+      "static_ok": true,
+      "dynamic_ok": true,
+      "has_saves_guard": true,
+      "set_dir_checks": true,
+      "handler_checks": true,
+      "sibling_crashes": true,
+      "breadcrumbs_captured": 64,
+      "pass": true
+    },
+    "addr2line": {
+      "static_ok": true,
+      "dynamic_ok": true,
+      "ndk_units_checked": 10,
+      "arm64_isa_gate_stdout": "[PASS] libgta4_d12_probe.so: SVE=0 MOPS=0 CSSC=0 (insns=9003)",
+      "arm64_isa_ok": true,
+      "elf_handler_rel": "0x0000000000008d20",
+      "elf_addr2line_out": [
+        "fr_crash_sig_handler",
+        "/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/runtime/core/flight_recorder.c:1454"
+      ],
+      "crash_pc_rel": "0x000000000004e544",
+      "crash_lr_rel": "0x0000000000052a9c",
+      "crash_addr2line_out": [
+        "trigger_deliberate_crash_for_addr2line",
+        "/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/tests/ops_crash_save_font_test.cpp:127",
+        "(anonymous namespace)::crash_worker_entry(void*)",
+        "/Users/mysterio/0_projects/AI_projects/gta4recomp/gta4-recomp/tests/ops_crash_save_font_test.cpp:162"
+      ],
+      "pass": true
+    },
+    "vk_win_4sites": {
+      "static_ok": true,
+      "ndk_arm64_syntax_ok": true,
+      "has_weak_acquire": true,
+      "has_bound_fields": true,
+      "has_prewarm_getter": true,
+      "has_raii_guard": true,
+      "scoped_acquire_sites": 4,
+      "unpaired_raw_gets": 0,
+      "unlock_before_retry_acquire": true,
+      "gen_compare_ok": true,
+      "release_after_destroy_sites": 2,
+      "premature_release_before_destroy": false,
+      "pass": true
+    },
+    "bak5_atomic": {
+      "static_ok": true,
+      "dynamic_ok": true,
+      "rotates_4_to_1": true,
+      "copies_target_to_bak1": true,
+      "never_renames_target": true,
+      "recovers_1_to_5_and_legacy": true,
+      "filters_tmp_and_bak": true,
+      "pass": true
+    },
+    "crypt_v1_v2": {
+      "static_ok": true,
+      "save_roundtrip_v1_ok": true,
+      "ops_v1_v2_tamper_ok": true,
+      "pass": true
+    },
+    "font_3k": {
+      "static_ok": true,
+      "dynamic_ok": true,
+      "has_y700_8p8": true,
+      "has_3040x1904": true,
+      "has_28px_inset": true,
+      "has_1080_line_h": true,
+      "no_screen_h_line_h": true,
+      "pass": true
+    },
+    "sco_bits48_51": {
+      "static_and_img_decrypt_ok": true,
+      "dynamic_ok": true,
+      "aes_key_sha1": "dea375ef1e6ef2223a1221c2c575c47bf17efa5e",
+      "script_img_toc_counts": {
+        "IV": 366,
+        "TLAD": 258,
+        "TBoGT": 242
+      },
+      "proven_sco_locations": {
+        "tenpinbowl.sco": [
+          "IV",
+          "TLAD",
+          "TBoGT"
+        ],
+        "pool_game.sco": [
+          "IV",
+          "TLAD",
+          "TBoGT"
+        ],
+        "darts.sco": [
+          "IV",
+          "TLAD",
+          "TBoGT"
+        ],
+        "golf.sco": [
+          "TBoGT"
+        ],
+        "arm_wrestling.sco": [
+          "TLAD"
+        ],
+        "dancing.sco": [
+          "TBoGT"
+        ]
+      },
+      "missing_scos": [],
+      "enum_ok": true,
+      "shift_48_ok": true,
+      "kotlin_touch_aligned": true,
+      "pass": true
+    },
+    "uuid_heal": {
+      "static_ok": true,
+      "dynamic_ok": true,
+      "ndk_arm64_syntax_ok": true,
+      "has_env_hook": true,
+      "has_oneshot_atomic": true,
+      "core_calls_consume": true,
+      "checks_5_fields": true,
+      "purges_on_mismatch": true,
+      "mem_trim_safe": true,
+      "pass": true
+    }
+  },
+  "errors": []
+}

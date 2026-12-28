@@ -7,7 +7,7 @@
  *      unlocking (GTA IV, The Lost and Damned [TLAD], The Ballad of Gay Tony [TBoGT]).
  *   2. Dynamic GPU probe stubs (nvapi.dll, atiadlxx.dll, atiadlxy.dll, dxgi.dll,
  *      d3d10.dll, d3d10_1.dll, ddraw.dll) uniformly reporting 2048 MiB VRAM
- *      and "Adreno 740".
+ *      and "Adreno (TM) 840".
  */
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
@@ -17,6 +17,11 @@
 #include "../core/flight_recorder.h"
 #include "../core/mem.h"
 #include "../d3d9_bridge/dxvk_backend.h"
+
+#ifdef __APPLE__
+__attribute__((weak)) uint32_t gta4_d3d9_get_frame_count(void) { return 0u; }
+__attribute__((weak)) uint32_t gta4_d3d9_get_last_frame_draws(void) { return 0u; }
+#endif
 
 #include <math.h>
 #include <pthread.h>
@@ -1560,9 +1565,9 @@ static void dxgi_adapter_get_desc(CPU *c) {
     uint32_t desc_va = GTA4_ARG(c, 1);
     if (!desc_va) { GTA4_RET_STDCALL(c, 2, GTA4_E_INVALIDARG); return; }
     memset(GTA4_PTR(desc_va), 0, 292);
-    (void)gta4_write_wstr_from_utf8(desc_va + 0u, 128u, "Adreno 740");
-    wr32(desc_va + 256u, 0x5143u);          /* VendorId */
-    wr32(desc_va + 260u, 0x0740u);          /* DeviceId */
+    (void)gta4_write_wstr_from_utf8(desc_va + 0u, 128u, "Adreno (TM) 840");
+    wr32(desc_va + 256u, 0x5143u);          /* VendorId (Qualcomm) */
+    wr32(desc_va + 260u, 0x44050A31u);      /* DeviceId (Adreno 840) */
     wr32(desc_va + 272u, GTA4_VRAM_BYTES);  /* DedicatedVideoMemory (2048 MiB) */
     wr32(desc_va + 276u, 0u);
     wr32(desc_va + 280u, 1024u * 1024u * 1024u);
@@ -1699,7 +1704,7 @@ void gta4_register_steam_rgsc_shims(void) {
     gta4_register_import("rgsc.dll", "RGSC_GetProfileName",    rgsc_GetProfileName);
     gta4_register_import("rgsc.dll", "RGSC_IsEpisodeUnlocked", rgsc_IsEpisodeUnlocked);
 
-    /* Dynamic GPU VRAM query stubs (2048 MiB, "Adreno 740") */
+    /* Dynamic GPU VRAM query stubs (2048 MiB, "Adreno (TM) 840") */
     g_nv_init_va    = gta4_register_com_method("NvAPI", "Initialize",       nv_Initialize);
     g_nv_unload_va  = gta4_register_com_method("NvAPI", "Unload",           nv_Unload);
     g_nv_enum_va    = gta4_register_com_method("NvAPI", "EnumPhysicalGPUs", nv_EnumPhysicalGPUs);

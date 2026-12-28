@@ -518,6 +518,14 @@ extern "C" uint32_t gta4_font_parse_tokens(const uint16_t *utf16_str, uint32_t m
     return n_tok;
 }
 
+static constexpr float kY700PanelDiagInches   = 8.8f;
+static constexpr float kY700NativeAspect      = 3040.0f / 1904.0f; /* 16:10 */
+static constexpr float kY700SafeCornerInsetPx = 28.0f;             /* r=22px + 6px guard */
+static constexpr float kY700SubtitleMinX      = 0.06f;
+static constexpr float kY700SubtitleMaxX      = 0.94f;
+static constexpr float kY700HelpMinX          = 0.045f;
+static constexpr float kY700HelpMaxX16x10     = 0.50f;
+
 static inline int resolve_measure_screen_h(int screen_w) {
     if (screen_w <= 0) return 0;
     uint32_t dw = 0u, dh = 0u;
@@ -525,7 +533,7 @@ static inline int resolve_measure_screen_h(int screen_w) {
     if (dw >= 320u && dh >= 200u) {
         return static_cast<int>((static_cast<uint64_t>(screen_w) * dh + (dw / 2u)) / dw);
     }
-    return static_cast<int>(static_cast<float>(screen_w) * (9.0f / 16.0f) + 0.5f);
+    return static_cast<int>(static_cast<float>(screen_w) * (10.0f / 16.0f) + 0.5f);
 }
 
 static float glyph_advance_norm(uint16_t ch, float scale_x, int screen_w, int screen_h) {
@@ -546,7 +554,7 @@ static float glyph_advance_norm(uint16_t ch, float scale_x, int screen_w, int sc
     }
     /* Map 44px em in atlas using nominal 1080p height normalization (fixes 16:10 3040x1904 scaling) */
     float ref_h = (screen_h > 0) ? static_cast<float>(screen_h)
-                                 : (static_cast<float>(screen_w) * (9.0f / 16.0f));
+                                 : (static_cast<float>(screen_w) * (10.0f / 16.0f));
     float px_at_res = adv_px * (scale_x * (ref_h / 1080.0f));
     return px_at_res / static_cast<float>(screen_w);
 }
@@ -555,7 +563,7 @@ static float font_measure_width_wh(const uint16_t *utf16_str, uint32_t char_coun
                                    float scale_x, int screen_w, int screen_h) {
     if (!utf16_str || screen_w <= 0) return 0.0f;
     float ref_h = (screen_h > 0) ? static_cast<float>(screen_h)
-                                 : (static_cast<float>(screen_w) * (9.0f / 16.0f));
+                                 : (static_cast<float>(screen_w) * (10.0f / 16.0f));
     float w = 0.0f;
     for (uint32_t i = 0u; i < char_count && utf16_str[i] != 0u; ++i) {
         if (utf16_str[i] == static_cast<uint16_t>('~')) {
@@ -592,15 +600,24 @@ extern "C" int gta4_font_wrap_utf16(const uint16_t *utf16_str, uint32_t char_cou
     }
     memset(out_lines, 0, sizeof(*out_lines));
 
-    /* Enforce RP6 5.5" safe span clamps */
-    float min_x = params->min_x;
-    float max_x = params->max_x;
+    /* Parameterized Y700 8.8" 16:10 (3040x1904, r=22px, >=28px corner inset) safe span clamps */
+    (void)kY700PanelDiagInches;
+    const float aspect = std::clamp(static_cast<float>(screen_w) / static_cast<float>(screen_h),
+                                    1.20f, 2.40f);
+    const float corner_inset_x = std::max(kY700SafeCornerInsetPx / static_cast<float>(screen_w), 0.01f);
+    float min_x = std::max(params->min_x, corner_inset_x);
+    float max_x = std::min(params->max_x, 1.0f - corner_inset_x);
     if (params->is_subtitle) {
-        min_x = std::max(min_x, 0.08f);
-        max_x = std::min(max_x, 0.92f);
+        const float sub_min = std::max(kY700SubtitleMinX, corner_inset_x);
+        const float sub_max = std::min(kY700SubtitleMaxX, 1.0f - corner_inset_x);
+        min_x = std::max(min_x, sub_min);
+        max_x = std::min(max_x, sub_max);
     } else if (params->is_help_message) {
-        min_x = std::max(min_x, 0.058f);
-        max_x = std::min(max_x, 0.48f);
+        const float help_min = std::max(kY700HelpMinX, corner_inset_x);
+        const float help_max = std::clamp(kY700HelpMaxX16x10 * (kY700NativeAspect / aspect),
+                                          0.44f, 0.56f);
+        min_x = std::max(min_x, help_min);
+        max_x = std::min(max_x, help_max);
     }
     float max_width = std::max(0.10f, max_x - min_x);
 
@@ -708,7 +725,7 @@ extern "C" int gta4_font_wrap_utf16(const uint16_t *utf16_str, uint32_t char_cou
         }
     }
 
-    float line_h_norm = (36.0f * params->scale_y) / static_cast<float>(screen_h);
+    float line_h_norm = (36.0f * params->scale_y) / 1080.0f;
     out_lines->total_height_norm = static_cast<float>(out_lines->line_count) * line_h_norm;
     return 0;
 }
@@ -743,11 +760,13 @@ extern "C" void gta4_font_compute_pill_rect(float text_min_x, float text_min_y,
     const float pad_y_px = 8.0f;
     float px = pad_x_px / static_cast<float>(screen_w);
     float py = pad_y_px / static_cast<float>(screen_h);
+    const float safe_x = std::max(0.02f, kY700SafeCornerInsetPx / static_cast<float>(screen_w));
+    const float safe_y = std::max(0.02f, kY700SafeCornerInsetPx / static_cast<float>(screen_h));
 
-    out_pill->x = std::max(0.02f, text_min_x - px);
-    out_pill->y = std::max(0.02f, text_min_y - py);
-    float rx    = std::min(0.98f, text_max_x + px);
-    float ry    = std::min(0.98f, text_max_y + py);
+    out_pill->x = std::max(safe_x, text_min_x - px);
+    out_pill->y = std::max(safe_y, text_min_y - py);
+    float rx    = std::min(1.0f - safe_x, text_max_x + px);
+    float ry    = std::min(1.0f - safe_y, text_max_y + py);
     out_pill->w = std::max(0.0f, rx - out_pill->x);
     out_pill->h = std::max(0.0f, ry - out_pill->y);
 

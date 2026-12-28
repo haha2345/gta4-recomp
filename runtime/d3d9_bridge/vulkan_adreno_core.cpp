@@ -1811,6 +1811,8 @@ bool VkAdrenoContext::init_layouts_and_helpers() {
     if (vk.CreatePipelineLayout(device, &plci, nullptr, &pipeline_layout) != VK_SUCCESS) return false;
 
     /* Load & validate persistent VkPipelineCache (32-byte HeaderVersionOne UUID/vendor/device guard) */
+    uint8_t want_pso_uuid[16];
+    gta4::vk_cache_guard::effective_validation_uuid(caps.pipeline_cache_uuid, sim_uuid_mismatch_active, want_pso_uuid);
     std::vector<uint8_t> cache_bytes;
     if (!pso_cache_path.empty()) {
         if (FILE *fp = std::fopen(pso_cache_path.c_str(), "rb")) {
@@ -1830,10 +1832,11 @@ bool VkAdrenoContext::init_layouts_and_helpers() {
                                         (hdr[1] == static_cast<uint32_t>(VK_PIPELINE_CACHE_HEADER_VERSION_ONE)) &&
                                         (hdr[2] == caps.vendor_id) &&
                                         (hdr[3] == caps.device_id) &&
-                                        (std::memcmp(cache_bytes.data() + 16u, caps.pipeline_cache_uuid, 16u) == 0);
+                                        (std::memcmp(cache_bytes.data() + 16u, want_pso_uuid, 16u) == 0);
                     if (!hdr_ok) {
-                        VK_LOGW("Removing mismatched VkPipelineCache header (vendor=0x%x dev=0x%x)",
-                                hdr[2], hdr[3]);
+                        VK_LOGW("[VK_CACHE_UUID_HEAL] Removing mismatched VkPipelineCache header (vendor=0x%x dev=0x%x sim=%d)",
+                                hdr[2], hdr[3], sim_uuid_mismatch_active ? 1 : 0);
+                        stat_cache_uuid_heals.fetch_add(1u, std::memory_order_relaxed);
                         cache_bytes.clear();
                         remove_corrupt_pso_cache = true;
                     }
@@ -1973,6 +1976,9 @@ static constexpr uint32_t kG4SpvWalMagic = 0x4C415734u; /* '4WAL' */
 static constexpr uint32_t kG4VkMagic     = 0x4B563447u; /* 'G4VK' */
 static constexpr uint32_t kG4VkVer       = 1u;
 static constexpr uint32_t kTranslatorAbi = GTA4_VK_TRANSLATOR_ABI;
+
+static std::atomic<uint32_t> g_vk_prewarm_done{0u};
+static std::atomic<uint32_t> g_vk_prewarm_total{0u};
 
 struct G4SpvHeader {
     uint32_t magic          = kG4SpvMagic;
@@ -2280,6 +2286,11 @@ void VkAdrenoContext::load_spv_cache() {
     const uint32_t want_flags = (caps.disable_fp16_env ? 1u : 0u) |
                                 (caps.relaxed_fp16_env ? 2u : 0u) |
                                 (caps.keep_odepth_env ? 4u : 0u);
+    const gta4::vk_cache_guard::G4CacheIdentity want_id{
+        kTranslatorAbi, caps.vendor_id, caps.device_id, caps.driver_version, {}
+    };
+    uint8_t want_uuid[16];
+    gta4::vk_cache_guard::effective_validation_uuid(caps.pipeline_cache_uuid, sim_uuid_mismatch_active, want_uuid);
     uint32_t loaded = 0u;
     bool scan_done_flag = false;
 
@@ -2307,14 +2318,17 @@ void VkAdrenoContext::load_spv_cache() {
         {
             G4SpvHeader hdr{};
             std::memcpy(&hdr, raw.data(), sizeof(hdr));
+            (void)want_id;
             if (hdr.magic != kG4SpvMagic || hdr.version != kG4SpvVer ||
                 hdr.translator_abi != kTranslatorAbi ||
                 hdr.vendor_id != caps.vendor_id || hdr.device_id != caps.device_id ||
                 hdr.driver_version != caps.driver_version ||
                 (hdr.flags & 7u) != want_flags ||
-                std::memcmp(hdr.cache_uuid, caps.pipeline_cache_uuid, 16u) != 0) {
-                VK_LOGW("Removing stale shaders_v1.g4spv header (abi=%u want=%u)",
-                        hdr.translator_abi, kTranslatorAbi);
+                std::memcmp(hdr.cache_uuid, want_uuid, 16u) != 0) {
+                VK_LOGW("[VK_CACHE_UUID_HEAL] Removing stale shaders_v1.g4spv header (abi=%u want=%u drv=0x%x/0x%x sim=%d)",
+                        hdr.translator_abi, kTranslatorAbi, hdr.driver_version, caps.driver_version,
+                        sim_uuid_mismatch_active ? 1 : 0);
+                stat_cache_uuid_heals.fetch_add(1u, std::memory_order_relaxed);
                 std::remove(spv_cache_path.c_str());
                 if (!spv_wal_path.empty()) std::remove(spv_wal_path.c_str());
                 return;
@@ -2416,7 +2430,7 @@ void VkAdrenoContext::load_spv_cache() {
                             rec.device_id != caps.device_id ||
                             rec.driver_version != caps.driver_version ||
                             rec.env_flags != want_flags ||
-                            std::memcmp(rec.cache_uuid, caps.pipeline_cache_uuid, 16u) != 0) {
+                            std::memcmp(rec.cache_uuid, want_uuid, 16u) != 0) {
                             continue;
                         }
                         if (spv_disk_map.find(rec.key) == spv_disk_map.end()) {
@@ -2635,14 +2649,18 @@ void VkAdrenoContext::load_pso_recipes() {
     std::memcpy(&hdr, raw.data(), sizeof(hdr));
     const uint32_t want_flags = (caps.enable_tile_fusion_env ? 1u : 0u) |
                                 ((caps.has_fdm && caps.enable_fdm_env) ? 2u : 0u);
+    uint8_t want_g4vk_uuid[16];
+    gta4::vk_cache_guard::effective_validation_uuid(caps.pipeline_cache_uuid, sim_uuid_mismatch_active, want_g4vk_uuid);
     if (hdr.magic != kG4VkMagic || hdr.version != kG4VkVer ||
         hdr.translator_abi != kTranslatorAbi || hdr.layout_abi != 2u ||
         hdr.vendor_id != caps.vendor_id || hdr.device_id != caps.device_id ||
         hdr.driver_version != caps.driver_version ||
         hdr.flags != want_flags ||
-        std::memcmp(hdr.cache_uuid, caps.pipeline_cache_uuid, 16u) != 0) {
-        VK_LOGW("Removing stale gta4_vk_recipes_v1.g4vk header (abi=%u want=%u)",
-                hdr.translator_abi, kTranslatorAbi);
+        std::memcmp(hdr.cache_uuid, want_g4vk_uuid, 16u) != 0) {
+        VK_LOGW("[VK_CACHE_UUID_HEAL] Removing stale gta4_vk_recipes_v1.g4vk header (abi=%u want=%u drv=0x%x/0x%x sim=%d)",
+                hdr.translator_abi, kTranslatorAbi, hdr.driver_version, caps.driver_version,
+                sim_uuid_mismatch_active ? 1 : 0);
+        stat_cache_uuid_heals.fetch_add(1u, std::memory_order_relaxed);
         std::remove(pso_recipes_path.c_str());
         return;
     }
@@ -2719,6 +2737,7 @@ void VkAdrenoContext::prewarm_saved_recipes() {
         std::memcpy(job.vtx_bindings, rec.vtx_bindings, sizeof(job.vtx_bindings));
         std::memcpy(job.vtx_attrs, rec.vtx_attrs, sizeof(job.vtx_attrs));
         std::memcpy(job.blend_atts, rec.blend_atts, sizeof(job.blend_atts));
+        job.is_prewarm = true;
         std::lock_guard<std::mutex> lk(pso_mtx);
         if (pso_map.find(job.key) == pso_map.end() && pso_pending.find(job.key) == pso_pending.end()) {
             pso_pending[job.key] = 1u;
@@ -2728,13 +2747,21 @@ void VkAdrenoContext::prewarm_saved_recipes() {
     }
     if (queued > 0u) {
         stat_pso_prewarmed.fetch_add(queued, std::memory_order_relaxed);
+        g_vk_prewarm_total.fetch_add(queued, std::memory_order_acq_rel);
         pso_cv.notify_all();
         VK_LOGI("[VK_G4VK] Queued %u PSO recipes for background Perf-core prewarm", queued);
     }
 }
 
 void VkAdrenoContext::start_byog_fxc_scan_if_needed() {
-    if (spv_scan_done.load(std::memory_order_acquire) || spv_cache_path.empty()) return;
+    if (spv_scan_done.load(std::memory_order_acquire) || spv_cache_path.empty()) {
+        if (spv_scan_done.load(std::memory_order_acquire) &&
+            g_vk_prewarm_total.load(std::memory_order_acquire) == 0u) {
+            g_vk_prewarm_total.store(1u, std::memory_order_release);
+            g_vk_prewarm_done.store(1u, std::memory_order_release);
+        }
+        return;
+    }
     const char *gd = std::getenv("GTA4_GAME_DIR");
     if (!gd || !gd[0]) return;
     std::string game_dir(gd);
@@ -2751,6 +2778,25 @@ void VkAdrenoContext::start_byog_fxc_scan_if_needed() {
             "TLAD/common/shaders/win32_30_atidx10",
             "TBoGT/common/shaders/win32_30_atidx10",
         };
+        std::vector<std::string> sub_files[4];
+        uint32_t total_fxc = 0u;
+        for (size_t si = 0u; si < 4u; ++si) {
+            std::string dir = game_dir + "/" + kSubDirs[si];
+            DIR *d = ::opendir(dir.c_str());
+            if (!d) continue;
+            while (struct dirent *ent = ::readdir(d)) {
+                std::string n = ent->d_name;
+                if (n.size() > 4u && n.compare(n.size() - 4u, 4u, ".fxc") == 0) {
+                    sub_files[si].push_back(std::move(n));
+                }
+            }
+            ::closedir(d);
+            std::sort(sub_files[si].begin(), sub_files[si].end());
+            total_fxc += static_cast<uint32_t>(sub_files[si].size());
+        }
+        if (total_fxc > 0u) {
+            g_vk_prewarm_total.fetch_add(total_fxc, std::memory_order_acq_rel);
+        }
         uint32_t files_scanned = 0u, unique_added = 0u, skipped_dup = 0u, ps_variants_added = 0u;
         const char *bias_unit_env = std::getenv("GTA4_VK_R32F_BIAS_UNIT");
         const float prewarm_r32f_bias = gta4_vk_resolve_r32f_shadow_bias(1.0f, bias_unit_env);
@@ -2816,20 +2862,16 @@ void VkAdrenoContext::start_byog_fxc_scan_if_needed() {
         def_vs_opts.emit_point_size = 0u;
         const uint64_t def_vs_vkey = compute_shader_vkey(0, 0xFFFFFFFFu, 0u, &def_vs_opts);
 
-        for (const char *sub : kSubDirs) {
+        for (size_t si = 0u; si < 4u; ++si) {
             if (pso_stop.load(std::memory_order_acquire)) return;
-            std::string dir = game_dir + "/" + sub;
-            DIR *d = ::opendir(dir.c_str());
-            if (!d) continue;
-            std::vector<std::string> names;
-            while (struct dirent *ent = ::readdir(d)) {
-                std::string n = ent->d_name;
-                if (n.size() > 4u && n.compare(n.size() - 4u, 4u, ".fxc") == 0) names.push_back(std::move(n));
-            }
-            ::closedir(d);
-            std::sort(names.begin(), names.end());
+            std::string dir = game_dir + "/" + kSubDirs[si];
+            const auto &names = sub_files[si];
             for (const auto &fname : names) {
                 if (pso_stop.load(std::memory_order_acquire)) return;
+                struct FxcStepDone {
+                    ~FxcStepDone() { g_vk_prewarm_done.fetch_add(1u, std::memory_order_acq_rel); }
+                } step_guard;
+                (void)step_guard;
                 std::string path = dir + "/" + fname;
                 FILE *fp = std::fopen(path.c_str(), "rb");
                 if (!fp) continue;
@@ -3406,6 +3448,7 @@ void VkAdrenoContext::start_pso_workers() {
                     }
                 }
                 if (pipe) stat_pso_async_done.fetch_add(1u, std::memory_order_relaxed);
+                if (job.is_prewarm) g_vk_prewarm_done.fetch_add(1u, std::memory_order_acq_rel);
             }
         });
     }
@@ -3470,12 +3513,13 @@ void VkAdrenoContext::recreate_frame_acquire_semaphores() {
     acq_sem_cursor = 0u;
 }
 
-bool VkAdrenoContext::create_or_recreate_swapchain(void *native_win, uint32_t req_w, uint32_t req_h) {
+bool VkAdrenoContext::create_or_recreate_swapchain(ANativeWindow *native_win, uint32_t win_gen,
+                                                   uint32_t req_w, uint32_t req_h) {
 #ifdef __ANDROID__
     if (!native_win || !vk.CreateAndroidSurfaceKHR) return false;
     /* Never pass oldSwapchain across different VkSurfaceKHR (VUID-VkSwapchainCreateInfoKHR-oldSwapchain-01933)
-     * and never reuse a VkSurfaceKHR bound to a destroyed ANativeWindow*. */
-    if (sc.surface && sc.bound_window != native_win) {
+     * and never reuse a VkSurfaceKHR across window or generation change (prevents ABA pointer reuse). */
+    if (sc.surface && (native_win != sc.bound_window || win_gen != sc.bound_gen)) {
         for (VkSemaphore sem : sc.render_done_sems) vk.DestroySemaphore(device, sem, nullptr);
         sc.render_done_sems.clear();
         for (VkImageView iv : sc.views) vk.DestroyImageView(device, iv, nullptr);
@@ -3483,16 +3527,23 @@ bool VkAdrenoContext::create_or_recreate_swapchain(void *native_win, uint32_t re
         if (sc.swapchain) { vk.DestroySwapchainKHR(device, sc.swapchain, nullptr); sc.swapchain = VK_NULL_HANDLE; }
         vk.DestroySurfaceKHR(instance, sc.surface, nullptr);
         sc.surface = VK_NULL_HANDLE;
+        ANativeWindow *old_bound = sc.bound_window;
         sc.bound_window = nullptr;
+        sc.bound_gen = 0u;
+        if (old_bound) {
+            ANativeWindow_release(old_bound);
+        }
     }
     if (!sc.surface) {
         VkAndroidSurfaceCreateInfoKHR sci{};
         sci.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
-        sci.window = static_cast<ANativeWindow *>(native_win);
+        sci.window = native_win;
         if (vk.CreateAndroidSurfaceKHR(instance, &sci, nullptr, &sc.surface) != VK_SUCCESS) {
             return false;
         }
+        ANativeWindow_acquire(native_win);
         sc.bound_window = native_win;
+        sc.bound_gen = win_gen;
     }
     VkSurfaceCapabilitiesKHR scaps{};
     VkResult cap_r = vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(phys_dev, sc.surface, &scaps);
@@ -3500,11 +3551,13 @@ bool VkAdrenoContext::create_or_recreate_swapchain(void *native_win, uint32_t re
         destroy_swapchain();
         VkAndroidSurfaceCreateInfoKHR sci{};
         sci.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
-        sci.window = static_cast<ANativeWindow *>(native_win);
+        sci.window = native_win;
         if (vk.CreateAndroidSurfaceKHR(instance, &sci, nullptr, &sc.surface) != VK_SUCCESS) {
             return false;
         }
+        ANativeWindow_acquire(native_win);
         sc.bound_window = native_win;
+        sc.bound_gen = win_gen;
         cap_r = vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(phys_dev, sc.surface, &scaps);
     }
     if (cap_r != VK_SUCCESS) {
@@ -3621,8 +3674,8 @@ bool VkAdrenoContext::create_or_recreate_swapchain(void *native_win, uint32_t re
     return true;
 #elif defined(GTA4_VK_SDL2_WSI)
     if (!native_win) return false;
-    SDL_Window *sdl_win = static_cast<SDL_Window *>(native_win);
-    if (sc.surface && sc.bound_window != native_win) {
+    SDL_Window *sdl_win = reinterpret_cast<SDL_Window *>(native_win);
+    if (sc.surface && (native_win != sc.bound_window || win_gen != sc.bound_gen)) {
         for (VkSemaphore sem : sc.render_done_sems) vk.DestroySemaphore(device, sem, nullptr);
         sc.render_done_sems.clear();
         for (VkImageView iv : sc.views) vk.DestroyImageView(device, iv, nullptr);
@@ -3631,6 +3684,7 @@ bool VkAdrenoContext::create_or_recreate_swapchain(void *native_win, uint32_t re
         vk.DestroySurfaceKHR(instance, sc.surface, nullptr);
         sc.surface = VK_NULL_HANDLE;
         sc.bound_window = nullptr;
+        sc.bound_gen = 0u;
     }
     if (!sc.surface) {
         if (!SDL_Vulkan_CreateSurface(sdl_win, instance, &sc.surface) || !sc.surface) {
@@ -3638,6 +3692,7 @@ bool VkAdrenoContext::create_or_recreate_swapchain(void *native_win, uint32_t re
             return false;
         }
         sc.bound_window = native_win;
+        sc.bound_gen = win_gen;
     }
     VkSurfaceCapabilitiesKHR scaps{};
     if (vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(phys_dev, sc.surface, &scaps) != VK_SUCCESS) {
@@ -3753,7 +3808,7 @@ bool VkAdrenoContext::create_or_recreate_swapchain(void *native_win, uint32_t re
             ext.width, ext.height, static_cast<int>(sc.format), static_cast<int>(chosen_pm), actual, scaps.minImageCount);
     return true;
 #else
-    (void)native_win; (void)req_w; (void)req_h;
+    (void)native_win; (void)win_gen; (void)req_w; (void)req_h;
     return false;
 #endif
 }
@@ -3765,7 +3820,16 @@ void VkAdrenoContext::destroy_swapchain() {
     sc.views.clear(); sc.images.clear();
     if (sc.swapchain) { vk.DestroySwapchainKHR(device, sc.swapchain, nullptr); sc.swapchain = VK_NULL_HANDLE; }
     if (sc.surface)   { vk.DestroySurfaceKHR(instance, sc.surface, nullptr); sc.surface = VK_NULL_HANDLE; }
+    ANativeWindow *old_bound = sc.bound_window;
     sc.bound_window = nullptr;
+    sc.bound_gen = 0u;
+#ifdef __ANDROID__
+    if (old_bound) {
+        ANativeWindow_release(old_bound);
+    }
+#else
+    (void)old_bound;
+#endif
     recreate_frame_acquire_semaphores();
 }
 
@@ -3886,6 +3950,9 @@ void VkAdrenoContext::run_vvl_fault_injection_if_requested() {
 }
 
 bool VkAdrenoContext::init(const char *cache_dir) {
+    g_vk_prewarm_done.store(0u, std::memory_order_release);
+    g_vk_prewarm_total.store(0u, std::memory_order_release);
+    sim_uuid_mismatch_active = gta4::vk_cache_guard::consume_qa_simulate_uuid_mismatch();
     if (cache_dir && cache_dir[0]) {
         pso_cache_path   = std::string(cache_dir) + "/gta4_vk_pso_v7.cache";
         spv_cache_path   = std::string(cache_dir) + "/shaders_v1.g4spv";
@@ -3895,6 +3962,7 @@ bool VkAdrenoContext::init(const char *cache_dir) {
     if (!load_vulkan_symbols() || !create_instance() ||
         !pick_physical_device_and_create_device() || !init_layouts_and_helpers() ||
         !init_frame_slices() || !init_dma_queue()) {
+        sim_uuid_mismatch_active = false;
         shutdown();
         return false;
     }
@@ -3902,6 +3970,7 @@ bool VkAdrenoContext::init(const char *cache_dir) {
     log_vvl_audit_summary("init");
     load_spv_cache();
     load_pso_recipes();
+    sim_uuid_mismatch_active = false;
     start_pso_workers();
     prewarm_saved_recipes();
     start_byog_fxc_scan_if_needed();
@@ -3987,5 +4056,15 @@ void VkAdrenoContext::shutdown() {
 }
 
 } /* namespace gta4::vk */
+
+extern "C" void gta4_vk_get_prewarm_progress(uint32_t *done_out, uint32_t *total_out) {
+    const uint32_t total = gta4::vk::g_vk_prewarm_total.load(std::memory_order_acquire);
+    uint32_t done = gta4::vk::g_vk_prewarm_done.load(std::memory_order_acquire);
+    if (total > 0u && done > total) {
+        done = total;
+    }
+    if (done_out)  *done_out  = done;
+    if (total_out) *total_out = total;
+}
 
 #endif /* GTA4_ENABLE_VULKAN_BACKEND */

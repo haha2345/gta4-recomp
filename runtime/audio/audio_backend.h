@@ -37,11 +37,49 @@ int  gta4_media_resolve_path(const char *guest_path, char *out_host_path, size_t
 uint32_t gta4_dsound_create_com_instance(const uint8_t *riid_bytes);
 uint32_t gta4_wmvcore_create_reader(int sync_mode);
 
-/* ---- OpenAL Soft lifecycle & pause/resume (Android pocket lifecycle) ---- */
-int  gta4_al_ensure_initialized(void);
-void gta4_audio_set_paused(int paused);
-int  gta4_audio_is_paused(void);
-void gta4_audio_shutdown(void);
+/* ---- OpenAL Soft lifecycle, 4-bit pause mask, atomic ducking & soft limiter ---- */
+#define GTA4_AUDIO_PAUSE_BIT_LIFECYCLE (1u << 0)
+#define GTA4_AUDIO_PAUSE_BIT_SURFACE   (1u << 1)
+#define GTA4_AUDIO_PAUSE_BIT_FOCUS     (1u << 2)
+#define GTA4_AUDIO_PAUSE_BIT_NOISY     (1u << 3)
+#define GTA4_AUDIO_PAUSE_MASK_ALL      0x0Fu
+
+#define GTA4_AUDIO_DUCK_GAIN_NORMAL    1.0f
+#define GTA4_AUDIO_DUCK_GAIN_M12DB     0.25118864f
+
+#define GTA4_AUDIO_LIMITER_CEILING_F32 0.89125f
+#define GTA4_AUDIO_LIMITER_KNEE_F32    0.70795f
+#define GTA4_AUDIO_LIMITER_MAX_I16     29204
+#define GTA4_AUDIO_RENDER_CHUNK_FRAMES 256u
+
+int      gta4_al_ensure_initialized(void);
+void     gta4_audio_set_paused(int paused);
+int      gta4_audio_is_paused(void);
+void     gta4_audio_set_pause_bit(uint32_t bit, int set);
+uint32_t gta4_audio_get_pause_mask(void);
+void     gta4_audio_set_duck_gain(float gain);
+float    gta4_audio_get_duck_gain(void);
+void     gta4_audio_reopen_stream(void);
+void     gta4_audio_shutdown(void);
+
+typedef struct {
+    uint64_t frames_processed;
+    uint64_t clip_count;
+    uint64_t soft_limited_samples;
+    uint64_t sanitized_nonfinite;
+    float    peak_abs_out;
+    int32_t  peak_abs_i16;
+} gta4_audio_limiter_stats_t;
+
+typedef void (*gta4_audio_chunk_render_fn)(float *dst_stereo, uint32_t frames, void *ctx);
+
+float    gta4_audio_soft_limit_sample(float x);
+void     gta4_audio_process_chunk_f32(const float *src_stereo, float *dst_stereo, uint32_t frames, float duck_gain);
+void     gta4_audio_process_chunk_i16(const float *src_stereo, int16_t *dst_stereo, uint32_t frames, float duck_gain);
+void     gta4_audio_render_callback_chunks(gta4_audio_chunk_render_fn render_fn, void *ctx,
+                                           void *audio_out, int32_t num_frames, int is_i16);
+void     gta4_audio_get_limiter_stats(gta4_audio_limiter_stats_t *out);
+void     gta4_audio_reset_limiter_stats(void);
 
 typedef struct {
     int      initialized;

@@ -1,7 +1,7 @@
 /*
  * runtime/input/sdl_rp6_input.c
  *
- * Retroid Pocket 6 (RP6) SDL2 GameController, Hall stick calibration
+ * Y700 SDL2 GameController, Hall stick calibration
  * (8% radial deadzone + 95% outer saturation + circle-to-square sprint +
  * driving S-curve vs on-foot linear aiming), L2 > 0.25 200Hz IMU gyro
  * fine-aiming, [FW: Retro/Xbox] button swap (userSwap xor hwRetroSwap),
@@ -2330,66 +2330,6 @@ const char *gta4_sdl_get_gamepad_name(int pad_idx) {
     return "Controller (XBOX 360 For Windows)";
 }
 
-static void shape_and_push_rumble(int pad_idx, uint16_t low_freq, uint16_t high_freq, uint32_t duration_ms) {
-    gta4_rumble_ctx_t ctx = (gta4_rumble_ctx_t)__atomic_load_n((int *)&g_rumble_ctx, __ATOMIC_ACQUIRE);
-    uint32_t sl = low_freq;
-    uint32_t sh = high_freq;
-    uint32_t sd = duration_ms;
-
-    if (sl != 0u || sh != 0u) {
-        switch (ctx) {
-            case GTA4_RUMBLE_CTX_GUNFIRE:
-                sh = (sh * 5u) / 4u;
-                if (sh > 65535u) sh = 65535u;
-                if (sd == 0u || sd > 35u) sd = 25u;
-                break;
-            case GTA4_RUMBLE_CTX_EXPLOSION:
-                sl = (sl * 5u) / 4u;
-                if (sl > 65535u) sl = 65535u;
-                if (sd < 80u) sd = 120u;
-                if (sd > 350u) sd = 350u;
-                break;
-            case GTA4_RUMBLE_CTX_ENGINE_ROTOR:
-                sl = (sl * 3u) / 4u;
-                sh = sh / 2u;
-                if (sd < 40u) sd = 50u;
-                break;
-            case GTA4_RUMBLE_CTX_PHONE_RING:
-                if (sd < 120u) sd = 180u;
-                break;
-            default:
-                if (sd == 0u) sd = 60u;
-                break;
-        }
-    }
-
-    float rscale = atomic_load_f32(&g_rumble_scale);
-    if (rscale < 0.0f) rscale = 0.0f;
-    if (rscale > 1.0f) rscale = 1.0f;
-    sl = (uint32_t)llround((double)sl * (double)rscale);
-    sh = (uint32_t)llround((double)sh * (double)rscale);
-    if (sl > 65535u) sl = 65535u;
-    if (sh > 65535u) sh = 65535u;
-
-    gta4_rumble_push((uint16_t)sl, (uint16_t)sh, sd);
-
-    pthread_mutex_lock(&g_inj_lock);
-    gta4_rumble_cb_t cb = g_rumble_cb;
-    pthread_mutex_unlock(&g_inj_lock);
-    if (cb) cb(pad_idx, (uint16_t)sl, (uint16_t)sh, sd);
-
-    pthread_mutex_lock(&g_sdl_lock);
-    if (g_sdl_pad_inited && pad_idx >= 0 && pad_idx < GTA4_MAX_SDL_PADS &&
-        g_pads[pad_idx].used && g_pads[pad_idx].ctrl) {
-        SDL_GameControllerRumble(g_pads[pad_idx].ctrl, (uint16_t)sl, (uint16_t)sh, sd);
-    }
-    pthread_mutex_unlock(&g_sdl_lock);
-}
-
-void gta4_sdl_set_gamepad_rumble(int pad_idx, uint16_t low_freq, uint16_t high_freq, uint32_t duration_ms) {
-    shape_and_push_rumble(pad_idx, low_freq, high_freq, duration_ms);
-}
-
 typedef struct {
     SDL_Window         *wins[GTA4_MAX_SDL_WINDOWS];
 #ifdef __APPLE__
@@ -2675,19 +2615,6 @@ const char *gta4_sdl_get_gamepad_name(int pad_idx) {
     return "Controller (XBOX 360 For Windows)";
 }
 
-void gta4_sdl_set_gamepad_rumble(int pad_idx, uint16_t low_freq, uint16_t high_freq, uint32_t duration_ms) {
-    float rscale = atomic_load_f32(&g_rumble_scale);
-    if (rscale < 0.0f) rscale = 0.0f;
-    if (rscale > 1.0f) rscale = 1.0f;
-    uint16_t sl = (uint16_t)llround((double)low_freq * (double)rscale);
-    uint16_t sh = (uint16_t)llround((double)high_freq * (double)rscale);
-    gta4_rumble_push(sl, sh, duration_ms);
-    pthread_mutex_lock(&g_inj_lock);
-    gta4_rumble_cb_t cb = g_rumble_cb;
-    pthread_mutex_unlock(&g_inj_lock);
-    if (cb) cb(pad_idx, sl, sh, duration_ms);
-}
-
 void gta4_input_shutdown(void) {
     pthread_mutex_lock(&g_inj_lock);
     g_android_quit_requested = 0;
@@ -2702,6 +2629,68 @@ void gta4_input_shutdown(void) {
 }
 
 #endif /* !defined(__ANDROID__) */
+
+static void shape_and_push_rumble(int pad_idx, uint16_t low_freq, uint16_t high_freq, uint32_t duration_ms) {
+    gta4_rumble_ctx_t ctx = (gta4_rumble_ctx_t)__atomic_load_n((int *)&g_rumble_ctx, __ATOMIC_ACQUIRE);
+    uint32_t sl = low_freq;
+    uint32_t sh = high_freq;
+    uint32_t sd = duration_ms;
+
+    if (sl != 0u || sh != 0u) {
+        switch (ctx) {
+            case GTA4_RUMBLE_CTX_GUNFIRE:
+                sh = (sh * 5u) / 4u;
+                if (sh > 65535u) sh = 65535u;
+                if (sd == 0u || sd > 35u) sd = 25u;
+                break;
+            case GTA4_RUMBLE_CTX_EXPLOSION:
+                sl = (sl * 5u) / 4u;
+                if (sl > 65535u) sl = 65535u;
+                if (sd < 80u) sd = 120u;
+                if (sd > 350u) sd = 350u;
+                break;
+            case GTA4_RUMBLE_CTX_ENGINE_ROTOR:
+                sl = (sl * 3u) / 4u;
+                sh = sh / 2u;
+                if (sd < 40u) sd = 50u;
+                break;
+            case GTA4_RUMBLE_CTX_PHONE_RING:
+                if (sd < 120u) sd = 180u;
+                break;
+            default:
+                if (sd == 0u) sd = 60u;
+                break;
+        }
+    }
+
+    float rscale = atomic_load_f32(&g_rumble_scale);
+    if (rscale < 0.0f) rscale = 0.0f;
+    if (rscale > 1.0f) rscale = 1.0f;
+    sl = (uint32_t)llround((double)sl * (double)rscale);
+    sh = (uint32_t)llround((double)sh * (double)rscale);
+    if (sl > 65535u) sl = 65535u;
+    if (sh > 65535u) sh = 65535u;
+
+    gta4_rumble_push((uint16_t)sl, (uint16_t)sh, sd);
+
+    pthread_mutex_lock(&g_inj_lock);
+    gta4_rumble_cb_t cb = g_rumble_cb;
+    pthread_mutex_unlock(&g_inj_lock);
+    if (cb) cb(pad_idx, (uint16_t)sl, (uint16_t)sh, sd);
+
+#if !defined(__ANDROID__)
+    pthread_mutex_lock(&g_sdl_lock);
+    if (g_sdl_pad_inited && pad_idx >= 0 && pad_idx < GTA4_MAX_SDL_PADS &&
+        g_pads[pad_idx].used && g_pads[pad_idx].ctrl) {
+        SDL_GameControllerRumble(g_pads[pad_idx].ctrl, (uint16_t)sl, (uint16_t)sh, sd);
+    }
+    pthread_mutex_unlock(&g_sdl_lock);
+#endif
+}
+
+void gta4_sdl_set_gamepad_rumble(int pad_idx, uint16_t low_freq, uint16_t high_freq, uint32_t duration_ms) {
+    shape_and_push_rumble(pad_idx, low_freq, high_freq, duration_ms);
+}
 
 static int16_t apply_trigger_deadzone_s16(int16_t raw_t) {
     if (raw_t <= 0) return 0;

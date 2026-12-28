@@ -145,14 +145,13 @@ int gta4_media_resolve_path(const char *guest_path, char *out_host_path, size_t 
         return 1;
     }
 
-    const char *roots[4];
+    const char *roots[3];
     int nr = 0;
     const char *env_dir = getenv("GTA4_GAME_DIR");
     if (env_dir && env_dir[0]) roots[nr++] = env_dir;
     const char *env_mov = getenv("GTA4_MOVIES_DIR");
     if (env_mov && env_mov[0]) roots[nr++] = env_mov;
     roots[nr++] = ".";
-    roots[nr++] = "/mnt/d/BaiduNetdiskDownload/Grand Theft Auto IV-TCE";
 
     for (int r = 0; r < nr; ++r) {
         if (resolve_ci_under_root(roots[r], rel, out_host_path, out_cap)) {

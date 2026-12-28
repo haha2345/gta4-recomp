@@ -59,6 +59,8 @@
 
 extern "C" {
 #ifdef __ANDROID__
+__attribute__((weak)) ANativeWindow *gta4_android_acquire_native_window(uint32_t *out_gen);
+__attribute__((weak)) ANativeWindow *gta4_android_get_native_window(void);
 __attribute__((weak)) void    *gta4_host_get_native_window(uint32_t guest_hwnd);
 __attribute__((weak)) void     gta4_host_pump_events(void);
 __attribute__((weak)) int      gta4_android_begin_present(void);
@@ -2157,9 +2159,73 @@ static void init_default_render_states() {
     g_vs_i_used = false; g_ps_i_used = false;
 }
 
-static void *get_native_window_helper(uint32_t hwnd) {
+static uint32_t get_surf_gen_helper() {
 #ifdef __ANDROID__
-    if (gta4_host_get_native_window) return gta4_host_get_native_window(hwnd);
+    if (gta4_android_get_surface_generation) return gta4_android_get_surface_generation();
+#endif
+    return 0u;
+}
+
+struct ScopedNativeWindow {
+    ANativeWindow *win      = nullptr;
+    uint32_t       gen      = 0u;
+    bool           acquired = false;
+
+    ScopedNativeWindow() = default;
+    ScopedNativeWindow(ANativeWindow *w, uint32_t g, bool acq) noexcept
+        : win(w), gen(g), acquired(acq) {}
+    ScopedNativeWindow(const ScopedNativeWindow &) = delete;
+    ScopedNativeWindow &operator=(const ScopedNativeWindow &) = delete;
+    ScopedNativeWindow(ScopedNativeWindow &&o) noexcept
+        : win(o.win), gen(o.gen), acquired(o.acquired) {
+        o.win = nullptr;
+        o.gen = 0u;
+        o.acquired = false;
+    }
+    ScopedNativeWindow &operator=(ScopedNativeWindow &&o) noexcept {
+        if (this != &o) {
+            reset();
+            win = o.win;
+            gen = o.gen;
+            acquired = o.acquired;
+            o.win = nullptr;
+            o.gen = 0u;
+            o.acquired = false;
+        }
+        return *this;
+    }
+    void reset() noexcept {
+#ifdef __ANDROID__
+        if (win && acquired) {
+            ANativeWindow_release(win);
+        }
+#endif
+        win = nullptr;
+        gen = 0u;
+        acquired = false;
+    }
+    ~ScopedNativeWindow() { reset(); }
+};
+
+static ScopedNativeWindow acquire_native_window_helper(uint32_t hwnd) {
+#ifdef __ANDROID__
+    uint32_t gen = 0u;
+    if (gta4_android_acquire_native_window) {
+        ANativeWindow *aw = gta4_android_acquire_native_window(&gen);
+        return ScopedNativeWindow(aw, gen, aw != nullptr);
+    }
+    ANativeWindow *raw = nullptr;
+    if (gta4_android_get_native_window) {
+        raw = gta4_android_get_native_window();
+    } else if (gta4_host_get_native_window) {
+        raw = static_cast<ANativeWindow *>(gta4_host_get_native_window(hwnd));
+    }
+    gen = get_surf_gen_helper();
+    if (raw) {
+        ANativeWindow_acquire(raw);
+        return ScopedNativeWindow(raw, gen, true);
+    }
+    return ScopedNativeWindow(nullptr, gen, false);
 #else
     if (gta4_sdl_get_window) {
         void *w = gta4_sdl_get_window(hwnd);
@@ -2167,18 +2233,11 @@ static void *get_native_window_helper(uint32_t hwnd) {
             uint32_t fh = gta4_sdl_get_focus_guest_hwnd();
             if (fh != 0u) w = gta4_sdl_get_window(fh);
         }
-        return w;
+        return ScopedNativeWindow(reinterpret_cast<ANativeWindow *>(w), 0u, false);
     }
-#endif
     (void)hwnd;
-    return nullptr;
-}
-
-static uint32_t get_surf_gen_helper() {
-#ifdef __ANDROID__
-    if (gta4_android_get_surface_generation) return gta4_android_get_surface_generation();
+    return ScopedNativeWindow();
 #endif
-    return 0u;
 }
 
 static bool create_dummy_resources() {
@@ -4761,12 +4820,14 @@ static bool acquire_sc_if_needed() {
     /* Wait on current frame slice fence BEFORE acquiring WSI semaphore (fixes VUID-01779). */
     ensure_frame_recording();
     if (!g_frame_recording) return false;
-    void *nw = get_native_window_helper(g_guest_hwnd);
-    if (!nw) return false;
-    const uint32_t cur_gen = get_surf_gen_helper();
-    std::lock_guard<std::mutex> slk(g_ctx.swapchain_mtx);
+    /* Site 1/4: acquire ANativeWindow + generation OUTSIDE swapchain_mtx (lock hierarchy: never nest swapchain_mtx inside g_surface_mutex/g_state_mutex). */
+    ScopedNativeWindow win_guard = acquire_native_window_helper(g_guest_hwnd);
+    if (!win_guard.win) return false;
+    uint32_t cur_gen = win_guard.gen;
+    std::unique_lock<std::mutex> slk(g_ctx.swapchain_mtx);
     if (!g_ctx.sc.swapchain ||
-        g_ctx.sc.bound_window != nw ||
+        win_guard.win != g_ctx.sc.bound_window ||
+        cur_gen != g_ctx.sc.bound_gen ||
         g_ctx.sc.recreate_pending.load(std::memory_order_acquire) ||
         cur_gen != g_last_surf_gen) {
         auto t0 = std::chrono::steady_clock::now();
@@ -4777,7 +4838,7 @@ static bool acquire_sc_if_needed() {
         }
         g_cur_acq_sem = VK_NULL_HANDLE;
         g_cur_acq_sem_idx = 0u;
-        if (!g_ctx.create_or_recreate_swapchain(nw, g_native_w, g_native_h)) return false;
+        if (!g_ctx.create_or_recreate_swapchain(win_guard.win, cur_gen, g_native_w, g_native_h)) return false;
         std::memset(g_sc_img_layout, 0, sizeof(g_sc_img_layout));
         g_native_w = g_ctx.sc.extent.width;
         g_native_h = g_ctx.sc.extent.height;
@@ -4798,8 +4859,13 @@ static bool acquire_sc_if_needed() {
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - acq0).count());
     if (vr == VK_ERROR_OUT_OF_DATE_KHR || vr == VK_ERROR_SURFACE_LOST_KHR) {
         g_ctx.sc.recreate_pending.store(true, std::memory_order_release);
-        nw = get_native_window_helper(g_guest_hwnd);
-        if (nw) {
+        /* Site 2/4: unlock swapchain_mtx before re-acquiring native window to preserve lock hierarchy;
+         * move-assigning win_guard releases Site 1's window reference before binding the new one. */
+        slk.unlock();
+        win_guard = acquire_native_window_helper(g_guest_hwnd);
+        slk.lock();
+        if (win_guard.win) {
+            cur_gen = win_guard.gen;
             auto t0 = std::chrono::steady_clock::now();
             {
                 std::lock_guard<std::mutex> qlk(g_ctx.gfx_queue_mtx);
@@ -4808,11 +4874,11 @@ static bool acquire_sc_if_needed() {
             }
             g_cur_acq_sem = VK_NULL_HANDLE;
             g_cur_acq_sem_idx = 0u;
-            if (g_ctx.create_or_recreate_swapchain(nw, g_native_w, g_native_h)) {
+            if (g_ctx.create_or_recreate_swapchain(win_guard.win, cur_gen, g_native_w, g_native_h)) {
                 std::memset(g_sc_img_layout, 0, sizeof(g_sc_img_layout));
                 g_native_w = g_ctx.sc.extent.width;
                 g_native_h = g_ctx.sc.extent.height;
-                g_last_surf_gen = get_surf_gen_helper();
+                g_last_surf_gen = cur_gen;
                 const double ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t0).count();
                 VKO_LOGI("[VK_SWAPCHAIN_RECREATE] retry %ux%u in %.2f ms", g_native_w, g_native_h, ms);
@@ -7957,21 +8023,22 @@ static void vk_notify_surface_changed(uint32_t) {
 static uint32_t vk_get_surface_generation(void) { return g_last_surf_gen; }
 static uint32_t vk_hot_recreate_swapchain(uint32_t, uint32_t *out_us) {
     auto t0 = std::chrono::steady_clock::now();
-    void *nw = get_native_window_helper(g_guest_hwnd);
+    /* Site 3/4: paired acquire/release via ScopedNativeWindow outside swapchain_mtx. */
+    ScopedNativeWindow win_guard = acquire_native_window_helper(g_guest_hwnd);
     bool ok = false;
-    if (nw) {
+    if (win_guard.win) {
         std::lock_guard<std::mutex> slk(g_ctx.swapchain_mtx);
         {
             std::lock_guard<std::mutex> qlk(g_ctx.gfx_queue_mtx);
             std::lock_guard<std::mutex> dlk(g_ctx.dma_queue_mtx);
             g_ctx.vk.DeviceWaitIdle(g_ctx.device);
         }
-        ok = g_ctx.create_or_recreate_swapchain(nw, g_native_w, g_native_h);
+        ok = g_ctx.create_or_recreate_swapchain(win_guard.win, win_guard.gen, g_native_w, g_native_h);
         if (ok) {
             std::memset(g_sc_img_layout, 0, sizeof(g_sc_img_layout));
             g_native_w = g_ctx.sc.extent.width;
             g_native_h = g_ctx.sc.extent.height;
-            g_last_surf_gen = get_surf_gen_helper();
+            g_last_surf_gen = win_guard.gen;
             g_sc_acquired = false;
             g_cur_acq_sem = VK_NULL_HANDLE;
             g_cur_acq_sem_idx = 0u;
@@ -8528,13 +8595,16 @@ static uint32_t vk_create_device(uint32_t d3d_va, uint32_t, uint32_t, uint32_t h
         std::memcpy(GTA4_PTR(pp_va), g_last_pp, sizeof(g_last_pp));
     }
 
-    void *nw = get_native_window_helper(hwnd);
-    if (nw) {
-        std::lock_guard<std::mutex> slk(g_ctx.swapchain_mtx);
-        if (g_ctx.create_or_recreate_swapchain(nw, g_native_w, g_native_h)) {
-            g_native_w = g_ctx.sc.extent.width; g_native_h = g_ctx.sc.extent.height;
-            g_last_surf_gen = get_surf_gen_helper();
-            g_ctx.prewarm_builtin_helper_psos(probe_sgsr2_hist_format());
+    /* Site 4/4: paired acquire/release via ScopedNativeWindow outside swapchain_mtx. */
+    {
+        ScopedNativeWindow win_guard = acquire_native_window_helper(hwnd);
+        if (win_guard.win) {
+            std::lock_guard<std::mutex> slk(g_ctx.swapchain_mtx);
+            if (g_ctx.create_or_recreate_swapchain(win_guard.win, win_guard.gen, g_native_w, g_native_h)) {
+                g_native_w = g_ctx.sc.extent.width; g_native_h = g_ctx.sc.extent.height;
+                g_last_surf_gen = win_guard.gen;
+                g_ctx.prewarm_builtin_helper_psos(probe_sgsr2_hist_format());
+            }
         }
     }
 
@@ -11099,7 +11169,7 @@ static uint32_t unlock_tex_sub(uint32_t va, uint32_t layer, uint32_t lv) {
                                  __ATOMIC_RELEASE);
                 static std::atomic<uint32_t> s_btn_tag_logs{0u};
                 if (s_btn_tag_logs.fetch_add(1u, std::memory_order_relaxed) < 16u) {
-                    VKO_LOGI("[RP6_BTN_TAG] va=0x%x %ux%u fmt=0x%x -> btn=%d (%s)",
+                    VKO_LOGI("[Y700_BTN_TAG] va=0x%x %ux%u fmt=0x%x -> btn=%d (%s)",
                              va, t->width, t->height, t->d3d_fmt, btn,
                              gta4_rp6_btn_to_pak_key(static_cast<gta4_rp6_btn_id_t>(btn)));
                 }

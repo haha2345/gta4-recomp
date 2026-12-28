@@ -3,7 +3,7 @@
  *
  * Clean-room RP6 button-prompt identifier, [FW: Retro/Xbox] swap = userSwap ^ hwRetroSwap
  * resolver, rp6_buttons.pak / rp6_fonts.pak ("RP6P" v1) loader, and procedural SDF
- * BGRA8888 fallback badge rasterizer for Retroid Pocket 6.
+ * BGRA8888 fallback badge rasterizer for Lenovo Legion Y700 Gen 5.
  */
 #ifndef GTA4_RP6_GLYPHS_H
 #define GTA4_RP6_GLYPHS_H
@@ -111,8 +111,11 @@ int  gta4_rp6_extract_font_atlas_bgra(const char *entry_name,
                                       uint32_t *out_w, uint32_t *out_h,
                                       uint8_t **out_bgra);
 
-/* Texture hash identification for buttons_360.wtd / frontend_360.wtd / controller.dds */
+/* Texture hash identification for trilogy WTDs (512-entry capacity across 5 WTDs) */
+#define GTA4_BTN_HASH_CAP 512u
+
 int      gta4_rp6_has_button_hashes(void);
+uint32_t gta4_rp6_get_button_hash_count(void);
 uint64_t gta4_rp6_hash_rows(uint32_t rows, uint32_t row_bytes, uint32_t pitch, const void *pixels);
 uint64_t gta4_rp6_hash_bgra(uint32_t width, uint32_t height, uint32_t pitch, const void *pixels);
 int      gta4_rp6_register_button_hash(uint32_t width, uint32_t height, uint64_t fnv1a64, gta4_rp6_btn_id_t btn_id);
@@ -127,6 +130,7 @@ const char *gta4_rp6_btn_to_pak_key(gta4_rp6_btn_id_t btn);
  * uses rp6_buttons.pak (RGBA8 -> BGRA8) when available, else procedural SDF fallback. */
 void gta4_rp6_render_glyph_bgra(gta4_rp6_btn_id_t btn, int layout, uint32_t width, uint32_t height, uint8_t *out_bgra);
 void gta4_rp6_render_sdf_fallback_bgra(gta4_rp6_btn_id_t btn, int layout, uint32_t width, uint32_t height, uint8_t *out_bgra);
+void gta4_rp6_render_sdf_text_bgra(const char *txt, uint32_t width, uint32_t height, uint8_t *out_bgra);
 
 void gta4_rp6_shutdown(void);
 

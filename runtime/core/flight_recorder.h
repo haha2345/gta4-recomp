@@ -39,12 +39,19 @@ extern "C" {
 #define GTA4_FR_DEFAULT_STARTUP_STALL_MS 30000u
 #define GTA4_FR_DEFAULT_JANK_THRESH_MS   33.0
 #define GTA4_FR_SIGUSR2_WAIT_BUDGET_MS   25u
+#define GTA4_FR_ALTSTACK_MIN_BYTES       16384u
 
 /* Lifecycle & configuration */
 int         gta4_fr_init(const char *default_telemetry_dir);
 void        gta4_fr_shutdown(void);
 void        gta4_fr_set_telemetry_dir(const char *telemetry_dir);
 const char *gta4_fr_get_telemetry_dir(void);
+
+/* Async-signal-safe crash dump directory & fatal signal handlers (D-D7) */
+void        gta4_fr_set_crash_dir(const char *crash_dir);
+const char *gta4_fr_get_crash_dir(void);
+int         gta4_fr_install_crash_handlers(void);
+void        gta4_fr_uninstall_crash_handlers(void);
 
 const char *gta4_fr_get_build_id(void);
 uintptr_t   gta4_fr_get_lib_base(void);

@@ -1,0 +1,105 @@
+{
+  "schema_version": "2.1.0",
+  "milestone": "MD.1.1",
+  "pass": true,
+  "gates": [
+    "clip0_0dbfs",
+    "peak_le_m1db",
+    "duck_12db",
+    "pause_4bit",
+    "stream_music",
+    "i16_chunked",
+    "live_af",
+    "rumble_shape",
+    "adpf_yield",
+    "y700_sdf_512"
+  ],
+  "required_gates_count": 10,
+  "passed_gates_count": 10,
+  "ndk_arm64_syntax_check": {
+    "ran": true,
+    "ok": true,
+    "error": ""
+  },
+  "unit_test_metrics": {
+    "unit_test_pass": true,
+    "clip_count_0dbfs": 0,
+    "clip_count_hot": 0,
+    "peak_abs_out_f32": 0.89125,
+    "peak_abs_out_i16": 29204,
+    "sanitized_nonfinite": 12,
+    "duck_measured_db": -12.0,
+    "af_gen_after_toggles": 4,
+    "yield_main_mask": 255,
+    "yield_worker_mask": 63,
+    "btn_hash_cap": 512,
+    "sdf_lit_pixels": {
+      "Y": 720,
+      "7": 661,
+      "0": 948,
+      "Y700": 3248
+    }
+  },
+  "gate_details": {
+    "clip0_0dbfs": {
+      "static_ok": true,
+      "dynamic_ok": true,
+      "pass": true
+    },
+    "peak_le_m1db": {
+      "static_ok": true,
+      "dynamic_ok": true,
+      "peak_abs_out_f32": 0.89125,
+      "peak_abs_out_i16": 29204,
+      "pass": true
+    },
+    "duck_12db": {
+      "static_ok": true,
+      "dynamic_ok": true,
+      "duck_measured_db": -12.0,
+      "pass": true
+    },
+    "pause_4bit": {
+      "static_ok": true,
+      "dynamic_ok": true,
+      "pass": true
+    },
+    "stream_music": {
+      "static_ok": true,
+      "dynamic_ok": true,
+      "pass": true
+    },
+    "i16_chunked": {
+      "static_ok": true,
+      "dynamic_ok": true,
+      "pass": true
+    },
+    "live_af": {
+      "static_ok": true,
+      "dynamic_ok": true,
+      "pass": true
+    },
+    "rumble_shape": {
+      "static_ok": true,
+      "dynamic_ok": true,
+      "pass": true
+    },
+    "adpf_yield": {
+      "static_ok": true,
+      "dynamic_ok": true,
+      "pass": true
+    },
+    "y700_sdf_512": {
+      "static_ok": true,
+      "dynamic_ok": true,
+      "sdf_lit_pixels": {
+        "Y": 720,
+        "7": 661,
+        "0": 948,
+        "Y700": 3248
+      },
+      "pass": true
+    }
+  },
+  "errors": []
+}

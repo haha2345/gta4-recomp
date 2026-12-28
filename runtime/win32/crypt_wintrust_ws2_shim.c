@@ -276,14 +276,26 @@ static void aes128_decrypt_block(const uint8_t rk[176], uint8_t s[16]) {
 }
 
 /* ============================================================================
- * Deterministic "GTA4RP6C" Portable Save Cryptography + Raw PC Fallback
- * Format:
+ * Deterministic "GTA4RP6C" Portable Save Cryptography (v1 & v2) + Raw PC Fallback
+ *
+ * Version 1 Format (64B overhead; 100% deterministic default for save_roundtrip_test):
  *   [0..7]   "GTA4RP6C"
  *   [8..11]  version = 1 (LE)
  *   [12..15] plaintext_len (LE)
  *   [16..31] IV (deterministic HMAC-SHA256(kIvKey, plaintext || entropy)[0..15])
  *   [32..32+ct_len-1] AES-128-CBC(kEncKey, IV, PKCS7(plaintext))
  *   [32+ct_len..64+ct_len-1] HMAC-SHA256(kMacKey, hdr(16) || IV(16) || ct || entropy)
+ *
+ * Version 2 Format (80B overhead; authenticated CRC32 + episode + timestamp):
+ *   [0..7]   "GTA4RP6C"
+ *   [8..11]  version = 2 (LE)
+ *   [12..15] plaintext_len (LE)
+ *   [16..19] plaintext_crc32 (LE IEEE CRC-32)
+ *   [20..23] episode_and_flags (LE: bits 0..7 = episode_id)
+ *   [24..31] timestamp_ms (LE64)
+ *   [32..47] IV (deterministic HMAC-SHA256(kIvKey, hdr(32) || plaintext || entropy)[0..15])
+ *   [48..48+ct_len-1] AES-128-CBC(kEncKey, IV, PKCS7(plaintext))
+ *   [48+ct_len..80+ct_len-1] HMAC-SHA256(kMacKey, hdr(32) || IV(16) || ct || entropy)
  * ============================================================================ */
 static const uint8_t kRp6Magic[8] = { 'G','T','A','4','R','P','6','C' };
 
@@ -313,6 +325,92 @@ static inline uint32_t get_le32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+static inline void put_le64(uint8_t *p, uint64_t v) {
+    put_le32(p + 0u, (uint32_t)(v & 0xFFFFFFFFULL));
+    put_le32(p + 4u, (uint32_t)(v >> 32));
+}
+
+static inline uint64_t get_le64(const uint8_t *p) {
+    return (uint64_t)get_le32(p + 0u) | ((uint64_t)get_le32(p + 4u) << 32);
+}
+
+static uint32_t crypt_crc32_ieee(const uint8_t *p, uint32_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (uint32_t i = 0u; i < len; ++i) {
+        crc ^= p[i];
+        for (int b = 0; b < 8; ++b) {
+            crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+        }
+    }
+    return ~crc;
+}
+
+int gta4_crypt_protect_bytes_v2(const uint8_t *in, uint32_t in_len,
+                                const uint8_t *entropy, uint32_t entropy_len,
+                                uint32_t episode_id, uint64_t timestamp_ms,
+                                uint8_t **out_buf, uint32_t *out_len) {
+    if ((!in && in_len > 0u) || !out_buf || !out_len) return -1;
+
+    uint32_t pad_len = 16u - (in_len & 15u);
+    uint32_t ct_len  = in_len + pad_len;
+    uint32_t total   = 48u + ct_len + 32u;
+
+    uint8_t *buf = (uint8_t *)malloc(total);
+    if (!buf) return -1;
+
+    uint32_t pt_crc = (in_len > 0u) ? crypt_crc32_ieee(in, in_len) : crypt_crc32_ieee((const uint8_t *)"", 0u);
+    memcpy(buf, kRp6Magic, 8u);
+    put_le32(buf + 8u,  2u);
+    put_le32(buf + 12u, in_len);
+    put_le32(buf + 16u, pt_crc);
+    put_le32(buf + 20u, episode_id & 0xFFu);
+    put_le64(buf + 24u, timestamp_ms);
+
+    uint8_t iv_digest[32];
+    const uint8_t *iv_chunks[3] = { buf, in, entropy };
+    size_t iv_lens[3] = { 32u, in_len, entropy_len };
+    hmac_sha256_multi(kRp6IvKey, sizeof(kRp6IvKey), iv_chunks, iv_lens, 3u, iv_digest);
+    memcpy(buf + 32u, iv_digest, 16u);
+
+    uint8_t *ct = buf + 48u;
+    if (in_len > 0u) memcpy(ct, in, in_len);
+    memset(ct + in_len, (int)pad_len, pad_len);
+
+    uint8_t rk[176];
+    aes128_key_expand(kRp6EncKey, rk);
+    uint8_t prev[16];
+    memcpy(prev, buf + 32u, 16u);
+    for (uint32_t off = 0u; off < ct_len; off += 16u) {
+        for (int i = 0; i < 16; ++i) ct[off + (uint32_t)i] ^= prev[i];
+        aes128_encrypt_block(rk, ct + off);
+        memcpy(prev, ct + off, 16u);
+    }
+
+    const uint8_t *mac_chunks[2] = { buf, entropy };
+    size_t mac_lens[2] = { 48u + ct_len, entropy_len };
+    hmac_sha256_multi(kRp6MacKey, sizeof(kRp6MacKey), mac_chunks, mac_lens, 2u, buf + 48u + ct_len);
+
+    *out_buf = buf;
+    *out_len = total;
+    return 0;
+}
+
+int gta4_crypt_inspect_container(const uint8_t *in, uint32_t in_len,
+                                 uint32_t *out_ver, uint32_t *out_pt_len,
+                                 uint32_t *out_crc32, uint32_t *out_episode,
+                                 uint64_t *out_timestamp_ms) {
+    if (!in || in_len < 64u || memcmp(in, kRp6Magic, 8u) != 0) return -1;
+    uint32_t ver = get_le32(in + 8u);
+    if (ver != 1u && ver != 2u) return -1;
+    if (ver == 2u && in_len < 80u) return -1;
+    if (out_ver)          *out_ver          = ver;
+    if (out_pt_len)       *out_pt_len       = get_le32(in + 12u);
+    if (out_crc32)        *out_crc32        = (ver == 2u) ? get_le32(in + 16u) : 0u;
+    if (out_episode)      *out_episode      = (ver == 2u) ? (get_le32(in + 20u) & 0xFFu) : 0u;
+    if (out_timestamp_ms) *out_timestamp_ms = (ver == 2u) ? get_le64(in + 24u) : 0ULL;
+    return 0;
+}
+
 int gta4_crypt_protect_bytes(const uint8_t *in, uint32_t in_len,
                              const uint8_t *entropy, uint32_t entropy_len,
                              uint8_t **out_buf, uint32_t *out_len) {
@@ -326,6 +424,13 @@ int gta4_crypt_protect_bytes(const uint8_t *in, uint32_t in_len,
         *out_buf = raw;
         *out_len = in_len;
         return 0;
+    }
+
+    const char *ver_env = getenv("GTA4_SAVE_CONTAINER_VER");
+    if (ver_env && ver_env[0] == '2' && ver_env[1] == '\0') {
+        return gta4_crypt_protect_bytes_v2(in, in_len, entropy, entropy_len,
+                                           (uint32_t)gta4_trilogy_get_episode(),
+                                           0ULL, out_buf, out_len);
     }
 
     uint32_t pad_len = 16u - (in_len & 15u);
@@ -382,29 +487,35 @@ int gta4_crypt_unprotect_bytes(const uint8_t *in, uint32_t in_len,
         if (in_len < 64u) return -1;
         uint32_t ver    = get_le32(in + 8u);
         uint32_t pt_len = get_le32(in + 12u);
-        if (ver != 1u) return -1;
-        uint32_t ct_len = in_len - 64u;
+        if (ver != 1u && ver != 2u) return -1;
+
+        uint32_t hdr_iv_len = (ver == 2u) ? 48u : 32u;
+        uint32_t iv_off     = (ver == 2u) ? 32u : 16u;
+        uint32_t overhead   = hdr_iv_len + 32u;
+        if (in_len <= overhead) return -1;
+
+        uint32_t ct_len = in_len - overhead;
         if (ct_len == 0u || (ct_len & 15u) != 0u || pt_len >= ct_len || ct_len - pt_len > 16u) {
             return -1;
         }
 
         uint8_t mac[32];
         const uint8_t *mac_chunks[2] = { in, entropy };
-        size_t mac_lens[2] = { 32u + ct_len, entropy_len };
+        size_t mac_lens[2] = { hdr_iv_len + ct_len, entropy_len };
         hmac_sha256_multi(kRp6MacKey, sizeof(kRp6MacKey), mac_chunks, mac_lens, 2u, mac);
 
         uint8_t diff = 0u;
-        for (int i = 0; i < 32; ++i) diff |= (uint8_t)(mac[i] ^ in[32u + ct_len + (uint32_t)i]);
+        for (int i = 0; i < 32; ++i) diff |= (uint8_t)(mac[i] ^ in[hdr_iv_len + ct_len + (uint32_t)i]);
         if (diff != 0u) return -1;
 
         uint8_t *pt = (uint8_t *)malloc(ct_len);
         if (!pt) return -1;
-        memcpy(pt, in + 32u, ct_len);
+        memcpy(pt, in + hdr_iv_len, ct_len);
 
         uint8_t rk[176];
         aes128_key_expand(kRp6EncKey, rk);
         uint8_t prev[16];
-        memcpy(prev, in + 16u, 16u);
+        memcpy(prev, in + iv_off, 16u);
         for (uint32_t off = 0u; off < ct_len; off += 16u) {
             uint8_t saved_ct[16];
             memcpy(saved_ct, pt + off, 16u);
@@ -424,12 +535,21 @@ int gta4_crypt_unprotect_bytes(const uint8_t *in, uint32_t in_len,
                 return -1;
             }
         }
+        if (ver == 2u) {
+            uint32_t want_crc = get_le32(in + 16u);
+            uint32_t got_crc  = (pt_len > 0u) ? crypt_crc32_ieee(pt, pt_len)
+                                              : crypt_crc32_ieee((const uint8_t *)"", 0u);
+            if (got_crc != want_crc) {
+                free(pt);
+                return -1;
+            }
+        }
         *out_buf = pt;
         *out_len = pt_len;
         return 0;
     }
 
-    /* Raw PC save fallback for PC <-> RP6 save portability */
+    /* Raw PC save fallback for PC <-> Y700 save portability */
     uint8_t *raw = (uint8_t *)malloc(in_len ? in_len : 1u);
     if (!raw) return -1;
     if (in_len > 0u) memcpy(raw, in, in_len);
@@ -650,7 +770,7 @@ static void ws2_WSAStartup(CPU *c) {
         memset(GTA4_PTR(data_va), 0, 400);
         wr16(data_va + 0u, (uint16_t)(req_ver ? req_ver : 0x0202u));
         wr16(data_va + 2u, 0x0202u);
-        snprintf((char *)GTA4_PTR(data_va + 4u), 256, "RP6 Offline WinSock2");
+        snprintf((char *)GTA4_PTR(data_va + 4u), 256, "Y700 Offline WinSock2");
         snprintf((char *)GTA4_PTR(data_va + 261u), 128, "Running");
         wr16(data_va + 390u, 1024u);
     }
@@ -846,7 +966,7 @@ static void ws2_inet_addr(CPU *c) {
 static void ws2_gethostname(CPU *c) {
     uint32_t name_va = GTA4_ARG(c, 0);
     int32_t  namelen = (int32_t)GTA4_ARG(c, 1);
-    static const char kHost[] = "rp6-handheld";
+    static const char kHost[] = "y700-tablet";
     if (!name_va || namelen < (int32_t)sizeof(kHost)) {
         g_wsa_last_err = 10014u;
         GTA4_RET_STDCALL(c, 2, 0xFFFFFFFFu);

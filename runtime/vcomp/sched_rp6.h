@@ -1,14 +1,13 @@
 /*
  * runtime/vcomp/sched_rp6.h
  *
- * Snapdragon 8 Gen 2 (tri-cluster) and Qualcomm SM8850P Oryon (2+6 dual-cluster)
- * scheduler, Android 16 ADPF PerformanceHintSession + AWorkDuration v2 hook,
+ * Qualcomm SM8850P Oryon (2+6 dual-cluster) scheduler for Lenovo Legion Y700 Gen 5,
+ * Android 16 ADPF PerformanceHintSession + AWorkDuration v2 hook, thermal Prime yield,
  * 10-frame Prime affinity self-healing, and lock-free GTA4_Rumble ring queue.
  *
  * Cluster mapping discovered dynamically via cpuinfo_max_freq:
- *   - SM8850P Oryon 2+6: Prime {6,7} (0xC0: GTA4_Main->cpu7 0x80, Render/dxvk-cs/dxvk-submit->cpu6 0x40),
+ *   - SM8850P Oryon 2+6: Prime {6,7} (0xC0: GTA4_Main->cpu7 0x80, Render->cpu6 0x40),
  *                        Perf {0..5} (0x3F: dxvk-compiler, Streamer, Physics, Audio, workers, Rumble)
- *   - SD8 Gen 2 1+4+3:   Prime {7} (0x80), Gold {3..6} (0x78), Silver {0..2} (0x07)
  */
 #ifndef GTA4_VCOMP_SCHED_RP6_H
 #define GTA4_VCOMP_SCHED_RP6_H
@@ -21,11 +20,11 @@ extern "C" {
 
 #define GTA4_SCHED_MAX_CPUS            64
 
-/* Expected SD8 Gen 2 / Oryon 2+6 cluster masks */
-#define GTA4_CLUSTER_MASK_SILVER       0x07u  /* SD8G2 CPU 0..2 */
-#define GTA4_CLUSTER_MASK_GOLD         0x78u  /* SD8G2 CPU 3..6 */
-#define GTA4_CLUSTER_MASK_PRIME        0x80u  /* SD8G2 CPU 7    */
-#define GTA4_CLUSTER_MASK_PERF         0xF8u  /* SD8G2 CPU 3..7 */
+/* Cluster masks (SM8850P Oryon 2+6 & generic tri-cluster fallback) */
+#define GTA4_CLUSTER_MASK_SILVER       0x07u  /* Tri-cluster CPU 0..2 */
+#define GTA4_CLUSTER_MASK_GOLD         0x78u  /* Tri-cluster CPU 3..6 */
+#define GTA4_CLUSTER_MASK_PRIME        0x80u  /* Tri-cluster CPU 7    */
+#define GTA4_CLUSTER_MASK_PERF         0xF8u  /* Tri-cluster CPU 3..7 */
 #define GTA4_ORYON_MASK_PERF           0x3Fu  /* SM8850P CPU 0..5 */
 #define GTA4_ORYON_MASK_RENDER         0x40u  /* SM8850P CPU 6    */
 #define GTA4_ORYON_MASK_MAIN           0x80u  /* SM8850P CPU 7    */
@@ -136,6 +135,14 @@ int  gta4_sched_pin_guest_affinity(uint32_t win32_mask);
 int  gta4_sched_pin_guest_affinity_tid(int32_t tid, uint32_t win32_mask);
 int  gta4_sched_is_main_on_prime(void);
 int  gta4_sched_refresh_main_affinity(int force);
+void gta4_sched_set_thermal_yield(int yield_prime);
+int  gta4_sched_get_thermal_yield(void);
+uint32_t gta4_sched_compute_role_cpu_mask(const gta4_cpu_topo_t *topo,
+                                          gta4_thread_role_t role,
+                                          int thermal_yield);
+uint32_t gta4_sched_compute_worker_cpu_mask(const gta4_cpu_topo_t *topo,
+                                            int oryon_route,
+                                            int thermal_yield);
 
 /* ADPF PerformanceHintSession integration & 10-frame Prime self-healing */
 void gta4_sched_register_adpf_hooks(const gta4_adpf_hooks_t *hooks);

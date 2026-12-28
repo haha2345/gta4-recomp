@@ -302,8 +302,9 @@ static uint32_t           g_heap_stack_cap = 0u;
 static uint32_t           g_com_cursor     = GTA4_COM_ARENA_BASE;
 static uint32_t           g_com_committed  = GTA4_COM_ARENA_BASE;
 
-static gta4_arena_t       g_general_arena;
-static gta4_arena_t       g_stream_arena;
+static gta4_arena_t       g_general_arena  = { .lock = PTHREAD_MUTEX_INITIALIZER };
+static gta4_arena_t       g_stream_arena   = { .lock = PTHREAD_MUTEX_INITIALIZER };
+static int                g_mem_ready      = 0;
 
 /* Per-thread small-block magazine state */
 static pthread_once_t     g_mag_key_once   = PTHREAD_ONCE_INIT;
@@ -390,7 +391,7 @@ static inline void arena_write_footer(uint32_t hdr_va, uint32_t bsize) {
 
 static void arena_init(gta4_arena_t *a, uint32_t base_va, uint32_t end_va,
                        uint32_t magic_alloc, uint32_t magic_free) {
-    pthread_mutex_init(&a->lock, NULL);
+    pthread_mutex_lock(&a->lock);
     a->base_va         = base_va;
     a->end_va          = end_va;
     a->magic_alloc     = magic_alloc;
@@ -407,6 +408,7 @@ static void arena_init(gta4_arena_t *a, uint32_t base_va, uint32_t end_va,
     a->coalesce_merges = 0ull;
     a->dontneed_calls  = 0ull;
     a->dontneed_bytes  = 0ull;
+    pthread_mutex_unlock(&a->lock);
 }
 
 static inline void arena_bin_insert(gta4_arena_t *a, uint32_t hdr_va) {
@@ -931,10 +933,16 @@ int gta4_mem_init(void) {
     __atomic_store_n(&g_mag_misses, 0ull, __ATOMIC_RELAXED);
     __atomic_store_n(&g_mag_cached, 0ull, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_mem_epoch, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_mem_ready, 1, __ATOMIC_RELEASE);
     return 0;
 }
 
 void gta4_mem_shutdown(void) {
+    pthread_mutex_lock(&g_stream_arena.lock);
+    pthread_mutex_lock(&g_general_arena.lock);
+    __atomic_store_n(&g_mem_ready, 0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_general_arena.lock);
+    pthread_mutex_unlock(&g_stream_arena.lock);
     __atomic_add_fetch(&g_mem_epoch, 1u, __ATOMIC_RELEASE);
 
     pthread_mutex_lock(&g_mag_list_lock);
@@ -1378,11 +1386,17 @@ void gta4_stream_get_stats(gta4_stream_stats_t *out) {
 }
 
 uint64_t gta4_stream_trim_free_pages(void) {
-    if (!g_gta4_mem_base) return 0ull;
+    if (__atomic_load_n(&g_mem_ready, __ATOMIC_ACQUIRE) == 0 || !g_gta4_mem_base) {
+        return 0ull;
+    }
     uint32_t hdr_size = (uint32_t)sizeof(gta4_blk_hdr_t);
     uint64_t reclaimed = 0ull;
 
     pthread_mutex_lock(&g_stream_arena.lock);
+    if (__atomic_load_n(&g_mem_ready, __ATOMIC_ACQUIRE) == 0 || !g_gta4_mem_base) {
+        pthread_mutex_unlock(&g_stream_arena.lock);
+        return 0ull;
+    }
     for (int bin = 0; bin < GTA4_ARENA_NUM_BINS; ++bin) {
         uint32_t cur_va = g_stream_arena.bins[bin];
         while (cur_va != 0u) {
