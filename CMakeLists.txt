@@ -6,6 +6,12 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+set(GTA4_CPU_IC_SIZE "16384" CACHE STRING "Per-thread Inline Cache slot count: 8192 (128 KiB) or 16384 (256 KiB)")
+string(REGEX REPLACE "[uU]$" "" _GTA4_CPU_IC_SIZE_NORM "${GTA4_CPU_IC_SIZE}")
+if(NOT "${_GTA4_CPU_IC_SIZE_NORM}" STREQUAL "8192" AND NOT "${_GTA4_CPU_IC_SIZE_NORM}" STREQUAL "16384")
+    message(FATAL_ERROR "Invalid GTA4_CPU_IC_SIZE='${GTA4_CPU_IC_SIZE}' (expected 8192 or 16384)")
+endif()
+
 if(ANDROID)
     add_subdirectory(android/app/src/main/cpp)
     return()
@@ -50,6 +56,13 @@ if(_GTA4_PGO_MODE_UPPER STREQUAL "GEN")
         "-fprofile-generate=${GTA4_PGO_PROFILE_DIR}"
         "-fprofile-update=atomic"
     )
+    if(NOT APPLE)
+        list(APPEND _GTA4_PGO_LINK_FLAGS
+            "-Wl,--undefined=__llvm_profile_set_filename"
+            "-Wl,--undefined=__llvm_profile_write_file"
+            "-Wl,--undefined=__llvm_profile_reset_counters"
+        )
+    endif()
 elseif(_GTA4_PGO_MODE_UPPER STREQUAL "USE")
     if(NOT EXISTS "${GTA4_PGO_PROFDATA}")
         message(FATAL_ERROR "GTA4_PGO_MODE=USE requires existing GTA4_PGO_PROFDATA: ${GTA4_PGO_PROFDATA}")
@@ -194,6 +207,7 @@ add_library(gta4_runtime STATIC
     ${GTA4_RUNTIME_C_SOURCES}
     ${GTA4_RUNTIME_CXX_SOURCES}
 )
+target_compile_definitions(gta4_runtime PUBLIC "GTA4_CPU_IC_SIZE=${_GTA4_CPU_IC_SIZE_NORM}u")
 
 target_include_directories(gta4_runtime PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core"

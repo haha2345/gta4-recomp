@@ -1,7 +1,7 @@
 /*
  * runtime/core/dispatch.c
  *
- * O(1) Fibonacci-hashed lifted function lookup table + 16384-slot per-thread
+ * O(1) Fibonacci-hashed lifted function lookup table + configurable 8192/16384-slot per-thread
  * Inline Cache (`dispatch_icall`) + native override registration + IAT import
  * thunk router + COM vtable router + modular 21-DLL registration.
  */
@@ -22,6 +22,13 @@ typedef gta4_ic_slot_t fn_slot_t;
 static gta4_disp_hot_t g_disp_hot = { NULL, 0u, 0u, 0 };
 const gta4_disp_hot_t *g_disp_hot_ro = &g_disp_hot;
 int g_gta4_strict_tso = 0;
+
+/* Strong hidden link-time ABI sentinel matching this TU's GTA4_CPU_IC_SIZE (8192 or 16384) */
+GTA4_IC_ABI_VIS_ATTR const uint32_t GTA4_ABI_IC_SENTINEL_SYM = (uint32_t)GTA4_CPU_IC_SIZE;
+
+uint32_t gta4_dispatch_get_ic_slots(void) {
+    return GTA4_ABI_IC_SENTINEL_SYM;
+}
 
 static void gta4_sync_strict_tso_env(void) {
 #if defined(GTA4_STRICT_TSO) && (GTA4_STRICT_TSO != 0)
@@ -244,8 +251,10 @@ gta4_lifted_fn gta4_dispatch_lookup(uint32_t va) {
 }
 
 void gta4_dispatch_invalidate_ic(CPU *c) {
+    _Static_assert(sizeof(((CPU *)0)->ic) == (size_t)GTA4_CPU_IC_SIZE * sizeof(gta4_ic_slot_t),
+                   "CPU.ic byte size must match GTA4_CPU_IC_SIZE");
     if (c) {
-        memset(c->ic, 0, sizeof(c->ic));
+        memset(c->ic, 0, (size_t)GTA4_CPU_IC_SIZE * sizeof(c->ic[0]));
     }
 }
 

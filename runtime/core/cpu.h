@@ -4,7 +4,7 @@
  * Portable 64-bit-host (Linux x86_64 & Android ARM64) CPU runtime header for
  * gta4-recomp, preserving 100% compatibility with pcrecomp lift32_cpu.py and
  * dw8-recomp/runtime/core/cpu.h, extended with:
- *   - 16384-slot per-thread Inline Cache (`dispatch_icall`)
+ *   - Configurable 8192/16384-slot per-thread Inline Cache (`dispatch_icall`)
  *   - MSVC 2012 / SSSE3 / SSE3 / SSE4.1 / SSE4.2 GTA IV instruction helpers:
  *     sse_palignr, sse_movhlps, sse_pcmpistri, sse_cvttpd2dq, sse_pmulld,
  *     gta4_fastfail, sse_addsubps, sse_pinsrb, sse_rcpss, sse_roundps.
@@ -133,8 +133,58 @@ typedef union GTA4_ALIGN16 {
 #endif
 } XMM;
 
-/* ---- Per-thread 16384-slot 2-way LRU lock-free Inline Cache (256 KiB) ---- */
+/* ---- Per-thread configurable 2-way LRU lock-free Inline Cache (16384=256 KiB / 8192=128 KiB) ---- */
+#ifndef GTA4_CPU_IC_SIZE
 #define GTA4_CPU_IC_SIZE 16384u
+#endif
+
+#if ((GTA4_CPU_IC_SIZE) == 0u) || (((GTA4_CPU_IC_SIZE) & ((GTA4_CPU_IC_SIZE) - 1u)) != 0u)
+#error "GTA4_CPU_IC_SIZE must be a non-zero power of two"
+#endif
+
+#if ((GTA4_CPU_IC_SIZE) != 8192u) && ((GTA4_CPU_IC_SIZE) != 16384u)
+#error "GTA4_CPU_IC_SIZE must be 8192u (128 KiB) or 16384u (256 KiB)"
+#endif
+
+#define GTA4_CPU_IC_MASK  ((uint32_t)((GTA4_CPU_IC_SIZE) - 1u))
+#define GTA4_CPU_IC_SHIFT (((GTA4_CPU_IC_SIZE) == 8192u) ? 19u : 18u)
+
+/*
+ * Link-time ABI mismatch sentinel declarations:
+ * dispatch.c defines ONLY the symbol matching its compiled GTA4_CPU_IC_SIZE
+ * (either gta4_abi_ic_slots_8192 or gta4_abi_ic_slots_16384). Any lifted or
+ * dispatch-consumer TU compiled with a mismatched GTA4_CPU_IC_SIZE references
+ * the opposite symbol and fails cleanly at link time.
+ */
+#if (GTA4_CPU_IC_SIZE) == 8192u
+#define GTA4_ABI_IC_SENTINEL_SYM gta4_abi_ic_slots_8192
+#else
+#define GTA4_ABI_IC_SENTINEL_SYM gta4_abi_ic_slots_16384
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#define GTA4_IC_ABI_VIS_ATTR __attribute__((visibility("hidden")))
+#else
+#define GTA4_IC_ABI_VIS_ATTR
+#endif
+
+GTA4_IC_ABI_VIS_ATTR extern const uint32_t gta4_abi_ic_slots_8192;
+GTA4_IC_ABI_VIS_ATTR extern const uint32_t gta4_abi_ic_slots_16384;
+
+#if defined(__clang__) && defined(__ELF__)
+#define GTA4_IC_ABI_USED_ATTR __attribute__((used, retain))
+#elif defined(__GNUC__) || defined(__clang__)
+#define GTA4_IC_ABI_USED_ATTR __attribute__((used))
+#else
+#define GTA4_IC_ABI_USED_ATTR
+#endif
+
+#define GTA4_REQUIRE_IC_ABI_MATCH(tag) \
+    GTA4_IC_ABI_USED_ATTR static const uint32_t * const _gta4_ic_abi_sentinel_ref_##tag = &GTA4_ABI_IC_SENTINEL_SYM
+
+#if defined(GTA4_REQUIRE_IC_ABI_SENTINEL) && !defined(GTA4_DISPATCH_C)
+GTA4_REQUIRE_IC_ABI_MATCH(tu);
+#endif
 
 #if defined(__clang__) && defined(__has_attribute)
 #if __has_attribute(musttail)
@@ -223,16 +273,28 @@ typedef struct GTA4_ALIGN16 CPU {
 } CPU;
 
 #ifdef __cplusplus
+static_assert(((GTA4_CPU_IC_SIZE) & ((GTA4_CPU_IC_SIZE) - 1u)) == 0u,
+              "GTA4_CPU_IC_SIZE must be a power of two");
+static_assert(((GTA4_CPU_IC_SIZE) == 8192u) || ((GTA4_CPU_IC_SIZE) == 16384u),
+              "GTA4_CPU_IC_SIZE must be 8192 or 16384");
+static_assert(GTA4_CPU_IC_MASK == ((uint32_t)(GTA4_CPU_IC_SIZE) - 1u),
+              "GTA4_CPU_IC_MASK must equal GTA4_CPU_IC_SIZE - 1");
 static_assert(sizeof(XMM) == 16, "XMM must be 16 bytes");
 static_assert((offsetof(CPU, xmm) & 15u) == 0u, "CPU::xmm must be 16-byte aligned");
 static_assert(offsetof(CPU, ic) == 0x120u, "CPU::ic offset must remain 0x120");
-static_assert(sizeof(CPU) == (0x120u + GTA4_CPU_IC_SIZE * sizeof(gta4_ic_slot_t)),
+static_assert(sizeof(CPU) == (0x120u + (size_t)(GTA4_CPU_IC_SIZE) * sizeof(gta4_ic_slot_t)),
               "sizeof(CPU) must be preserved");
 #else
+_Static_assert(((GTA4_CPU_IC_SIZE) & ((GTA4_CPU_IC_SIZE) - 1u)) == 0u,
+               "GTA4_CPU_IC_SIZE must be a power of two");
+_Static_assert(((GTA4_CPU_IC_SIZE) == 8192u) || ((GTA4_CPU_IC_SIZE) == 16384u),
+               "GTA4_CPU_IC_SIZE must be 8192 or 16384");
+_Static_assert(GTA4_CPU_IC_MASK == ((uint32_t)(GTA4_CPU_IC_SIZE) - 1u),
+               "GTA4_CPU_IC_MASK must equal GTA4_CPU_IC_SIZE - 1");
 _Static_assert(sizeof(XMM) == 16, "XMM must be 16 bytes");
 _Static_assert((offsetof(CPU, xmm) & 15u) == 0u, "CPU.xmm must be 16-byte aligned");
 _Static_assert(offsetof(CPU, ic) == 0x120u, "CPU.ic offset must remain 0x120");
-_Static_assert(sizeof(CPU) == (0x120u + GTA4_CPU_IC_SIZE * sizeof(gta4_ic_slot_t)),
+_Static_assert(sizeof(CPU) == (0x120u + (size_t)(GTA4_CPU_IC_SIZE) * sizeof(gta4_ic_slot_t)),
                "sizeof(CPU) must be preserved");
 #endif
 
@@ -466,7 +528,7 @@ void dispatch_jmp(CPU *c, uint32_t target_va);
 void gta4_dispatch_ic_slow(CPU *c, uint32_t target_va, gta4_ic_slot_t *slot);
 
 static inline void dispatch_icall(CPU * __restrict c, uint32_t target_va, uint32_t ic_slot) {
-    gta4_ic_slot_t *slot = &c->ic[ic_slot & (GTA4_CPU_IC_SIZE - 1u)];
+    gta4_ic_slot_t *slot = &c->ic[ic_slot & GTA4_CPU_IC_MASK];
     if (GTA4_LIKELY(slot->va == target_va && target_va != 0u)) {
         if (GTA4_UNLIKELY(target_va >= 0x0E000000u)) {
             gta4_fpcr_hle_scope_t hs = gta4_fpcr_hle_enter(c);
@@ -477,7 +539,7 @@ static inline void dispatch_icall(CPU * __restrict c, uint32_t target_va, uint32
         slot->fn(c);
         return;
     }
-    gta4_ic_slot_t *pslot = &c->ic[(ic_slot ^ ((target_va * 0x9E3779B1u) >> 18)) & (GTA4_CPU_IC_SIZE - 1u)];
+    gta4_ic_slot_t *pslot = &c->ic[(ic_slot ^ ((target_va * 0x9E3779B1u) >> GTA4_CPU_IC_SHIFT)) & GTA4_CPU_IC_MASK];
     if (GTA4_LIKELY(pslot->va == target_va && target_va != 0u)) {
         gta4_ic_slot_t tmp = *slot;
         *slot = *pslot;

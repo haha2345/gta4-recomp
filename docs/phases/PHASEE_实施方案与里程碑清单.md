@@ -25,8 +25,8 @@ flowchart LR
 - [x] `ME.0.1` [MAC-HOST] 注册`E`: `python3 -m unittest tests/test_verify_phase_completion.py && bash tools/qa/run_l0_ci.sh --phase E --json docs/phases/evidence/phaseE/e01_l0.json && python3 tools/qa/verify_phase_completion.py --phase E --plan docs/phases/PHASEE_实施方案与里程碑清单.md --gates docs/y700_gates_v2.json --json-out docs/phases/evidence/phaseE/e01.json`
 - [x] `ME.1.1` [MAC-HOST] `D-E3` VA/物理: `python3 tools/qa/locate_phaseE_vas.py && python3 tools/qa/audit_highfps_physics.py --json docs/phases/evidence/phaseE/e11.json`
 - [x] `ME.1.2` [MAC-HOST] `D-E2` 呈现/DRS: `python3 tools/qa/audit_display_timing.py --json docs/phases/evidence/phaseE/e12.json`
-- [ ] `ME.2.1` [MAC-HOST] `D-E1` IC/哨兵: `python3 tools/qa/audit_pgo_bolt_ic.py --json docs/phases/evidence/phaseE/e21.json`
-- [ ] `ME.2.2` [MAC-HOST] `D-E4` QA/三档UI: `python3 tools/qa/audit_mode_bypass_ui.py --json docs/phases/evidence/phaseE/e22.json`
+- [x] `ME.2.1` [MAC-HOST] `D-E1` IC/哨兵: `python3 tools/qa/audit_pgo_bolt_ic.py --json docs/phases/evidence/phaseE/e21.json`
+- [x] `ME.2.2` [MAC-HOST] `D-E4` QA/三档UI: `python3 tools/qa/audit_mode_bypass_ui.py --json docs/phases/evidence/phaseE/e22.json`
 - [ ] `ME.3.1` [MAC-HOST] `D-E2,4,5` 库仑/温控: `python3 tools/qa/audit_power_sop.py --json docs/phases/evidence/phaseE/e31.json`
 - [ ] `ME.3.2` [MAC-HOST] `D-E1,6` Stage-1/`x28`: `bash tools/android/build_phaseE_stage1.sh --json docs/phases/evidence/phaseE/e32.json`
 - [ ] `ME.4.1` [Y700-DEVICE] `D-E1` IC裁决: `bash tools/android/y700_phaseE_profile.sh --step ic-ab --json docs/phases/evidence/phaseE/e41.json`

@@ -1,0 +1,205 @@
+{
+  "schema_version": "2.1.0",
+  "milestone": "ME.2.2",
+  "decision": "D-E4",
+  "gates": [
+    "qa_ro",
+    "hz05",
+    "nomid",
+    "bdg",
+    "r50_56"
+  ],
+  "passed_gates": [
+    "qa_ro",
+    "hz05",
+    "nomid",
+    "bdg",
+    "r50_56"
+  ],
+  "failed_gates": [],
+  "kotlinc_compile_ok": true,
+  "kotlinc_compile_detail": "COMPILED_OK(api=36,kt_files=7)",
+  "kotlinc_negative_compile_caught": true,
+  "negative_self_tests_caught": true,
+  "negative_self_tests_total": 14,
+  "negative_self_tests": [
+    {
+      "gate": "qa_ro",
+      "case": "unguarded_persist_prefs_edit",
+      "caught": true
+    },
+    {
+      "gate": "qa_ro",
+      "case": "unguarded_load_prefs_edit",
+      "caught": true
+    },
+    {
+      "gate": "qa_ro",
+      "case": "unguarded_oncreate_legacy_migrate",
+      "caught": true
+    },
+    {
+      "gate": "qa_ro",
+      "case": "rogue_edit_in_onresume",
+      "caught": true
+    },
+    {
+      "gate": "hz05",
+      "case": "refresh_tolerance_weakened_to_2hz",
+      "caught": true
+    },
+    {
+      "gate": "hz05",
+      "case": "missing_fixed_source_framerate",
+      "caught": true
+    },
+    {
+      "gate": "nomid",
+      "case": "hardcoded_preferred_display_mode_id_5",
+      "caught": true
+    },
+    {
+      "gate": "bdg",
+      "case": "missing_vendor_bypass_setting_key",
+      "caught": true
+    },
+    {
+      "gate": "bdg",
+      "case": "missing_bypass_active_badge",
+      "caught": true
+    },
+    {
+      "gate": "bdg",
+      "case": "turbo_90hz_ungated_without_bypass",
+      "caught": true
+    },
+    {
+      "gate": "r50_56",
+      "case": "balanced_regressed_to_63pct",
+      "caught": true
+    },
+    {
+      "gate": "r50_56",
+      "case": "eco_wrong_upscaler",
+      "caught": true
+    },
+    {
+      "gate": "r50_56",
+      "case": "balanced_wrong_af8",
+      "caught": true
+    },
+    {
+      "gate": "r50_56",
+      "case": "turbo_shadow_res_not_2048",
+      "caught": true
+    }
+  ],
+  "details": {
+    "qa_ro": {
+      "total_edit_calls": 4,
+      "unguarded_edit_calls": 0,
+      "edit_sites": [
+        {
+          "line": 4775,
+          "function": "persistPrefs",
+          "token": ".edit(",
+          "guarded": true,
+          "guard": "if(userdataProfile == UserDataVault.PROFILE_PLAYER)"
+        },
+        {
+          "line": 4828,
+          "function": "loadPrefs",
+          "token": ".edit(",
+          "guarded": true,
+          "guard": "if(userdataProfile == UserDataVault.PROFILE_PLAYER)"
+        },
+        {
+          "line": 4863,
+          "function": "loadPrefs",
+          "token": ".edit(",
+          "guarded": true,
+          "guard": "if(userdataProfile == UserDataVault.PROFILE_PLAYER)"
+        },
+        {
+          "line": 4906,
+          "function": "loadPrefs",
+          "token": ".edit(",
+          "guarded": true,
+          "guard": "if(userdataProfile == UserDataVault.PROFILE_PLAYER)"
+        }
+      ],
+      "unguarded_edit_details": [],
+      "total_vault_pref_mutators": 5,
+      "unguarded_vault_pref_mutators": 0,
+      "vault_mutator_sites": [
+        {
+          "line": 794,
+          "function": "onCreate",
+          "call": "UserDataVault.migrateLegacyRp6PrefsIfNeeded(",
+          "guarded": true,
+          "guard": "if(userdataProfile == UserDataVault.PROFILE_PLAYER)"
+        },
+        {
+          "line": 861,
+          "function": "onNewIntent",
+          "call": "UserDataVault.migrateLegacyRp6PrefsIfNeeded(",
+          "guarded": true,
+          "guard": "if(userdataProfile == UserDataVault.PROFILE_PLAYER)"
+        },
+        {
+          "line": 1001,
+          "function": "syncVaultRootForCurrentGameDir",
+          "call": "UserDataVault.migrateLegacyIfNeeded(",
+          "guarded": true,
+          "guard": "if(userdataProfile == UserDataVault.PROFILE_PLAYER)"
+        },
+        {
+          "line": 1002,
+          "function": "syncVaultRootForCurrentGameDir",
+          "call": "UserDataVault.restorePrefsIfNeeded(",
+          "guarded": true,
+          "guard": "if(userdataProfile == UserDataVault.PROFILE_PLAYER)"
+        },
+        {
+          "line": 4800,
+          "function": "persistPrefs",
+          "call": "UserDataVault.exportPrefsToVault(",
+          "guarded": true,
+          "guard": "if(userdataProfile == UserDataVault.PROFILE_PLAYER && !needsAllFilesAccess(currentGameDir))"
+        }
+      ],
+      "on_create_normalizes_profile_before_migrate": true,
+      "on_new_intent_normalizes_profile_before_migrate": true,
+      "covers_persist_and_load_prefs": true
+    },
+    "hz05": {
+      "checks_3040x1904_physical_extent": true,
+      "checks_abs_refresh_diff_lt_0_5f": true,
+      "assigns_dynamic_best_mode_id": true,
+      "sets_surface_framerate_fixed_source": true
+    },
+    "nomid": {
+      "hardcoded_mode_id_hits": 0,
+      "hits": [],
+      "has_dynamic_best_mode_id": true
+    },
+    "bdg": {
+      "has_intelligent_bypass_charging_value_key": true,
+      "reads_system_global_secure_with_fallback": true,
+      "enforces_60s_50ma_025w_and_6500_heuristic": true,
+      "badge_displays_distinct_bypass_active_and_supplemental_drain": true,
+      "gates_turbo_90hz_on_bypass_active": true,
+      "zero_current_average": true
+    },
+    "r50_56": {
+      "eco_battery_50pct_1520x952_sgsr1_heap2_af8_sh1_60hz": true,
+      "balanced_56pct_1702x1066_sgsr2_type9_af16_sh2_60hz": true,
+      "bypass_turbo_90hz_sgsr2_af16_2048_sh3_stepdown": true,
+      "spinner_labels_50_56_no_stale_63": true,
+      "sync_tier_and_gpu_power_spinner_wired": true,
+      "native_env_contract_wired": true,
+      "turbo_stepdown_drs50_3s_headroom085_wired": true
+    }
+  },
+  "pass": true
+}

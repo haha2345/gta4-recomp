@@ -1,0 +1,121 @@
+{
+  "schema_version": "2.1.0",
+  "phase": "E",
+  "milestone": "ME.2.1",
+  "decision_ref": "D-E1",
+  "pass": true,
+  "gates": [
+    "ic",
+    "abi",
+    "undef3",
+    "x28",
+    "ndk",
+    "bnch"
+  ],
+  "gate_status": {
+    "ic": true,
+    "abi": true,
+    "undef3": true,
+    "x28": true,
+    "ndk": true,
+    "bnch": true
+  },
+  "ic_static": {
+    "ok": true,
+    "errors": []
+  },
+  "ic_runtime_and_standalone": {
+    "ic_ok": true,
+    "standalone_fpcr_safeseh_pass": true,
+    "default_slots": 16384,
+    "ic16384_slots": 16384,
+    "ic8192_slots": 8192
+  },
+  "abi_sentinel": {
+    "ok": true,
+    "details": {
+      "gta4_lifted_table_has_sentinel": true,
+      "host_disp8192_vs_cons16384": {
+        "rc": 1,
+        "caught": true,
+        "expected_missing_symbol": "gta4_abi_ic_slots_16384"
+      },
+      "host_disp16384_vs_cons8192": {
+        "rc": 1,
+        "caught": true,
+        "expected_missing_symbol": "gta4_abi_ic_slots_8192"
+      },
+      "ndk_lld_gc_sections_disp8192_vs_lifted16384": {
+        "positive_rc": 0,
+        "negative_rc": 1,
+        "caught": true,
+        "expected_missing_symbol": "gta4_abi_ic_slots_16384"
+      }
+    },
+    "errors": []
+  },
+  "cmake_pgo_and_x28": {
+    "undef3_ok": true,
+    "x28_ok": true,
+    "undef3_errors": [],
+    "x28_errors": [],
+    "ndk_arm64_dispatch_x28_probe": {
+      "ok": true,
+      "trampoline_x28_hits": 6,
+      "illegal_x28_lines": []
+    }
+  },
+  "ndk_toolchain": {
+    "ok": true,
+    "android_ndk_home": "/Users/mysterio/Library/Android/sdk/ndk/28.2.13676358",
+    "ndk_toolchain_bin": "/Users/mysterio/Library/Android/sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/darwin-x86_64/bin",
+    "adb": "/Users/mysterio/Library/Android/sdk/platform-tools/adb",
+    "tools": {
+      "aarch64-linux-android35-clang": "/Users/mysterio/Library/Android/sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android35-clang",
+      "llvm-profdata": "/Users/mysterio/Library/Android/sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-profdata",
+      "llvm-bolt": "/Users/mysterio/Library/Android/sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-bolt",
+      "llvm-objdump": "/Users/mysterio/Library/Android/sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-objdump",
+      "llvm-addr2line": "/Users/mysterio/Library/Android/sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-addr2line",
+      "simpleperf_android_arm64": "/Users/mysterio/Library/Android/sdk/ndk/28.2.13676358/simpleperf/bin/android/arm64/simpleperf"
+    },
+    "tool_versions": {
+      "llvm-profdata": "LLVM (http://llvm.org/):",
+      "llvm-bolt": "LLVM (http://llvm.org/):",
+      "llvm-objdump": "LLVM (http://llvm.org/):",
+      "llvm-addr2line": "llvm-addr2line"
+    },
+    "simpleperf_elf64_aarch64": true,
+    "simpleperf_size_bytes": 4106416,
+    "errors": []
+  },
+  "benchmark": {
+    "iterations": 2000000,
+    "checksum_parity_hex": "0x8E9ECCB403DFFB5F",
+    "ic16384_bytes": 262144,
+    "ic8192_bytes": 131072,
+    "saved_bytes_per_cpu_thread": 131072,
+    "ic16384": {
+      "iterations": 2000000,
+      "checksum_hex": "0x8E9ECCB403DFFB5F",
+      "monomorphic_elapsed_ns": 5026000,
+      "monomorphic_ns_per_call": 2.513,
+      "poly2_elapsed_ns": 5095000,
+      "poly2_ns_per_call": 2.5475,
+      "ws12k_elapsed_ns": 35595000,
+      "ws12k_ns_per_call": 17.7975,
+      "ws12k_mops_per_sec": 56.188
+    },
+    "ic8192": {
+      "iterations": 2000000,
+      "checksum_hex": "0x8E9ECCB403DFFB5F",
+      "monomorphic_elapsed_ns": 5065000,
+      "monomorphic_ns_per_call": 2.5325,
+      "poly2_elapsed_ns": 5071000,
+      "poly2_ns_per_call": 2.5355,
+      "ws12k_elapsed_ns": 34348000,
+      "ws12k_ns_per_call": 17.174,
+      "ws12k_mops_per_sec": 58.228
+    }
+  },
+  "errors": []
+}

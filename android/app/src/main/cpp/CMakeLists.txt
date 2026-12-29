@@ -49,21 +49,35 @@ set(GTA4_ARM64_ISA_FLAGS "-march=armv9.2-a+crypto+fp16+dotprod+rcpc3+i8mm+bf16+n
     CACHE STRING "ARM64 ISA/tuning flags verified SIGILL-free on SM8850P Y700 Gen5 (no CSSC/MOPS/SVE)")
 separate_arguments(GTA4_ARM64_ISA_FLAGS_LIST NATIVE_COMMAND "${GTA4_ARM64_ISA_FLAGS}")
 
-set(GTA4_PGO_MODE "" CACHE STRING "PGO mode: empty, gen, or use")
+set(GTA4_CPU_IC_SIZE "16384" CACHE STRING "Per-thread Inline Cache slot count: 8192 (128 KiB) or 16384 (256 KiB)")
+string(REGEX REPLACE "[uU]$" "" _GTA4_CPU_IC_SIZE_NORM "${GTA4_CPU_IC_SIZE}")
+if(NOT "${_GTA4_CPU_IC_SIZE_NORM}" STREQUAL "8192" AND NOT "${_GTA4_CPU_IC_SIZE_NORM}" STREQUAL "16384")
+    message(FATAL_ERROR "Invalid GTA4_CPU_IC_SIZE='${GTA4_CPU_IC_SIZE}' (expected 8192 or 16384)")
+endif()
+
+set(GTA4_PGO_MODE "" CACHE STRING "PGO mode: empty/off, gen, or use")
 set(GTA4_PGO_PROFDATA "" CACHE FILEPATH "Merged .profdata file when GTA4_PGO_MODE=use")
 option(GTA4_ENABLE_BOLT "Emit relocations for post-link llvm-bolt in PGO use mode" ON)
 
+string(TOLOWER "${GTA4_PGO_MODE}" _GTA4_PGO_MODE_LOWER)
 set(GTA4_PGO_COMPILE_FLAGS "")
 set(GTA4_PGO_LINK_FLAGS "")
-if(GTA4_PGO_MODE STREQUAL "gen")
+if(_GTA4_PGO_MODE_LOWER STREQUAL "gen")
     set(GTA4_PGO_COMPILE_FLAGS
+        "-DGTA4_PGO_INSTRUMENT=1"
         "-fprofile-generate"
         "-fprofile-update=atomic"
         "SHELL:-mllvm -vp-counters-per-site=6"
     )
-    set(GTA4_PGO_LINK_FLAGS "-fprofile-generate")
-    message(STATUS "  GTA4_PGO_MODE            = gen (atomic instrumentation enabled)")
-elseif(GTA4_PGO_MODE STREQUAL "use")
+    set(GTA4_PGO_LINK_FLAGS
+        "-fprofile-generate"
+        "-fprofile-update=atomic"
+        "-Wl,--undefined=__llvm_profile_set_filename"
+        "-Wl,--undefined=__llvm_profile_write_file"
+        "-Wl,--undefined=__llvm_profile_reset_counters"
+    )
+    message(STATUS "  GTA4_PGO_MODE            = gen (atomic instrumentation + 3 profile undefined anchors)")
+elseif(_GTA4_PGO_MODE_LOWER STREQUAL "use")
     if(NOT EXISTS "${GTA4_PGO_PROFDATA}")
         message(FATAL_ERROR "GTA4_PGO_MODE=use requires valid GTA4_PGO_PROFDATA (got: '${GTA4_PGO_PROFDATA}')")
     endif()
@@ -88,6 +102,8 @@ elseif(GTA4_PGO_MODE STREQUAL "use")
         message(STATUS "  GTA4_ENABLE_BOLT         = ON (-Wl,--icf=none -Wl,--emit-relocs)")
     endif()
     message(STATUS "  GTA4_PGO_MODE            = use (${GTA4_PGO_PROFDATA})")
+elseif(NOT _GTA4_PGO_MODE_LOWER STREQUAL "" AND NOT _GTA4_PGO_MODE_LOWER STREQUAL "off")
+    message(FATAL_ERROR "Invalid GTA4_PGO_MODE='${GTA4_PGO_MODE}' (expected empty/off, gen, or use)")
 endif()
 
 set(GTA4_LTO_FLAGS "")
@@ -104,6 +120,7 @@ message(STATUS "  GTA4_ENABLE_SDL2         = ${GTA4_ENABLE_SDL2} (${GTA4_SDL2_DI
 message(STATUS "  GTA4_ENABLE_FFMPEG       = ${GTA4_ENABLE_FFMPEG} (${GTA4_FFMPEG_DIR})")
 message(STATUS "  GTA4_ENABLE_ZLIB_NG      = ${GTA4_ENABLE_ZLIB_NG} (${GTA4_ZLIB_NG_DIR})")
 message(STATUS "  GTA4_ENABLE_THINLTO      = ${GTA4_ENABLE_THINLTO}")
+message(STATUS "  GTA4_CPU_IC_SIZE         = ${_GTA4_CPU_IC_SIZE_NORM}")
 
 # ---------------------------------------------------------------------------
 # 1. Prebuilt Android ARM64 Backends
@@ -240,6 +257,7 @@ if(GTA4_LINK_RUNTIME)
     endif()
 
     add_library(gta4_runtime STATIC ${GTA4_RUNTIME_SOURCES})
+    target_compile_definitions(gta4_runtime PUBLIC "GTA4_CPU_IC_SIZE=${_GTA4_CPU_IC_SIZE_NORM}u")
     if(EXISTS "${GTA4_RUNTIME_DIR}/qa/qa_autopilot.c")
         target_include_directories(gta4_runtime PUBLIC "${GTA4_RUNTIME_DIR}/qa")
     endif()
@@ -321,6 +339,8 @@ if(GTA4_ENABLE_ZLIB_NG)
     target_include_directories(gta4recomp BEFORE PRIVATE "${GTA4_ZLIB_NG_DIR}/include")
 endif()
 
+target_compile_definitions(gta4recomp PRIVATE "GTA4_CPU_IC_SIZE=${_GTA4_CPU_IC_SIZE_NORM}u")
+
 target_compile_options(gta4recomp PRIVATE
     -O3
     -fomit-frame-pointer
@@ -331,6 +351,7 @@ target_compile_options(gta4recomp PRIVATE
     -fvisibility=hidden
     -ffunction-sections
     -fdata-sections
+    -ffixed-x28
     ${GTA4_ARM64_ISA_FLAGS_LIST}
     ${GTA4_LTO_FLAGS}
     ${GTA4_PGO_COMPILE_FLAGS}

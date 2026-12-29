@@ -1,7 +1,7 @@
 /*
  * runtime/core/dispatch.h
  *
- * Central lifted-function dispatcher (sorted/hashed table + 4096-slot per-thread
+ * Central lifted-function dispatcher (Fibonacci-hashed table + configurable 8192/16384-slot per-thread
  * Inline Cache), native override registration, IAT/COM thunk router, and modular
  * 21-DLL shim registration interface.
  */
@@ -46,15 +46,47 @@ typedef void (*gta4_shim_fn)(CPU *c);
 #define DW8_RET_THISCALL        GTA4_RET_THISCALL
 
 /* Dispatcher initialization & teardown */
-int  gta4_dispatch_init(void);
-void gta4_dispatch_shutdown(void);
-void gta4_dispatch_set_trace(int enabled);
-void gta4_pgo_flush_profile(void);
+int      gta4_dispatch_init(void);
+void     gta4_dispatch_shutdown(void);
+void     gta4_dispatch_set_trace(int enabled);
+void     gta4_pgo_flush_profile(void);
+uint32_t gta4_dispatch_get_ic_slots(void);
 
 /* Native override & lifted lookup APIs */
 int            gta4_dispatch_register_override(uint32_t va, gta4_lifted_fn fn);
 gta4_lifted_fn gta4_dispatch_lookup(uint32_t va);
 void           gta4_dispatch_invalidate_ic(CPU *c);
+
+/*
+ * Link-time ABI mismatch guard wrappers:
+ * Any consumer TU invoking gta4_dispatch_init(), gta4_dispatch_get_ic_slots(),
+ * or gta4_dispatch_invalidate_ic() binds directly to GTA4_ABI_IC_SENTINEL_SYM
+ * (gta4_abi_ic_slots_8192 or gta4_abi_ic_slots_16384) defined in dispatch.c,
+ * while standalone TUs that do not link dispatch.c incur zero undefined refs.
+ */
+static inline int _gta4_dispatch_init_abi_guard(void) {
+    return (GTA4_ABI_IC_SENTINEL_SYM == (uint32_t)GTA4_CPU_IC_SIZE)
+               ? gta4_dispatch_init()
+               : -1;
+}
+
+static inline uint32_t _gta4_dispatch_get_ic_slots_abi_guard(void) {
+    return (GTA4_ABI_IC_SENTINEL_SYM == (uint32_t)GTA4_CPU_IC_SIZE)
+               ? gta4_dispatch_get_ic_slots()
+               : 0u;
+}
+
+static inline void _gta4_dispatch_invalidate_ic_abi_guard(CPU *c) {
+    if (GTA4_ABI_IC_SENTINEL_SYM == (uint32_t)GTA4_CPU_IC_SIZE) {
+        gta4_dispatch_invalidate_ic(c);
+    }
+}
+
+#if !defined(GTA4_DISPATCH_C)
+#define gta4_dispatch_init() _gta4_dispatch_init_abi_guard()
+#define gta4_dispatch_get_ic_slots() _gta4_dispatch_get_ic_slots_abi_guard()
+#define gta4_dispatch_invalidate_ic(c) _gta4_dispatch_invalidate_ic_abi_guard(c)
+#endif
 
 /* Direct-callable native CRT overrides (defined in dispatch.c) */
 void gta4_crt_native_memmove(CPU *c);

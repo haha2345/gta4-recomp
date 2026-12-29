@@ -150,6 +150,108 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             "${UserDataVault.GTA4_WRITABLE_DIR}/LocalAppData/Rockstar Games/GTA IV/User Music"
         private const val SUSPEND_GUARD_DELAY_MS = 30_000L
 
+        // Phase E (D-E4 / §8.2): Lenovo Legion Y700 Gen 5 (TB323FU) vendor bypass key & thresholds
+        private const val VENDOR_BYPASS_SETTING_KEY = "intelligent_bypass_charging_value"
+        private const val BYPASS_MAX_ABS_CURRENT_MA = 50.0
+        private const val BYPASS_MAX_DISCHARGE_WATTS = 0.25
+        private const val BYPASS_SUSTAINED_WINDOW_SEC = 60.0
+        private const val MA_HEURISTIC_MAX = 6500
+
+        private const val POWER_CLASS_UNKNOWN = "UNKNOWN_NO_CURRENT"
+        private const val POWER_CLASS_BATTERY = "BATTERY_DISCHARGE"
+        private const val POWER_CLASS_CHARGING = "CHARGING"
+        private const val POWER_CLASS_SUPPLEMENTAL_DRAIN = "PLUGGED_SUPPLEMENTAL_DRAIN"
+        private const val POWER_CLASS_BYPASS_ACTIVE = "BYPASS_ACTIVE"
+
+        private const val MODE_ECO_BATTERY = 0
+        private const val MODE_BALANCED = 1
+        private const val MODE_BYPASS_TURBO = 2
+
+        private data class TierOperatingSpec(
+            val tierIndex: Int,
+            val modeIdKey: String,
+            val scalePct: Int,
+            val renderWidth: Int,
+            val renderHeight: Int,
+            val scalePresetIdx: Int,
+            val upscalerIdx: Int,
+            val upscalerEnv: String,
+            val tbdrMemoryPolicy: String,
+            val maxAnisotropy: Int,
+            val shadowQuality: Int,
+            val shadowMapRes: Int,
+            val shadowFilterIdx: Int,
+            val targetRefreshHz: Int,
+            val requiresBypassActive: Boolean,
+            val stepdownDrsBelowPct: Int,
+            val stepdownDurationSec: Float,
+            val stepdownHeadroomMax: Float
+        )
+
+        // Strict §8.2 & docs/y700_gates_v2.json 3-tier operating modes
+        private val OPERATING_MODE_SPECS = arrayOf(
+            TierOperatingSpec(
+                tierIndex = MODE_ECO_BATTERY,
+                modeIdKey = "eco_battery",
+                scalePct = 50,
+                renderWidth = 1520,
+                renderHeight = 952,
+                scalePresetIdx = 0,
+                upscalerIdx = 1, // SGSR v1
+                upscalerEnv = "sgsr",
+                tbdrMemoryPolicy = "Heap[2]+FDM",
+                maxAnisotropy = 8,
+                shadowQuality = 1,
+                shadowMapRes = 1024,
+                shadowFilterIdx = 1,
+                targetRefreshHz = 60,
+                requiresBypassActive = false,
+                stepdownDrsBelowPct = 50,
+                stepdownDurationSec = 3.0f,
+                stepdownHeadroomMax = 0.85f
+            ),
+            TierOperatingSpec(
+                tierIndex = MODE_BALANCED,
+                modeIdKey = "balanced",
+                scalePct = 56,
+                renderWidth = 1702,
+                renderHeight = 1066,
+                scalePresetIdx = 1,
+                upscalerIdx = 3, // SGSR v2
+                upscalerEnv = "sgsr2",
+                tbdrMemoryPolicy = "Type[9]+FDM",
+                maxAnisotropy = 16,
+                shadowQuality = 2,
+                shadowMapRes = 1024,
+                shadowFilterIdx = 1,
+                targetRefreshHz = 60,
+                requiresBypassActive = false,
+                stepdownDrsBelowPct = 50,
+                stepdownDurationSec = 3.0f,
+                stepdownHeadroomMax = 0.85f
+            ),
+            TierOperatingSpec(
+                tierIndex = MODE_BYPASS_TURBO,
+                modeIdKey = "bypass_turbo",
+                scalePct = 75,
+                renderWidth = 3040,
+                renderHeight = 1904,
+                scalePresetIdx = 2,
+                upscalerIdx = 3, // SGSR v2
+                upscalerEnv = "sgsr2",
+                tbdrMemoryPolicy = "Type[9]+FDM",
+                maxAnisotropy = 16,
+                shadowQuality = 3,
+                shadowMapRes = 2048,
+                shadowFilterIdx = 2,
+                targetRefreshHz = 90,
+                requiresBypassActive = true,
+                stepdownDrsBelowPct = 50,
+                stepdownDurationSec = 3.0f,
+                stepdownHeadroomMax = 0.85f
+            )
+        )
+
         private val EPISODE_TITLES = arrayOf("GTA IV", "失落与诅咒", "夜生活之曲")
         private val EPISODE_SUBS = arrayOf(
             "尼可·贝利克 · 自由城主线",
@@ -158,35 +260,35 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         )
 
         private val PRESET_LABELS = arrayOf(
-            "甜点能效档（63%–70% DRS → 3K + 夜间阴影 + 原生 3K UI）【默认】",
-            "现代高画质档（75% → 3K + 夜间阴影 + 逐帧 512² 车反光，5.8W–6.9W）",
-            "原生 3K 满血档（100% 3040×1904 + 1×1 TAA + 2048² 软阴影）"
+            "Eco 电池节能档（50% 1520×952 · SGSR v1 · Heap[2]+FDM · 8x AF · Shadow=1 · 60Hz）【默认】",
+            "Balanced 均衡掌机档（56% 1702×1066 · SGSR v2 · Type[9]+FDM · 16x AF · Shadow=2 · 60Hz）",
+            "Turbo 旁路狂暴档（需 BYPASS_ACTIVE · 90Hz · SGSR v2 · 16x AF · 2048² Shadow=3 · DRS<50% 3s / headroom>=0.85 降 60Hz）"
         )
         private val TIER_SHORT_LABELS = arrayOf(
-            "0 · 甜点能效 (默认)",
-            "1 · 现代高画质",
-            "2 · 原生 3K 满血"
+            "0 · Eco 节能 (60Hz)",
+            "1 · Balanced 均衡 (60Hz)",
+            "2 · Turbo 旁路 (90Hz)"
         )
         private val TARGET_FPS_LABELS = arrayOf(
             "60 FPS 稳帧（推荐）",
-            "90 FPS 高刷",
-            "120 FPS 满帧",
+            "90 FPS 高刷（Turbo 主档）",
+            "120 FPS 满帧（室内轻载）",
             "165 FPS",
             "不限帧率"
         )
         private val TARGET_FPS_VALUES = intArrayOf(60, 90, 120, 165, 0)
         private val SCALE_PRESET_LABELS = arrayOf(
-            "流畅 50%（1520×952）",
-            "均衡 63%（1920×1200）",
-            "高清 75%（2280×1428）",
+            "Eco 50%（1520×952 · Heap[2]+FDM）",
+            "Balanced 56%（1702×1066 · Type[9]+FDM）",
+            "高清 75%（2280×1428 · 动态 DRS）",
             "原生 100%（3040×1904）"
         )
         // Order strictly matches native gta4_d3d9_upscaler_mode_t (runtime/d3d9_bridge/d3d9_backend.h)
         private val UPSCALER_LABELS = arrayOf(
             "关闭（双线性直出 · 零延迟）",
-            "SGSR v1 空间超分（零延迟 · 甜点推荐）",
+            "SGSR v1 空间超分（零延迟 · Eco 50% 推荐）",
             "AMD FSR 1.0 空间超分（高锐度 · 零延迟）",
-            "SGSR v2 时域超分（TAAU 抗锯齿）"
+            "SGSR v2 时域超分（Balanced 56% / Turbo 90Hz）"
         )
         private val UI_SCALE_LABELS = arrayOf(
             "标准 1.0x（推荐）",
@@ -205,9 +307,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             "DXVK-Native（调试回退）"
         )
         private val GPU_POWER_LABELS = arrayOf(
-            "节能模式（60Hz）",
-            "均衡模式（ADPF 推荐）",
-            "性能模式（高刷满血）"
+            "Eco 电池节能（50% 1520×952 · SGSR v1 · Heap[2]+FDM · 8x AF · Shadow=1 · 60Hz）",
+            "Balanced 均衡（56% 1702×1066 · SGSR v2 · Type[9]+FDM · 16x AF · Shadow=2 · 60Hz）",
+            "Bypass Turbo 狂暴（需 BYPASS_ACTIVE · 90Hz · SGSR v2 · 16x AF · 2048² Shadow=3）"
         )
         private val AA_LABELS = arrayOf("关闭", "FXAA 抗锯齿", "SMAA 抗锯齿")
         private val SHADOW_LABELS = arrayOf("关闭", "标准 PCF（推荐）", "高质量 16-tap PCF")
@@ -437,6 +539,20 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
     private var lastBattTempDeciC = 0
     private var lastBattStickyPollMs = 0L
     private var lastGovernorEffCap = -1
+    private var lastVendorBypassSetting = -1
+    private var activePowerClass = POWER_CLASS_UNKNOWN
+    private var bypassSeenUaScale = false
+    private var bypassQuietStartMonoNs = 0L
+    private var bypassQuietSeconds = 0.0
+    private var lastBattCurrentMa = 0.0
+    private var lastBattDischargeW = 0.0
+    private var nativeReportedBypassActive = false
+    private var lastEffectiveBypassActive = false
+    private var turboLowDrsStartMonoNs = 0L
+    private var turboLowDrsSustainedSec = 0.0f
+    private var turboStepdownTo60Active = false
+    private var lastThermalHeadroomPollMs = 0L
+    private var lastThermalHeadroom = Float.NaN
     private var launchPowerSopTag = ""
     private var launchPowerSopWarmupS = -1
     private var launchPowerSopCaptureS = -1
@@ -673,6 +789,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        userdataProfile = UserDataVault.normalizeProfile(intent?.getStringExtra("userdata_profile"))
+        if (userdataProfile == UserDataVault.PROFILE_PLAYER)
         UserDataVault.migrateLegacyRp6PrefsIfNeeded(this)
         if (handleVaultIntentAndSetup(intent, isNewIntent = false)) return
         logHistoricalProcessExitReasons()
@@ -738,7 +856,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         setIntent(intent)
-        UserDataVault.migrateLegacyRp6PrefsIfNeeded(this)
+        userdataProfile = UserDataVault.normalizeProfile(intent?.getStringExtra("userdata_profile"))
+        if (userdataProfile == UserDataVault.PROFILE_PLAYER) {
+            UserDataVault.migrateLegacyRp6PrefsIfNeeded(this)
+        }
         if (handleVaultIntentAndSetup(intent, isNewIntent = true)) return
         if (!gameRunning) {
             touchProfile = TouchProfileStore.loadActive(this)
@@ -1643,6 +1764,171 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         }
     }
 
+    // Read Lenovo Y700 vendor bypass setting `intelligent_bypass_charging_value`
+    // safely across Settings.System -> Settings.Global -> Settings.Secure (1=ON, 0=OFF, -1=absent).
+    private fun readVendorBypassChargingSetting(): Int {
+        val cr = contentResolver ?: return -1
+        for (reader in arrayOf<() -> Int>(
+            { Settings.System.getInt(cr, VENDOR_BYPASS_SETTING_KEY) },
+            { Settings.Global.getInt(cr, VENDOR_BYPASS_SETTING_KEY) },
+            { Settings.Secure.getInt(cr, VENDOR_BYPASS_SETTING_KEY) }
+        )) {
+            try {
+                val v = reader()
+                if (v >= 0) return if (v > 0) 1 else 0
+            } catch (_: Settings.SettingNotFoundException) {
+            } catch (_: SecurityException) {
+            } catch (_: Throwable) {
+            }
+        }
+        return -1
+    }
+
+    private fun isBypassActiveForTurbo(): Boolean {
+        if (lastBattPlugged == 0 || lastVendorBypassSetting == 0) return false
+        if (activePowerClass == POWER_CLASS_BYPASS_ACTIVE) return true
+        return gameRunning && nativeReportedBypassActive
+    }
+
+    private fun evaluatePowerAndBypassState(
+        curUa: Int,
+        currentSource: Int,
+        sampleMonotonicNs: Long
+    ): Int {
+        val vendorBypass = readVendorBypassChargingSetting()
+        lastVendorBypassSetting = vendorBypass
+
+        val effectiveStatusForNative = when {
+            lastBattPlugged != 0 && vendorBypass == 0 -> BatteryManager.BATTERY_STATUS_CHARGING
+            lastBattPlugged != 0 && vendorBypass == 1 -> BatteryManager.BATTERY_STATUS_NOT_CHARGING
+            else -> lastBattStatus
+        }
+
+        if (lastBattPlugged == 0) {
+            bypassQuietStartMonoNs = 0L
+            bypassQuietSeconds = 0.0
+            lastBattCurrentMa = 0.0
+            lastBattDischargeW = 0.0
+            activePowerClass = POWER_CLASS_BATTERY
+        } else {
+            val voltV = when {
+                lastBattVoltMv >= 100_000 -> lastBattVoltMv.toDouble() / 1_000_000.0
+                lastBattVoltMv > 0 -> lastBattVoltMv.toDouble() / 1_000.0
+                else -> 0.0
+            }
+            val hasRealVi = (currentSource == 1 && voltV > 0.5)
+            if (!hasRealVi) {
+                bypassQuietStartMonoNs = 0L
+                bypassQuietSeconds = 0.0
+                activePowerClass = if (vendorBypass == 0) {
+                    POWER_CLASS_CHARGING
+                } else {
+                    POWER_CLASS_SUPPLEMENTAL_DRAIN
+                }
+            } else {
+                val absRaw = abs(curUa)
+                if (absRaw >= MA_HEURISTIC_MAX) {
+                    bypassSeenUaScale = true
+                }
+                val curMa = if (!bypassSeenUaScale && absRaw in 1 until MA_HEURISTIC_MAX) {
+                    curUa.toDouble()
+                } else {
+                    curUa.toDouble() / 1000.0
+                }
+                val signedBattW = voltV * (curMa / 1000.0)
+                val dischargeW = if (signedBattW < 0.0) -signedBattW else 0.0
+                val absCurMa = abs(curMa)
+                lastBattCurrentMa = curMa
+                lastBattDischargeW = dischargeW
+
+                val bypassHint = (vendorBypass == 1) || (
+                    vendorBypass != 0 && (
+                        lastBattStatus == BatteryManager.BATTERY_STATUS_NOT_CHARGING ||
+                            lastBattStatus == BatteryManager.BATTERY_STATUS_FULL
+                        )
+                    )
+                when {
+                    vendorBypass == 0 -> {
+                        bypassQuietStartMonoNs = 0L
+                        bypassQuietSeconds = 0.0
+                        activePowerClass = if (curMa <= -BYPASS_MAX_ABS_CURRENT_MA || dischargeW >= BYPASS_MAX_DISCHARGE_WATTS) {
+                            POWER_CLASS_SUPPLEMENTAL_DRAIN
+                        } else {
+                            POWER_CLASS_CHARGING
+                        }
+                    }
+                    curMa >= BYPASS_MAX_ABS_CURRENT_MA -> {
+                        bypassQuietStartMonoNs = 0L
+                        bypassQuietSeconds = 0.0
+                        activePowerClass = POWER_CLASS_CHARGING
+                    }
+                    curMa <= -BYPASS_MAX_ABS_CURRENT_MA || dischargeW >= BYPASS_MAX_DISCHARGE_WATTS -> {
+                        bypassQuietStartMonoNs = 0L
+                        bypassQuietSeconds = 0.0
+                        activePowerClass = POWER_CLASS_SUPPLEMENTAL_DRAIN
+                    }
+                    bypassHint && absCurMa < BYPASS_MAX_ABS_CURRENT_MA && dischargeW < BYPASS_MAX_DISCHARGE_WATTS -> {
+                        if (bypassQuietStartMonoNs <= 0L || sampleMonotonicNs < bypassQuietStartMonoNs) {
+                            bypassQuietStartMonoNs = sampleMonotonicNs
+                            bypassQuietSeconds = 0.0
+                        } else {
+                            bypassQuietSeconds =
+                                (sampleMonotonicNs - bypassQuietStartMonoNs).toDouble() / 1_000_000_000.0
+                        }
+                        activePowerClass = if (bypassQuietSeconds >= BYPASS_SUSTAINED_WINDOW_SEC ||
+                            (gameRunning && nativeReportedBypassActive)
+                        ) {
+                            POWER_CLASS_BYPASS_ACTIVE
+                        } else {
+                            POWER_CLASS_SUPPLEMENTAL_DRAIN
+                        }
+                    }
+                    else -> {
+                        bypassQuietStartMonoNs = 0L
+                        bypassQuietSeconds = 0.0
+                        activePowerClass = POWER_CLASS_SUPPLEMENTAL_DRAIN
+                    }
+                }
+            }
+        }
+        return effectiveStatusForNative
+    }
+
+    private fun handleBypassTurboTransitionIfNeeded() {
+        val nowBypass = isBypassActiveForTurbo()
+        if (nowBypass == lastEffectiveBypassActive) return
+        lastEffectiveBypassActive = nowBypass
+        if (currentOperatingMode() != MODE_BYPASS_TURBO) return
+        if (nowBypass) {
+            turboStepdownTo60Active = false
+            turboLowDrsStartMonoNs = 0L
+            turboLowDrsSustainedSec = 0.0f
+            if (launchMaxFpsOverride < 0 && ::targetFpsSpinner.isInitialized && targetFpsSpinner.selectedItemPosition == 0) {
+                val prevSuppress = suppressUiControlCallbacks
+                suppressUiControlCallbacks = true
+                try {
+                    targetFpsSpinner.setSelection(1) // Unlock 90 FPS (90Hz) on BYPASS_ACTIVE
+                } finally {
+                    suppressUiControlCallbacks = prevSuppress
+                }
+            }
+            pushDisplayAndUpscalerConfig()
+            Log.i(TAG_OPS, "[Y700_BYPASS_TURBO] unlocked_90hz=true class=$POWER_CLASS_BYPASS_ACTIVE vendor=$lastVendorBypassSetting")
+        } else {
+            if (launchMaxFpsOverride < 0 && ::targetFpsSpinner.isInitialized && targetFpsSpinner.selectedItemPosition != 0) {
+                val prevSuppress = suppressUiControlCallbacks
+                suppressUiControlCallbacks = true
+                try {
+                    targetFpsSpinner.setSelection(0) // Gate back to 60 FPS (60Hz) when BYPASS_ACTIVE lost
+                } finally {
+                    suppressUiControlCallbacks = prevSuppress
+                }
+            }
+            pushDisplayAndUpscalerConfig()
+            Log.i(TAG_OPS, "[Y700_BYPASS_TURBO] gated_60hz=true class=$activePowerClass vendor=$lastVendorBypassSetting")
+        }
+    }
+
     private fun pushBatteryTelemetrySnapshot() {
         val sampleMonotonicNs = SystemClock.elapsedRealtimeNanos()
         val voltageAgeMs = if (lastBattVoltUpdateMonotonicNs > 0L && sampleMonotonicNs >= lastBattVoltUpdateMonotonicNs) {
@@ -1651,16 +1937,19 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             -1L
         }
         val (curUa, currentSource) = readBatteryCurrentWithSource()
+        val effectiveStatus = evaluatePowerAndBypassState(curUa, currentSource, sampleMonotonicNs)
         nativeUpdateBatteryTelemetry(
             lastBattVoltMv,
             curUa,
             lastBattPlugged,
-            lastBattStatus,
+            effectiveStatus,
             lastBattTempDeciC,
             currentSource,
             sampleMonotonicNs,
             voltageAgeMs
         )
+        updateBypassStatusBadge(lastBattPlugged, lastBattStatus, lastBattTempDeciC)
+        handleBypassTurboTransitionIfNeeded()
     }
 
     private fun updateBatteryFromIntent(intent: Intent, triggerEmergencySave: Boolean) {
@@ -1721,46 +2010,122 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
 
     private fun updateBypassStatusBadge(plugged: Int, status: Int, tempDeciC: Int) {
         if (!::bypassStatusText.isInitialized) return
-        val tempStr = if (tempDeciC in 50..650) String.format("%.1f°C", tempDeciC / 10.0f) else "--°C"
-        val isBypassCandidate = (plugged != 0 && status == BatteryManager.BATTERY_STATUS_NOT_CHARGING)
+        val tempStr = if (tempDeciC in 50..650) String.format(Locale.US, "%.1f°C", tempDeciC / 10.0f) else "--°C"
+        val vendorTag = when (lastVendorBypassSetting) {
+            1 -> "ON"
+            0 -> "OFF"
+            else -> "AUTO"
+        }
+        val bypassReady = isBypassActiveForTurbo()
         when {
-            isBypassCandidate -> {
-                bypassStatusText.text = "供电状态：外接非充电态（待 60s 电流校验以确认旁路） · 电池温度 $tempStr"
+            bypassReady -> {
+                val curStr = String.format(Locale.US, "%.1fmA", abs(lastBattCurrentMa))
+                val disStr = String.format(Locale.US, "%.2fW", lastBattDischargeW)
+                bypassStatusText.text =
+                    "[BYPASS_ACTIVE] 旁路直供已激活 (|I|=$curStr<50mA · 放电=$disStr<0.25W · 电池 $tempStr · ZUI旁路=$vendorTag) · Turbo 90Hz 已解锁"
+                bypassStatusText.setTextColor(Color.parseColor("#00E676"))
+            }
+            plugged != 0 && bypassQuietStartMonoNs > 0L -> {
+                val quietSec = bypassQuietSeconds.toInt().coerceIn(0, 60)
+                bypassStatusText.text =
+                    "[$POWER_CLASS_SUPPLEMENTAL_DRAIN] 旁路电流校验中 (${quietSec}s/60s · 需 |I|<50mA & <0.25W · 电池 $tempStr · ZUI旁路=$vendorTag) · 暂门控 60Hz"
                 bypassStatusText.setTextColor(Color.parseColor("#81C784"))
             }
-            plugged != 0 -> {
-                bypassStatusText.text = "供电状态：外接充电中 (电池温度 $tempStr) · 开启系统旁路充电可降低机身发热"
+            plugged != 0 && activePowerClass == POWER_CLASS_SUPPLEMENTAL_DRAIN -> {
+                bypassStatusText.text =
+                    "[$POWER_CLASS_SUPPLEMENTAL_DRAIN] 外接供电补电放电态 (电池 $tempStr · ZUI旁路=$vendorTag) · Turbo 90Hz 已门控锁定 60Hz"
+                bypassStatusText.setTextColor(Color.parseColor("#FFD54F"))
+            }
+            plugged != 0 || status == BatteryManager.BATTERY_STATUS_CHARGING -> {
+                bypassStatusText.text =
+                    "供电状态：外接充电中 [$POWER_CLASS_CHARGING] (电池 $tempStr · ZUI旁路=$vendorTag) · 开启系统旁路充电满 60s 可解锁 BYPASS_ACTIVE 90Hz"
                 bypassStatusText.setTextColor(Color.parseColor("#4FC3F7"))
             }
             else -> {
-                bypassStatusText.text = "供电状态：电池模式 (电池温度 $tempStr) · 推荐 60Hz 丝滑稳帧 / Eco 续航甜点"
+                bypassStatusText.text =
+                    "供电状态：电池模式 [$POWER_CLASS_BATTERY] (电池 $tempStr) · 锁定 60Hz 稳帧 / Eco 50% (1520×952 SGSR v1)"
                 bypassStatusText.setTextColor(Color.parseColor("#FFB74D"))
             }
         }
     }
 
+    private fun pollThermalHeadroomIfDue(nowMs: Long): Float {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return Float.NaN
+        if (nowMs - lastThermalHeadroomPollMs < 2000L) return lastThermalHeadroom
+        lastThermalHeadroomPollMs = nowMs
+        val pm = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager ?: return lastThermalHeadroom
+        val hr = runCatching { pm.getThermalHeadroom(10) }.getOrDefault(Float.NaN)
+        if (!hr.isNaN() && hr in 0.0f..5.0f) {
+            lastThermalHeadroom = hr
+        }
+        return lastThermalHeadroom
+    }
+
+    // §8.2 Turbo auto-stepdown to 60Hz when drs < 50% for 3.0s or thermal_headroom >= 0.85
+    private fun evaluateTurboStepdownTo60Hz(
+        drsPct: Int,
+        thermalHeadroom: Float,
+        sampleMonoNs: Long
+    ): Boolean {
+        val spec = OPERATING_MODE_SPECS[MODE_BYPASS_TURBO]
+        if (drsPct in 1 until spec.stepdownDrsBelowPct) {
+            if (turboLowDrsStartMonoNs <= 0L || sampleMonoNs < turboLowDrsStartMonoNs) {
+                turboLowDrsStartMonoNs = sampleMonoNs
+                turboLowDrsSustainedSec = 0.0f
+            } else {
+                turboLowDrsSustainedSec =
+                    ((sampleMonoNs - turboLowDrsStartMonoNs).toDouble() / 1_000_000_000.0).toFloat()
+            }
+        } else if (drsPct >= spec.stepdownDrsBelowPct) {
+            turboLowDrsStartMonoNs = 0L
+            turboLowDrsSustainedSec = 0.0f
+        }
+        val lowDrsStepdown = turboLowDrsSustainedSec >= spec.stepdownDurationSec
+        val headroomStepdown = !thermalHeadroom.isNaN() &&
+            thermalHeadroom >= spec.stepdownHeadroomMax
+        return lowDrsStepdown || headroomStepdown
+    }
+
     private fun startMicroHudLoop() {
         val tick = object : Runnable {
             override fun run() {
+                val nowMs = SystemClock.uptimeMillis()
                 if (gameRunning || launcherOverlayVisible) {
-                    val nowMs = SystemClock.uptimeMillis()
                     if (nowMs - lastBattStickyPollMs >= 2000L) {
                         pollStickyBatteryBroadcast(triggerEmergencySave = false)
-                    } else if (gameRunning) {
+                    } else {
                         pushBatteryTelemetrySnapshot()
                     }
                     refreshByogPrewarmProgress()
                 }
+                var hudCols: List<String>? = null
                 if (gameRunning) {
+                    hudCols = nativeGetMicroHudStats().split('\t')
+                    val nativeBypass = (hudCols.getOrNull(10)?.toIntOrNull() ?: 0) == 1
+                    if (nativeBypass != nativeReportedBypassActive) {
+                        nativeReportedBypassActive = nativeBypass
+                        updateBypassStatusBadge(lastBattPlugged, lastBattStatus, lastBattTempDeciC)
+                        handleBypassTurboTransitionIfNeeded()
+                    }
                     nativeSetActualDisplayHz(currentActiveDisplayRefreshHz())
                     val effCap = nativeGetEffectiveTargetFps()
-                    if (effCap != lastGovernorEffCap) {
-                        lastGovernorEffCap = effCap
-                        applyPreferredDisplayRefreshRate(effCap)
+                    val hr = pollThermalHeadroomIfDue(nowMs)
+                    val hostStepdown = currentOperatingMode() == MODE_BYPASS_TURBO &&
+                        evaluateTurboStepdownTo60Hz(0, hr, SystemClock.elapsedRealtimeNanos())
+                    val governedCap = when {
+                        shouldGateTurbo90Hz() -> 60
+                        hostStepdown && (effCap <= 0 || effCap > 60) -> 60
+                        else -> effCap
+                    }
+                    turboStepdownTo60Active = currentOperatingMode() == MODE_BYPASS_TURBO &&
+                        (hostStepdown || effCap in 1..60)
+                    if (governedCap != lastGovernorEffCap) {
+                        lastGovernorEffCap = governedCap
+                        applyPreferredDisplayRefreshRate(governedCap)
                     }
                 }
                 if (::microHudView.isInitialized && microHudView.visibility == View.VISIBLE) {
-                    val cols = nativeGetMicroHudStats().split('\t')
+                    val cols = hudCols ?: nativeGetMicroHudStats().split('\t')
                     val fps = cols.getOrNull(0) ?: "0.0"
                     val p99 = cols.getOrNull(1) ?: "0.0"
                     val watt = cols.getOrNull(2) ?: "0.0"
@@ -1770,7 +2135,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                     val soc = cols.getOrNull(8) ?: "0"
                     val gpuBusy = cols.getOrNull(9) ?: "0"
                     val bypassFlag = cols.getOrNull(10)?.toIntOrNull() ?: 0
-                    val wattStr = if (bypassFlag == 1) "~${watt}W(旁路)" else "${watt}W"
+                    val wattStr = if (bypassFlag == 1 && lastVendorBypassSetting != 0) {
+                        "~${watt}W(BYPASS_ACTIVE)"
+                    } else {
+                        "${watt}W"
+                    }
                     val skinVal = skin.toFloatOrNull() ?: -1f
                     val skinStr = if (skinVal in 12.0f..65.0f) "机身${skin}°C" else "机身--°C"
                     val mode = microHudSpinner.selectedItemPosition
@@ -2336,10 +2705,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                     val tier = pos.coerceIn(0, 2)
                     refreshTierQuickButtons(tier)
                     if (!suppressTierCascadeSync && !suppressUiControlCallbacks && tier != lastSelectedPresetTier) {
-                        syncTierRelatedControls(tier)
-                        nativeSetQualityTier(tier)
-                        pushLiveUiConfig()
-                        if (gameRunning) persistPrefs()
+                        selectQualityTier(tier, fromUser = gameRunning)
                     }
                     lastSelectedPresetTier = tier
                 }
@@ -2635,9 +3001,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                 override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
                     val mode = pos.coerceIn(0, 2)
                     nativeSetGpuPowerMode(mode)
-                    if (suppressUiControlCallbacks) return
-                    pushDisplayAndUpscalerConfig()
-                    if (gameRunning) persistPrefs()
+                    if (suppressUiControlCallbacks || suppressTierCascadeSync) return
+                    selectQualityTier(mode, fromUser = gameRunning)
                 }
                 override fun onNothingSelected(p: AdapterView<*>?) {}
             }
@@ -2887,11 +3252,39 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         }
     }
 
+    private fun currentOperatingMode(): Int {
+        if (::gpuPowerSpinner.isInitialized) {
+            return gpuPowerSpinner.selectedItemPosition.coerceIn(0, 2)
+        }
+        if (::presetSpinner.isInitialized) {
+            return presetSpinner.selectedItemPosition.coerceIn(0, 2)
+        }
+        return MODE_ECO_BATTERY
+    }
+
+    private fun shouldGateTurbo90Hz(): Boolean {
+        if (currentOperatingMode() != MODE_BYPASS_TURBO) return false
+        if (isBypassActiveForTurbo()) return false
+        // Gate Turbo 90Hz unlock whenever BYPASS_ACTIVE is not verified (including L3 SOP runs).
+        return launchMaxFpsOverride < 0 || launchPowerSopTag.isNotEmpty()
+    }
+
     private fun resolveEffectiveTargetFps(): Int {
-        if (launchMaxFpsOverride >= 0) return launchMaxFpsOverride
-        if (!::targetFpsSpinner.isInitialized) return 60
-        val fpsIdx = targetFpsSpinner.selectedItemPosition.coerceIn(0, TARGET_FPS_VALUES.lastIndex)
-        return TARGET_FPS_VALUES[fpsIdx]
+        val rawFps = if (launchMaxFpsOverride >= 0) {
+            launchMaxFpsOverride
+        } else if (::targetFpsSpinner.isInitialized) {
+            val fpsIdx = targetFpsSpinner.selectedItemPosition.coerceIn(0, TARGET_FPS_VALUES.lastIndex)
+            TARGET_FPS_VALUES[fpsIdx]
+        } else {
+            OPERATING_MODE_SPECS[currentOperatingMode()].targetRefreshHz
+        }
+        if (shouldGateTurbo90Hz() && (rawFps == 0 || rawFps > 60)) {
+            return 60
+        }
+        if (currentOperatingMode() == MODE_BYPASS_TURBO && turboStepdownTo60Active && (rawFps == 0 || rawFps > 60)) {
+            return 60
+        }
+        return rawFps
     }
 
     @Suppress("DEPRECATION")
@@ -2912,6 +3305,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
 
     @Suppress("DEPRECATION")
     private fun applyPreferredDisplayRefreshRate(targetFps: Int) {
+        val effectiveFps = if (shouldGateTurbo90Hz() && (targetFps == 0 || targetFps > 60)) {
+            60
+        } else {
+            targetFps
+        }
         val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             display ?: windowManager.defaultDisplay
         } else {
@@ -2932,15 +3330,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                 }
             }.ifEmpty { modes.toList() }
 
-            val eco60Hz = (::gpuPowerSpinner.isInitialized && gpuPowerSpinner.selectedItemPosition == 0)
-            val bestMode = if (targetFps == 60 && !eco60Hz) {
-                nativeModes.minByOrNull { kotlin.math.abs(it.refreshRate - 120f) }
-                    ?: nativeModes.minByOrNull { kotlin.math.abs(it.refreshRate - 60f) }
-            } else if (targetFps == 60) {
-                nativeModes.minByOrNull { kotlin.math.abs(it.refreshRate - 60f) }
-            } else if (targetFps > 0) {
-                val want = targetFps.toFloat()
-                nativeModes.minByOrNull { kotlin.math.abs(it.refreshRate - want) }
+            val modeSpec = OPERATING_MODE_SPECS[currentOperatingMode()]
+            val wantHz = if (effectiveFps > 0) {
+                effectiveFps.toFloat()
+            } else {
+                modeSpec.targetRefreshHz.toFloat()
+            }
+            val bestMode = if (effectiveFps > 0) {
+                nativeModes.firstOrNull { mode -> kotlin.math.abs(mode.refreshRate - wantHz) < 0.5f }
+                    ?: nativeModes.firstOrNull { mode -> kotlin.math.abs(mode.refreshRate - 60f) < 0.5f }
+                    ?: nativeModes.minByOrNull { kotlin.math.abs(it.refreshRate - wantHz) }
             } else {
                 nativeModes.maxByOrNull { it.refreshRate }
             }
@@ -2957,24 +3356,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         if (::surfaceView.isInitialized) {
             val surf = surfaceView.holder.surface
             if (surf != null && surf.isValid) {
-                val eco60Hz = (::gpuPowerSpinner.isInitialized && gpuPowerSpinner.selectedItemPosition == 0)
-                val rateHz = if (targetFps == 60 && !eco60Hz) {
-                    120f
-                } else if (targetFps > 0) {
-                    targetFps.toFloat()
-                } else {
-                    0f
-                }
+                val rateHz = if (effectiveFps > 0) effectiveFps.toFloat() else 0f
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    val strategy = if (eco60Hz) {
-                        Surface.CHANGE_FRAME_RATE_ALWAYS
-                    } else {
-                        Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS
-                    }
                     surf.setFrameRate(
                         rateHz,
                         Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
-                        strategy
+                        Surface.CHANGE_FRAME_RATE_ALWAYS
                     )
                 } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     surf.setFrameRate(rateHz, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
@@ -2996,24 +3383,46 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         }
     }
 
+    // Bind UI controls strictly to §8.2 3-tier operating modes:
+    //   0 (Eco):      50% (1520x952) + SGSR v1 + Heap[2]+FDM + 8x AF  + Shadow=1 + 60Hz
+    //   1 (Balanced): 56% (1702x1066) + SGSR v2 + Type[9]+FDM + 16x AF + Shadow=2 + 60Hz
+    //   2 (Turbo):    BYPASS_ACTIVE + 90Hz + SGSR v2 + 16x AF + 2048^2 Shadow=3 + stepdown 60Hz
     private fun syncTierRelatedControls(tier: Int) {
         if (!::scalePresetSpinner.isInitialized || !::upscalerSpinner.isInitialized) return
-        if (launchScalePresetOverride < 0) {
-            val targetScale = when (tier) {
-                1 -> 2 // 75% (2280x1428)
-                2 -> 3 // 100% (3040x1904)
-                else -> 1 // Sweet-Spot 63%-70% DRS base
+        val clampedTier = tier.coerceIn(0, 2)
+        val spec = OPERATING_MODE_SPECS[clampedTier]
+        val prevSuppressUi = suppressUiControlCallbacks
+        suppressUiControlCallbacks = true
+        try {
+            if (::gpuPowerSpinner.isInitialized && gpuPowerSpinner.selectedItemPosition != clampedTier) {
+                gpuPowerSpinner.setSelection(clampedTier)
             }
-            if (scalePresetSpinner.selectedItemPosition != targetScale) {
-                scalePresetSpinner.setSelection(targetScale)
+            if (launchScalePresetOverride < 0 && scalePresetSpinner.selectedItemPosition != spec.scalePresetIdx) {
+                scalePresetSpinner.setSelection(spec.scalePresetIdx)
             }
+            if (launchUpscalerOverride < 0 && upscalerSpinner.selectedItemPosition != spec.upscalerIdx) {
+                upscalerSpinner.setSelection(spec.upscalerIdx)
+            }
+            if (::shadowSpinner.isInitialized && shadowSpinner.selectedItemPosition != spec.shadowFilterIdx) {
+                shadowSpinner.setSelection(spec.shadowFilterIdx)
+            }
+            if (launchMaxFpsOverride < 0 && ::targetFpsSpinner.isInitialized) {
+                val desiredHz = if (spec.requiresBypassActive && !isBypassActiveForTurbo()) {
+                    60
+                } else {
+                    spec.targetRefreshHz
+                }
+                val fpsIdx = TARGET_FPS_VALUES.indexOf(desiredHz).takeIf { it >= 0 } ?: 0
+                if (targetFpsSpinner.selectedItemPosition != fpsIdx) {
+                    targetFpsSpinner.setSelection(fpsIdx)
+                }
+            }
+        } finally {
+            suppressUiControlCallbacks = prevSuppressUi
         }
-        val targetUpscaler = if (tier == 0) 1 else 3 // Tier 0: zero-lag SGSR v1; Tier 1/2: SGSR v2
-        if (launchUpscalerOverride < 0 && upscalerSpinner.selectedItemPosition != targetUpscaler) {
-            upscalerSpinner.setSelection(targetUpscaler)
-        }
-        if (launchMaxFpsOverride < 0 && ::targetFpsSpinner.isInitialized && targetFpsSpinner.selectedItemPosition != 0) {
-            targetFpsSpinner.setSelection(0) // 60 FPS lock
+        if (spec.requiresBypassActive && !isBypassActiveForTurbo() && ::statusText.isInitialized) {
+            statusText.text =
+                "Turbo 90Hz 需 BYPASS_ACTIVE（ZUI 旁路开启 + 60s |I_batt|<50mA & <0.25W），当前已门控 60Hz"
         }
     }
 
@@ -3021,17 +3430,83 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         val clamped = tier.coerceIn(0, 2)
         suppressTierCascadeSync = true
         lastSelectedPresetTier = clamped
-        if (::presetSpinner.isInitialized && presetSpinner.selectedItemPosition != clamped) {
-            presetSpinner.setSelection(clamped)
+        try {
+            if (::presetSpinner.isInitialized && presetSpinner.selectedItemPosition != clamped) {
+                presetSpinner.setSelection(clamped)
+            }
+            syncTierRelatedControls(clamped)
+        } finally {
+            suppressTierCascadeSync = false
         }
-        syncTierRelatedControls(clamped)
-        suppressTierCascadeSync = false
         refreshTierQuickButtons(clamped)
         nativeSetQualityTier(clamped)
+        nativeSetGpuPowerMode(clamped)
         pushLiveUiConfig()
         if (fromUser) {
             persistPrefs()
         }
+    }
+
+    private fun hasEnvKey(envSpec: String, key: String): Boolean {
+        if (envSpec.isEmpty()) return false
+        return Regex("""(?:^|[;,\n])\s*${Regex.escape(key)}\s*=""").containsMatchIn(envSpec)
+    }
+
+    private fun buildTierNativeEnvParts(activeTier: Int): List<String> {
+        val clampedTier = activeTier.coerceIn(0, 2)
+        val spec = OPERATING_MODE_SPECS[clampedTier]
+        val out = mutableListOf<String>()
+        if (!hasEnvKey(launchDxvkEnvOverride, "GTA4_OPERATING_MODE")) {
+            out.add("GTA4_OPERATING_MODE=${spec.modeIdKey}")
+        }
+        if (launchScalePresetOverride < 0) {
+            if (!hasEnvKey(launchDxvkEnvOverride, "GTA4_3D_SCALE_PRESET")) {
+                out.add("GTA4_3D_SCALE_PRESET=${spec.scalePresetIdx}")
+            }
+            // Eco locks 50% (1520x952 -> Heap[2]+FDM) and Balanced locks 56% (1702x1066 -> Type[9]+FDM);
+            // Turbo leaves GTA4_3D_SCALE dynamic so DRS < 50% for 3.0s can trigger 90Hz->60Hz stepdown.
+            if (clampedTier != MODE_BYPASS_TURBO && !hasEnvKey(launchDxvkEnvOverride, "GTA4_3D_SCALE")) {
+                out.add("GTA4_3D_SCALE=${spec.scalePct}")
+            }
+        }
+        if (launchUpscalerOverride < 0 && !hasEnvKey(launchDxvkEnvOverride, "GTA4_UPSCALER")) {
+            out.add("GTA4_UPSCALER=${spec.upscalerEnv}")
+        }
+        if (!hasEnvKey(launchDxvkEnvOverride, "GTA4_MAX_AF")) {
+            out.add("GTA4_MAX_AF=${spec.maxAnisotropy}")
+        }
+        if (!hasEnvKey(launchDxvkEnvOverride, "GTA4_D3D9_MAX_AF")) {
+            out.add("GTA4_D3D9_MAX_AF=${spec.maxAnisotropy}")
+        }
+        if (!hasEnvKey(launchDxvkEnvOverride, "GTA4_D3D9_TBDR_POLICY")) {
+            out.add("GTA4_D3D9_TBDR_POLICY=${spec.tbdrMemoryPolicy}")
+        }
+        if (!hasEnvKey(launchDxvkEnvOverride, "GTA4_D3D9_SHADOW_QUALITY")) {
+            out.add("GTA4_D3D9_SHADOW_QUALITY=${spec.shadowQuality}")
+        }
+        if (!hasEnvKey(launchDxvkEnvOverride, "GTA4_D3D9_SHADOW_MAP_RES")) {
+            out.add("GTA4_D3D9_SHADOW_MAP_RES=${spec.shadowMapRes}")
+        }
+        if (!hasEnvKey(launchDxvkEnvOverride, "GTA4_HIGH_RES_SHADOWS")) {
+            if (spec.shadowQuality >= 3) {
+                out.add("GTA4_HIGH_RES_SHADOWS=1")
+            } else if (spec.shadowQuality <= 1) {
+                out.add("GTA4_HIGH_RES_SHADOWS=0")
+            }
+        }
+        if (!hasEnvKey(launchDxvkEnvOverride, "GTA4_SCHED_STEPDOWN_DRS_PCT")) {
+            out.add("GTA4_SCHED_STEPDOWN_DRS_PCT=${spec.stepdownDrsBelowPct}")
+        }
+        if (!hasEnvKey(launchDxvkEnvOverride, "GTA4_SCHED_STEPDOWN_DRS_SECS")) {
+            out.add(String.format(Locale.US, "GTA4_SCHED_STEPDOWN_DRS_SECS=%.1f", spec.stepdownDurationSec))
+        }
+        if (!hasEnvKey(launchDxvkEnvOverride, "GTA4_SCHED_STEPDOWN_HEADROOM")) {
+            out.add(String.format(Locale.US, "GTA4_SCHED_STEPDOWN_HEADROOM=%.2f", spec.stepdownHeadroomMax))
+        }
+        if (!hasEnvKey(launchDxvkEnvOverride, "GTA4_SCHED_VENDOR_BYPASS")) {
+            out.add("GTA4_SCHED_VENDOR_BYPASS=${readVendorBypassChargingSetting()}")
+        }
+        return out
     }
 
     private fun pushDisplayAndUpscalerConfig() {
@@ -3211,6 +3686,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             putExtra(EpisodeSwitchActivity.EXTRA_USERDATA_PROFILE, userdataProfile)
             putExtra(EpisodeSwitchActivity.EXTRA_GAME_DIR, currentGameDir)
             putExtra(EpisodeSwitchActivity.EXTRA_GAME_DIR_CAMEL, currentGameDir)
+            if (::presetSpinner.isInitialized) {
+                putExtra("preset", presetSpinner.selectedItemPosition.coerceIn(0, 2))
+            }
+            if (::gpuPowerSpinner.isInitialized) {
+                putExtra("gpu_power_mode", gpuPowerSpinner.selectedItemPosition.coerceIn(0, 2))
+            }
             if (autoLaunchAfterSwitch) {
                 putExtra("autoLaunch", true)
             }
@@ -3396,6 +3877,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         if (launchDxvkEnvOverride.isNotEmpty()) {
             effectiveEnvParts.add(launchDxvkEnvOverride)
         }
+        val activeTier = currentOperatingMode()
+        effectiveEnvParts.addAll(buildTierNativeEnvParts(activeTier))
         if (!launchDxvkEnvOverride.contains("GTA4_BACKEND=", ignoreCase = true)) {
             effectiveEnvParts.add("GTA4_BACKEND=${if (useDxvk) "dxvk" else "vulkan"}")
         }
@@ -3408,6 +3891,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         val effectiveDxvkEnv = effectiveEnvParts.joinToString(";")
 
         nativeSetQualityTier(presetSpinner.selectedItemPosition.coerceIn(0, 2))
+        nativeSetGpuPowerMode(activeTier)
         pushLiveUiConfig()
         syncInputProfileToNative()
         launcherOverlayVisible = false
@@ -3423,6 +3907,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             pushDisplayAndUpscalerConfig()
             nativeSetDxvkConfigOverride(launchDxvkOverride)
             nativeSetDxvkEnv(effectiveDxvkEnv)
+            val effectiveStartMaxFps = if (shouldGateTurbo90Hz()) -1 else launchMaxFpsOverride
             val started = nativeStartGame(
                 currentGameDir,
                 filesDir.absolutePath,
@@ -3430,7 +3915,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                 presetSpinner.selectedItemPosition,
                 0,
                 effectiveBench,
-                launchMaxFpsOverride
+                effectiveStartMaxFps
             )
             if (started) {
                 gameRunning = true
@@ -4093,14 +4578,66 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                     "episode=${EpisodeSwitchActivity.episodeIndexToCode(selectedEpisode)}($selectedEpisode) profile=$userdataProfile"
             )
         }
-        if (launchIntent.hasExtra("preset")) {
+        launchScalePresetOverride = when {
+            launchIntent.hasExtra("scale_preset") -> launchIntent.getIntExtra("scale_preset", -1)
+            launchIntent.hasExtra("scalePreset") -> launchIntent.getIntExtra("scalePreset", -1)
+            else -> -1
+        }
+        launchUpscalerOverride = when {
+            launchIntent.hasExtra("upscaler_mode") -> launchIntent.getIntExtra("upscaler_mode", -1)
+            launchIntent.hasExtra("upscalerMode") -> launchIntent.getIntExtra("upscalerMode", -1)
+            else -> -1
+        }
+        launchMaxFpsOverride = when {
+            launchIntent.hasExtra("maxFps") -> launchIntent.getIntExtra("maxFps", -1)
+            launchIntent.hasExtra("fps") -> launchIntent.getIntExtra("fps", -1)
+            else -> -1
+        }
+        launchPowerSopTag = launchIntent.getStringExtra("power_sop_tag")?.trim().orEmpty()
+        launchPowerSopWarmupS = launchIntent.getIntExtra("power_sop_warmup_s", -1)
+        launchPowerSopCaptureS = launchIntent.getIntExtra("power_sop_capture_s", -1)
+
+        val hasPresetExtra = launchIntent.hasExtra("preset")
+        val hasPowerModeExtra = launchIntent.hasExtra("gpu_power_mode") || launchIntent.hasExtra("gpuPowerMode")
+        if (hasPresetExtra) {
             val reqTier = launchIntent.getIntExtra("preset", 0).coerceIn(0, 2)
             suppressTierCascadeSync = true
-            presetSpinner.setSelection(reqTier)
-            refreshTierQuickButtons(reqTier)
-            syncTierRelatedControls(reqTier)
-            suppressTierCascadeSync = false
+            try {
+                presetSpinner.setSelection(reqTier)
+                lastSelectedPresetTier = reqTier
+                refreshTierQuickButtons(reqTier)
+                syncTierRelatedControls(reqTier)
+            } finally {
+                suppressTierCascadeSync = false
+            }
             nativeSetQualityTier(reqTier)
+            if (!hasPowerModeExtra) {
+                nativeSetGpuPowerMode(reqTier)
+            }
+        }
+        if (hasPowerModeExtra) {
+            val rawMode = if (launchIntent.hasExtra("gpu_power_mode")) {
+                launchIntent.getIntExtra("gpu_power_mode", 0)
+            } else {
+                launchIntent.getIntExtra("gpuPowerMode", 0)
+            }
+            val reqMode = rawMode.coerceIn(0, GPU_POWER_LABELS.size - 1)
+            suppressTierCascadeSync = true
+            try {
+                gpuPowerSpinner.setSelection(reqMode)
+                if (!hasPresetExtra) {
+                    presetSpinner.setSelection(reqMode)
+                    lastSelectedPresetTier = reqMode
+                    refreshTierQuickButtons(reqMode)
+                    syncTierRelatedControls(reqMode)
+                }
+            } finally {
+                suppressTierCascadeSync = false
+            }
+            if (!hasPresetExtra) {
+                nativeSetQualityTier(reqMode)
+            }
+            nativeSetGpuPowerMode(reqMode)
         }
         launchBackendOverride = when {
             launchIntent.hasExtra("backend") -> {
@@ -4124,18 +4661,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         if (launchBackendOverride in 0..1 && ::backendSpinner.isInitialized) {
             backendSpinner.setSelection(launchBackendOverride)
         }
-        launchScalePresetOverride = when {
-            launchIntent.hasExtra("scale_preset") -> launchIntent.getIntExtra("scale_preset", -1)
-            launchIntent.hasExtra("scalePreset") -> launchIntent.getIntExtra("scalePreset", -1)
-            else -> -1
-        }
         if (launchScalePresetOverride in 0..3 && ::scalePresetSpinner.isInitialized) {
             scalePresetSpinner.setSelection(launchScalePresetOverride)
-        }
-        launchUpscalerOverride = when {
-            launchIntent.hasExtra("upscaler_mode") -> launchIntent.getIntExtra("upscaler_mode", -1)
-            launchIntent.hasExtra("upscalerMode") -> launchIntent.getIntExtra("upscalerMode", -1)
-            else -> -1
         }
         if (launchUpscalerOverride in 0..3 && ::upscalerSpinner.isInitialized) {
             upscalerSpinner.setSelection(launchUpscalerOverride)
@@ -4143,22 +4670,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         if (launchIntent.hasExtra("target_fps_idx")) {
             targetFpsSpinner.setSelection(launchIntent.getIntExtra("target_fps_idx", 0).coerceIn(0, TARGET_FPS_LABELS.lastIndex))
         }
-        if (launchIntent.hasExtra("gpu_power_mode")) {
-            gpuPowerSpinner.setSelection(launchIntent.getIntExtra("gpu_power_mode", 1).coerceIn(0, GPU_POWER_LABELS.size - 1))
-        } else if (launchIntent.hasExtra("gpuPowerMode")) {
-            gpuPowerSpinner.setSelection(launchIntent.getIntExtra("gpuPowerMode", 1).coerceIn(0, GPU_POWER_LABELS.size - 1))
-        }
         if (launchIntent.hasExtra("microHud")) {
             microHudSpinner.setSelection(launchIntent.getIntExtra("microHud", 1).coerceIn(0, 2))
         }
         launchBenchmarkMode = launchIntent.getBooleanExtra("benchmark", false)
-        launchMaxFpsOverride = when {
-            launchIntent.hasExtra("maxFps") -> launchIntent.getIntExtra("maxFps", -1)
-            launchIntent.hasExtra("fps") -> launchIntent.getIntExtra("fps", -1)
-            else -> -1
-        }
         if (launchMaxFpsOverride >= 0) {
-            val fpsIdxMatch = TARGET_FPS_VALUES.indexOf(launchMaxFpsOverride)
+            val effFpsForSpinner = if (shouldGateTurbo90Hz() && launchMaxFpsOverride > 60) 60 else launchMaxFpsOverride
+            val fpsIdxMatch = TARGET_FPS_VALUES.indexOf(effFpsForSpinner)
             if (fpsIdxMatch >= 0) targetFpsSpinner.setSelection(fpsIdxMatch)
         }
         launchDxvkOverride = launchIntent.getStringExtra("dxvkConfig")?.trim().orEmpty()
@@ -4187,9 +4705,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                 }
             }
         }
-        launchPowerSopTag = launchIntent.getStringExtra("power_sop_tag")?.trim().orEmpty()
-        launchPowerSopWarmupS = launchIntent.getIntExtra("power_sop_warmup_s", -1)
-        launchPowerSopCaptureS = launchIntent.getIntExtra("power_sop_capture_s", -1)
         if (launchPowerSopTag.isNotEmpty() || launchPowerSopWarmupS > 0 || launchPowerSopCaptureS > 0) {
             val warmupS = if (launchPowerSopWarmupS > 0) launchPowerSopWarmupS else 900
             val captureS = if (launchPowerSopCaptureS > 0) launchPowerSopCaptureS else 900
@@ -4254,28 +4769,32 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
     }
 
     private fun persistPrefs() {
-        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().apply {
-            putInt("episode", selectedEpisode)
-            putString("gameDir", currentGameDir)
-            putInt("preset", presetSpinner.selectedItemPosition)
-            putInt("targetFpsIdx", targetFpsSpinner.selectedItemPosition)
-            putInt("scalePreset", scalePresetSpinner.selectedItemPosition)
-            putInt("upscaler", upscalerSpinner.selectedItemPosition)
-            putInt("aaMode", aaSpinner.selectedItemPosition)
-            putInt("shadowFilter", shadowSpinner.selectedItemPosition)
-            putInt("uiScale", uiScaleSpinner.selectedItemPosition)
-            putInt("glyphMode", glyphModeSpinner.selectedItemPosition)
-            putInt("microHud", microHudSpinner.selectedItemPosition)
-            putBoolean("swapAbxy", swapAbxyCheck.isChecked)
-            putBoolean("pillBackdrop", pillBackdropCheck.isChecked)
-            putBoolean("gyroEnabled", gyroCheck.isChecked)
-            putInt("gyroSensProgress", gyroSensSeek.progress)
-            putBoolean("touchShortcuts", touchShortcutsCheck.isChecked)
-            putBoolean("rumbleEnabled", rumbleCheck.isChecked)
-            putBoolean("skipIntro", skipIntroCheck.isChecked)
-            putInt("backendMode", backendSpinner.selectedItemPosition)
-            putInt("gpuPowerMode", gpuPowerSpinner.selectedItemPosition)
-            apply()
+        // QA isolation (D-E4 qa_ro): NEVER mutate player SharedPreferences or vault prefs under userdata_profile=qa.
+        if (userdataProfile != UserDataVault.PROFILE_PLAYER) return
+        if (userdataProfile == UserDataVault.PROFILE_PLAYER) {
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().apply {
+                putInt("episode", selectedEpisode)
+                putString("gameDir", currentGameDir)
+                putInt("preset", presetSpinner.selectedItemPosition)
+                putInt("targetFpsIdx", targetFpsSpinner.selectedItemPosition)
+                putInt("scalePreset", scalePresetSpinner.selectedItemPosition)
+                putInt("upscaler", upscalerSpinner.selectedItemPosition)
+                putInt("aaMode", aaSpinner.selectedItemPosition)
+                putInt("shadowFilter", shadowSpinner.selectedItemPosition)
+                putInt("uiScale", uiScaleSpinner.selectedItemPosition)
+                putInt("glyphMode", glyphModeSpinner.selectedItemPosition)
+                putInt("microHud", microHudSpinner.selectedItemPosition)
+                putBoolean("swapAbxy", swapAbxyCheck.isChecked)
+                putBoolean("pillBackdrop", pillBackdropCheck.isChecked)
+                putBoolean("gyroEnabled", gyroCheck.isChecked)
+                putInt("gyroSensProgress", gyroSensSeek.progress)
+                putBoolean("touchShortcuts", touchShortcutsCheck.isChecked)
+                putBoolean("rumbleEnabled", rumbleCheck.isChecked)
+                putBoolean("skipIntro", skipIntroCheck.isChecked)
+                putInt("backendMode", backendSpinner.selectedItemPosition)
+                putInt("gpuPowerMode", gpuPowerSpinner.selectedItemPosition)
+                apply()
+            }
         }
         if (userdataProfile == UserDataVault.PROFILE_PLAYER && !needsAllFilesAccess(currentGameDir)) {
             UserDataVault.exportPrefsToVault(
@@ -4295,50 +4814,66 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             currentGameDir = savedDir
         }
         gameDirText.text = currentGameDir
-        val y700Capable = isHighRefreshY700OrCapable()
-        val defPowerIdx = if (y700Capable) 1 else 0
+        val defPowerIdx = MODE_ECO_BATTERY
         suppressTierCascadeSync = true
         suppressUiControlCallbacks = true
         try {
-            if (!p.getBoolean("migrated_m1_tier0_sweetspot_v1", false)) {
-                presetSpinner.setSelection(0) // Default Tier 0: Sweet-Spot
-                refreshTierQuickButtons(0)
-                targetFpsSpinner.setSelection(0) // Default locked 60 Hz
-                scalePresetSpinner.setSelection(1) // Sweet-Spot 63%-70% DRS base
-                upscalerSpinner.setSelection(1) // Default zero-lag SGSR v1 in Tier 0
-                p.edit()
-                    .putInt("preset", 0)
-                    .putInt("targetFpsIdx", 0)
-                    .putInt("scalePreset", 1)
-                    .putInt("upscaler", 1)
-                    .putInt("gpuPowerMode", defPowerIdx)
-                    .putBoolean("migrated_y700_60hz_v2", true)
-                    .putBoolean("migrated_y700_vk_scale0", true)
-                    .putBoolean("migrated_upscaler_enum_v2", true)
-                    .putBoolean("migrated_m1_tier0_sweetspot_v1", true)
-                    .putBoolean("migrated_tier0_sgsr1_120hz_v1", true)
-                    .commit()
+            if (!p.getBoolean("migrated_phaseE_y700_tiers_v1", false)) {
+                presetSpinner.setSelection(MODE_ECO_BATTERY) // Default Tier 0: Eco 50% (1520x952)
+                refreshTierQuickButtons(MODE_ECO_BATTERY)
+                targetFpsSpinner.setSelection(0) // Locked 60 Hz
+                scalePresetSpinner.setSelection(OPERATING_MODE_SPECS[MODE_ECO_BATTERY].scalePresetIdx)
+                upscalerSpinner.setSelection(OPERATING_MODE_SPECS[MODE_ECO_BATTERY].upscalerIdx)
+                if (userdataProfile == UserDataVault.PROFILE_PLAYER) {
+                    p.edit()
+                        .putInt("preset", MODE_ECO_BATTERY)
+                        .putInt("targetFpsIdx", 0)
+                        .putInt("scalePreset", OPERATING_MODE_SPECS[MODE_ECO_BATTERY].scalePresetIdx)
+                        .putInt("upscaler", OPERATING_MODE_SPECS[MODE_ECO_BATTERY].upscalerIdx)
+                        .putInt("gpuPowerMode", defPowerIdx)
+                        .putBoolean("migrated_y700_60hz_v2", true)
+                        .putBoolean("migrated_y700_vk_scale0", true)
+                        .putBoolean("migrated_upscaler_enum_v2", true)
+                        .putBoolean("migrated_m1_tier0_sweetspot_v1", true)
+                        .putBoolean("migrated_tier0_sgsr1_120hz_v1", true)
+                        .putBoolean("migrated_phaseE_y700_tiers_v1", true)
+                        .commit()
+                }
             } else {
-                val savedPreset = p.getInt("preset", 0).coerceIn(0, 2)
+                val savedPreset = p.getInt("preset", MODE_ECO_BATTERY).coerceIn(0, 2)
                 presetSpinner.setSelection(savedPreset)
                 refreshTierQuickButtons(savedPreset)
-                targetFpsSpinner.setSelection(p.getInt("targetFpsIdx", 0).coerceIn(0, TARGET_FPS_LABELS.lastIndex))
-                scalePresetSpinner.setSelection(p.getInt("scalePreset", 1).coerceIn(0, SCALE_PRESET_LABELS.lastIndex))
-                var savedUpscaler = p.getInt("upscaler", if (savedPreset == 0) 1 else 3).coerceIn(0, UPSCALER_LABELS.lastIndex)
+                val tierSpec = OPERATING_MODE_SPECS[savedPreset]
+                val savedFpsIdx = p.getInt("targetFpsIdx", 0).coerceIn(0, TARGET_FPS_LABELS.lastIndex)
+                val gatedFpsIdx = if (tierSpec.requiresBypassActive && !isBypassActiveForTurbo() && savedFpsIdx > 0) {
+                    0
+                } else {
+                    savedFpsIdx
+                }
+                targetFpsSpinner.setSelection(gatedFpsIdx)
+                scalePresetSpinner.setSelection(
+                    p.getInt("scalePreset", tierSpec.scalePresetIdx).coerceIn(0, SCALE_PRESET_LABELS.lastIndex)
+                )
+                var savedUpscaler = p.getInt("upscaler", tierSpec.upscalerIdx).coerceIn(0, UPSCALER_LABELS.lastIndex)
                 if (!p.getBoolean("migrated_tier0_sgsr1_120hz_v1", false)) {
-                    if (savedPreset == 0 && savedUpscaler == 3) {
+                    if (savedPreset == MODE_ECO_BATTERY && savedUpscaler == 3) {
                         savedUpscaler = 1 // Upgrade Tier 0 default from temporal SGSR v2 to zero-lag SGSR v1
                     }
-                    p.edit()
-                        .putInt("upscaler", savedUpscaler)
-                        .putBoolean("migrated_tier0_sgsr1_120hz_v1", true)
-                        .commit()
+                    if (userdataProfile == UserDataVault.PROFILE_PLAYER) {
+                        p.edit()
+                            .putInt("upscaler", savedUpscaler)
+                            .putBoolean("migrated_tier0_sgsr1_120hz_v1", true)
+                            .commit()
+                    }
                 }
                 upscalerSpinner.setSelection(savedUpscaler)
             }
             lastSelectedPresetTier = presetSpinner.selectedItemPosition.coerceIn(0, 2)
+            val activeSpec = OPERATING_MODE_SPECS[lastSelectedPresetTier]
             aaSpinner.setSelection(p.getInt("aaMode", 1).coerceIn(0, AA_LABELS.lastIndex))
-            shadowSpinner.setSelection(p.getInt("shadowFilter", 1).coerceIn(0, SHADOW_LABELS.lastIndex))
+            shadowSpinner.setSelection(
+                p.getInt("shadowFilter", activeSpec.shadowFilterIdx).coerceIn(0, SHADOW_LABELS.lastIndex)
+            )
             uiScaleSpinner.setSelection(p.getInt("uiScale", 0).coerceIn(0, UI_SCALE_LABELS.lastIndex))
             glyphModeSpinner.setSelection(p.getInt("glyphMode", 2).coerceIn(0, GLYPH_MODE_LABELS.lastIndex))
             microHudSpinner.setSelection(p.getInt("microHud", 1).coerceIn(0, MICRO_HUD_LABELS.lastIndex))
@@ -4367,11 +4902,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             skipIntroCheck.isChecked = p.getBoolean("skipIntro", true)
             if (!p.getBoolean("migrated_y700_native_backend_v1", false)) {
                 backendSpinner.setSelection(0) // Default System Adreno Vulkan + Native Backend
-                p.edit().putInt("backendMode", 0).putBoolean("migrated_y700_native_backend_v1", true).commit()
+                if (userdataProfile == UserDataVault.PROFILE_PLAYER) {
+                    p.edit().putInt("backendMode", 0).putBoolean("migrated_y700_native_backend_v1", true).commit()
+                }
             } else {
                 backendSpinner.setSelection(p.getInt("backendMode", 0).coerceIn(0, BACKEND_LABELS.lastIndex))
             }
-            gpuPowerSpinner.setSelection(p.getInt("gpuPowerMode", defPowerIdx).coerceIn(0, GPU_POWER_LABELS.lastIndex))
+            val savedPowerMode = if (!p.getBoolean("migrated_phaseE_y700_tiers_v1", false)) {
+                defPowerIdx
+            } else {
+                p.getInt("gpuPowerMode", lastSelectedPresetTier)
+            }
+            gpuPowerSpinner.setSelection(savedPowerMode.coerceIn(0, GPU_POWER_LABELS.lastIndex))
         } finally {
             suppressTierCascadeSync = false
             suppressUiControlCallbacks = false
