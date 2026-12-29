@@ -7167,12 +7167,33 @@ static inline bool is_pause_menu_overlay_active() {
     return false;
 }
 
+static inline int get_vk_exp_stagger_mask() {
+    static std::atomic<int> s_mask{-1};
+    int m = s_mask.load(std::memory_order_acquire);
+    if (__builtin_expect(m < 0, 0)) {
+        int parsed = 0;
+        if (const char *v = std::getenv("GTA4_EXP_STAGGER_MASK")) {
+            if (v[0]) {
+                int p = std::atoi(v);
+                if (p > 0) parsed = p & 7;
+            }
+        }
+        s_mask.store(parsed, std::memory_order_release);
+        m = parsed;
+    }
+    return m;
+}
+
 static inline bool should_skip_reflection_frame() {
     if (g_active_render_phase != GTA4_RP_REFLECTION || !g_refl_has_valid_frame) {
         return false;
     }
     if (is_pause_menu_overlay_active()) {
         return true;
+    }
+    /* When E02 bit0 skips CRenderPhaseReflection at RAGE BuildDrawList level, avoid double-skipping here. */
+    if ((get_vk_exp_stagger_mask() & 1) != 0) {
+        return false;
     }
     if (g_enc_drs_tier == 0) {
         const int therm = g_vk_thermal_stage.load(std::memory_order_relaxed);

@@ -141,6 +141,23 @@ void gta4_hook_rp_water_refl(CPU *c);
 void gta4_hook_rp_water_surf(CPU *c);
 void gta4_register_m1_rage_hooks(void);
 
+/* Experimental E02 RAGE Staggered Rendering (GTA4_EXP_STAGGER_MASK=0..7) */
+typedef struct {
+    int   valid;
+    float sx;
+    float sy;
+    float ox;
+    float oy;
+    float sun[3];
+    float m_light[16];
+} gta4_exp_csm_prev_cascade_t;
+
+int gta4_exp_get_stagger_mask(void);
+int gta4_exp_csm_patch_skipped_cascade(float enc_sx4[4], float enc_sy4[4],
+                                       float enc_ox4[4], float enc_oy4[4],
+                                       const float m_cur16[16], const float sun_cur3[3],
+                                       int skip_k, const gta4_exp_csm_prev_cascade_t *prev);
+
 /* Milestone 2 pointerless native touch UI hooks */
 void gta4_hook_suppress_pc_cursor(CPU *c);
 void gta4_register_m2_hooks(void);
