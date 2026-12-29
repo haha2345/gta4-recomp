@@ -202,6 +202,30 @@ typedef struct VkPhysicalDeviceMaintenance5FeaturesKHR {
 } VkPhysicalDeviceMaintenance5FeaturesKHR;
 #endif
 
+/* E03: Android 16 low-latency FIFO_LATEST_READY present mode (KHR & EXT share enum/sType 1000361000) */
+#ifndef VK_KHR_present_mode_fifo_latest_ready
+#define VK_KHR_present_mode_fifo_latest_ready 1
+#define VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME "VK_KHR_present_mode_fifo_latest_ready"
+#define VK_PRESENT_MODE_FIFO_LATEST_READY_KHR (static_cast<VkPresentModeKHR>(1000361000))
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_MODE_FIFO_LATEST_READY_FEATURES_KHR (static_cast<VkStructureType>(1000361000))
+typedef struct VkPhysicalDevicePresentModeFifoLatestReadyFeaturesKHR {
+    VkStructureType sType;
+    void           *pNext;
+    VkBool32        presentModeFifoLatestReady;
+} VkPhysicalDevicePresentModeFifoLatestReadyFeaturesKHR;
+#endif
+#ifndef VK_EXT_present_mode_fifo_latest_ready
+#define VK_EXT_present_mode_fifo_latest_ready 1
+#define VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME "VK_EXT_present_mode_fifo_latest_ready"
+#define VK_PRESENT_MODE_FIFO_LATEST_READY_EXT (static_cast<VkPresentModeKHR>(1000361000))
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_MODE_FIFO_LATEST_READY_FEATURES_EXT (static_cast<VkStructureType>(1000361000))
+typedef struct VkPhysicalDevicePresentModeFifoLatestReadyFeaturesEXT {
+    VkStructureType sType;
+    void           *pNext;
+    VkBool32        presentModeFifoLatestReady;
+} VkPhysicalDevicePresentModeFifoLatestReadyFeaturesEXT;
+#endif
+
 #ifndef VK_EXT_validation_features
 #define VK_EXT_validation_features 1
 #define VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME "VK_EXT_validation_features"
@@ -599,6 +623,7 @@ struct VkAdrenoSwapchain {
     VkExtent2D                    physical_extent  = {0u, 0u}; /* physical swapchain image extent (1904x3040 when 90/270) */
     VkSurfaceTransformFlagBitsKHR pre_transform    = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     uint8_t                       pre_rot_mode     = 0u;       /* 0=id, 1=rot90, 2=rot180, 3=rot270 */
+    VkPresentModeKHR              present_mode     = VK_PRESENT_MODE_FIFO_KHR;
     std::vector<VkImage>          images;
     std::vector<VkImageView>      views;
     std::vector<VkSemaphore>      render_done_sems;
@@ -631,6 +656,9 @@ struct VkAdrenoCaps {
     bool     has_clip_distance       = false;
     bool     has_large_points        = false;
     bool     has_display_timing      = false;
+    bool     has_fifo_latest_ready     = false;
+    bool     has_fifo_latest_ready_khr = false;
+    bool     has_fifo_latest_ready_ext = false;
     float    point_size_min          = 1.0f;
     float    point_size_max          = 64.0f;
     bool     disable_fp16_env        = false;

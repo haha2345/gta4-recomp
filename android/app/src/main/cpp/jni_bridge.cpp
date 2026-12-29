@@ -285,6 +285,10 @@ std::atomic<int32_t> g_telem_last_board_mw{0};
 std::atomic<int32_t> g_telem_last_skin_dc{0};
 std::atomic<int32_t> g_telem_last_soc_dc{0};
 std::atomic<bool> g_telem_has_sample{false};
+std::atomic<int32_t> g_api36_cpu_hr_x100{-1};
+std::atomic<int32_t> g_api36_gpu_hr_x100{-1};
+std::atomic<int32_t> g_api36_hr_mask{0};
+std::atomic<int32_t> g_api36_drs_bias_pct{0};
 
 std::mutex g_power_cls_mtx;
 gta4::power::PowerTelemetryClassifier g_power_classifier;
@@ -399,7 +403,12 @@ void ApplyNativeWindowFrameRate(ANativeWindow *win) {
     // ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE = 1
     // ANATIVEWINDOW_CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS = 0, ALWAYS = 1
     const int8_t compat = (hz > 0.0f) ? 1 : 0;
-    const int8_t strategy = (hz > 0.0f && (eco_60 || hz_override == 60)) ? 1 : 0;
+    const char *api36_hr_env = std::getenv("GTA4_EXP_API36_HEADROOM");
+    const bool api36_arr_seamless = (api36_hr_env && api36_hr_env[0] == '1') &&
+                                    (g_present_tick_counter.load(std::memory_order_relaxed) > 0u);
+    const int8_t strategy = api36_arr_seamless
+        ? 0
+        : ((hz > 0.0f && (eco_60 || hz_override == 60)) ? 1 : 0);
     if (g_adpf.set_frame_rate_with_strategy) {
         (void)g_adpf.set_frame_rate_with_strategy(win, hz, compat, strategy);
     } else if (g_adpf.set_frame_rate) {
@@ -2170,8 +2179,10 @@ void StopTelemetryThread() {
     }
 #ifdef GTA4_LINK_RUNTIME
     gta4_d3d9_set_thermal_stage(0);
+    gta4_d3d9_set_headroom_drs_bias(0);
     gta4_sched_set_thermal_yield(0);
 #endif
+    g_api36_drs_bias_pct.store(0, std::memory_order_relaxed);
 }
 
 void TelemetryThreadMain() {
@@ -2306,6 +2317,13 @@ void TelemetryThreadMain() {
             live_drs_pct = gta4_d3d9_get_drs_pct();
             is_load_pre = (gta4_fixes_is_loading_active() != 0);
 #endif
+            const char *api36_hr_env = std::getenv("GTA4_EXP_API36_HEADROOM");
+            const bool api36_hr_enabled = (api36_hr_env && api36_hr_env[0] == '1');
+            const int32_t raw_cpu_hr_x100 = g_api36_cpu_hr_x100.load(std::memory_order_relaxed);
+            const int32_t raw_gpu_hr_x100 = g_api36_gpu_hr_x100.load(std::memory_order_relaxed);
+            const float api36_cpu_hr = (raw_cpu_hr_x100 >= 0) ? (static_cast<float>(raw_cpu_hr_x100) * 0.01f) : -1.0f;
+            const float api36_gpu_hr = (raw_gpu_hr_x100 >= 0) ? (static_cast<float>(raw_gpu_hr_x100) * 0.01f) : -1.0f;
+
             gta4::power::ThermalGovernorInput gov_in{};
             gov_in.power_mode = power_mode;
             gov_in.power_class = pwr.power_class;
@@ -2316,8 +2334,12 @@ void TelemetryThreadMain() {
             gov_in.thermal_headroom = last_headroom;
             gov_in.drs_pct = (!is_load_pre && live_drs_pct > 0u) ? live_drs_pct : 100u;
             gov_in.sample_monotonic_ns = MonotonicNowNs();
+            gov_in.api36_headroom_enabled = api36_hr_enabled;
+            gov_in.api36_cpu_headroom = api36_cpu_hr;
+            gov_in.api36_gpu_headroom = api36_gpu_hr;
 
             const gta4::power::ThermalGovernorOutput gov_out = thermal_governor.Update(gov_in);
+            g_api36_drs_bias_pct.store(gov_out.drs_headroom_bias_pct, std::memory_order_relaxed);
             // Per-tier proactive skin thermal ceilings (D-E4 / skn):
             // derived from operating_modes.{eco_battery:38, balanced:40, bypass_turbo:41}.skin_c_max
             // via skin_max - 1.5C (throttle engage) and skin_max - 0.6C (severe stepdown), retiring 45.2C.
@@ -2362,6 +2384,7 @@ void TelemetryThreadMain() {
 #ifdef GTA4_LINK_RUNTIME
             gta4_fr_set_therm_stage(therm_stage);
             gta4_d3d9_set_thermal_stage(therm_stage);
+            gta4_d3d9_set_headroom_drs_bias(gov_out.drs_headroom_bias_pct);
             gta4_sched_set_thermal_yield(gov_out.thermal_yield ? 1 : 0);
             if (skin_ceiling_guard.throttle_engaged) {
                 gta4_sched_set_thermal_yield(1);
@@ -2493,7 +2516,8 @@ void TelemetryThreadMain() {
                 "gpu_ms=%.2f gbuf_ms=%.2f upscale_ms=%.2f fg_ms=%.2f npu_ms=%.2f suboptimal=%llu tile_demote=%llu native_fps=%.2f output_fps=%.2f "
                 "p6_max=%d p6_min=%d adpf_rc=%d adpf_rate_us=%lld "
                 "cpu5_mhz=%d cpu4_mhz=%d p0_max=%d p0_min=%d oryon_mode=%d render_cpu_ms=%.2f "
-                "current_source=%s voltage_age_ms=%lld board_w_synth=%d wattage_gate_valid=%d eff_mode=%s therm_yield=%d stepdown60=%d disp_fps=%u cutscene=%d",
+                "current_source=%s voltage_age_ms=%lld board_w_synth=%d wattage_gate_valid=%d eff_mode=%s therm_yield=%d stepdown60=%d disp_fps=%u cutscene=%d "
+                "api36_cpu_hr=%.1f api36_gpu_hr=%.1f api36_hr_mask=%d drs_bias=%d arr_step=%d",
                 frame_num, fps, p99_ms, pwr.est_w, pwr.real_batt_w, pwr.watts_source,
                 gta4::power::PowerClassName(pwr.power_class), pwr.estimated_bypass ? 1 : 0, therm_stage, eff_cap,
                 live_drs_pct,
@@ -2514,7 +2538,12 @@ void TelemetryThreadMain() {
                 gov_out.thermal_yield ? 1 : 0,
                 gov_out.stepdown_to_60hz ? 1 : 0,
                 display_target_fps,
-                is_cutscene ? 1 : 0);
+                is_cutscene ? 1 : 0,
+                api36_cpu_hr,
+                api36_gpu_hr,
+                g_api36_hr_mask.load(std::memory_order_relaxed),
+                gov_out.drs_headroom_bias_pct,
+                gov_out.proactive_arr_stepdown ? 1 : 0);
 
             if (gta4_vk_capture_set_host_telemetry) {
                 gta4_vk_capture_set_host_telemetry(therm_stage, soc_c, skin_c, display_target_fps);
@@ -2657,8 +2686,10 @@ void StartTelemetryThread() {
     g_thermal_stage.store(0, std::memory_order_release);
 #ifdef GTA4_LINK_RUNTIME
     gta4_d3d9_set_thermal_stage(0);
+    gta4_d3d9_set_headroom_drs_bias(0);
     gta4_sched_set_thermal_yield(0);
 #endif
+    g_api36_drs_bias_pct.store(0, std::memory_order_relaxed);
     g_telemetry_thread = std::thread(TelemetryThreadMain);
 }
 
@@ -4638,6 +4669,39 @@ Java_com_gta4recomp_MainActivity_nativeUpdateBatteryTelemetry(
     g_bm_current_source.store(static_cast<int32_t>(currentSource), std::memory_order_relaxed);
     g_bm_sample_monotonic_ns.store(static_cast<int64_t>(sampleMonotonicNs), std::memory_order_relaxed);
     g_bm_voltage_age_ms.store(static_cast<int64_t>(voltageAgeMs), std::memory_order_relaxed);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_gta4recomp_MainActivity_nativeIsExpApi36HeadroomEnabled(
+    JNIEnv * /*env*/, jobject /*thiz*/) {
+    const char *e = std::getenv("GTA4_EXP_API36_HEADROOM");
+    return (e && e[0] == '1') ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_gta4recomp_MainActivity_nativeUpdateApi36Headroom(
+    JNIEnv * /*env*/, jobject /*thiz*/,
+    jfloat cpuHeadroom, jfloat gpuHeadroom, jint supportedMask,
+    jlong cpuMinIntervalMs, jlong gpuMinIntervalMs) {
+    static std::atomic<int> s_logged_mask{-1};
+    const bool cpu_ok = !std::isnan(cpuHeadroom) && cpuHeadroom >= 0.0f && cpuHeadroom <= 100.0f;
+    const bool gpu_ok = !std::isnan(gpuHeadroom) && gpuHeadroom >= 0.0f && gpuHeadroom <= 100.0f;
+    g_api36_cpu_hr_x100.store(cpu_ok ? static_cast<int32_t>(std::lround(cpuHeadroom * 100.0f)) : -1,
+                              std::memory_order_relaxed);
+    g_api36_gpu_hr_x100.store(gpu_ok ? static_cast<int32_t>(std::lround(gpuHeadroom * 100.0f)) : -1,
+                              std::memory_order_relaxed);
+    const int mask = static_cast<int>(supportedMask);
+    g_api36_hr_mask.store(mask, std::memory_order_relaxed);
+    const int prev = s_logged_mask.exchange(mask, std::memory_order_acq_rel);
+    if (prev != mask) {
+        GTA4_JNI_LOGI(
+            "[E03_HEADROOM_JNI] mask=%d cpu_hr=%.2f gpu_hr=%.2f cpu_min_ms=%lld gpu_min_ms=%lld",
+            mask,
+            cpu_ok ? static_cast<double>(cpuHeadroom) : -1.0,
+            gpu_ok ? static_cast<double>(gpuHeadroom) : -1.0,
+            static_cast<long long>(cpuMinIntervalMs),
+            static_cast<long long>(gpuMinIntervalMs));
+    }
 }
 
 JNIEXPORT void JNICALL

@@ -291,6 +291,8 @@ void                      gta4_d3d9_set_drs_tier(int tier);
 int                       gta4_d3d9_get_drs_tier(void);
 void                      gta4_d3d9_set_thermal_stage(int stage);
 int                       gta4_d3d9_get_thermal_stage(void);
+void                      gta4_d3d9_set_headroom_drs_bias(int bias_pct);
+int                       gta4_d3d9_get_headroom_drs_bias(void);
 uint32_t                  gta4_d3d9_get_drs_pct(void);
 void                      gta4_d3d9_set_render_phase(int phase);
 void                      gta4_d3d9_set_guest_camera(const float view16[16],

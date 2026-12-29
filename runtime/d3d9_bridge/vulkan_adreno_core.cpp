@@ -706,6 +706,8 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
     const bool ext_m5   = has_ext(avail_exts, VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
     const bool ext_dt   = has_ext(avail_exts, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
     const bool ext_rcc  = has_ext(avail_exts, VK_QCOM_ROTATED_COPY_COMMANDS_EXTENSION_NAME);
+    const bool avail_flr_khr = has_ext(avail_exts, VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
+    const bool avail_flr_ext = !avail_flr_khr && has_ext(avail_exts, VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
     if (ext_lr)   en_exts.push_back(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME);
     if (ext_tmh)  en_exts.push_back(VK_QCOM_TILE_MEMORY_HEAP_EXTENSION_NAME);
     if (ext_fdm)  en_exts.push_back(VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME);
@@ -735,6 +737,8 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
     fm5.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR;
     VkPhysicalDeviceFragmentDensityMapFeaturesEXT ffdm{};
     ffdm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT;
+    VkPhysicalDevicePresentModeFifoLatestReadyFeaturesKHR fflr{};
+    fflr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_MODE_FIFO_LATEST_READY_FEATURES_KHR;
 
     VkPhysicalDeviceFeatures2 f2{};
     f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
@@ -754,11 +758,13 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
     void **qcom_ts_tail = tail;
     if (avail_tp) { *tail = &ftp; tail = &ftp.pNext; }
     if (avail_ts) { *tail = &fts; tail = &fts.pNext; }
+    if (avail_flr_khr || avail_flr_ext) { *tail = &fflr; tail = &fflr.pNext; }
 
     vk.GetPhysicalDeviceFeatures2(phys_dev, &f2);
     *qcom_ts_tail = nullptr;
     ftp.pNext = nullptr;
     fts.pNext = nullptr;
+    fflr.pNext = nullptr;
 
     caps.has_local_read       = ext_lr  && flr.dynamicRenderingLocalRead;
     caps.has_tile_memory_heap = ext_tmh && ftmh.tileMemoryHeap;
@@ -809,6 +815,21 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
                 fts.tileShadingFragmentStage, fts.tileShadingColorAttachments,
                 fts.tileShadingDepthAttachments, fts.tileShadingInputAttachments);
     }
+    caps.has_fifo_latest_ready_khr = avail_flr_khr && (fflr.presentModeFifoLatestReady != VK_FALSE);
+    caps.has_fifo_latest_ready_ext = avail_flr_ext && (fflr.presentModeFifoLatestReady != VK_FALSE);
+    caps.has_fifo_latest_ready     = caps.has_fifo_latest_ready_khr || caps.has_fifo_latest_ready_ext;
+    if (caps.has_fifo_latest_ready) {
+        en_exts.push_back(caps.has_fifo_latest_ready_khr
+                              ? VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME
+                              : VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
+        fflr.presentModeFifoLatestReady = VK_TRUE;
+        *qcom_ts_tail = &fflr;
+        qcom_ts_tail = &fflr.pNext;
+    }
+    VK_LOGI("[E03_PRESENT] fifo_latest_ext_khr=%d fifo_latest_ext_ext=%d feat=%d enabled=%d",
+            avail_flr_khr ? 1 : 0, avail_flr_ext ? 1 : 0,
+            fflr.presentModeFifoLatestReady ? 1 : 0,
+            caps.has_fifo_latest_ready ? 1 : 0);
 
 #if !defined(__ANDROID__) && defined(GTA4_HAVE_Y700_SIM_KIT)
     if (y700_sim_is_enabled()) {
@@ -3662,6 +3683,53 @@ bool VkAdrenoContext::create_or_recreate_swapchain(ANativeWindow *native_win, ui
         phys_ext.height = std::clamp(phys_ext.height, scaps.minImageExtent.height, scaps.maxImageExtent.height);
     }
 
+    const auto present_mode_name = [](VkPresentModeKHR pm) -> const char * {
+        switch (static_cast<uint32_t>(pm)) {
+            case VK_PRESENT_MODE_IMMEDIATE_KHR:                 return "IMMEDIATE";
+            case VK_PRESENT_MODE_MAILBOX_KHR:                   return "MAILBOX";
+            case VK_PRESENT_MODE_FIFO_KHR:                      return "FIFO";
+            case VK_PRESENT_MODE_FIFO_RELAXED_KHR:              return "FIFO_RELAXED";
+            case VK_PRESENT_MODE_SHARED_DEMAND_REFRESH_KHR:     return "SHARED_DEMAND";
+            case VK_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH_KHR: return "SHARED_CONT";
+            case 1000361000u:                                   return "FIFO_LATEST_READY";
+            default:                                            return "UNKNOWN";
+        }
+    };
+    const bool want_fifo_latest = env_flag("GTA4_EXP_FIFO_LATEST");
+    VkPresentModeKHR chosen_pm = VK_PRESENT_MODE_FIFO_KHR;
+    const char *pm_reason = want_fifo_latest ? "surface_query_unavailable" : "baseline_fifo";
+    std::string surface_modes_str;
+    if (vk.GetPhysicalDeviceSurfacePresentModesKHR) {
+        uint32_t pm_cnt = 0u;
+        vk.GetPhysicalDeviceSurfacePresentModesKHR(phys_dev, sc.surface, &pm_cnt, nullptr);
+        std::vector<VkPresentModeKHR> pms(pm_cnt);
+        if (pm_cnt > 0u) {
+            vk.GetPhysicalDeviceSurfacePresentModesKHR(phys_dev, sc.surface, &pm_cnt, pms.data());
+        }
+        bool surface_has_fifo_latest = false;
+        for (uint32_t i = 0u; i < pm_cnt; ++i) {
+            if (i > 0u) surface_modes_str += ",";
+            surface_modes_str += std::to_string(static_cast<uint32_t>(pms[i]));
+            surface_modes_str += "(";
+            surface_modes_str += present_mode_name(pms[i]);
+            surface_modes_str += ")";
+            if (pms[i] == VK_PRESENT_MODE_FIFO_LATEST_READY_KHR) {
+                surface_has_fifo_latest = true;
+            }
+        }
+        if (want_fifo_latest) {
+            if (caps.has_fifo_latest_ready && surface_has_fifo_latest) {
+                chosen_pm = VK_PRESENT_MODE_FIFO_LATEST_READY_KHR;
+                pm_reason = caps.has_fifo_latest_ready_khr ? "fifo_latest_ready_khr_active"
+                                                           : "fifo_latest_ready_ext_active";
+            } else if (!caps.has_fifo_latest_ready) {
+                pm_reason = "fallback_fifo_driver_ext_unsupported";
+            } else {
+                pm_reason = "fallback_fifo_surface_mode_absent";
+            }
+        }
+    }
+
     VkSwapchainKHR old_sc = sc.swapchain;
     VkSwapchainCreateInfoKHR swci{};
     swci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
@@ -3678,7 +3746,7 @@ bool VkAdrenoContext::create_or_recreate_swapchain(ANativeWindow *native_win, ui
     swci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     swci.preTransform = chosen_pre_xform;
     swci.compositeAlpha = alpha_bit;
-    swci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    swci.presentMode = chosen_pm;
     swci.clipped = VK_TRUE;
     swci.oldSwapchain = old_sc;
 
@@ -3695,6 +3763,7 @@ bool VkAdrenoContext::create_or_recreate_swapchain(ANativeWindow *native_win, ui
     sc.physical_extent = phys_ext;
     sc.pre_transform = chosen_pre_xform;
     sc.pre_rot_mode = rot_mode;
+    sc.present_mode = chosen_pm;
 
     uint32_t actual = 0;
     vk.GetSwapchainImagesKHR(device, new_sc, &actual, nullptr);
@@ -3715,13 +3784,21 @@ bool VkAdrenoContext::create_or_recreate_swapchain(ANativeWindow *native_win, ui
     }
     recreate_frame_acquire_semaphores();
     sc.recreate_pending.store(false, std::memory_order_release);
-    VK_LOGI("Swapchain ready: logical=%ux%u physical=%ux%u images=%u (baseMin=%u) curXform=0x%x preXform=0x%x preRot=%u rccExt=%d",
+    VK_LOGI("[E03_SWAPCHAIN_PM] want_fifo_latest=%d chosen_pm=%u(%s) reason=%s ext_ready=%d surface_modes=[%s]",
+            want_fifo_latest ? 1 : 0,
+            static_cast<unsigned>(sc.present_mode),
+            present_mode_name(sc.present_mode),
+            pm_reason,
+            caps.has_fifo_latest_ready ? 1 : 0,
+            surface_modes_str.c_str());
+    VK_LOGI("Swapchain ready: logical=%ux%u physical=%ux%u images=%u (baseMin=%u) curXform=0x%x preXform=0x%x preRot=%u rccExt=%d pm=%s",
             sc.extent.width, sc.extent.height, sc.physical_extent.width, sc.physical_extent.height,
             actual, scaps.minImageCount,
             static_cast<unsigned>(scaps.currentTransform),
             static_cast<unsigned>(sc.pre_transform),
             static_cast<unsigned>(sc.pre_rot_mode),
-            caps.has_rotated_copy ? 1 : 0);
+            caps.has_rotated_copy ? 1 : 0,
+            present_mode_name(sc.present_mode));
     return true;
 #elif defined(GTA4_VK_SDL2_WSI)
     if (!native_win) return false;

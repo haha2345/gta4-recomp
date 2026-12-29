@@ -465,6 +465,7 @@ ThermalModeThresholds GetThermalModeThresholds(OperatingMode mode) {
 
 void ThermalGovernor::Reset() {
     therm_stage_ = 0;
+    drs_headroom_bias_stage_ = 0;
     low_drs_active_ = false;
     low_drs_elapsed_s_ = 0.0;
     low_drs_start_ns_ = 0;
@@ -588,6 +589,60 @@ ThermalGovernorOutput ThermalGovernor::Update(const ThermalGovernorInput &in) {
     }
 
     out.thermal_yield = (therm_stage_ >= 1) || headroom_stepdown;
+
+    // E03: Android 16 SystemHealthManager CPU/GPU + Thermal Headroom feedforward micro-DRS trim
+    // Disabled (0) by default so B0 behavior is 100% unchanged unless GTA4_EXP_API36_HEADROOM=1.
+    if (!in.api36_headroom_enabled) {
+        drs_headroom_bias_stage_ = 0;
+        out.drs_headroom_bias_pct = 0;
+        out.proactive_arr_stepdown = false;
+    } else {
+        const bool gpu_hr_valid = !std::isnan(in.api36_gpu_headroom) &&
+                                  (in.api36_gpu_headroom >= 0.0f) &&
+                                  (in.api36_gpu_headroom <= 100.0f);
+        const bool cpu_hr_valid = !std::isnan(in.api36_cpu_headroom) &&
+                                  (in.api36_cpu_headroom >= 0.0f) &&
+                                  (in.api36_cpu_headroom <= 100.0f);
+        const bool trim2_trigger =
+            (gpu_hr_valid && in.api36_gpu_headroom < kApi36GpuHrTrim2Engage) ||
+            (hr_valid && in.thermal_headroom >= kApi36ThermHrTrim2Engage);
+        const bool trim1_trigger =
+            (gpu_hr_valid && in.api36_gpu_headroom < kApi36GpuHrTrim1Engage) ||
+            (hr_valid && in.thermal_headroom >= kApi36ThermHrTrim1Engage);
+        const bool trim2_exit =
+            (!gpu_hr_valid || in.api36_gpu_headroom >= kApi36GpuHrTrim2Exit) &&
+            (!hr_valid || in.thermal_headroom <= kApi36ThermHrTrim2Exit);
+        const bool trim_release =
+            (!gpu_hr_valid || in.api36_gpu_headroom >= kApi36GpuHrTrimRelease) &&
+            (!hr_valid || in.thermal_headroom <= kApi36ThermHrTrimRelease);
+
+        if (trim2_trigger) {
+            drs_headroom_bias_stage_ = 2;
+        } else if (drs_headroom_bias_stage_ == 2) {
+            if (trim_release) {
+                drs_headroom_bias_stage_ = 0;
+            } else if (trim2_exit) {
+                drs_headroom_bias_stage_ = 1;
+            }
+        } else if (drs_headroom_bias_stage_ == 1) {
+            if (trim_release) {
+                drs_headroom_bias_stage_ = 0;
+            }
+        } else if (trim1_trigger) {
+            drs_headroom_bias_stage_ = 1;
+        }
+
+        out.drs_headroom_bias_pct = -2 * drs_headroom_bias_stage_;
+        const bool cpu_tight = cpu_hr_valid && (in.api36_cpu_headroom < 20.0f);
+        const bool proactive_turbo_arr =
+            (out.effective_mode == OperatingMode::BYPASS_TURBO) &&
+            (drs_headroom_bias_stage_ >= 2) &&
+            ((hr_valid && in.thermal_headroom >= kApi36ThermHrTrim2Engage) || cpu_tight);
+        out.proactive_arr_stepdown = proactive_turbo_arr;
+        if (proactive_turbo_arr && (out.effective_fps_cap <= 0 || out.effective_fps_cap > 60)) {
+            out.effective_fps_cap = 60;
+        }
+    }
     return out;
 }
 

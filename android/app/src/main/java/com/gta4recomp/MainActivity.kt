@@ -397,6 +397,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         sampleMonotonicNs: Long,
         voltageAgeMs: Long
     )
+    private external fun nativeIsExpApi36HeadroomEnabled(): Boolean
+    private external fun nativeUpdateApi36Headroom(
+        cpuHeadroom: Float,
+        gpuHeadroom: Float,
+        supportedMask: Int,
+        cpuMinIntervalMs: Long,
+        gpuMinIntervalMs: Long
+    )
     private external fun nativeConfigurePowerSop(
         tag: String,
         warmupS: Int,
@@ -569,6 +577,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
     private var turboStepdownTo60Active = false
     private var lastThermalHeadroomPollMs = 0L
     private var lastThermalHeadroom = Float.NaN
+    private var lastApi36CpuHeadroomPollMs = 0L
+    private var lastApi36GpuHeadroomPollMs = 0L
+    private var api36CpuHeadroomMinMs = 1000L
+    private var api36GpuHeadroomMinMs = 1000L
+    private var lastApi36CpuHeadroom = Float.NaN
+    private var lastApi36GpuHeadroom = Float.NaN
+    private var api36HeadroomProbeLogged = false
     private var launchPowerSopTag = ""
     private var launchPowerSopWarmupS = -1
     private var launchPowerSopCaptureS = -1
@@ -2217,6 +2232,89 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         return lastThermalHeadroom
     }
 
+    private fun pollApi36HeadroomIfDue(nowMs: Long) {
+        if (Build.VERSION.SDK_INT < 36) return
+        if (!nativeIsExpApi36HeadroomEnabled()) return
+        val shm = getSystemService(Context.SYSTEM_HEALTH_SERVICE) as? android.os.health.SystemHealthManager
+        if (shm == null) {
+            if (!api36HeadroomProbeLogged) {
+                api36HeadroomProbeLogged = true
+                Log.i("GTA4JNI", "[E03_HEADROOM_PROBE] api=${Build.VERSION.SDK_INT} shm=0 cpu_hr=-1 gpu_hr=-1 mask=0")
+            }
+            return
+        }
+        var cpuErr = "ok"
+        var gpuErr = "ok"
+        var updated = false
+        if (!api36HeadroomProbeLogged) {
+            api36CpuHeadroomMinMs = runCatching { shm.cpuHeadroomMinIntervalMillis }.getOrDefault(1000L).coerceAtLeast(1000L)
+            api36GpuHeadroomMinMs = runCatching { shm.gpuHeadroomMinIntervalMillis }.getOrDefault(1000L).coerceAtLeast(1000L)
+        }
+        if (nowMs - lastApi36CpuHeadroomPollMs >= api36CpuHeadroomMinMs) {
+            lastApi36CpuHeadroomPollMs = nowMs
+            updated = true
+            try {
+                val params = android.os.CpuHeadroomParams.Builder()
+                    .setCalculationType(android.os.CpuHeadroomParams.CPU_HEADROOM_CALCULATION_TYPE_AVERAGE)
+                    .build()
+                val v = shm.getCpuHeadroom(params)
+                if (!v.isNaN() && v in 0.0f..100.0f) {
+                    lastApi36CpuHeadroom = v
+                } else {
+                    cpuErr = "nan_or_oob($v)"
+                }
+            } catch (t: Throwable) {
+                cpuErr = "${t.javaClass.simpleName}:${t.message}"
+            }
+        }
+        if (nowMs - lastApi36GpuHeadroomPollMs >= api36GpuHeadroomMinMs) {
+            lastApi36GpuHeadroomPollMs = nowMs
+            updated = true
+            try {
+                val params = android.os.GpuHeadroomParams.Builder()
+                    .setCalculationType(android.os.GpuHeadroomParams.GPU_HEADROOM_CALCULATION_TYPE_AVERAGE)
+                    .build()
+                val v = shm.getGpuHeadroom(params)
+                if (!v.isNaN() && v in 0.0f..100.0f) {
+                    lastApi36GpuHeadroom = v
+                } else {
+                    gpuErr = "nan_or_oob($v)"
+                }
+            } catch (t: Throwable) {
+                gpuErr = "${t.javaClass.simpleName}:${t.message}"
+            }
+        }
+        if (updated || !api36HeadroomProbeLogged) {
+            val mask = (if (!lastApi36CpuHeadroom.isNaN()) 1 else 0) or
+                (if (!lastApi36GpuHeadroom.isNaN()) 2 else 0)
+            if (!api36HeadroomProbeLogged) {
+                api36HeadroomProbeLogged = true
+                Log.i(
+                    "GTA4JNI",
+                    String.format(
+                        Locale.US,
+                        "[E03_HEADROOM_PROBE] api=%d shm=1 cpu_hr=%.2f gpu_hr=%.2f mask=%d cpu_min_ms=%d gpu_min_ms=%d cpu_err=%s gpu_err=%s",
+                        Build.VERSION.SDK_INT,
+                        if (lastApi36CpuHeadroom.isNaN()) -1f else lastApi36CpuHeadroom,
+                        if (lastApi36GpuHeadroom.isNaN()) -1f else lastApi36GpuHeadroom,
+                        mask,
+                        api36CpuHeadroomMinMs,
+                        api36GpuHeadroomMinMs,
+                        cpuErr,
+                        gpuErr
+                    )
+                )
+            }
+            nativeUpdateApi36Headroom(
+                if (lastApi36CpuHeadroom.isNaN()) -1f else lastApi36CpuHeadroom,
+                if (lastApi36GpuHeadroom.isNaN()) -1f else lastApi36GpuHeadroom,
+                mask,
+                api36CpuHeadroomMinMs,
+                api36GpuHeadroomMinMs
+            )
+        }
+    }
+
     // §8.2 Turbo auto-stepdown to 60Hz when drs < 50% for 3.0s or thermal_headroom >= 0.85
     private fun evaluateTurboStepdownTo60Hz(
         drsPct: Int,
@@ -2266,6 +2364,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                     nativeSetActualDisplayHz(currentActiveDisplayRefreshHz())
                     val effCap = nativeGetEffectiveTargetFps()
                     val hr = pollThermalHeadroomIfDue(nowMs)
+                    pollApi36HeadroomIfDue(nowMs)
                     val hostStepdown = currentOperatingMode() == MODE_BYPASS_TURBO &&
                         evaluateTurboStepdownTo60Hz(0, hr, SystemClock.elapsedRealtimeNanos())
                     val governedCap = when {
@@ -3619,7 +3718,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                 nativeModes.maxByOrNull { it.refreshRate }
             }
 
-            if (bestMode != null) {
+            val useApi36SeamlessArr = gameRunning && Build.VERSION.SDK_INT >= 36 && nativeIsExpApi36HeadroomEnabled()
+            if (bestMode != null && !useApi36SeamlessArr) {
                 val lp = window.attributes
                 if (lp.preferredDisplayModeId != bestMode.modeId) {
                     lp.preferredDisplayModeId = bestMode.modeId
@@ -3632,12 +3732,21 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             val surf = surfaceView.holder.surface
             if (surf != null && surf.isValid) {
                 val rateHz = if (effectiveFps > 0) effectiveFps.toFloat() else 0f
+                val useApi36SeamlessArr = gameRunning && Build.VERSION.SDK_INT >= 36 && nativeIsExpApi36HeadroomEnabled()
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val strategy = if (useApi36SeamlessArr) {
+                        Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS
+                    } else {
+                        Surface.CHANGE_FRAME_RATE_ALWAYS
+                    }
                     surf.setFrameRate(
                         rateHz,
                         Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
-                        Surface.CHANGE_FRAME_RATE_ALWAYS
+                        strategy
                     )
+                    if (useApi36SeamlessArr) {
+                        Log.i("GTA4JNI", "[E03_ARR] setFrameRate hz=$rateHz strategy=ONLY_IF_SEAMLESS")
+                    }
                 } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     surf.setFrameRate(rateHz, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
                 }

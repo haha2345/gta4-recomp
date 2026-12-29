@@ -1644,12 +1644,15 @@ struct VkVisualKnobsState {
 static std::atomic<uint32_t> g_display_rate_dirty{0u};
 static std::atomic<int>      g_drs_tier{0}; /* 0=Sweet-Spot 63%-70% [DEFAULT], 1=Modern High 75%, 2=Native 3K 100% */
 static std::atomic<int>      g_vk_thermal_stage{0}; /* 0=Cool, 1=Warm, 2=HotGuard */
+static std::atomic<int>      g_vk_headroom_drs_bias{0}; /* E03 feedforward DRS micro-trim in [-4, 0] */
 static std::atomic<uint32_t> g_vk_pub_drs_pct{70u};
 static std::atomic<int>      g_refl_cap_dim{512};
 static std::atomic<int>      g_prod_render_phase{0};
 static int                   g_active_render_phase = 0;
 static int                   g_enc_drs_tier = 0;
 static uint32_t              g_drs_pct = 70u;
+static int                   g_api36_smooth_bias = 0;
+static uint32_t              g_api36_bias_cooldown = 0u;
 static double                g_drs_gpu_ema_ns = 0.0;
 static double                g_drs_frame_ema_ns = 0.0;
 static uint64_t              g_drs_prev_frame_ns = 0ull;
@@ -9232,16 +9235,51 @@ static void sync_visual_knobs_snapshot() {
     }
 }
 
+static int step_api36_headroom_drs_bias() {
+    static int s_api36_hr_env = -1;
+    if (s_api36_hr_env < 0) {
+        const char *e = std::getenv("GTA4_EXP_API36_HEADROOM");
+        s_api36_hr_env = (e && e[0] == '1') ? 1 : 0;
+    }
+    if (!s_api36_hr_env) {
+        g_api36_smooth_bias = 0;
+        g_api36_bias_cooldown = 0u;
+        return 0;
+    }
+    /* Respect explicit fixed experimental 3D input scale overrides (E04/E05). */
+    if (const char *in_ov = std::getenv("GTA4_EXP_3D_IN_SCALE"); in_ov && in_ov[0] && std::atoi(in_ov) >= 25) {
+        g_api36_smooth_bias = 0;
+        return 0;
+    }
+    const int target = std::clamp(g_vk_headroom_drs_bias.load(std::memory_order_relaxed), -4, 0);
+    if (g_api36_smooth_bias != target) {
+        if (g_api36_bias_cooldown > 0u) {
+            --g_api36_bias_cooldown;
+        } else {
+            g_api36_smooth_bias += (target > g_api36_smooth_bias) ? 1 : -1;
+            g_api36_bias_cooldown = 15u; /* <=1% per ~250ms @ 60Hz for visually seamless micro-trim */
+        }
+    }
+    return g_api36_smooth_bias;
+}
+
 static void update_drs_viewport_extent() {
     sync_visual_knobs_snapshot();
     if (g_alloc_w == 0u || g_alloc_h == 0u || g_native_w == 0u || g_native_h == 0u) return;
+    const int hr_bias = step_api36_headroom_drs_bias();
     if (const uint32_t ov = get_env_3d_scale_pct_override(); ov > 0u) {
-        g_drs_pct = ov;
-        g_vk_pub_drs_pct.store(ov, std::memory_order_relaxed);
-        const uint32_t nw = (ov >= 100u) ? g_native_w
-            : static_cast<uint32_t>((static_cast<uint64_t>(g_native_w) * ov / 100u + 1u) & ~1u);
-        const uint32_t nh = (ov >= 100u) ? g_native_h
-            : static_cast<uint32_t>((static_cast<uint64_t>(g_native_h) * ov / 100u + 1u) & ~1u);
+        const bool paused_or_load = is_pause_menu_overlay_active() ||
+            (gta4_fixes_is_loading_active && gta4_fixes_is_loading_active() != 0);
+        const int eff_signed = (!paused_or_load && hr_bias < 0)
+            ? std::clamp(static_cast<int>(ov) + hr_bias, 46, static_cast<int>(ov))
+            : static_cast<int>(ov);
+        const uint32_t eff_ov = static_cast<uint32_t>(eff_signed);
+        g_drs_pct = eff_ov;
+        g_vk_pub_drs_pct.store(eff_ov, std::memory_order_relaxed);
+        const uint32_t nw = (eff_ov >= 100u) ? g_native_w
+            : static_cast<uint32_t>((static_cast<uint64_t>(g_native_w) * eff_ov / 100u + 1u) & ~1u);
+        const uint32_t nh = (eff_ov >= 100u) ? g_native_h
+            : static_cast<uint32_t>((static_cast<uint64_t>(g_native_h) * eff_ov / 100u + 1u) & ~1u);
         g_guest_w = std::min(g_alloc_w, nw);
         g_guest_h = std::min(g_alloc_h, nh);
         return;
@@ -9301,7 +9339,9 @@ static void update_drs_viewport_extent() {
          * Only dip below 50% when actively running at >=90Hz so 60Hz GPU DCVS never traps
          * g_drs_pct < 50% and deadlocks ThermalGovernor's low_drs_stepdown. */
         const uint32_t min_pct = (cfg_fps >= 90u) ? 46u : 50u;
-        const uint32_t max_pct = (therm >= 2) ? 54u : (therm == 1 ? 58u : 64u);
+        const uint32_t base_max = (therm >= 2) ? 54u : (therm == 1 ? 58u : 64u);
+        const uint32_t max_pct = static_cast<uint32_t>(
+            std::max<int>(static_cast<int>(min_pct), static_cast<int>(base_max) + hr_bias));
         if (g_drs_pct < min_pct || g_drs_pct > max_pct) g_drs_pct = std::min(56u, max_pct);
         if (cfg_fps <= 60u && g_drs_pct < 56u && therm < 2) {
             g_drs_pct = std::min(56u, max_pct);
@@ -15438,6 +15478,10 @@ extern "C" int gta4_vulkan_get_drs_tier(void) {
 
 extern "C" void gta4_vulkan_set_thermal_stage(int stage) {
     g_vk_thermal_stage.store(std::clamp(stage, 0, 2), std::memory_order_release);
+}
+
+extern "C" void gta4_vulkan_set_headroom_drs_bias(int bias_pct) {
+    g_vk_headroom_drs_bias.store(std::clamp(bias_pct, -4, 0), std::memory_order_release);
 }
 
 extern "C" uint32_t gta4_vulkan_get_drs_pct(void) {
