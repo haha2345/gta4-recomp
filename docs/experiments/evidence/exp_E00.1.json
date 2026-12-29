@@ -1,0 +1,38 @@
+{
+  "schema_version": "2.1.0",
+  "exp_id": "E00.1",
+  "stage": "Stage 0",
+  "status": "PASS",
+  "verdict": "INFRA_READY",
+  "generated_utc": "2026-12-29T15:58:00Z",
+  "branch": "exp/y700-efficiency-ablation",
+  "changes": [
+    "runtime/d3d9_bridge/vulkan_adreno_backend.h: add ts_upscale_valid/ts_fg_valid/ts_npu_valid + <stddef.h>",
+    "runtime/d3d9_bridge/vulkan_adreno_ops.cpp: GPU timestamp queries 4..9 (upscale_ms/fg_ms/npu_ms), atomic suboptimal_count & C ABI getters",
+    "android/app/src/main/cpp/power_telemetry_classifier.{h,cpp}: additive ablation timing fields in PowerSopRecordFields/JSONL",
+    "android/app/src/main/cpp/jni_bridge.cpp: allowlist GTA4_EXP_* in dxvk_env, LogExpConfigSnapshot, ExpAblationJsonlRecorder, TelemetryThreadMain leaf-lock isolation",
+    "tools/android/run_efficiency_ablation.sh: plugged-in bypass automated SC1..SC4 runner with cooldown, vault SHA-256 isolation, simpleperf, and screencap",
+    "tools/qa/analyze_ablation.py: partitioned 3D/3K-HUD SSIM/PSNR, cold-start thermal deltas, simpleperf PMU parser, B0 delta & redline verdict engine"
+  ],
+  "verification": {
+    "analyze_ablation_selftest": "PASS (positive control + 3 fault injections: demote, HUD SSIM, vault)",
+    "run_efficiency_ablation_dry_run": "PASS",
+    "l0_ci_phase_e": "PASS (secrets=0, bash4=0, linuxism=0, hardcoded_pass=0)",
+    "audit_display_timing": "PASS (7/7 gates, leaf_lk=0 violations)",
+    "audit_power_sop": "PASS (8/8 gates, worst_case_jsonl=1243B < 2048B)",
+    "test_power_classifier": "PASS",
+    "apk_y700Prod": {
+      "path": "build/android_arm64/gta4-recomp-y700.apk",
+      "bolt_ok": true,
+      "ic_slots": 16384,
+      "pgo_mode": "use",
+      "isa_check": "PASS (SVE=0 MOPS=0 CSSC=0, insns=11634017)"
+    },
+    "apk_y700VvlAudit": {
+      "path": "build/android_arm64/gta4-recomp-y700-vvl-audit.apk",
+      "size_bytes": 48239812,
+      "bolt_ok": true,
+      "isa_check": "PASS (SVE=0 MOPS=0 CSSC=0 across all 6 staged .so libs)"
+    }
+  }
+}

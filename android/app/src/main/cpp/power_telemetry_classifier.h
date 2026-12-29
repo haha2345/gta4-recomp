@@ -414,6 +414,18 @@ struct PowerSopRecordFields {
     uint32_t display_target_fps = 60u;
     uint32_t unplugged_during_bypass = 0u;
     uint32_t bypass_lost_during_capture = 0u;
+    // E00.1 efficiency ablation telemetry extensions (all default 0, strictly backward-compatible)
+    float gpu_ms = 0.0f;
+    float gbuf_ms = 0.0f;
+    float upscale_ms = 0.0f;
+    float fg_ms = 0.0f;
+    float npu_ms = 0.0f;
+    double render_cpu_ms = 0.0;
+    uint64_t suboptimal_count = 0ull;
+    uint64_t vk_tile_demote = 0ull;
+    uint32_t drs_pct = 0u;
+    float native_fps = 0.0f;
+    float output_fps = 0.0f;
 };
 
 // Formats a single newline-terminated JSONL SOP record into out_buf[0..out_cap-1].

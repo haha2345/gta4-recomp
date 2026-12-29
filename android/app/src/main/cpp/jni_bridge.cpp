@@ -174,6 +174,12 @@ extern "C" int      gta4_fixes_is_cutscene_active(void) __attribute__((weak));
 extern "C" int      gta4_vk_adreno_is_display_timing_active(void) __attribute__((weak));
 extern "C" void     gta4_vk_adreno_reset_display_timing_stats(void) __attribute__((weak));
 extern "C" int      gta4_vk_adreno_get_display_timing_snapshot(struct gta4_vk_display_timing_snapshot_s *out_snap, int exact_sort) __attribute__((weak));
+extern "C" uint64_t gta4_vk_adreno_get_last_upscale_ns(void) __attribute__((weak));
+extern "C" uint64_t gta4_vk_adreno_get_last_fg_ns(void) __attribute__((weak));
+extern "C" uint64_t gta4_vk_adreno_get_last_npu_ns(void) __attribute__((weak));
+extern "C" uint64_t gta4_vk_adreno_get_suboptimal_count(void) __attribute__((weak));
+extern "C" uint64_t gta4_vk_adreno_get_tile_demote_count(void) __attribute__((weak));
+extern "C" uint32_t gta4_vk_adreno_get_fg_output_mult(void) __attribute__((weak));
 extern "C" int      gta4_vk_capture_start(const char *capture_dir, const char *meta_json) __attribute__((weak));
 extern "C" int      gta4_vk_capture_stop(char *summary_buf, size_t summary_cap) __attribute__((weak));
 extern "C" int      gta4_vk_capture_mark(const char *tag) __attribute__((weak));
@@ -1740,7 +1746,12 @@ public:
     bool RecordTick(int64_t now_ns, uint32_t frame_num, float fps, float p99_ms,
                     const BoardPowerReading &pwr, int64_t charge_uah,
                     uint32_t display_target_fps, float soc_c, float skin_c,
-                    int kgsl_mhz, int kgsl_busy) {
+                    int kgsl_mhz, int kgsl_busy,
+                    float gpu_ms = 0.0f, float gbuf_ms = 0.0f,
+                    float upscale_ms = 0.0f, float fg_ms = 0.0f, float npu_ms = 0.0f,
+                    double render_cpu_ms = 0.0, uint64_t suboptimal_count = 0ull,
+                    uint64_t vk_tile_demote = 0ull, uint32_t drs_pct = 0u,
+                    float native_fps = 0.0f, float output_fps = 0.0f) {
         Phase cur = static_cast<Phase>(phase_.load(std::memory_order_acquire));
         if (cur == Phase::IDLE || cur == Phase::DONE) return false;
 
@@ -1864,6 +1875,17 @@ public:
         rec.display_target_fps = eff_display_target_fps;
         rec.unplugged_during_bypass = step.unplugged_during_bypass;
         rec.bypass_lost_during_capture = step.bypass_lost_during_capture;
+        rec.gpu_ms = gpu_ms;
+        rec.gbuf_ms = gbuf_ms;
+        rec.upscale_ms = upscale_ms;
+        rec.fg_ms = fg_ms;
+        rec.npu_ms = npu_ms;
+        rec.render_cpu_ms = render_cpu_ms;
+        rec.suboptimal_count = suboptimal_count;
+        rec.vk_tile_demote = vk_tile_demote;
+        rec.drs_pct = drs_pct;
+        rec.native_fps = native_fps;
+        rec.output_fps = output_fps;
 
         const size_t head = head_.load(std::memory_order_relaxed);
         const size_t tail = tail_.load(std::memory_order_acquire);
@@ -1953,6 +1975,192 @@ private:
 
 PowerSopRingRecorder g_power_sop_recorder;
 
+// E00.1 lightweight 1 Hz efficiency ablation JSONL recorder (gated by GTA4_EXP_TELEM_JSONL).
+// Writes every 1 Hz tick directly without waiting for 60s unplug/SOP arming so plugged-in
+// bypass 90s/180s experiments retain full cold-start-to-steady thermal & GPU/CPU time series.
+class ExpAblationJsonlRecorder {
+public:
+    void OpenFromEnvIfConfigured() {
+        Close();
+        const char *p = std::getenv("GTA4_EXP_TELEM_JSONL");
+        if (!p || !p[0]) return;
+        std::lock_guard<std::mutex> lk(mtx_);
+        path_ = p;
+        const size_t slash = path_.rfind('/');
+        if (slash != std::string::npos && slash > 0u) {
+            (void)EnsureDir(path_.substr(0, slash));
+        }
+        fd_ = ::open(path_.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (fd_ < 0) {
+            GTA4_JNI_LOGW("[EXP_TELEM] open(%s) failed errno=%d", path_.c_str(), errno);
+        } else {
+            last_fsync_ns_ = 0;
+            GTA4_JNI_LOGI("[EXP_TELEM] Recording 1 Hz ablation JSONL -> %s", path_.c_str());
+        }
+    }
+
+    bool IsActive() const {
+        return fd_ >= 0;
+    }
+
+    // Must be called with NO outer mutexes held so g_dt_ring_mtx stays a strict leaf lock.
+    void ResetDisplayTimingIfActive() const {
+        if (fd_ < 0) return;
+#ifdef GTA4_LINK_RUNTIME
+        if (gta4_vk_adreno_reset_display_timing_stats) {
+            gta4_vk_adreno_reset_display_timing_stats();
+        }
+#endif
+    }
+
+    // Must be called with NO outer mutexes held; queries display timing OUTSIDE mtx_.
+    void RecordTick(int64_t exp_now_ns, int exp_elapsed_s, bool want_exact,
+                    uint32_t frame_num, uint32_t last_frame_draws,
+                    float native_fps, float output_fps, float fps, float p99_ms,
+                    float gpu_ms, float gbuf_ms, float upscale_ms, float fg_ms, float npu_ms,
+                    double avg_cpu_frame_ms, uint64_t suboptimal_count, uint64_t vk_tile_demote,
+                    uint32_t live_drs_pct, float soc_c, float skin_c, float batt_c,
+                    int kgsl_mhz, int kgsl_busy, int cpu7_mhz, int cpu6_mhz, int cpu0_mhz,
+                    float last_headroom, const BoardPowerReading &pwr, int therm_stage,
+                    const char *eff_mode_name, uint32_t display_target_fps,
+                    bool is_load, bool is_cutscene, bool qa_outdoor_steady_now) {
+        if (fd_ < 0) return;
+        double exp_dt_p99 = 0.0, exp_dt_p999 = 0.0, exp_dt_max = 0.0;
+        double exp_jank25 = 0.0, exp_jank18 = 0.0;
+        uint64_t exp_dt_samples = 0ull, exp_missed = 0ull;
+        int exp_dt_exact = 0;
+#ifdef GTA4_LINK_RUNTIME
+        if (gta4_vk_adreno_get_display_timing_snapshot) {
+            gta4_vk_display_timing_snapshot_t exp_dt{};
+            if (gta4_vk_adreno_get_display_timing_snapshot(&exp_dt, want_exact ? 1 : 0) != 0 ||
+                exp_dt.sample_count > 0ull) {
+                exp_dt_p99 = exp_dt.dt_p99_ms;
+                exp_dt_p999 = exp_dt.dt_p99_9_ms;
+                exp_dt_max = exp_dt.dt_max_ms;
+                exp_jank25 = exp_dt.dt_jank_25ms_per_min;
+                exp_jank18 = exp_dt.dt_jank_18ms_per_min;
+                exp_dt_samples = exp_dt.sample_count;
+                exp_missed = exp_dt.dt_consecutive_missed_vsyncs;
+                exp_dt_exact = exp_dt.exact_sorted;
+            }
+        }
+#endif
+        char exp_buf[1536]{};
+        const int en = std::snprintf(
+            exp_buf, sizeof(exp_buf),
+            "{\"ts_mono_ns\":%lld,\"elapsed_s\":%d,\"frame\":%u,\"fdraws\":%u,"
+            "\"native_fps\":%.2f,\"output_fps\":%.2f,\"fps\":%.2f,\"p99_ms\":%.2f,"
+            "\"dt_p99_ms\":%.3f,\"dt_p99_9_ms\":%.3f,\"dt_max_ms\":%.3f,"
+            "\"dt_jank_25ms_per_min\":%.3f,\"dt_jank_18ms_per_min\":%.3f,"
+            "\"dt_consecutive_missed_vsyncs\":%llu,\"dt_samples\":%llu,\"dt_exact_sorted\":%d,"
+            "\"gpu_ms\":%.3f,\"gbuf_ms\":%.3f,\"upscale_ms\":%.3f,\"fg_ms\":%.3f,\"npu_ms\":%.3f,"
+            "\"render_cpu_ms\":%.3f,\"suboptimal_count\":%llu,\"vk_tile_demote\":%llu,"
+            "\"drs_pct\":%u,\"soc_c\":%.1f,\"skin_c\":%.1f,\"batt_c\":%.1f,"
+            "\"kgsl_mhz\":%d,\"kgsl_busy\":%d,\"cpu7_mhz\":%d,\"cpu6_mhz\":%d,\"cpu0_mhz\":%d,"
+            "\"headroom\":%.2f,\"plugged\":%d,\"batt_status\":%d,\"current_ma\":%.3f,\"voltage_v\":%.4f,"
+            "\"power_class\":\"%s\",\"bypass\":%d,\"therm_stage\":%d,\"eff_mode\":\"%s\","
+            "\"disp_fps\":%u,\"is_loading\":%d,\"is_cutscene\":%d,\"qa_outdoor_steady\":%d}\n",
+            static_cast<long long>(exp_now_ns), exp_elapsed_s, frame_num, last_frame_draws,
+            native_fps, output_fps, fps, p99_ms,
+            exp_dt_p99, exp_dt_p999, exp_dt_max, exp_jank25, exp_jank18,
+            static_cast<unsigned long long>(exp_missed),
+            static_cast<unsigned long long>(exp_dt_samples), exp_dt_exact,
+            gpu_ms, gbuf_ms, upscale_ms, fg_ms, npu_ms,
+            avg_cpu_frame_ms,
+            static_cast<unsigned long long>(suboptimal_count),
+            static_cast<unsigned long long>(vk_tile_demote),
+            live_drs_pct, soc_c, skin_c, batt_c,
+            kgsl_mhz, kgsl_busy, cpu7_mhz, cpu6_mhz, cpu0_mhz,
+            last_headroom, pwr.plugged, pwr.batt_status, pwr.current_ma, pwr.voltage_v,
+            gta4::power::PowerClassName(pwr.power_class),
+            pwr.estimated_bypass ? 1 : 0, therm_stage,
+            eff_mode_name ? eff_mode_name : "balanced",
+            display_target_fps, is_load ? 1 : 0, is_cutscene ? 1 : 0,
+            qa_outdoor_steady_now ? 1 : 0);
+        if (en > 0 && static_cast<size_t>(en) < sizeof(exp_buf)) {
+            WriteLine(exp_now_ns, exp_buf, static_cast<size_t>(en), want_exact);
+        }
+    }
+
+    void WriteLine(int64_t now_ns, const char *line, size_t len, bool force_fsync) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (fd_ < 0 || !line || len == 0u) return;
+        (void)::write(fd_, line, len);
+        if (force_fsync || last_fsync_ns_ == 0 || (now_ns - last_fsync_ns_) >= 5000000000LL) {
+            (void)::fsync(fd_);
+            last_fsync_ns_ = now_ns;
+        }
+    }
+
+    void Close() {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (fd_ >= 0) {
+            (void)::fsync(fd_);
+            ::close(fd_);
+            fd_ = -1;
+        }
+    }
+
+private:
+    std::mutex mtx_;
+    std::string path_;
+    int fd_ = -1;
+    int64_t last_fsync_ns_ = 0;
+};
+
+ExpAblationJsonlRecorder g_exp_ablation_recorder;
+
+const char *GetEnvOrDefault(const char *name, const char *fallback) {
+    const char *v = std::getenv(name);
+    return (v && v[0]) ? v : fallback;
+}
+
+void LogExpConfigSnapshot(const char *phase_tag) {
+#ifdef GTA4_EXP_AOT_MUSTTAIL
+    const int aot_musttail = GTA4_EXP_AOT_MUSTTAIL;
+#else
+    const int aot_musttail = 0;
+#endif
+#ifdef GTA4_EXP_AOT_DEVIRT_TOPK
+    const int aot_devirt = GTA4_EXP_AOT_DEVIRT_TOPK;
+#else
+    const int aot_devirt = 0;
+#endif
+    GTA4_JNI_LOGI(
+        "[EXP_CONFIG] {\"phase\":\"%s\",\"exp_id\":\"%s\",\"telem_jsonl\":\"%s\","
+        "\"pretransform\":\"%s\",\"stagger_mask\":\"%s\",\"fifo_latest\":\"%s\",\"api36_headroom\":\"%s\","
+        "\"upscaler\":\"%s\",\"3d_in_scale\":\"%s\",\"3d_out_scale\":\"%s\","
+        "\"fsr4_power\":\"%s\",\"fsr4_3k_post\":\"%s\","
+        "\"fg_engine\":\"%s\",\"fg_mode\":\"%s\",\"wfg_flow_side\":\"%s\",\"fg_stage\":\"%s\","
+        "\"tile_shading\":\"%s\",\"dirty_ubo\":\"%s\",\"desc_buf\":\"%s\","
+        "\"aot_musttail\":%d,\"aot_devirt_topk\":%d,"
+        "\"operating_mode\":\"%s\",\"qa_scene\":\"%s\",\"scale_preset\":\"%s\"}",
+        phase_tag ? phase_tag : "launch",
+        GetEnvOrDefault("GTA4_EXP_ID", "B0"),
+        GetEnvOrDefault("GTA4_EXP_TELEM_JSONL", ""),
+        GetEnvOrDefault("GTA4_EXP_PRETRANSFORM", "0"),
+        GetEnvOrDefault("GTA4_EXP_STAGGER_MASK", "0"),
+        GetEnvOrDefault("GTA4_EXP_FIFO_LATEST", "0"),
+        GetEnvOrDefault("GTA4_EXP_API36_HEADROOM", "0"),
+        GetEnvOrDefault("GTA4_UPSCALER", "default"),
+        GetEnvOrDefault("GTA4_EXP_3D_IN_SCALE", "0"),
+        GetEnvOrDefault("GTA4_EXP_3D_OUT_SCALE", "100"),
+        GetEnvOrDefault("GTA4_EXP_FSR4_POWER", "async_eco"),
+        GetEnvOrDefault("GTA4_EXP_FSR4_3K_POST", "linear"),
+        GetEnvOrDefault("GTA4_EXP_FG_ENGINE", "off"),
+        GetEnvOrDefault("GTA4_EXP_FG_MODE", "off"),
+        GetEnvOrDefault("GTA4_EXP_WFG_FLOW_SIDE", "180"),
+        GetEnvOrDefault("GTA4_EXP_FG_STAGE", "pre_upscale"),
+        GetEnvOrDefault("GTA4_EXP_TILE_SHADING", "0"),
+        GetEnvOrDefault("GTA4_EXP_DIRTY_UBO", "0"),
+        GetEnvOrDefault("GTA4_EXP_DESC_BUF", "0"),
+        aot_musttail,
+        aot_devirt,
+        GetEnvOrDefault("GTA4_OPERATING_MODE", "default"),
+        GetEnvOrDefault("GTA4_QA_SCENE", ""),
+        GetEnvOrDefault("GTA4_3D_SCALE_PRESET", "default"));
+}
+
 void StopTelemetryThread() {
     std::lock_guard<std::mutex> lk(g_telem_mtx);
     g_telem_stop.store(true, std::memory_order_release);
@@ -1966,17 +2174,7 @@ void StopTelemetryThread() {
 #endif
 }
 
-void StartTelemetryThread() {
-    StopTelemetryThread();
-    std::lock_guard<std::mutex> lk(g_telem_mtx);
-    g_telem_stop.store(false, std::memory_order_release);
-    g_telem_has_sample.store(false, std::memory_order_release);
-    g_thermal_stage.store(0, std::memory_order_release);
-#ifdef GTA4_LINK_RUNTIME
-    gta4_d3d9_set_thermal_stage(0);
-    gta4_sched_set_thermal_yield(0);
-#endif
-    g_telemetry_thread = std::thread([]() {
+void TelemetryThreadMain() {
         (void)pthread_setname_np(pthread_self(), "GTA4_Telemetry");
 #ifdef GTA4_LINK_RUNTIME
         gta4_sched_pin_role(GTA4_THREAD_BACKGROUND);
@@ -1998,6 +2196,7 @@ void StartTelemetryThread() {
         uint32_t prev_telem_frame = 0u;
         int stuck_frame_secs = 0;
         const int64_t run_start_ns = MonotonicNowNs();
+        g_exp_ablation_recorder.OpenFromEnvIfConfigured();
         InitAndroidPerfSymbolsOnce();
         AThermalManager *thermal_mgr = g_adpf.thermal_acquire ? g_adpf.thermal_acquire() : nullptr;
 
@@ -2039,11 +2238,36 @@ void StartTelemetryThread() {
             ReadKgslStats(&kgsl_mhz, &kgsl_busy);
             float gpu_ms = 0.0f;
             float gbuf_ms = 0.0f;
+            float upscale_ms = 0.0f;
+            float fg_ms = 0.0f;
+            float npu_ms = 0.0f;
+            uint64_t suboptimal_count = 0ull;
+            uint64_t vk_tile_demote = 0ull;
+            uint32_t fg_output_mult = 1u;
             int adpf_rc = 0;
             int oryon_mode = 0;
 #ifdef GTA4_LINK_RUNTIME
             gpu_ms = static_cast<float>(gta4_d3d9_get_last_gpu_duration_ns()) / 1e6f;
             gbuf_ms = static_cast<float>(gta4_d3d9_get_last_gbuf_duration_ns()) / 1e6f;
+            if (gta4_vk_adreno_get_last_upscale_ns) {
+                upscale_ms = static_cast<float>(gta4_vk_adreno_get_last_upscale_ns()) / 1e6f;
+            }
+            if (gta4_vk_adreno_get_last_fg_ns) {
+                fg_ms = static_cast<float>(gta4_vk_adreno_get_last_fg_ns()) / 1e6f;
+            }
+            if (gta4_vk_adreno_get_last_npu_ns) {
+                npu_ms = static_cast<float>(gta4_vk_adreno_get_last_npu_ns()) / 1e6f;
+            }
+            if (gta4_vk_adreno_get_suboptimal_count) {
+                suboptimal_count = gta4_vk_adreno_get_suboptimal_count();
+            }
+            if (gta4_vk_adreno_get_tile_demote_count) {
+                vk_tile_demote = gta4_vk_adreno_get_tile_demote_count();
+            }
+            if (gta4_vk_adreno_get_fg_output_mult) {
+                const uint32_t m = gta4_vk_adreno_get_fg_output_mult();
+                if (m >= 1u && m <= 4u) fg_output_mult = m;
+            }
             adpf_rc = gta4_sched_get_last_adpf_rc();
             oryon_mode = gta4_sched_get_oryon_route();
 #endif
@@ -2236,18 +2460,23 @@ void StartTelemetryThread() {
 #endif
 
             double avg_cpu_frame_ms = 0.0;
+            uint32_t last_frame_draws = 0u;
+            bool qa_outdoor_steady_now = false;
 #ifdef GTA4_LINK_RUNTIME
             gta4_d3d9_telemetry_t live_tel{};
             gta4_d3d9_get_telemetry(&live_tel);
             avg_cpu_frame_ms = live_tel.avg_cpu_frame_ms;
+            last_frame_draws = live_tel.last_frame_draws;
             {
                 const char *qa_sc = std::getenv("GTA4_QA_SCENE");
                 const bool need_outdoor_wait = (qa_sc && qa_sc[0]);
                 const bool outdoor_ready = (!need_outdoor_wait) ||
                                            (gta4_qa_is_outdoor_steady && gta4_qa_is_outdoor_steady() != 0);
+                qa_outdoor_steady_now = outdoor_ready;
                 if (!frame_window_3d_reset_done && live_tel.last_frame_draws > 200u &&
                     live_tel.index_buffers > 0u && outdoor_ready) {
                     g_frame_dt_seq.store(0u, std::memory_order_release);
+                    g_exp_ablation_recorder.ResetDisplayTimingIfActive();
                     frame_window_3d_reset_done = true;
                     fps = 0.0f;
                     p99_ms = 0.0f;
@@ -2256,17 +2485,24 @@ void StartTelemetryThread() {
 #else
             (void)frame_window_3d_reset_done;
 #endif
+            const float native_fps = fps;
+            const float output_fps = fps * static_cast<float>(fg_output_mult);
             GTA4_JNI_LOGI(
                 "[RP6_TELEM] frame=%u fps=%.2f p99_ms=%.2f est_watts=%.3f real_batt_w=%.3f watts_source=%s power_class=%s bypass=%d therm_stage=%d fps_cap=%d drs=%u%% "
                 "usb_w=%.3f batt_w=%.3f soc_c=%.1f skin_c=%.1f cpu7_mhz=%d cpu6_mhz=%d cpu0_mhz=%d headroom=%.2f kgsl_mhz=%d kgsl_busy=%d "
-                "gpu_ms=%.2f gbuf_ms=%.2f p6_max=%d p6_min=%d adpf_rc=%d adpf_rate_us=%lld "
+                "gpu_ms=%.2f gbuf_ms=%.2f upscale_ms=%.2f fg_ms=%.2f npu_ms=%.2f suboptimal=%llu tile_demote=%llu native_fps=%.2f output_fps=%.2f "
+                "p6_max=%d p6_min=%d adpf_rc=%d adpf_rate_us=%lld "
                 "cpu5_mhz=%d cpu4_mhz=%d p0_max=%d p0_min=%d oryon_mode=%d render_cpu_ms=%.2f "
                 "current_source=%s voltage_age_ms=%lld board_w_synth=%d wattage_gate_valid=%d eff_mode=%s therm_yield=%d stepdown60=%d disp_fps=%u cutscene=%d",
                 frame_num, fps, p99_ms, pwr.est_w, pwr.real_batt_w, pwr.watts_source,
                 gta4::power::PowerClassName(pwr.power_class), pwr.estimated_bypass ? 1 : 0, therm_stage, eff_cap,
                 live_drs_pct,
                 pwr.usb_w, pwr.batt_w, soc_c, skin_c, cpu7_mhz, cpu6_mhz, cpu0_mhz, last_headroom, kgsl_mhz, kgsl_busy,
-                gpu_ms, gbuf_ms, p6_max_mhz, p6_min_mhz, adpf_rc,
+                gpu_ms, gbuf_ms, upscale_ms, fg_ms, npu_ms,
+                static_cast<unsigned long long>(suboptimal_count),
+                static_cast<unsigned long long>(vk_tile_demote),
+                native_fps, output_fps,
+                p6_max_mhz, p6_min_mhz, adpf_rc,
                 static_cast<long long>(g_adpf_pref_rate_ns.load(std::memory_order_relaxed) / 1000LL),
                 cpu5_mhz, cpu4_mhz, p0_max_mhz, p0_min_mhz, oryon_mode,
                 avg_cpu_frame_ms,
@@ -2288,7 +2524,27 @@ void StartTelemetryThread() {
                 const int64_t charge_uah = ReadBatteryChargeCounterUah();
                 sop_transitioned_to_done = g_power_sop_recorder.RecordTick(
                     MonotonicNowNs(), frame_num, fps, p99_ms, pwr, charge_uah,
-                    display_target_fps, soc_c, skin_c, kgsl_mhz, kgsl_busy);
+                    display_target_fps, soc_c, skin_c, kgsl_mhz, kgsl_busy,
+                    gpu_ms, gbuf_ms, upscale_ms, fg_ms, npu_ms,
+                    avg_cpu_frame_ms, suboptimal_count, vk_tile_demote,
+                    live_drs_pct, native_fps, output_fps);
+            }
+            if (g_exp_ablation_recorder.IsActive()) {
+                const int64_t exp_now_ns = MonotonicNowNs();
+                const int exp_elapsed_s = static_cast<int>((exp_now_ns - run_start_ns) / 1000000000LL);
+                const int max_s_chk = g_max_run_secs.load(std::memory_order_relaxed);
+                const bool want_exact = (max_s_chk > 0 && exp_elapsed_s + 1 >= max_s_chk);
+                g_exp_ablation_recorder.RecordTick(
+                    exp_now_ns, exp_elapsed_s, want_exact,
+                    frame_num, last_frame_draws,
+                    native_fps, output_fps, fps, p99_ms,
+                    gpu_ms, gbuf_ms, upscale_ms, fg_ms, npu_ms,
+                    avg_cpu_frame_ms, suboptimal_count, vk_tile_demote,
+                    live_drs_pct, soc_c, skin_c, batt_c,
+                    kgsl_mhz, kgsl_busy, cpu7_mhz, cpu6_mhz, cpu0_mhz,
+                    last_headroom, pwr, therm_stage,
+                    gta4::power::OperatingModeName(gov_out.effective_mode),
+                    display_target_fps, is_load, is_cutscene, qa_outdoor_steady_now);
             }
 
 #ifdef GTA4_LINK_RUNTIME
@@ -2368,6 +2624,7 @@ void StartTelemetryThread() {
             if (max_s > 0 && elapsed_run_s >= max_s) {
                 FlushPgoProfileAtomic("max_run_secs");
                 g_power_sop_recorder.FlushAndSync();
+                g_exp_ablation_recorder.Close();
                 FlushQaAndD3d9Telemetry();
                 DetachTelemetryJniEnvIfNeeded();
 #ifdef GTA4_LINK_RUNTIME
@@ -2385,11 +2642,24 @@ void StartTelemetryThread() {
 #endif
         FlushPgoProfileAtomic("stop_telem");
         g_power_sop_recorder.FlushAndSync();
+        g_exp_ablation_recorder.Close();
         if (thermal_mgr && g_adpf.thermal_release) {
             g_adpf.thermal_release(thermal_mgr);
         }
         DetachTelemetryJniEnvIfNeeded();
-    });
+}
+
+void StartTelemetryThread() {
+    StopTelemetryThread();
+    std::lock_guard<std::mutex> lk(g_telem_mtx);
+    g_telem_stop.store(false, std::memory_order_release);
+    g_telem_has_sample.store(false, std::memory_order_release);
+    g_thermal_stage.store(0, std::memory_order_release);
+#ifdef GTA4_LINK_RUNTIME
+    gta4_d3d9_set_thermal_stage(0);
+    gta4_sched_set_thermal_yield(0);
+#endif
+    g_telemetry_thread = std::thread(TelemetryThreadMain);
 }
 
 }  // namespace
@@ -2839,6 +3109,7 @@ void ApplyAllowListedDxvkEnvLocked(const std::string &env_spec) {
                 (k.rfind("GTA4_SKIP_", 0) == 0) ||
                 (k == "GTA4_LOAD_SAVE") ||
                 (k.rfind("GTA4_QA_", 0) == 0) ||
+                (k.rfind("GTA4_EXP_", 0) == 0) ||
                 (k == "GTA4_STRICT_TSO") ||
                 (k == "GTA4_SHUTDOWN_GRACE_MS") ||
                 (k == "GTA4_TELEMETRY_DIR") ||
@@ -3762,6 +4033,7 @@ Java_com_gta4recomp_MainActivity_nativeStartGame(
 #ifdef GTA4_LINK_RUNTIME
     gta4_d3d9_refresh_env_config();
 #endif
+    LogExpConfigSnapshot("launch");
 
     if (!internal_dir.empty()) {
         EnsureDir(internal_dir);

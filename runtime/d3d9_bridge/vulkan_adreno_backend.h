@@ -469,6 +469,9 @@ struct VkAdrenoFrameSlice {
     bool             submitted       = false;
     bool             ts_valid        = false;
     bool             ts_gbuf_valid   = false;
+    bool             ts_upscale_valid = false;
+    bool             ts_fg_valid     = false;
+    bool             ts_npu_valid    = false;
 };
 
 struct VkAdrenoShader {
@@ -873,6 +876,7 @@ void gta4_vk_get_prewarm_progress(uint32_t *done_out, uint32_t *total_out);
 
 #endif /* GTA4_ENABLE_VULKAN_BACKEND */
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus

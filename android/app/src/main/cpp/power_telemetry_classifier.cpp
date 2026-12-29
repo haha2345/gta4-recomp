@@ -985,7 +985,10 @@ int FormatPowerSopJsonlLine(const PowerSopRecordFields &rec,
         "\"dt_p99_ms\":%.3f,\"dt_p99_9_ms\":%.3f,\"dt_max_ms\":%.3f,"
         "\"dt_jank_25ms_per_min\":%.3f,\"dt_jank_18ms_per_min\":%.3f,"
         "\"dt_consecutive_missed_vsyncs\":%llu,\"dt_samples\":%llu,\"dt_exact_sorted\":%d,"
-        "\"display_target_fps\":%u,\"unplugged_during_bypass\":%u,\"bypass_lost_during_capture\":%u}\n",
+        "\"display_target_fps\":%u,\"unplugged_during_bypass\":%u,\"bypass_lost_during_capture\":%u,"
+        "\"gpu_ms\":%.3f,\"gbuf_ms\":%.3f,\"upscale_ms\":%.3f,\"fg_ms\":%.3f,\"npu_ms\":%.3f,"
+        "\"render_cpu_ms\":%.3f,\"suboptimal_count\":%llu,\"vk_tile_demote\":%llu,"
+        "\"drs_pct\":%u,\"native_fps\":%.2f,\"output_fps\":%.2f}\n",
         utc_str,
         static_cast<long long>(rec.ts_mono_ns),
         rec.frame,
@@ -1023,7 +1026,18 @@ int FormatPowerSopJsonlLine(const PowerSopRecordFields &rec,
         rec.dt_exact_sorted,
         rec.display_target_fps,
         rec.unplugged_during_bypass,
-        rec.bypass_lost_during_capture);
+        rec.bypass_lost_during_capture,
+        rec.gpu_ms,
+        rec.gbuf_ms,
+        rec.upscale_ms,
+        rec.fg_ms,
+        rec.npu_ms,
+        rec.render_cpu_ms,
+        static_cast<unsigned long long>(rec.suboptimal_count),
+        static_cast<unsigned long long>(rec.vk_tile_demote),
+        rec.drs_pct,
+        rec.native_fps,
+        rec.output_fps);
 
     if (!(n > 0 && static_cast<size_t>(n) < out_cap)) {
         out_buf[0] = '\0';

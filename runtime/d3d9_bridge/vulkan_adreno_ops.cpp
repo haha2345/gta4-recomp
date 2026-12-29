@@ -1062,6 +1062,10 @@ struct CaptureFrameMeta {
     float    wall_ms = 0.0f;
     float    gpu_ms = 0.0f;
     float    gbuf_ms = 0.0f;
+    float    upscale_ms = 0.0f;
+    float    fg_ms = 0.0f;
+    float    npu_ms = 0.0f;
+    uint64_t suboptimal_count = 0ull;
     float    soc_c = 0.0f;
     float    skin_c = 0.0f;
     float    px = 0.0f;
@@ -1502,9 +1506,10 @@ static void harvest_capture_slot(uint32_t sidx) {
         cap_emit_pass_trace_event(m, "RING_EXHAUST", luma_avg, center_luma, luma_max, nonblack_pct, snap_name);
     }
 
-    char line[768];
+    char line[1024];
     std::snprintf(line, sizeof(line),
                   "{\"f\":%u,\"t_ms\":%u,\"wall_ms\":%.2f,\"gpu_ms\":%.2f,\"gbuf_ms\":%.2f,"
+                  "\"upscale_ms\":%.2f,\"fg_ms\":%.2f,\"npu_ms\":%.2f,\"subopt\":%llu,"
                   "\"draws\":%u,\"draws_in\":%u,\"skip\":[%u,%u,%u,%u],"
                   "\"const_kb\":%u,\"frame_kb\":%u,\"const_fail\":%u,\"set1\":%u,\"set1_fail\":%u,\"precmd_up\":%u,"
                   "\"drs\":%u,\"gw\":%u,\"gh\":%u,\"ui\":%u,\"bb3d\":%u,\"bb3d_t\":%u,\"pfx\":%u,"
@@ -1513,6 +1518,7 @@ static void harvest_capture_slot(uint32_t sidx) {
                   "\"th\":%d,\"soc\":%.1f,\"skin\":%.1f,\"dfps\":%u,\"pr\":%d,"
                   "\"pos\":[%.1f,%.1f,%.1f],\"veh\":%d}",
                   m.frame_num, m.t_ms, m.wall_ms, m.gpu_ms, m.gbuf_ms,
+                  m.upscale_ms, m.fg_ms, m.npu_ms, static_cast<unsigned long long>(m.suboptimal_count),
                   m.draws_ok, m.draws_in, m.skip_pso, m.skip_rp, m.skip_vb, m.skip_ib,
                   m.const_kb, m.frame_kb, m.const_fail_delta, m.set1_cnt, m.set1_fail_delta, m.precmd_up_delta,
                   m.drs_pct, m.guest_w, m.guest_h, m.ui_phase, m.bb3d_drawn, m.bb3d_touched, m.seen_pfx,
@@ -1666,6 +1672,13 @@ static uint32_t  g_diag_draws_in = 0u, g_diag_draws_ok = 0u, g_diag_rhw = 0u, g_
 static uint32_t  g_diag_skip_vs = 0u, g_diag_skip_ps = 0u, g_diag_skip_rp = 0u;
 static std::atomic<uint64_t> g_last_vk_gpu_ns{0ull};
 static std::atomic<uint64_t> g_last_vk_gbuf_ns{0ull};
+static std::atomic<uint64_t> g_last_vk_upscale_ns{0ull};
+static std::atomic<uint64_t> g_last_vk_fg_ns{0ull};
+static std::atomic<uint64_t> g_last_vk_npu_ns{0ull};
+static std::atomic<uint64_t> g_stat_vk_suboptimal_count{0ull};
+static std::atomic<uint64_t> g_stat_vk_suboptimal_acq{0ull};
+static std::atomic<uint64_t> g_stat_vk_suboptimal_pres{0ull};
+static std::atomic<uint32_t> g_stat_vk_fg_output_mult{1u};
 static std::atomic<uint64_t> g_last_vk_present_wait_ns{0ull};
 static std::atomic<int>      g_vk_disp_timing_active{0};
 static uint64_t              g_frame_present_wait_ns = 0ull;
@@ -5000,9 +5013,45 @@ static void ensure_frame_recording() {
                     }
                 }
             }
+            if (f.ts_upscale_valid) {
+                uint64_t uts[2]{};
+                if (g_ctx.vk.GetQueryPoolResults(g_ctx.device, f.ts_pool, 4u, 2u, sizeof(uts), uts,
+                                                 sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+                    uint64_t dt = (uts[1] - uts[0]) & mask;
+                    double ns = static_cast<double>(dt) * period;
+                    if (ns > 0.0 && ns < 200000000.0) {
+                        g_last_vk_upscale_ns.store(static_cast<uint64_t>(ns), std::memory_order_relaxed);
+                    }
+                }
+            }
+            if (f.ts_fg_valid) {
+                uint64_t fgts[2]{};
+                if (g_ctx.vk.GetQueryPoolResults(g_ctx.device, f.ts_pool, 6u, 2u, sizeof(fgts), fgts,
+                                                 sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+                    uint64_t dt = (fgts[1] - fgts[0]) & mask;
+                    double ns = static_cast<double>(dt) * period;
+                    if (ns > 0.0 && ns < 200000000.0) {
+                        g_last_vk_fg_ns.store(static_cast<uint64_t>(ns), std::memory_order_relaxed);
+                    }
+                }
+            }
+            if (f.ts_npu_valid) {
+                uint64_t nts[2]{};
+                if (g_ctx.vk.GetQueryPoolResults(g_ctx.device, f.ts_pool, 8u, 2u, sizeof(nts), nts,
+                                                 sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+                    uint64_t dt = (nts[1] - nts[0]) & mask;
+                    double ns = static_cast<double>(dt) * period;
+                    if (ns > 0.0 && ns < 200000000.0) {
+                        g_last_vk_npu_ns.store(static_cast<uint64_t>(ns), std::memory_order_relaxed);
+                    }
+                }
+            }
         }
         f.ts_valid = false;
         f.ts_gbuf_valid = false;
+        f.ts_upscale_valid = false;
+        f.ts_fg_valid = false;
+        f.ts_npu_valid = false;
     }
     flush_retired_slot(g_ctx.cur_frame_idx);
     harvest_capture_slot(g_ctx.cur_frame_idx);
@@ -5029,7 +5078,7 @@ static void ensure_frame_recording() {
     g_ctx.vk.BeginCommandBuffer(f.cmd_buf, &cbbi);
     if (f.ts_pool && g_ctx.caps.timestamp_valid_bits > 0u &&
         g_ctx.vk.CmdResetQueryPool && g_ctx.vk.CmdWriteTimestamp2) {
-        g_ctx.vk.CmdResetQueryPool(f.cmd_buf, f.ts_pool, 0u, 4u);
+        g_ctx.vk.CmdResetQueryPool(f.cmd_buf, f.ts_pool, 0u, 10u);
         g_ctx.vk.CmdWriteTimestamp2(f.cmd_buf, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, f.ts_pool, 0u);
     }
     if (f.occ_pool && g_ctx.vk.CmdResetQueryPool) {
@@ -5736,6 +5785,10 @@ static bool acquire_sc_if_needed() {
         }
     }
     if (vr == VK_SUCCESS || vr == VK_SUBOPTIMAL_KHR) {
+        if (vr == VK_SUBOPTIMAL_KHR) {
+            g_stat_vk_suboptimal_acq.fetch_add(1ull, std::memory_order_relaxed);
+            g_stat_vk_suboptimal_count.fetch_add(1ull, std::memory_order_relaxed);
+        }
         g_sc_acquired = true;
         g_cur_acq_sem = acq_sem;
         g_cur_acq_sem_idx = acq_idx;
@@ -6754,8 +6807,26 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
     const bool is_upscale = (b3_src_w < sc_ext.width || b3_src_h < sc_ext.height);
     bool upscaled_done = false;
     VkPipeline last_up_pipe = VK_NULL_HANDLE;
+    auto &up_f = g_ctx.frames[g_ctx.cur_frame_idx];
+    const bool can_ts_up = (up_f.ts_pool && g_ctx.caps.timestamp_valid_bits > 0u && g_ctx.vk.CmdWriteTimestamp2);
+    bool ts_up_started = false;
+    bool ts_up_finished = false;
+    auto mark_ts_up_start = [&]() {
+        if (can_ts_up && !ts_up_started) {
+            g_ctx.vk.CmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, up_f.ts_pool, 4u);
+            ts_up_started = true;
+        }
+    };
+    auto mark_ts_up_end = [&]() {
+        if (can_ts_up && ts_up_started && !ts_up_finished) {
+            g_ctx.vk.CmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, up_f.ts_pool, 5u);
+            up_f.ts_upscale_valid = true;
+            ts_up_finished = true;
+        }
+    };
 
     if (g_bb_3d_touched) {
+        mark_ts_up_start();
         /* 2-Pass Fragment SGSR v2 Temporal Upscaler / 1x1 Native TAA (Heap[0] targets, 0 B in Heap[2]).
          * D-C6: allocate g_sgsr2_mv_img at max(tier_cap, b3_src) instead of full 3040x1904 (saves >= 22.5 MiB in Tier 0
          * while expanding safely to 3040x1904 on non-DRS frames so g_ext <= mv_w x mv_h always holds). */
@@ -6867,6 +6938,7 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
                     last_up_pipe = draw_fs_pass(0xB2000012u, g_ctx.mod_fs_sgsr2_up, 2u, fmts2,
                                                 ubo2, sizeof(ubo2), sk2, sc_ext);
                     end_render_pass(); /* Immediately end 2-MRT pass before 1-RT UI pass (0 VUID-06179!) */
+                    mark_ts_up_end();
                     img_barrier(cmd, g_sgsr2_hist_img[wr_i].image, VK_IMAGE_ASPECT_COLOR_BIT,
                                 g_sgsr2_hist_img[wr_i].layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                     g_sgsr2_hist_img[wr_i].layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -6910,6 +6982,7 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
                 VkFormat rf = g_ctx.sc.format;
                 last_up_pipe = draw_fs_pass(0xB200000Au, g_ctx.mod_fs_fsr1_rcas, 1u, &rf, ru, sizeof(ru), sk_r, sc_ext);
                 upscaled_done = (last_up_pipe != VK_NULL_HANDLE);
+                if (upscaled_done) mark_ts_up_end();
             }
         }
     }
@@ -6938,6 +7011,7 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
                                         use_sgsr1 ? p_sgsr1 : p_blit,
                                         use_sgsr1 ? sizeof(p_sgsr1) : sizeof(p_blit),
                                         sk, sc_ext);
+            mark_ts_up_end();
         }
     }
     if (g_diag_frame < 6u || g_diag_frame == 300u || g_diag_frame == 4500u ||
@@ -9933,6 +10007,10 @@ static uint32_t vk_dev_present_impl(uint32_t, uint32_t, uint32_t, uint32_t, uint
             pi.swapchainCount = 1u; pi.pSwapchains = &g_ctx.sc.swapchain;
             pi.pImageIndices = &g_sc_img_idx;
             pr = g_ctx.vk.QueuePresentKHR(g_ctx.gfx_queue, &pi);
+            if (pr == VK_SUBOPTIMAL_KHR) {
+                g_stat_vk_suboptimal_pres.fetch_add(1ull, std::memory_order_relaxed);
+                g_stat_vk_suboptimal_count.fetch_add(1ull, std::memory_order_relaxed);
+            }
             const uint64_t pres_dt_ns = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - pres0).count());
             g_frame_present_wait_ns += pres_dt_ns;
@@ -10031,6 +10109,10 @@ static uint32_t vk_dev_present_impl(uint32_t, uint32_t, uint32_t, uint32_t, uint
         g_cap_prev_frame_mono_ns = now_ns;
         cm.gpu_ms = static_cast<float>(static_cast<double>(g_last_vk_gpu_ns.load(std::memory_order_relaxed)) / 1000000.0);
         cm.gbuf_ms = static_cast<float>(static_cast<double>(g_last_vk_gbuf_ns.load(std::memory_order_relaxed)) / 1000000.0);
+        cm.upscale_ms = static_cast<float>(static_cast<double>(g_last_vk_upscale_ns.load(std::memory_order_relaxed)) / 1000000.0);
+        cm.fg_ms = static_cast<float>(static_cast<double>(g_last_vk_fg_ns.load(std::memory_order_relaxed)) / 1000000.0);
+        cm.npu_ms = static_cast<float>(static_cast<double>(g_last_vk_npu_ns.load(std::memory_order_relaxed)) / 1000000.0);
+        cm.suboptimal_count = g_stat_vk_suboptimal_count.load(std::memory_order_relaxed);
         cm.draws_ok = g_diag_draws_ok;
         cm.draws_in = g_diag_draws_in;
         cm.skip_pso = g_diag_skip_pso;
@@ -15095,6 +15177,46 @@ extern "C" uint64_t gta4_vk_adreno_get_last_gpu_ns(void) {
 
 extern "C" uint64_t gta4_vk_adreno_get_last_gbuf_ns(void) {
     return g_last_vk_gbuf_ns.load(std::memory_order_relaxed);
+}
+
+extern "C" uint64_t gta4_vk_adreno_get_last_upscale_ns(void) {
+    return g_last_vk_upscale_ns.load(std::memory_order_relaxed);
+}
+
+extern "C" uint64_t gta4_vk_adreno_get_last_fg_ns(void) {
+    return g_last_vk_fg_ns.load(std::memory_order_relaxed);
+}
+
+extern "C" uint64_t gta4_vk_adreno_get_last_npu_ns(void) {
+    return g_last_vk_npu_ns.load(std::memory_order_relaxed);
+}
+
+extern "C" void gta4_vk_adreno_set_last_fg_ns(uint64_t ns) {
+    g_last_vk_fg_ns.store(ns, std::memory_order_relaxed);
+}
+
+extern "C" void gta4_vk_adreno_set_last_npu_ns(uint64_t ns) {
+    g_last_vk_npu_ns.store(ns, std::memory_order_relaxed);
+}
+
+extern "C" uint64_t gta4_vk_adreno_get_suboptimal_count(void) {
+    return g_stat_vk_suboptimal_count.load(std::memory_order_relaxed);
+}
+
+extern "C" uint64_t gta4_vk_adreno_get_suboptimal_acq_count(void) {
+    return g_stat_vk_suboptimal_acq.load(std::memory_order_relaxed);
+}
+
+extern "C" uint64_t gta4_vk_adreno_get_suboptimal_pres_count(void) {
+    return g_stat_vk_suboptimal_pres.load(std::memory_order_relaxed);
+}
+
+extern "C" uint64_t gta4_vk_adreno_get_tile_demote_count(void) {
+    return g_stat_vk_tile_demote.load(std::memory_order_relaxed);
+}
+
+extern "C" uint32_t gta4_vk_adreno_get_fg_output_mult(void) {
+    return g_stat_vk_fg_output_mult.load(std::memory_order_relaxed);
 }
 
 extern "C" uint64_t gta4_vk_adreno_get_last_present_wait_ns(void) {
