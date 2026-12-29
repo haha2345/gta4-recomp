@@ -167,6 +167,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         private const val MODE_BALANCED = 1
         private const val MODE_BYPASS_TURBO = 2
 
+        // Production release UI policy: hide QA/testing controls and default diagnostic overlays off.
+        private const val RELEASE_HIDE_TEST_UI = true
+
         private data class TierOperatingSpec(
             val tierIndex: Int,
             val modeIdKey: String,
@@ -380,6 +383,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
     )
 
     private external fun nativeGetMicroHudStats(): String
+    private external fun nativeStartBlackboxCapture(captureDir: String, metaJson: String): Boolean
+    private external fun nativeStopBlackboxCapture(): String
+    private external fun nativeMarkBlackboxEvent(tag: String): Int
+    private external fun nativeGetBlackboxStatus(): String
     private external fun nativeUpdateBatteryTelemetry(
         voltageMv: Int,
         currentUa: Int,
@@ -478,6 +485,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
 
     private lateinit var touchOverlayView: TouchOverlayView
     private lateinit var touchRestorePillView: TextView
+    private lateinit var capturePillBar: LinearLayout
+    private lateinit var recTogglePill: TextView
+    private lateinit var markBugPill: TextView
+    private var captureRecordingActive = false
+    private var captureActiveDir = ""
+    private var markFeedbackUntilMs = 0L
+    private var qaAutoCapturePending = false
+    private var qaAutoCaptureReadyMonoMs = 0L
     private lateinit var touchEditorOverlay: TouchEditorOverlay
     private lateinit var touchProfile: TouchControlProfile
     private var pendingExportTouchProfile: TouchControlProfile? = null
@@ -498,6 +513,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
     private lateinit var touchShortcutsCheck: CheckBox
     private lateinit var rumbleCheck: CheckBox
     private lateinit var skipIntroCheck: CheckBox
+    private lateinit var showRecPillCheck: CheckBox
 
     private lateinit var backendSpinner: Spinner
     private lateinit var gpuPowerSpinner: Spinner
@@ -1074,6 +1090,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         inputManager?.unregisterInputDeviceListener(this)
         displayManager?.unregisterDisplayListener(displayListener)
         releaseHeldControls()
+        if (captureRecordingActive) {
+            stopInGameBlackboxCapture(showToast = false)
+        }
         nativeStopGame(true)
         gameRunning = false
         super.onDestroy()
@@ -1750,6 +1769,143 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         if (!::microHudView.isInitialized) return
         val mode = microHudSpinner.selectedItemPosition
         microHudView.visibility = if (gameRunning && !launcherOverlayVisible && mode > 0) View.VISIBLE else View.GONE
+        updateCapturePillVisibility()
+    }
+
+    private fun updateCapturePillVisibility() {
+        if (!::capturePillBar.isInitialized) return
+        if (RELEASE_HIDE_TEST_UI && userdataProfile != UserDataVault.PROFILE_QA) {
+            capturePillBar.visibility = View.GONE
+            if (::markBugPill.isInitialized) {
+                markBugPill.visibility = View.GONE
+            }
+            return
+        }
+        val editorOpen = ::touchEditorOverlay.isInitialized && touchEditorOverlay.visibility == View.VISIBLE
+        val showPref = ::showRecPillCheck.isInitialized && showRecPillCheck.isChecked
+        val shouldShow = gameRunning && !launcherOverlayVisible && !editorOpen &&
+            (captureRecordingActive || (showPref && !launchBenchmarkMode))
+        capturePillBar.visibility = if (shouldShow) View.VISIBLE else View.GONE
+        if (::markBugPill.isInitialized) {
+            markBugPill.visibility = if (shouldShow && captureRecordingActive) View.VISIBLE else View.GONE
+        }
+    }
+
+    private fun startInGameBlackboxCapture(sourceTag: String = "manual") {
+        if (!gameRunning || captureRecordingActive) return
+        val ts = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(java.util.Date())
+        val baseDir = File(currentGameDir, "_y700_userdata/captures")
+        val sessDir = File(baseDir, "rec_${ts}_${sourceTag}")
+        runCatching { sessDir.mkdirs() }
+        val spec = OPERATING_MODE_SPECS[currentOperatingMode()]
+        val metaJson = String.format(
+            Locale.US,
+            "{\"source\":\"%s\",\"mode\":\"%s\",\"preset\":%d,\"scale_pct\":%d,\"upscaler\":\"%s\",\"target_hz\":%d,\"profile\":\"%s\"}",
+            sourceTag,
+            spec.modeIdKey,
+            currentOperatingMode(),
+            spec.scalePct,
+            spec.upscalerEnv,
+            resolveEffectiveTargetFps(),
+            userdataProfile
+        )
+        val ok = runCatching { nativeStartBlackboxCapture(sessDir.absolutePath, metaJson) }.getOrDefault(false)
+        if (ok) {
+            captureRecordingActive = true
+            captureActiveDir = sessDir.absolutePath
+            markFeedbackUntilMs = 0L
+            refreshCapturePillUi(0, 0, 0, 0)
+            updateCapturePillVisibility()
+            android.widget.Toast.makeText(
+                this,
+                "已开始录制运行数据 · 看到闪黑请点「★ 标记」",
+                android.widget.Toast.LENGTH_SHORT
+            ).show()
+        } else {
+            android.widget.Toast.makeText(
+                this,
+                "启动录制失败（检查存储权限）",
+                android.widget.Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    private fun stopInGameBlackboxCapture(showToast: Boolean = true) {
+        if (!captureRecordingActive) return
+        val summary = runCatching { nativeStopBlackboxCapture() }.getOrDefault("")
+        captureRecordingActive = false
+        val savedDir = captureActiveDir
+        captureActiveDir = ""
+        refreshCapturePillUi(0, 0, 0, 0)
+        updateCapturePillVisibility()
+        if (showToast) {
+            val cols = summary.split('\t')
+            val frames = cols.getOrNull(0)?.toIntOrNull() ?: 0
+            val blacks = cols.getOrNull(1)?.toIntOrNull() ?: 0
+            val marks = cols.getOrNull(2)?.toIntOrNull() ?: 0
+            val snaps = cols.getOrNull(4)?.toIntOrNull() ?: 0
+            val folderName = File(savedDir).name
+            android.widget.Toast.makeText(
+                this,
+                "已保存 $folderName（${frames}帧 · 自动闪黑:${blacks} · 标记:${marks} · 抓帧:${snaps}）",
+                android.widget.Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    private fun triggerInGameBlackboxMark(tag: String = "user_visual_flicker") {
+        if (!captureRecordingActive) return
+        val cnt = runCatching { nativeMarkBlackboxEvent(tag) }.getOrDefault(0)
+        if (cnt > 0) {
+            markFeedbackUntilMs = SystemClock.uptimeMillis() + 1400L
+            if (::markBugPill.isInitialized) {
+                markBugPill.text = "✓ 已标记 #$cnt"
+                markBugPill.background = GradientDrawable().apply {
+                    setColor(Color.argb(225, 46, 125, 50))
+                    cornerRadius = dp(12).toFloat()
+                    setStroke(dp(1), Color.parseColor("#A5D6A7"))
+                }
+            }
+        }
+    }
+
+    private fun refreshCapturePillUi(elapsedMs: Int, blacks: Int, marks: Int, fusedExits: Int) {
+        if (!::recTogglePill.isInitialized) return
+        if (!captureRecordingActive) {
+            recTogglePill.text = "● 录测"
+            recTogglePill.setTextColor(Color.argb(220, 255, 205, 210))
+            recTogglePill.background = GradientDrawable().apply {
+                setColor(Color.argb(120, 20, 25, 35))
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), Color.argb(150, 239, 83, 80))
+            }
+        } else {
+            val sec = (elapsedMs / 1000).coerceAtLeast(0)
+            val mm = sec / 60
+            val ss = sec % 60
+            val timeStr = String.format(Locale.US, "%02d:%02d", mm, ss)
+            val suffix = when {
+                blacks > 0 -> " · 闪黑:$blacks"
+                fusedExits > 0 -> " · 退出:$fusedExits"
+                marks > 0 -> " · 标:$marks"
+                else -> ""
+            }
+            recTogglePill.text = "■ $timeStr$suffix"
+            recTogglePill.setTextColor(Color.WHITE)
+            recTogglePill.background = GradientDrawable().apply {
+                setColor(Color.argb(215, 183, 28, 28))
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), Color.parseColor("#FF8A80"))
+            }
+            if (::markBugPill.isInitialized && SystemClock.uptimeMillis() >= markFeedbackUntilMs) {
+                markBugPill.text = if (marks > 0) "★ 标记($marks)" else "★ 标记"
+                markBugPill.background = GradientDrawable().apply {
+                    setColor(Color.argb(200, 230, 81, 0))
+                    cornerRadius = dp(12).toFloat()
+                    setStroke(dp(1), Color.parseColor("#FFD180"))
+                }
+            }
+        }
     }
 
     // Returns Pair(currentUa, currentSource) where currentSource: 0=UNAVAILABLE, 1=CURRENT_NOW.
@@ -2123,6 +2279,35 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                         lastGovernorEffCap = governedCap
                         applyPreferredDisplayRefreshRate(governedCap)
                     }
+                    if (captureRecordingActive) {
+                        val st = runCatching { nativeGetBlackboxStatus() }.getOrDefault("").split('\t')
+                        val active = (st.getOrNull(0)?.toIntOrNull() ?: 0) == 1
+                        val blacks = st.getOrNull(2)?.toIntOrNull() ?: 0
+                        val marks = st.getOrNull(3)?.toIntOrNull() ?: 0
+                        val fexits = st.getOrNull(4)?.toIntOrNull() ?: 0
+                        val elapsedMs = st.getOrNull(5)?.toIntOrNull() ?: 0
+                        if (active) {
+                            refreshCapturePillUi(elapsedMs, blacks, marks, fexits)
+                        } else {
+                            captureRecordingActive = false
+                            refreshCapturePillUi(0, 0, 0, 0)
+                            updateCapturePillVisibility()
+                        }
+                    } else if (qaAutoCapturePending && !launcherOverlayVisible &&
+                        SystemClock.uptimeMillis() >= qaAutoCaptureReadyMonoMs
+                    ) {
+                        val fpsVal = hudCols.getOrNull(0)?.toFloatOrNull() ?: 0f
+                        if (fpsVal > 5f) {
+                            qaAutoCapturePending = false
+                            startInGameBlackboxCapture("qa")
+                            mainHandler.postDelayed({
+                                triggerInGameBlackboxMark("qa_auto_mark")
+                            }, 3500L)
+                            mainHandler.postDelayed({
+                                stopInGameBlackboxCapture(showToast = false)
+                            }, 8500L)
+                        }
+                    }
                 }
                 if (::microHudView.isInitialized && microHudView.visibility == View.VISIBLE) {
                     val cols = hudCols ?: nativeGetMicroHudStats().split('\t')
@@ -2210,6 +2395,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                 }
             }
         }
+        if (::capturePillBar.isInitialized) {
+            (capturePillBar.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+                val targetRight = maxOf(dp(76), safeInsetPx + dp(64))
+                val targetTop = maxOf(dp(4), safeInsetPx / 2)
+                if (lp.rightMargin != targetRight || lp.topMargin != targetTop) {
+                    lp.rightMargin = targetRight
+                    lp.topMargin = targetTop
+                    capturePillBar.layoutParams = lp
+                }
+            }
+        }
         if (cornerRadius != lastLoggedCornerRadius || safeInsetPx != lastLoggedSafeInsetPx) {
             lastLoggedCornerRadius = cornerRadius
             lastLoggedSafeInsetPx = safeInsetPx
@@ -2264,7 +2460,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             rootLayout.visibility = View.VISIBLE
             launchButton.visibility = View.VISIBLE
             if (::runBenchmarkButton.isInitialized) {
-                runBenchmarkButton.visibility = if (gameRunning) View.GONE else View.VISIBLE
+                runBenchmarkButton.visibility = if (RELEASE_HIDE_TEST_UI || gameRunning) View.GONE else View.VISIBLE
             }
             if (::pauseQuickTierCard.isInitialized) {
                 pauseQuickTierCard.visibility = if (gameRunning) View.VISIBLE else View.GONE
@@ -2970,16 +3166,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             ).apply { topMargin = dp(6) }
         )
 
-        // Card 4: 高级与调试（默认折叠，保持主界面清爽）
+        // Card 4: 高级选项（默认折叠，保持主界面清爽；发布版自动隐藏测试/调试控件）
         advancedSectionBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
             setPadding(0, dp(8), 0, 0)
         }
-        advancedToggleBtn = makeButton("展开高级与调试选项 ▾") {
+        advancedToggleBtn = makeButton("展开高级选项 ▾") {
             val show = advancedSectionBox.visibility != View.VISIBLE
             advancedSectionBox.visibility = if (show) View.VISIBLE else View.GONE
-            advancedToggleBtn.text = if (show) "收起高级与调试选项 ▴" else "展开高级与调试选项 ▾"
+            advancedToggleBtn.text = if (show) "收起高级选项 ▴" else "展开高级选项 ▾"
         }
         form.addView(advancedToggleBtn, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -3008,6 +3204,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             }
         }
         skipIntroCheck = makeCheckBox("跳过开场动画（默认开启）", true)
+        showRecPillCheck = makeCheckBox("游戏内显示黑匣子录测按钮（● 录测 / ★ 标记）", false).apply {
+            if (RELEASE_HIDE_TEST_UI) visibility = View.GONE
+            setOnCheckedChangeListener { _, _ ->
+                if (!suppressUiControlCallbacks) {
+                    persistPrefs()
+                    updateCapturePillVisibility()
+                }
+            }
+        }
         testSceneSpinner = makeSpinner(TEST_SCENE_LABELS).apply {
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
@@ -3024,24 +3229,36 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             textSize = 11f
             setPadding(0, dp(4), 0, dp(4))
         }
-        btnInitBackend = makeButton("检测 Vulkan 1.4 图形驱动能力") { persistPrefs(); runDriverInit() }
+        btnInitBackend = makeButton("检测 Vulkan 1.4 图形驱动能力") { persistPrefs(); runDriverInit() }.apply {
+            if (RELEASE_HIDE_TEST_UI) visibility = View.GONE
+        }
         runBenchmarkButton = makeButton("运行官方 3D 基准测试") {
             if (::testSceneSpinner.isInitialized) {
                 testSceneSpinner.setSelection(1)
             }
             launchBenchmarkMode = true
             onLaunchClicked()
+        }.apply {
+            if (RELEASE_HIDE_TEST_UI) visibility = View.GONE
         }
 
+        val backendRow = makeLabeledRow("渲染后端", backendSpinner).apply {
+            if (RELEASE_HIDE_TEST_UI) visibility = View.GONE
+        }
+        val testSceneRow = makeLabeledRow("快速场景入口", testSceneSpinner).apply {
+            if (RELEASE_HIDE_TEST_UI) visibility = View.GONE
+        }
         advancedSectionBox.addView(makeLabeledRow("性能监测浮窗", microHudSpinner))
-        advancedSectionBox.addView(makeLabeledRow("渲染后端", backendSpinner))
+        advancedSectionBox.addView(backendRow)
         advancedSectionBox.addView(makeLabeledRow("功耗调度策略", gpuPowerSpinner))
-        advancedSectionBox.addView(makeLabeledRow("快速场景入口", testSceneSpinner))
+        advancedSectionBox.addView(testSceneRow)
         advancedSectionBox.addView(skipIntroCheck)
+        advancedSectionBox.addView(showRecPillCheck)
         advancedSectionBox.addView(bypassStatusText)
         val advBtnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(4), 0, dp(4))
+            if (RELEASE_HIDE_TEST_UI) visibility = View.GONE
         }
         advBtnRow.addView(btnInitBackend, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
         advBtnRow.addView(runBenchmarkButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -3128,6 +3345,64 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         ).apply {
             topMargin = dp(6)
             rightMargin = dp(10)
+        })
+
+        // In-game one-tap Blackbox Capture & Mark pills (top-right safe area, never occluding HUD or controls)
+        recTogglePill = TextView(this).apply {
+            text = "● 录测"
+            setTextColor(Color.argb(220, 255, 205, 210))
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            isClickable = true
+            isFocusable = false
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = GradientDrawable().apply {
+                setColor(Color.argb(120, 20, 25, 35))
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), Color.argb(150, 239, 83, 80))
+            }
+            setOnClickListener {
+                if (captureRecordingActive) {
+                    stopInGameBlackboxCapture(showToast = true)
+                } else {
+                    startInGameBlackboxCapture("manual")
+                }
+            }
+        }
+        markBugPill = TextView(this).apply {
+            visibility = View.GONE
+            text = "★ 标记"
+            setTextColor(Color.WHITE)
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            isClickable = true
+            isFocusable = false
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = GradientDrawable().apply {
+                setColor(Color.argb(200, 230, 81, 0))
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), Color.parseColor("#FFD180"))
+            }
+            setOnClickListener {
+                triggerInGameBlackboxMark("user_visual_flicker")
+            }
+        }
+        capturePillBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            visibility = View.GONE
+            addView(markBugPill, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(6) })
+            addView(recTogglePill, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ))
+        }
+        rootFrame.addView(capturePillBar, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.END
+        ).apply {
+            topMargin = dp(4)
+            rightMargin = dp(76)
         })
 
         touchEditorOverlay = TouchEditorOverlay(
@@ -3957,6 +4232,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
     }
 
     private fun onStopClicked() {
+        if (captureRecordingActive) {
+            stopInGameBlackboxCapture(showToast = false)
+        }
         nativeStopGame(false)
         abandonGameAudioFocus()
         releaseHeldControls()
@@ -4000,7 +4278,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         if (::testSceneSpinner.isInitialized) testSceneSpinner.isEnabled = idle
         if (::runBenchmarkButton.isInitialized) {
             runBenchmarkButton.isEnabled = idle
-            runBenchmarkButton.visibility = if (gameRunning || !launcherOverlayVisible) View.GONE else View.VISIBLE
+            runBenchmarkButton.visibility = if (RELEASE_HIDE_TEST_UI || gameRunning || !launcherOverlayVisible) View.GONE else View.VISIBLE
         }
         launchButton.isEnabled = !stoppingInProgress
     }
@@ -4729,6 +5007,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                 dispatchNativeRumbleInternal(0, 48000, 36000, 120, forceLog = true)
             }
         }
+        if (launchIntent.getBooleanExtra("qa_test_capture", false) && userdataProfile == UserDataVault.PROFILE_QA) {
+            qaAutoCapturePending = true
+            val delaySec = launchIntent.getIntExtra("qa_capture_delay_s", 52).coerceIn(5, 180)
+            qaAutoCaptureReadyMonoMs = SystemClock.uptimeMillis() + delaySec * 1000L
+        }
         if (launchIntent.hasExtra("qa_trim_memory_level")) {
             @Suppress("DEPRECATION")
             val trimLvl = launchIntent.getIntExtra(
@@ -4791,6 +5074,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                 putBoolean("touchShortcuts", touchShortcutsCheck.isChecked)
                 putBoolean("rumbleEnabled", rumbleCheck.isChecked)
                 putBoolean("skipIntro", skipIntroCheck.isChecked)
+                putBoolean("showRecPill", showRecPillCheck.isChecked)
                 putInt("backendMode", backendSpinner.selectedItemPosition)
                 putInt("gpuPowerMode", gpuPowerSpinner.selectedItemPosition)
                 apply()
@@ -4876,7 +5160,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             )
             uiScaleSpinner.setSelection(p.getInt("uiScale", 0).coerceIn(0, UI_SCALE_LABELS.lastIndex))
             glyphModeSpinner.setSelection(p.getInt("glyphMode", 2).coerceIn(0, GLYPH_MODE_LABELS.lastIndex))
-            microHudSpinner.setSelection(p.getInt("microHud", 1).coerceIn(0, MICRO_HUD_LABELS.lastIndex))
+            microHudSpinner.setSelection(p.getInt("microHud", 0).coerceIn(0, MICRO_HUD_LABELS.lastIndex))
             swapAbxyCheck.isChecked = p.getBoolean("swapAbxy", false)
             pillBackdropCheck.isChecked = p.getBoolean("pillBackdrop", true)
 
@@ -4900,13 +5184,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             touchShortcutsCheck.isChecked = p.getBoolean("touchShortcuts", true)
             rumbleCheck.isChecked = p.getBoolean("rumbleEnabled", true)
             skipIntroCheck.isChecked = p.getBoolean("skipIntro", true)
+            showRecPillCheck.isChecked = if (RELEASE_HIDE_TEST_UI) false else p.getBoolean("showRecPill", false)
             if (!p.getBoolean("migrated_y700_native_backend_v1", false)) {
                 backendSpinner.setSelection(0) // Default System Adreno Vulkan + Native Backend
                 if (userdataProfile == UserDataVault.PROFILE_PLAYER) {
                     p.edit().putInt("backendMode", 0).putBoolean("migrated_y700_native_backend_v1", true).commit()
                 }
             } else {
-                backendSpinner.setSelection(p.getInt("backendMode", 0).coerceIn(0, BACKEND_LABELS.lastIndex))
+                backendSpinner.setSelection(
+                    if (RELEASE_HIDE_TEST_UI) 0 else p.getInt("backendMode", 0).coerceIn(0, BACKEND_LABELS.lastIndex)
+                )
             }
             val savedPowerMode = if (!p.getBoolean("migrated_phaseE_y700_tiers_v1", false)) {
                 defPowerIdx
@@ -4914,6 +5201,20 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                 p.getInt("gpuPowerMode", lastSelectedPresetTier)
             }
             gpuPowerSpinner.setSelection(savedPowerMode.coerceIn(0, GPU_POWER_LABELS.lastIndex))
+            if (!p.getBoolean("migrated_release_clean_ui_v1", false)) {
+                microHudSpinner.setSelection(0)
+                showRecPillCheck.isChecked = false
+                backendSpinner.setSelection(0)
+                testSceneSpinner.setSelection(0)
+                if (userdataProfile == UserDataVault.PROFILE_PLAYER) {
+                    p.edit()
+                        .putInt("microHud", 0)
+                        .putBoolean("showRecPill", false)
+                        .putInt("backendMode", 0)
+                        .putBoolean("migrated_release_clean_ui_v1", true)
+                        .commit()
+                }
+            }
         } finally {
             suppressTierCascadeSync = false
             suppressUiControlCallbacks = false

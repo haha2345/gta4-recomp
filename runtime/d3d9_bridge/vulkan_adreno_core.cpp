@@ -1911,12 +1911,12 @@ bool VkAdrenoContext::init_frame_slices() {
 
         VkDescriptorPoolSize pszs[3] = {
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 16384u},
-            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 163840u},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 327680u},
             {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 16384u},
         };
         VkDescriptorPoolCreateInfo dpci{};
         dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-        dpci.maxSets = 8192u;
+        dpci.maxSets = 16384u;
         dpci.poolSizeCount = 3u; dpci.pPoolSizes = pszs;
         if (vk.CreateDescriptorPool(device, &dpci, nullptr, &f.desc_pool) != VK_SUCCESS) return false;
 

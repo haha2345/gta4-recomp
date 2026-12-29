@@ -233,7 +233,7 @@ static constexpr uint32_t kAcquireSemSlots     = 8u;
 static constexpr uint32_t kVvlSeenIdSlots      = 64u;
 static constexpr uint32_t kOccQueryPoolCap     = 4096u;
 static constexpr VkDeviceSize kFrameRingSz     = 64ull * 1024ull * 1024ull;
-static constexpr VkDeviceSize kConstRingSz     = 32ull * 1024ull * 1024ull;
+static constexpr VkDeviceSize kConstRingSz     = 64ull * 1024ull * 1024ull;
 static constexpr VkDeviceSize kDmaRingSz       = 64ull * 1024ull * 1024ull;
 static constexpr VkDeviceSize kImgUploadRingSz = 48ull * 1024ull * 1024ull;
 static constexpr uint32_t kDmaCmdSlots         = 8u;
@@ -916,6 +916,15 @@ int      gta4_vk_adreno_get_display_timing_snapshot(gta4_vk_display_timing_snaps
 uint64_t gta4_vk_adreno_get_display_timing_sample_count(void);
 uint32_t gta4_vk_adreno_get_display_target_fps(void);
 uint32_t gta4_vk_compute_display_target_fps(uint32_t eff_cap, int is_load, int is_cutscene);
+
+/* In-Game Interactive Blackbox Capture + Zero-Stall Async GPU Black-Frame Detector */
+int  gta4_vk_capture_start(const char *capture_dir, const char *meta_json);
+int  gta4_vk_capture_stop(char *summary_buf, size_t summary_cap);
+int  gta4_vk_capture_mark(const char *tag);
+void gta4_vk_capture_get_status(int *out_active, uint32_t *out_frames,
+                                uint32_t *out_black_flashes, uint32_t *out_marks,
+                                uint32_t *out_fused_exits, uint32_t *out_elapsed_ms);
+void gta4_vk_capture_set_host_telemetry(int therm_stage, float soc_c, float skin_c, uint32_t disp_fps);
 
 #ifdef __cplusplus
 }

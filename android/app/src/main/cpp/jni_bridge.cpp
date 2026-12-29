@@ -151,7 +151,7 @@ std::atomic<int> g_quality_tier{0};        // 0=Sweet-Spot (63%-70% DRS), 1=Mode
 std::atomic<int> g_gpu_power_mode{0};      // 0=Auto ADPF, 1=Balanced, 2=Max Turbo
 std::atomic<int> g_ui_scale_mode{1};       // 0=1.0x, 1=1.25x (Default), 2=1.40x
 std::atomic<int> g_glyph_mode{0};          // 0=Auto(FW), 1=Retro, 2=Xbox, 3=Original
-std::atomic<int> g_micro_hud_mode{1};      // 0=Off, 1=Compact, 2=Detailed
+std::atomic<int> g_micro_hud_mode{0};      // 0=Off (release default), 1=Compact, 2=Detailed
 std::atomic<bool> g_rumble_enabled{true};
 std::atomic<bool> g_touch_shortcuts{true};
 std::atomic<int> g_surface_w{3040};
@@ -174,6 +174,11 @@ extern "C" int      gta4_fixes_is_cutscene_active(void) __attribute__((weak));
 extern "C" int      gta4_vk_adreno_is_display_timing_active(void) __attribute__((weak));
 extern "C" void     gta4_vk_adreno_reset_display_timing_stats(void) __attribute__((weak));
 extern "C" int      gta4_vk_adreno_get_display_timing_snapshot(struct gta4_vk_display_timing_snapshot_s *out_snap, int exact_sort) __attribute__((weak));
+extern "C" int      gta4_vk_capture_start(const char *capture_dir, const char *meta_json) __attribute__((weak));
+extern "C" int      gta4_vk_capture_stop(char *summary_buf, size_t summary_cap) __attribute__((weak));
+extern "C" int      gta4_vk_capture_mark(const char *tag) __attribute__((weak));
+extern "C" void     gta4_vk_capture_get_status(int *out_active, uint32_t *out_frames, uint32_t *out_black_flashes, uint32_t *out_marks, uint32_t *out_fused_exits, uint32_t *out_elapsed_ms) __attribute__((weak));
+extern "C" void     gta4_vk_capture_set_host_telemetry(int therm_stage, float soc_c, float skin_c, uint32_t disp_fps) __attribute__((weak));
 extern "C" void     gta4_vk_get_prewarm_progress(uint32_t *done_out, uint32_t *total_out) __attribute__((weak));
 extern "C" void     gta4_input_set_aim_mode(int driving_mode) __attribute__((weak));
 
@@ -2275,6 +2280,9 @@ void StartTelemetryThread() {
                 display_target_fps,
                 is_cutscene ? 1 : 0);
 
+            if (gta4_vk_capture_set_host_telemetry) {
+                gta4_vk_capture_set_host_telemetry(therm_stage, soc_c, skin_c, display_target_fps);
+            }
             bool sop_transitioned_to_done = false;
             if (g_power_sop_recorder.IsArmedOrActive()) {
                 const int64_t charge_uah = ReadBatteryChargeCounterUah();
@@ -3382,6 +3390,72 @@ Java_com_gta4recomp_MainActivity_nativeGetMicroHudStats(
     return env->NewStringUTF(out);
 }
 
+JNIEXPORT jboolean JNICALL
+Java_com_gta4recomp_MainActivity_nativeStartBlackboxCapture(
+    JNIEnv *env,
+    jobject /*thiz*/,
+    jstring jCaptureDir,
+    jstring jMetaJson) {
+    if (!jCaptureDir) return JNI_FALSE;
+    const char *cdir = env->GetStringUTFChars(jCaptureDir, nullptr);
+    const char *cmeta = jMetaJson ? env->GetStringUTFChars(jMetaJson, nullptr) : nullptr;
+    int ok = 0;
+#ifdef GTA4_LINK_RUNTIME
+    if (gta4_vk_capture_start) {
+        ok = gta4_vk_capture_start(cdir, cmeta ? cmeta : "{}");
+    }
+#endif
+    if (cdir) env->ReleaseStringUTFChars(jCaptureDir, cdir);
+    if (cmeta) env->ReleaseStringUTFChars(jMetaJson, cmeta);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_gta4recomp_MainActivity_nativeStopBlackboxCapture(
+    JNIEnv *env,
+    jobject /*thiz*/) {
+    char summary[1024]{};
+#ifdef GTA4_LINK_RUNTIME
+    if (gta4_vk_capture_stop) {
+        (void)gta4_vk_capture_stop(summary, sizeof(summary));
+    }
+#endif
+    return env->NewStringUTF(summary);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_gta4recomp_MainActivity_nativeMarkBlackboxEvent(
+    JNIEnv *env,
+    jobject /*thiz*/,
+    jstring jTag) {
+    const char *ctag = jTag ? env->GetStringUTFChars(jTag, nullptr) : nullptr;
+    int cnt = 0;
+#ifdef GTA4_LINK_RUNTIME
+    if (gta4_vk_capture_mark) {
+        cnt = gta4_vk_capture_mark(ctag ? ctag : "user_mark");
+    }
+#endif
+    if (ctag) env->ReleaseStringUTFChars(jTag, ctag);
+    return static_cast<jint>(cnt);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_gta4recomp_MainActivity_nativeGetBlackboxStatus(
+    JNIEnv *env,
+    jobject /*thiz*/) {
+    int active = 0;
+    uint32_t frames = 0u, blacks = 0u, marks = 0u, fexits = 0u, elapsed_ms = 0u;
+#ifdef GTA4_LINK_RUNTIME
+    if (gta4_vk_capture_get_status) {
+        gta4_vk_capture_get_status(&active, &frames, &blacks, &marks, &fexits, &elapsed_ms);
+    }
+#endif
+    char out[128];
+    std::snprintf(out, sizeof(out), "%d\t%u\t%u\t%u\t%u\t%u",
+                  active, frames, blacks, marks, fexits, elapsed_ms);
+    return env->NewStringUTF(out);
+}
+
 #ifdef GTA4_LINK_RUNTIME
 void ExtractAndLogBenchmarkResults(const std::string &docs_dir, const std::string &game_dir) {
     if (g_bench_extracted.exchange(true, std::memory_order_acq_rel)) return;
@@ -4082,6 +4156,9 @@ Java_com_gta4recomp_MainActivity_nativeStartGame(
         gta4_win32_request_process_exit(0);
         gta4_win32_shutdown();
         FlushQaAndD3d9Telemetry();
+        if (gta4_vk_capture_stop) {
+            (void)gta4_vk_capture_stop(nullptr, 0u);
+        }
         gta4_qa_autopilot_shutdown();
         g_power_sop_recorder.FlushAndSync();
         gta4_d3d9_print_stats();

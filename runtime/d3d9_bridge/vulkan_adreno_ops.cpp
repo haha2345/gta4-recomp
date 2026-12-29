@@ -30,12 +30,15 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <mutex>
 #include <string>
+#include <sys/stat.h>
+#include <thread>
 #include <time.h>
 #include <errno.h>
 #include <type_traits>
@@ -445,6 +448,7 @@ struct VkTexObj : public VkObjBase {
     bool            in_dirty_read_list   = false;
     bool            autogen_mips_dirty   = false;
     bool            owned_by_gfx         = false;
+    uint32_t        last_cmd_buf_layout_frame = 0u;
     std::atomic<uint64_t> last_dma_sig{0ull};
     std::atomic<uint32_t> pending_uploads{0u};
     std::vector<uint8_t>  sub_dma_queued;
@@ -885,6 +889,7 @@ struct TileGbufPool {
 };
 static TileGbufPool    g_tile_pool;
 static bool            g_in_fused_tile_pass          = false;
+static bool            g_fused_pass_started_this_frame = false;
 static uint32_t        g_fused_subphase              = 0u;
 static bool            g_fused_depth_in              = false;
 static bool            g_fused_gbr1_copied           = false;
@@ -990,8 +995,577 @@ struct CmdStateShadow {
 static CmdStateShadow g_cmd_shadow;
 
 /* Per-frame descriptor caches (zero-alloc flat open-addressing Set1 table + static Set0/Set2 pool) */
-static constexpr uint32_t kFlatSet1Cap  = 2048u;
+static constexpr uint32_t kFlatSet1Cap  = 8192u;
 static constexpr uint32_t kFlatSet1Mask = kFlatSet1Cap - 1u;
+static VkDeviceSize       g_stat_const_ring_peak_bytes = 0ull;
+static uint64_t           g_stat_const_ring_fails      = 0ull;
+static uint64_t           g_stat_set1_alloc_fails      = 0ull;
+static uint64_t           g_stat_precmd_tex_uploads    = 0ull;
+
+/* ============================================================================
+ * In-Game Interactive Blackbox Capture + Zero-Stall Async GPU Black-Frame Probe
+ *   - 0.000 ms overhead when inactive (single relaxed atomic check)
+ *   - Active: per-slot 760x476 + 16x16 GPU blit/copy harvested naturally after
+ *     existing f.fence wait (zero QueueWaitIdle, 100% VVL/SyncVal clean)
+ *   - Background writer thread flushes frames.jsonl, events.jsonl, snaps/*.ppm
+ * ============================================================================ */
+static constexpr uint32_t kCapProbeW            = 16u;
+static constexpr uint32_t kCapProbeH            = 16u;
+static constexpr uint32_t kCapSnapW             = 760u;
+static constexpr uint32_t kCapSnapH             = 476u;
+static constexpr uint32_t kCapMaxPassesPerFrame = 96u;
+static constexpr uint32_t kCapMaxSnapsPerSess   = 48u;
+
+struct CapturePassRec {
+    uint32_t idx = 0u;
+    uint32_t rt0_fmt = 0u;
+    uint32_t rt_cnt = 0u;
+    uint32_t ds_fmt = 0u;
+    uint32_t w = 0u;
+    uint32_t h = 0u;
+    uint32_t draws = 0u;
+    uint64_t vs_hash = 0ull;
+    uint64_t ps_hash = 0ull;
+    uint8_t  ui = 0u;
+    uint8_t  fused = 0u;
+    uint8_t  fdm = 0u;
+};
+
+struct CaptureFrameMeta {
+    uint32_t frame_num = 0u;
+    uint32_t t_ms = 0u;
+    uint32_t draws_ok = 0u;
+    uint32_t draws_in = 0u;
+    uint32_t skip_pso = 0u;
+    uint32_t skip_rp = 0u;
+    uint32_t skip_vb = 0u;
+    uint32_t skip_ib = 0u;
+    uint32_t const_kb = 0u;
+    uint32_t frame_kb = 0u;
+    uint32_t const_fail_delta = 0u;
+    uint32_t set1_cnt = 0u;
+    uint32_t set1_fail_delta = 0u;
+    uint32_t precmd_up_delta = 0u;
+    uint32_t drs_pct = 0u;
+    uint32_t guest_w = 0u;
+    uint32_t guest_h = 0u;
+    uint32_t sgsr2_ok_delta = 0u;
+    uint32_t sgsr2_cut_delta = 0u;
+    uint32_t sgsr2_fb_delta = 0u;
+    uint32_t fused_exits_delta = 0u;
+    uint32_t fused_exit_phase = 0u;
+    uint32_t tile_demotes_delta = 0u;
+    uint32_t disp_fps = 60u;
+    int32_t  present_vr = 0;
+    int32_t  therm_stage = 0;
+    int32_t  in_veh = 0;
+    float    wall_ms = 0.0f;
+    float    gpu_ms = 0.0f;
+    float    gbuf_ms = 0.0f;
+    float    soc_c = 0.0f;
+    float    skin_c = 0.0f;
+    float    px = 0.0f;
+    float    py = 0.0f;
+    float    pz = 0.0f;
+    uint8_t  ui_phase = 0u;
+    uint8_t  bb3d_drawn = 0u;
+    uint8_t  bb3d_touched = 0u;
+    uint8_t  seen_pfx = 0u;
+    uint8_t  fused_used = 0u;
+    uint8_t  user_marked = 0u;
+    uint8_t  has_gpu_probe = 0u;
+    char     fused_exit_reason[24]{};
+    char     ui_caller[24]{};
+    char     mark_tag[32]{};
+    std::vector<CapturePassRec> passes;
+};
+
+struct VkCaptureProbeSlot {
+    VkImage        probe_img      = VK_NULL_HANDLE;
+    VkDeviceMemory probe_img_mem  = VK_NULL_HANDLE;
+    VkBuffer       probe_buf      = VK_NULL_HANDLE;
+    VkDeviceMemory probe_buf_mem  = VK_NULL_HANDLE;
+    uint8_t       *probe_mapped   = nullptr;
+
+    VkImage        snap_img       = VK_NULL_HANDLE;
+    VkDeviceMemory snap_img_mem   = VK_NULL_HANDLE;
+    VkBuffer       snap_buf       = VK_NULL_HANDLE;
+    VkDeviceMemory snap_buf_mem   = VK_NULL_HANDLE;
+    uint8_t       *snap_mapped    = nullptr;
+
+    bool           ready          = false;
+    bool           pending        = false;
+    CaptureFrameMeta meta;
+};
+
+struct CapturePendingSnap {
+    std::string          path;
+    uint32_t             w = 0u;
+    uint32_t             h = 0u;
+    std::vector<uint8_t> rgba;
+};
+
+static VkCaptureProbeSlot         g_cap_slots[kFrameSlots]{};
+static bool                       g_cap_probe_init_failed = false;
+static std::atomic<int>           g_cap_active{0};
+static std::atomic<uint32_t>      g_cap_session_id{0u};
+static std::atomic<uint64_t>      g_cap_start_mono_ns{0ull};
+static std::atomic<uint32_t>      g_cap_stat_frames{0u};
+static std::atomic<uint32_t>      g_cap_stat_blacks{0u};
+static std::atomic<uint32_t>      g_cap_stat_marks{0u};
+static std::atomic<uint32_t>      g_cap_stat_fused_exits{0u};
+static std::atomic<uint32_t>      g_cap_stat_snaps{0u};
+static std::atomic<uint32_t>      g_cap_max_draws{0u};
+static std::atomic<uint32_t>      g_cap_max_const_kb{0u};
+static std::atomic<int>           g_cap_host_therm_stage{0};
+static std::atomic<int>           g_cap_host_soc_x10{0};
+static std::atomic<int>           g_cap_host_skin_x10{0};
+static std::atomic<uint32_t>      g_cap_host_disp_fps{60u};
+static std::atomic<uint32_t>      g_cap_pending_mark_cnt{0u};
+
+static std::mutex                 g_cap_mark_mtx;
+static std::string                g_cap_pending_mark_tag;
+
+/* Render-thread per-frame capture accumulators */
+static std::vector<CapturePassRec> g_cap_cur_passes;
+static uint32_t                    g_cap_frame_fused_exits = 0u;
+static uint32_t                    g_cap_frame_fused_phase = 0u;
+static char                        g_cap_frame_fused_reason[24]{};
+static char                        g_cap_frame_ui_caller[24]{};
+static uint64_t                    g_cap_prev_const_fails = 0ull;
+static uint64_t                    g_cap_prev_set1_fails = 0ull;
+static uint64_t                    g_cap_prev_precmd_ups = 0ull;
+static uint32_t                    g_cap_prev_sgsr2_ok = 0u;
+static uint32_t                    g_cap_prev_sgsr2_cuts = 0u;
+static uint32_t                    g_cap_prev_sgsr2_fb = 0u;
+static uint64_t                    g_cap_prev_tile_demotes = 0ull;
+static uint64_t                    g_cap_prev_frame_mono_ns = 0ull;
+static uint32_t                    g_cap_last_sess_seen = 0u;
+static bool                        g_cap_prev_3d_valid = false;
+static float                       g_cap_prev_3d_luma_avg = 0.0f;
+static float                       g_cap_prev_3d_center_luma = 0.0f;
+static bool                        g_cap_saved_start_snap = false;
+static uint32_t                    g_cap_followup_snaps = 0u;
+
+/* Background writer state */
+static std::mutex                  g_cap_io_mtx;
+static std::condition_variable     g_cap_io_cv;
+static std::thread                 g_cap_writer_thr;
+static bool                        g_cap_writer_running = false;
+static bool                        g_cap_writer_stop_req = false;
+static std::string                 g_cap_dir;
+static std::string                 g_cap_snaps_dir;
+static FILE                       *g_cap_frames_fp = nullptr;
+static FILE                       *g_cap_events_fp = nullptr;
+static std::vector<std::string>    g_cap_q_frames;
+static std::vector<std::string>    g_cap_q_events;
+static std::vector<CapturePendingSnap> g_cap_q_snaps;
+
+static inline uint64_t cap_now_mono_ns() {
+    struct timespec ts{};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0ull;
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+static void cap_mkdir_p(const std::string &path) {
+    if (path.empty()) return;
+    std::string cur;
+    cur.reserve(path.size());
+    for (size_t i = 0; i < path.size(); ++i) {
+        cur.push_back(path[i]);
+        if ((path[i] == '/' && i > 0u) || i + 1u == path.size()) {
+            (void)::mkdir(cur.c_str(), 0775);
+        }
+    }
+}
+
+static void cap_push_frame_line(std::string &&line) {
+    std::lock_guard<std::mutex> lk(g_cap_io_mtx);
+    if (!g_cap_writer_running) return;
+    if (g_cap_q_frames.size() < 4096u) {
+        g_cap_q_frames.push_back(std::move(line));
+    }
+    if (g_cap_q_frames.size() >= 30u) g_cap_io_cv.notify_one();
+}
+
+static void cap_push_event_line(std::string &&line) {
+    std::lock_guard<std::mutex> lk(g_cap_io_mtx);
+    if (!g_cap_writer_running) return;
+    if (g_cap_q_events.size() < 2048u) {
+        g_cap_q_events.push_back(std::move(line));
+    }
+    g_cap_io_cv.notify_one();
+}
+
+static void cap_push_snap_rgba(const std::string &name, uint32_t w, uint32_t h, const uint8_t *rgba) {
+    if (!rgba || w == 0u || h == 0u) return;
+    const uint32_t cur_n = g_cap_stat_snaps.load(std::memory_order_relaxed);
+    if (cur_n >= kCapMaxSnapsPerSess) return;
+    std::lock_guard<std::mutex> lk(g_cap_io_mtx);
+    if (!g_cap_writer_running || g_cap_snaps_dir.empty() || g_cap_q_snaps.size() >= 8u) return;
+    CapturePendingSnap s{};
+    s.path = g_cap_snaps_dir + "/" + name;
+    s.w = w;
+    s.h = h;
+    s.rgba.assign(rgba, rgba + static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+    g_cap_q_snaps.push_back(std::move(s));
+    g_cap_stat_snaps.fetch_add(1u, std::memory_order_relaxed);
+    g_cap_io_cv.notify_one();
+}
+
+static void cap_writer_thread_fn() {
+    std::vector<std::string> fl;
+    std::vector<std::string> ev;
+    std::vector<CapturePendingSnap> sn;
+    std::vector<uint8_t> rgb_row;
+    for (;;) {
+        fl.clear();
+        ev.clear();
+        sn.clear();
+        {
+            std::unique_lock<std::mutex> lk(g_cap_io_mtx);
+            g_cap_io_cv.wait_for(lk, std::chrono::milliseconds(500), [] {
+                return g_cap_writer_stop_req || !g_cap_q_frames.empty() ||
+                       !g_cap_q_events.empty() || !g_cap_q_snaps.empty();
+            });
+            fl.swap(g_cap_q_frames);
+            ev.swap(g_cap_q_events);
+            sn.swap(g_cap_q_snaps);
+            if (g_cap_writer_stop_req && fl.empty() && ev.empty() && sn.empty()) {
+                break;
+            }
+        }
+        if (g_cap_frames_fp && !fl.empty()) {
+            for (const auto &l : fl) {
+                std::fwrite(l.data(), 1u, l.size(), g_cap_frames_fp);
+                std::fputc('\n', g_cap_frames_fp);
+            }
+            std::fflush(g_cap_frames_fp);
+        }
+        if (g_cap_events_fp && !ev.empty()) {
+            for (const auto &l : ev) {
+                std::fwrite(l.data(), 1u, l.size(), g_cap_events_fp);
+                std::fputc('\n', g_cap_events_fp);
+            }
+            std::fflush(g_cap_events_fp);
+        }
+        for (const auto &s : sn) {
+            FILE *fp = std::fopen(s.path.c_str(), "wb");
+            if (!fp) continue;
+            std::fprintf(fp, "P6\n%u %u\n255\n", s.w, s.h);
+            rgb_row.resize(static_cast<size_t>(s.w) * 3u);
+            const uint8_t *src = s.rgba.data();
+            for (uint32_t y = 0u; y < s.h; ++y) {
+                const uint8_t *sr = src + static_cast<size_t>(y) * static_cast<size_t>(s.w) * 4u;
+                for (uint32_t x = 0u; x < s.w; ++x) {
+                    rgb_row[x * 3u + 0u] = sr[x * 4u + 0u];
+                    rgb_row[x * 3u + 1u] = sr[x * 4u + 1u];
+                    rgb_row[x * 3u + 2u] = sr[x * 4u + 2u];
+                }
+                std::fwrite(rgb_row.data(), 1u, rgb_row.size(), fp);
+            }
+            std::fclose(fp);
+        }
+    }
+    if (g_cap_frames_fp) { std::fflush(g_cap_frames_fp); std::fclose(g_cap_frames_fp); g_cap_frames_fp = nullptr; }
+    if (g_cap_events_fp) { std::fflush(g_cap_events_fp); std::fclose(g_cap_events_fp); g_cap_events_fp = nullptr; }
+}
+
+static void destroy_capture_probe_slots() {
+    for (uint32_t i = 0u; i < kFrameSlots; ++i) {
+        auto &s = g_cap_slots[i];
+        if (g_ctx.device) {
+            if (s.probe_mapped && s.probe_buf_mem) g_ctx.vk.UnmapMemory(g_ctx.device, s.probe_buf_mem);
+            if (s.snap_mapped && s.snap_buf_mem)   g_ctx.vk.UnmapMemory(g_ctx.device, s.snap_buf_mem);
+            if (s.probe_buf)     g_ctx.vk.DestroyBuffer(g_ctx.device, s.probe_buf, nullptr);
+            if (s.probe_buf_mem) g_ctx.vk.FreeMemory(g_ctx.device, s.probe_buf_mem, nullptr);
+            if (s.probe_img)     g_ctx.vk.DestroyImage(g_ctx.device, s.probe_img, nullptr);
+            if (s.probe_img_mem) g_ctx.vk.FreeMemory(g_ctx.device, s.probe_img_mem, nullptr);
+            if (s.snap_buf)      g_ctx.vk.DestroyBuffer(g_ctx.device, s.snap_buf, nullptr);
+            if (s.snap_buf_mem)  g_ctx.vk.FreeMemory(g_ctx.device, s.snap_buf_mem, nullptr);
+            if (s.snap_img)      g_ctx.vk.DestroyImage(g_ctx.device, s.snap_img, nullptr);
+            if (s.snap_img_mem)  g_ctx.vk.FreeMemory(g_ctx.device, s.snap_img_mem, nullptr);
+        }
+        s = VkCaptureProbeSlot{};
+    }
+    g_cap_probe_init_failed = false;
+}
+
+static bool ensure_capture_probe_slots() {
+    if (g_cap_slots[0].ready) return true;
+    if (g_cap_probe_init_failed || !g_ctx.device || !g_ctx.vk.CmdBlitImage) return false;
+
+    /* Check swapchain format supports linear BLIT_SRC */
+    if (g_ctx.phys_dev && g_ctx.vk.GetPhysicalDeviceFormatProperties && g_ctx.sc.format != VK_FORMAT_UNDEFINED) {
+        VkFormatProperties fp{};
+        g_ctx.vk.GetPhysicalDeviceFormatProperties(g_ctx.phys_dev, g_ctx.sc.format, &fp);
+        if ((fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) == 0u) {
+            g_cap_probe_init_failed = true;
+            VKO_LOGW("[VK_CAPTURE] Swapchain fmt=%d lacks BLIT_SRC_BIT; GPU probe disabled",
+                     static_cast<int>(g_ctx.sc.format));
+            return false;
+        }
+    }
+
+    auto create_img_and_buf = [&](uint32_t w, uint32_t h,
+                                  VkImage *out_img, VkDeviceMemory *out_imem,
+                                  VkBuffer *out_buf, VkDeviceMemory *out_bmem, uint8_t **out_map) -> bool {
+        VkImageCreateInfo ici{};
+        ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ici.extent = {w, h, 1u};
+        ici.mipLevels = 1u;
+        ici.arrayLayers = 1u;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (g_ctx.vk.CreateImage(g_ctx.device, &ici, nullptr, out_img) != VK_SUCCESS) return false;
+        VkMemoryRequirements imr{};
+        g_ctx.vk.GetImageMemoryRequirements(g_ctx.device, *out_img, &imr);
+        if (!g_ctx.alloc_memory(imr, g_ctx.caps.mem_type_device_local,
+                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, out_imem)) return false;
+        if (g_ctx.vk.BindImageMemory(g_ctx.device, *out_img, *out_imem, 0u) != VK_SUCCESS) return false;
+
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = static_cast<VkDeviceSize>(w) * static_cast<VkDeviceSize>(h) * 4ull;
+        bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (g_ctx.vk.CreateBuffer(g_ctx.device, &bci, nullptr, out_buf) != VK_SUCCESS) return false;
+        VkMemoryRequirements bmr{};
+        g_ctx.vk.GetBufferMemoryRequirements(g_ctx.device, *out_buf, &bmr);
+        uint32_t mt = g_ctx.caps.mem_type_host_cached;
+        if (mt == UINT32_MAX || ((bmr.memoryTypeBits & (1u << mt)) == 0u)) {
+            mt = g_ctx.caps.mem_type_wc_upload;
+        }
+        if (mt == UINT32_MAX || ((bmr.memoryTypeBits & (1u << mt)) == 0u)) return false;
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, bmr.size, mt};
+        if (g_ctx.vk.AllocateMemory(g_ctx.device, &mai, nullptr, out_bmem) != VK_SUCCESS) return false;
+        if (g_ctx.vk.BindBufferMemory(g_ctx.device, *out_buf, *out_bmem, 0u) != VK_SUCCESS) return false;
+        void *mp = nullptr;
+        if (g_ctx.vk.MapMemory(g_ctx.device, *out_bmem, 0u, bci.size, 0u, &mp) != VK_SUCCESS || !mp) return false;
+        *out_map = static_cast<uint8_t *>(mp);
+        return true;
+    };
+
+    for (uint32_t i = 0u; i < kFrameSlots; ++i) {
+        auto &s = g_cap_slots[i];
+        if (!create_img_and_buf(kCapProbeW, kCapProbeH,
+                                &s.probe_img, &s.probe_img_mem, &s.probe_buf, &s.probe_buf_mem, &s.probe_mapped) ||
+            !create_img_and_buf(kCapSnapW, kCapSnapH,
+                                &s.snap_img, &s.snap_img_mem, &s.snap_buf, &s.snap_buf_mem, &s.snap_mapped)) {
+            destroy_capture_probe_slots();
+            g_cap_probe_init_failed = true;
+            VKO_LOGW("[VK_CAPTURE] Failed to allocate async GPU probe slots");
+            return false;
+        }
+        s.ready = true;
+    }
+    VKO_LOGI("[VK_CAPTURE] Initialized %u async GPU probe slots (probe=%ux%u snap=%ux%u)",
+             kFrameSlots, kCapProbeW, kCapProbeH, kCapSnapW, kCapSnapH);
+    return true;
+}
+
+static void cap_read_player_ro(float *ox, float *oy, float *oz, int32_t *oin_veh) {
+    *ox = *oy = *oz = 0.0f;
+    *oin_veh = 0;
+    uint32_t sent = 0u;
+    if (!gta4_safe_rd32(GTA4_VA_EXE_SENTINEL, &sent) || sent != GTA4_EXE_SENTINEL_EXPECTED) return;
+    uint32_t pidx = 0u, pinfo = 0u, ped = 0u;
+    if (!gta4_safe_rd32(0x019C6F14u, &pidx) || pidx >= 32u) return;
+    if (!gta4_safe_rd32(0x01B38808u + pidx * 4u, &pinfo) || pinfo < 0x00400000u) return;
+    if (!gta4_safe_rd32(pinfo + 0x598u, &ped) || ped < 0x00400000u) return;
+    uint32_t mat = 0u;
+    uint32_t pos_va = (gta4_safe_rd32(ped + 0x20u, &mat) && mat >= 0x00400000u) ? (mat + 0x30u) : (ped + 0x10u);
+    (void)gta4_safe_rdf32(pos_va + 0x0u, ox);
+    (void)gta4_safe_rdf32(pos_va + 0x4u, oy);
+    (void)gta4_safe_rdf32(pos_va + 0x8u, oz);
+    uint8_t f26c = 0u;
+    if (gta4_safe_rd8(ped + 0x26Cu, &f26c) && (f26c & 0x04u) != 0u) *oin_veh = 1;
+}
+
+static void cap_emit_pass_trace_event(const CaptureFrameMeta &m, const char *kind,
+                                      float luma_avg, float center_luma, float luma_max, float nonblack_pct,
+                                      const std::string &snap_name) {
+    std::string out;
+    out.reserve(512u + m.passes.size() * 140u);
+    char hdr[512];
+    std::snprintf(hdr, sizeof(hdr),
+                  "{\"event\":\"%s\",\"f\":%u,\"t_ms\":%u,\"tag\":\"%s\",\"snap\":\"%s\","
+                  "\"luma_avg\":%.2f,\"center_luma\":%.2f,\"luma_max\":%.1f,\"nonblack_pct\":%.1f,"
+                  "\"prev_luma\":%.2f,\"prev_center\":%.2f,\"draws\":%u,\"const_kb\":%u,\"frame_kb\":%u,"
+                  "\"set1\":%u,\"fused_exits\":%u,\"fused_reason\":\"%s\",\"ui_caller\":\"%s\","
+                  "\"bb3d\":%u,\"seen_pfx\":%u,\"sgsr2_ok\":%u,\"sgsr2_cut\":%u,\"sgsr2_fb\":%u,"
+                  "\"disp_fps\":%u,\"pr\":%d,\"passes\":[",
+                  kind, m.frame_num, m.t_ms, m.mark_tag, snap_name.c_str(),
+                  luma_avg, center_luma, luma_max, nonblack_pct,
+                  g_cap_prev_3d_luma_avg, g_cap_prev_3d_center_luma,
+                  m.draws_ok, m.const_kb, m.frame_kb, m.set1_cnt,
+                  m.fused_exits_delta, m.fused_exit_reason, m.ui_caller,
+                  m.bb3d_drawn, m.seen_pfx, m.sgsr2_ok_delta, m.sgsr2_cut_delta, m.sgsr2_fb_delta,
+                  m.disp_fps, m.present_vr);
+    out.append(hdr);
+    char pb[220];
+    for (size_t i = 0; i < m.passes.size(); ++i) {
+        const auto &p = m.passes[i];
+        std::snprintf(pb, sizeof(pb),
+                      "%s{\"i\":%u,\"rt\":%u,\"n\":%u,\"ds\":%u,\"w\":%u,\"h\":%u,\"d\":%u,"
+                      "\"vs\":\"%016llx\",\"ps\":\"%016llx\",\"ui\":%u,\"f\":%u,\"fdm\":%u}",
+                      (i > 0u) ? "," : "",
+                      p.idx, p.rt0_fmt, p.rt_cnt, p.ds_fmt, p.w, p.h, p.draws,
+                      static_cast<unsigned long long>(p.vs_hash),
+                      static_cast<unsigned long long>(p.ps_hash),
+                      p.ui, p.fused, p.fdm);
+        out.append(pb);
+    }
+    out.append("]}");
+    cap_push_event_line(std::move(out));
+}
+
+static void harvest_capture_slot(uint32_t sidx) {
+    if (sidx >= kFrameSlots) return;
+    auto &slot = g_cap_slots[sidx];
+    if (!slot.pending) return;
+    slot.pending = false;
+
+    const auto &m = slot.meta;
+    float luma_avg = -1.0f, center_luma = -1.0f, luma_max = -1.0f, nonblack_pct = -1.0f;
+    if (m.has_gpu_probe && slot.ready && slot.probe_mapped) {
+        double sum_all = 0.0, sum_ctr = 0.0;
+        uint32_t cnt_ctr = 0u, nonblack = 0u;
+        float mx = 0.0f;
+        const uint8_t *p = slot.probe_mapped;
+        for (uint32_t y = 0u; y < kCapProbeH; ++y) {
+            for (uint32_t x = 0u; x < kCapProbeW; ++x) {
+                const uint32_t idx = (y * kCapProbeW + x) * 4u;
+                const float lum = 0.299f * p[idx + 0u] + 0.587f * p[idx + 1u] + 0.114f * p[idx + 2u];
+                sum_all += lum;
+                if (lum > mx) mx = lum;
+                if (lum >= 12.0f) ++nonblack;
+                if (x >= 2u && x <= 13u && y >= 2u && y <= 13u) {
+                    sum_ctr += lum;
+                    ++cnt_ctr;
+                }
+            }
+        }
+        luma_avg = static_cast<float>(sum_all / static_cast<double>(kCapProbeW * kCapProbeH));
+        center_luma = (cnt_ctr > 0u) ? static_cast<float>(sum_ctr / static_cast<double>(cnt_ctr)) : luma_avg;
+        luma_max = mx;
+        nonblack_pct = 100.0f * static_cast<float>(nonblack) / static_cast<float>(kCapProbeW * kCapProbeH);
+    }
+
+    const bool is_load = (gta4_fixes_is_loading_active && gta4_fixes_is_loading_active() != 0);
+    const bool live_3d = (m.bb3d_drawn != 0u && !is_load && m.draws_ok >= 150u);
+    const bool black_flash = (m.has_gpu_probe && live_3d && g_cap_prev_3d_valid &&
+                              ((g_cap_prev_3d_center_luma >= 18.0f && center_luma < 6.0f) ||
+                               (g_cap_prev_3d_luma_avg >= 20.0f && luma_avg < 8.0f) ||
+                               (g_cap_prev_3d_luma_avg - luma_avg >= 28.0f && nonblack_pct < 12.0f)));
+    const bool ring_anom = (m.const_fail_delta > 0u || m.set1_fail_delta > 0u);
+
+    if (black_flash) {
+        g_cap_stat_blacks.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    std::string snap_name;
+    if (m.has_gpu_probe && slot.ready && slot.snap_mapped) {
+        const char *reason_tag = nullptr;
+        if (black_flash)                  reason_tag = "black";
+        else if (m.user_marked != 0u)     reason_tag = "mark";
+        else if (ring_anom)               reason_tag = "ring";
+        else if (g_cap_followup_snaps > 0u) {
+            reason_tag = "post";
+            --g_cap_followup_snaps;
+        } else if (live_3d && !g_cap_saved_start_snap && center_luma >= 12.0f) {
+            reason_tag = "start";
+            g_cap_saved_start_snap = true;
+        }
+        if (reason_tag) {
+            char sn[96];
+            std::snprintf(sn, sizeof(sn), "snap_f%u_%s.ppm", m.frame_num, reason_tag);
+            snap_name = sn;
+            cap_push_snap_rgba(snap_name, kCapSnapW, kCapSnapH, slot.snap_mapped);
+        }
+    }
+
+    if (black_flash) {
+        g_cap_followup_snaps = 2u;
+        cap_emit_pass_trace_event(m, "AUTO_BLACK_FLASH", luma_avg, center_luma, luma_max, nonblack_pct, snap_name);
+        VKO_LOGW("[VK_CAPTURE] AUTO_BLACK_FLASH f=%u luma=%.1f->%.1f ctr=%.1f->%.1f draws=%u const_kb=%u",
+                 m.frame_num, g_cap_prev_3d_luma_avg, luma_avg, g_cap_prev_3d_center_luma, center_luma,
+                 m.draws_ok, m.const_kb);
+    } else if (m.user_marked != 0u) {
+        g_cap_followup_snaps = 2u;
+        cap_emit_pass_trace_event(m, "USER_MARK", luma_avg, center_luma, luma_max, nonblack_pct, snap_name);
+    } else if (ring_anom) {
+        cap_emit_pass_trace_event(m, "RING_EXHAUST", luma_avg, center_luma, luma_max, nonblack_pct, snap_name);
+    }
+
+    char line[768];
+    std::snprintf(line, sizeof(line),
+                  "{\"f\":%u,\"t_ms\":%u,\"wall_ms\":%.2f,\"gpu_ms\":%.2f,\"gbuf_ms\":%.2f,"
+                  "\"draws\":%u,\"draws_in\":%u,\"skip\":[%u,%u,%u,%u],"
+                  "\"const_kb\":%u,\"frame_kb\":%u,\"const_fail\":%u,\"set1\":%u,\"set1_fail\":%u,\"precmd_up\":%u,"
+                  "\"drs\":%u,\"gw\":%u,\"gh\":%u,\"ui\":%u,\"bb3d\":%u,\"bb3d_t\":%u,\"pfx\":%u,"
+                  "\"sgsr2\":[%u,%u,%u],\"fused\":%u,\"fexit\":%u,\"fexit_r\":\"%s\",\"demote\":%u,"
+                  "\"luma\":%.2f,\"cluma\":%.2f,\"lmax\":%.1f,\"nb_pct\":%.1f,\"bflash\":%u,\"mark\":%u,"
+                  "\"th\":%d,\"soc\":%.1f,\"skin\":%.1f,\"dfps\":%u,\"pr\":%d,"
+                  "\"pos\":[%.1f,%.1f,%.1f],\"veh\":%d}",
+                  m.frame_num, m.t_ms, m.wall_ms, m.gpu_ms, m.gbuf_ms,
+                  m.draws_ok, m.draws_in, m.skip_pso, m.skip_rp, m.skip_vb, m.skip_ib,
+                  m.const_kb, m.frame_kb, m.const_fail_delta, m.set1_cnt, m.set1_fail_delta, m.precmd_up_delta,
+                  m.drs_pct, m.guest_w, m.guest_h, m.ui_phase, m.bb3d_drawn, m.bb3d_touched, m.seen_pfx,
+                  m.sgsr2_ok_delta, m.sgsr2_cut_delta, m.sgsr2_fb_delta,
+                  m.fused_used, m.fused_exits_delta, m.fused_exit_reason, m.tile_demotes_delta,
+                  luma_avg, center_luma, luma_max, nonblack_pct,
+                  black_flash ? 1u : 0u, static_cast<uint32_t>(m.user_marked),
+                  m.therm_stage, m.soc_c, m.skin_c, m.disp_fps, m.present_vr,
+                  m.px, m.py, m.pz, m.in_veh);
+    cap_push_frame_line(std::string(line));
+
+    if (m.has_gpu_probe && live_3d && !black_flash) {
+        g_cap_prev_3d_valid = true;
+        g_cap_prev_3d_luma_avg = luma_avg;
+        g_cap_prev_3d_center_luma = center_luma;
+    } else if (!live_3d) {
+        g_cap_prev_3d_valid = false;
+    }
+    g_cap_stat_frames.fetch_add(1u, std::memory_order_relaxed);
+    uint32_t prev_md = g_cap_max_draws.load(std::memory_order_relaxed);
+    while (m.draws_ok > prev_md && !g_cap_max_draws.compare_exchange_weak(prev_md, m.draws_ok, std::memory_order_relaxed)) {}
+    uint32_t prev_mc = g_cap_max_const_kb.load(std::memory_order_relaxed);
+    while (m.const_kb > prev_mc && !g_cap_max_const_kb.compare_exchange_weak(prev_mc, m.const_kb, std::memory_order_relaxed)) {}
+}
+
+static inline bool alloc_const_ubo(VkLinearRing &ring, VkDeviceSize used_bytes,
+                                   VkDeviceSize *out_off, uint8_t **out_ptr,
+                                   VkDeviceSize *out_alloc_bytes = nullptr) {
+    if (!ring.mapped || ring.size < kUboSlotBytes) {
+        ++g_stat_const_ring_fails;
+        return false;
+    }
+    const VkDeviceSize clamped = std::min<VkDeviceSize>(kUboSlotBytes, std::max<VkDeviceSize>(256u, used_bytes));
+    const VkDeviceSize req = (clamped + 255ull) & ~255ull;
+    const VkDeviceSize aligned = (ring.head + 255ull) & ~255ull;
+    /* Preserve Vulkan dynamic UBO range invariant: dynamicOffset + kUboSlotBytes <= ring.size */
+    if (aligned + kUboSlotBytes > ring.size) {
+        ++g_stat_const_ring_fails;
+        if (g_stat_const_ring_fails <= 8u) {
+            VKO_LOGW("[VK_RING_EXHAUST] const_ring full head=%llu size=%llu req=%llu",
+                     static_cast<unsigned long long>(ring.head),
+                     static_cast<unsigned long long>(ring.size),
+                     static_cast<unsigned long long>(req));
+        }
+        return false;
+    }
+    ring.head = aligned + req;
+    if (ring.head > g_stat_const_ring_peak_bytes) g_stat_const_ring_peak_bytes = ring.head;
+    if (out_off) *out_off = aligned;
+    if (out_ptr) *out_ptr = ring.mapped + aligned;
+    if (out_alloc_bytes) *out_alloc_bytes = req;
+    return true;
+}
 struct FlatSet1Slot {
     Set1Key         key{};
     VkDescriptorSet ds = VK_NULL_HANDLE;
@@ -3267,10 +3841,28 @@ static bool is_compat_alt_intz(VkSurfObj *ds) {
 }
 
 static void log_fused_exit(const char *reason, uint32_t info0 = 0u, uint32_t info1 = 0u) {
-    if ((g_fused_subphase < 5u && g_fused_exit_logs < 12u) || g_diag_frame == 5099u) {
+    const bool abnormal_phase5 = (g_fused_subphase == 5u && reason &&
+                                  (std::strcmp(reason, "pending_tex_up") == 0 ||
+                                   std::strcmp(reason, "tex_barrier") == 0 ||
+                                   std::strcmp(reason, "feedback") == 0 ||
+                                   std::strcmp(reason, "odepth") == 0 ||
+                                   std::strcmp(reason, "lr_compile") == 0));
+    if (((g_fused_subphase < 5u || abnormal_phase5) && g_fused_exit_logs < 16u) || g_diag_frame == 5099u) {
         VKO_LOGI("[VK_FUSED_EXIT] f=%u phase=%u reason=%s info=(0x%x,0x%x)",
                  g_diag_frame + 1u, g_fused_subphase, reason, info0, info1);
-        if (g_fused_subphase < 5u) ++g_fused_exit_logs;
+        if (g_fused_subphase < 5u || abnormal_phase5) ++g_fused_exit_logs;
+    }
+    if (__builtin_expect(g_cap_active.load(std::memory_order_relaxed) != 0, 0) &&
+        (g_fused_subphase < 5u || abnormal_phase5)) {
+        ++g_cap_frame_fused_exits;
+        g_cap_frame_fused_phase = g_fused_subphase;
+        std::snprintf(g_cap_frame_fused_reason, sizeof(g_cap_frame_fused_reason), "%s", reason ? reason : "unk");
+        g_cap_stat_fused_exits.fetch_add(1u, std::memory_order_relaxed);
+        char evb[256];
+        std::snprintf(evb, sizeof(evb),
+                      "{\"event\":\"FUSED_EXIT\",\"f\":%u,\"phase\":%u,\"reason\":\"%s\",\"info0\":\"0x%x\",\"info1\":\"0x%x\"}",
+                      g_diag_frame + 1u, g_fused_subphase, g_cap_frame_fused_reason, info0, info1);
+        cap_push_event_line(std::string(evb));
     }
 }
 
@@ -3614,6 +4206,7 @@ static bool begin_fused_gbuf_pass(VkSurfObj *gbr_surfs[4], VkSurfObj *hdr_surf, 
 
     g_in_render_pass = true;
     g_in_fused_tile_pass = true;
+    g_fused_pass_started_this_frame = true;
     g_rp_has_fdm = want_fdm;
     g_rp_ra_w = ra_w; g_rp_ra_h = ra_h;
     g_fused_gbr1_copied = false;
@@ -3727,6 +4320,23 @@ static void end_render_pass() {
                  g_ui_phase ? 1 : 0, static_cast<int>(g_rp_ds_layout),
                  g_in_fused_tile_pass ? 1 : 0);
         ++g_diag_pass_5100_cnt;
+    }
+    if (__builtin_expect(g_cap_active.load(std::memory_order_relaxed) != 0, 0) &&
+        g_cap_cur_passes.size() < kCapMaxPassesPerFrame) {
+        CapturePassRec pr_rec{};
+        pr_rec.idx = static_cast<uint32_t>(g_cap_cur_passes.size());
+        pr_rec.rt0_fmt = g_diag_pass_4500_rt0_fmt;
+        pr_rec.rt_cnt = g_rp_rt_count;
+        pr_rec.ds_fmt = g_diag_pass_4500_ds_fmt;
+        pr_rec.w = g_rp_w;
+        pr_rec.h = g_rp_h;
+        pr_rec.draws = g_diag_pass_4500_draws;
+        pr_rec.vs_hash = g_diag_pass_4500_vs;
+        pr_rec.ps_hash = g_diag_pass_4500_ps;
+        pr_rec.ui = g_ui_phase ? 1u : 0u;
+        pr_rec.fused = g_in_fused_tile_pass ? 1u : 0u;
+        pr_rec.fdm = g_rp_has_fdm ? 1u : 0u;
+        g_cap_cur_passes.push_back(pr_rec);
     }
     g_diag_pass_4500_draws = 0u;
     auto &f = g_ctx.frames[g_ctx.cur_frame_idx];
@@ -4395,13 +5005,14 @@ static void ensure_frame_recording() {
         f.ts_gbuf_valid = false;
     }
     flush_retired_slot(g_ctx.cur_frame_idx);
+    harvest_capture_slot(g_ctx.cur_frame_idx);
     g_ctx.vk.ResetFences(g_ctx.device, 1u, &f.fence);
     g_ctx.vk.ResetCommandPool(g_ctx.device, f.cmd_pool, 0u);
     /* Zero-ABA persistent Set 1 cache: reset pool ONLY if an ImageView was actually destroyed
      * (after fence wait + flush_retired_slot) or table nears capacity. Set 0/Set 2 live in g_static_desc_pool! */
     const uint32_t sidx = g_ctx.cur_frame_idx;
     const uint64_t cur_ep = g_view_destroy_epoch.load(std::memory_order_acquire);
-    if (g_set1_slot_epoch[sidx] != cur_ep || g_set1_slot_count[sidx] >= 1600u) {
+    if (g_set1_slot_epoch[sidx] != cur_ep || g_set1_slot_count[sidx] >= 6144u) {
         g_ctx.vk.ResetDescriptorPool(g_ctx.device, f.desc_pool, 0u);
         std::memset(g_flat_set1[sidx], 0, sizeof(g_flat_set1[sidx]));
         g_set1_slot_count[sidx] = 0u;
@@ -4615,6 +5226,191 @@ static void pack_img_upload_staging(PendingImgUpload *up, const void *src, size_
     }
 }
 
+/* Flush safe non-RT/non-DS texture uploads into f.pre_cmd while g_in_fused_tile_pass is active,
+ * keeping Heap[2] transient GBR0/GBR1 tiles intact instead of discarding them via end_render_pass(). */
+static void flush_pending_img_uploads_to_pre_cmd() {
+    if (!g_frame_recording || g_has_pending_uploads.load(std::memory_order_acquire) == 0u) return;
+    static std::vector<PendingImgUpload> imgs;
+    static std::vector<PendingImgUpload> deferred_imgs;
+    static std::vector<VkTexObj *> autogen_texs;
+    imgs.clear();
+    deferred_imgs.clear();
+    autogen_texs.clear();
+    bool has_bufs = false;
+    {
+        std::lock_guard<std::mutex> lk(g_upload_mtx);
+        if (g_pending_img_uploads.empty()) return;
+        imgs.swap(g_pending_img_uploads);
+        has_bufs = !g_pending_buf_uploads.empty();
+        if (!has_bufs) g_has_pending_uploads.store(0u, std::memory_order_release);
+    }
+
+    auto &f = g_ctx.frames[g_ctx.cur_frame_idx];
+    const uint32_t cur_f = g_diag_frame + 1u;
+    uint64_t flushed_max_seq = 0ull;
+    uint64_t min_deferred_seq = UINT64_MAX;
+    uint64_t flushed_cnt = 0ull;
+
+    for (auto &up : imgs) {
+        if (!up.image || (!up.has_staging_slice && up.bytes.empty())) {
+            if (up.has_staging_slice && up.staging_seq_end > flushed_max_seq) {
+                flushed_max_seq = up.staging_seq_end;
+            }
+            continue;
+        }
+        bool eligible = false;
+        VkImageLayout *lp = nullptr;
+        VkTexObj *owner_tex = nullptr;
+        VkTexObj *autogen_cand = nullptr;
+        VkSurfObj *clear_surf = nullptr;
+        if (!up.is_dummy && !up.is_dummy_3d && !up.is_dummy_cube && !up.is_fdm) {
+            VkObjBase *o = lookup_obj(up.obj_va);
+            if (!o || o->destroying.load(std::memory_order_acquire)) {
+                if (up.has_staging_slice && up.staging_seq_end > flushed_max_seq) {
+                    flushed_max_seq = up.staging_seq_end;
+                }
+                continue;
+            }
+            if (o->kind == GTA4_D3D9_KIND_SURFACE || o->kind == GTA4_D3D9_KIND_VOLUME) {
+                auto *so = static_cast<VkSurfObj *>(o);
+                VkImage cur_img = get_surf_image(so, &lp);
+                if (!cur_img || cur_img != up.image || !lp) {
+                    if (so->owner) {
+                        uint32_t pv = so->owner->pending_uploads.load(std::memory_order_relaxed);
+                        while (pv > 0u && !so->owner->pending_uploads.compare_exchange_weak(pv, pv - 1u, std::memory_order_acq_rel)) {}
+                    }
+                    if (up.has_staging_slice && up.staging_seq_end > flushed_max_seq) flushed_max_seq = up.staging_seq_end;
+                    continue;
+                }
+                owner_tex = so->owner;
+                clear_surf = so;
+            } else if (obj_matches_type<VkTexObj>(o)) {
+                auto *to = static_cast<VkTexObj *>(o);
+                if (!to->image || to->image != up.image) {
+                    uint32_t pv = to->pending_uploads.load(std::memory_order_relaxed);
+                    while (pv > 0u && !to->pending_uploads.compare_exchange_weak(pv, pv - 1u, std::memory_order_acq_rel)) {}
+                    if (up.has_staging_slice && up.staging_seq_end > flushed_max_seq) flushed_max_seq = up.staging_seq_end;
+                    continue;
+                }
+                owner_tex = to;
+                lp = get_tex_sub_layout_ptr(to, up.layer, up.mip);
+                uint32_t key = up.layer * std::max(1u, to->levels) + up.mip;
+                if (key < to->sub_surf_vas.size() && to->sub_surf_vas[key]) {
+                    clear_surf = lookup_as<VkSurfObj>(to->sub_surf_vas[key]);
+                }
+            }
+            if (owner_tex && lp && !owner_tex->is_rt && !owner_tex->is_ds && !owner_tex->fi.is_depth &&
+                (*lp == VK_IMAGE_LAYOUT_UNDEFINED ||
+                 (*lp == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+                  owner_tex->last_cmd_buf_layout_frame != cur_f))) {
+                eligible = true;
+            }
+        }
+        if (!eligible) {
+            if (up.has_staging_slice && up.staging_seq_start < min_deferred_seq) {
+                min_deferred_seq = up.staging_seq_start;
+            }
+            deferred_imgs.push_back(std::move(up));
+            continue;
+        }
+        if (!f.pre_cmd_active) {
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            if (g_ctx.vk.BeginCommandBuffer(f.pre_cmd, &bi) == VK_SUCCESS) {
+                f.pre_cmd_active = true;
+            } else {
+                if (up.has_staging_slice && up.staging_seq_start < min_deferred_seq) {
+                    min_deferred_seq = up.staging_seq_start;
+                }
+                deferred_imgs.push_back(std::move(up));
+                continue;
+            }
+        }
+        if (clear_surf && up.ox == 0 && up.oy == 0 && up.oz == 0 &&
+            up.w == clear_surf->width && up.h == clear_surf->height) {
+            clear_surf->pend_clear_c = clear_surf->pend_clear_z = clear_surf->pend_clear_s = false;
+        }
+        uint32_t pv = owner_tex->pending_uploads.load(std::memory_order_relaxed);
+        while (pv > 0u && !owner_tex->pending_uploads.compare_exchange_weak(pv, pv - 1u, std::memory_order_acq_rel)) {}
+        if (up.mip == 0u && (owner_tex->usage & USAGE_AUTOGENMIP) &&
+            owner_tex->levels > 1u && !owner_tex->fi.is_bc && !owner_tex->fi.is_depth) {
+            autogen_cand = owner_tex;
+        }
+        VkBuffer src_buf = VK_NULL_HANDLE;
+        VkDeviceSize off = 0ull;
+        if (up.has_staging_slice) {
+            src_buf = g_img_upload_ring.buffer;
+            off = up.staging_off;
+            if (up.staging_seq_end > flushed_max_seq) flushed_max_seq = up.staging_seq_end;
+        } else {
+            size_t copy_bytes = up.bytes.size();
+            src_buf = f.frame_ring.buffer;
+            uint8_t *dst = nullptr;
+            if (f.frame_ring.alloc(copy_bytes, 16u, &off, &dst)) {
+                copy_to_wc_maybe_x1r5(dst, up.bytes.data(), copy_bytes, up.is_x1r5);
+            } else {
+                VkBuffer tmp_buf = VK_NULL_HANDLE;
+                VkSubAlloc tmp_sa{};
+                if (!alloc_oneshot_staging(copy_bytes, up.bytes.data(), up.is_x1r5, &tmp_buf, &tmp_sa)) continue;
+                src_buf = tmp_buf;
+                off = suballoc_buf_off(tmp_sa);
+                retire_buffer(tmp_buf, tmp_sa);
+            }
+        }
+        const VkImageLayout old_l = *lp;
+        img_barrier(f.pre_cmd, up.image, up.aspect, old_l, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, up.mip, 1u, up.layer, 1u);
+        VkBufferImageCopy bic{};
+        bic.bufferOffset = off;
+        bic.bufferRowLength = up.fi.is_bc ? 0u : (up.pitch / std::max(1u, up.fi.block_bytes));
+        bic.bufferImageHeight = (up.d > 1u && up.rows > 0u) ? up.rows : 0u;
+        bic.imageSubresource = {up.aspect, up.mip, up.layer, 1u};
+        bic.imageOffset = {up.ox, up.oy, up.oz};
+        bic.imageExtent = {std::max(1u, up.w), std::max(1u, up.h), std::max(1u, up.d)};
+        g_ctx.vk.CmdCopyBufferToImage(f.pre_cmd, src_buf, up.image,
+                                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &bic);
+        img_barrier(f.pre_cmd, up.image, up.aspect, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, up.mip, 1u, up.layer, 1u);
+        *lp = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        ++flushed_cnt;
+        if (autogen_cand) {
+            bool dup = false;
+            for (VkTexObj *ex : autogen_texs) if (ex == autogen_cand) { dup = true; break; }
+            if (!dup) autogen_texs.push_back(autogen_cand);
+        }
+    }
+    if (f.pre_cmd_active) {
+        for (VkTexObj *at : autogen_texs) {
+            record_tex_gen_mips_cmd(f.pre_cmd, at);
+        }
+    }
+    g_stat_precmd_tex_uploads += flushed_cnt;
+    if (!deferred_imgs.empty()) {
+        std::lock_guard<std::mutex> lk(g_upload_mtx);
+        g_pending_img_uploads.insert(g_pending_img_uploads.begin(),
+                                     std::make_move_iterator(deferred_imgs.begin()),
+                                     std::make_move_iterator(deferred_imgs.end()));
+        g_has_pending_uploads.store(1u, std::memory_order_release);
+    }
+    if (flushed_max_seq > 0ull) {
+        const uint64_t bounded_max = (min_deferred_seq < flushed_max_seq) ? min_deferred_seq : flushed_max_seq;
+        if (bounded_max > 0ull) {
+            std::lock_guard<std::mutex> rlk(g_img_ring_mtx);
+            if (bounded_max > g_img_ring_flushed_max) {
+                g_img_ring_flushed_max = bounded_max;
+            }
+            uint64_t safe_seq = g_img_ring_flushed_max;
+            for (uint64_t active_s : g_img_ring_active_starts) {
+                if (active_s < safe_seq) safe_seq = active_s;
+            }
+            if (min_deferred_seq < safe_seq) safe_seq = min_deferred_seq;
+            if (safe_seq > g_frame_img_ring_end[g_ctx.cur_frame_idx]) {
+                g_frame_img_ring_end[g_ctx.cur_frame_idx] = safe_seq;
+            }
+        }
+    }
+}
+
 static void flush_pending_uploads() {
     drain_dma_to_pre_cmd();
     if (g_in_fused_tile_pass) return; /* Keep queueSubmitBoundary=0 & active tile pass intact! */
@@ -4752,6 +5548,16 @@ static void flush_pending_uploads() {
         img_barrier(cmd, up.image, up.aspect, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                     final_l, up.mip, 1u, up.layer, 1u);
         if (lp) *lp = final_l;
+        if (!up.is_dummy && !up.is_dummy_3d && !up.is_dummy_cube && !up.is_fdm && up.obj_va) {
+            if (VkObjBase *lo = lookup_obj(up.obj_va)) {
+                if (obj_matches_type<VkTexObj>(lo)) {
+                    static_cast<VkTexObj *>(lo)->last_cmd_buf_layout_frame = g_diag_frame + 1u;
+                } else if ((lo->kind == GTA4_D3D9_KIND_SURFACE || lo->kind == GTA4_D3D9_KIND_VOLUME) &&
+                           static_cast<VkSurfObj *>(lo)->owner) {
+                    static_cast<VkSurfObj *>(lo)->owner->last_cmd_buf_layout_frame = g_diag_frame + 1u;
+                }
+            }
+        }
         if (autogen_cand) {
             bool dup = false;
             for (VkTexObj *ex : autogen_texs) if (ex == autogen_cand) { dup = true; break; }
@@ -5071,7 +5877,14 @@ static VkDescriptorSet get_or_create_set1(const Set1Key &k, uint32_t cube_mask =
     ai.descriptorPool = g_ctx.frames[sidx].desc_pool;
     ai.descriptorSetCount = 1u;
     ai.pSetLayouts = &g_ctx.dsl_samp_set1;
-    if (g_ctx.vk.AllocateDescriptorSets(g_ctx.device, &ai, &ds) != VK_SUCCESS) return VK_NULL_HANDLE;
+    if (g_ctx.vk.AllocateDescriptorSets(g_ctx.device, &ai, &ds) != VK_SUCCESS) {
+        ++g_stat_set1_alloc_fails;
+        if (g_stat_set1_alloc_fails <= 8u) {
+            VKO_LOGW("[VK_SET1_EXHAUST] AllocateDescriptorSets failed sidx=%u cached=%u",
+                     sidx, g_set1_slot_count[sidx]);
+        }
+        return VK_NULL_HANDLE;
+    }
 
     VkDescriptorImageInfo ii[20]{};
     VkWriteDescriptorSet wr[20]{};
@@ -5161,6 +5974,9 @@ static bool tex_subs_in_layout_lt(const VkTexObj *t, uint32_t max_mip, VkImageLa
 
 static void transition_tex_mips_lt(VkCommandBuffer cmd, VkTexObj *t, uint32_t max_mip, VkImageLayout want) {
     if (!t || !t->image || max_mip == 0u) return;
+    if (g_frame_recording && cmd == g_ctx.frames[g_ctx.cur_frame_idx].cmd_buf) {
+        t->last_cmd_buf_layout_frame = g_diag_frame + 1u;
+    }
     const uint32_t lvs = std::max(1u, t->levels);
     const uint32_t lim = std::min(max_mip, lvs);
     if (t->sub_layouts.empty()) {
@@ -5202,6 +6018,9 @@ static VkImageView ensure_tex_prefix_view(VkTexObj *t, uint32_t mip_limit, bool 
 
 static void transition_tex_to_layout(VkCommandBuffer cmd, VkTexObj *t, VkImageLayout want) {
     if (!t || !t->image) return;
+    if (g_frame_recording && cmd == g_ctx.frames[g_ctx.cur_frame_idx].cmd_buf) {
+        t->last_cmd_buf_layout_frame = g_diag_frame + 1u;
+    }
     if (t->sub_layouts.empty()) {
         img_barrier(cmd, t->image, t->fi.aspect, t->cur_layout, want, 0u, t->levels, 0u, t->layers);
         t->cur_layout = want;
@@ -5789,6 +6608,9 @@ static void ensure_ui_ds_ready_for_extent(VkExtent2D ext, bool arm_clear) {
 
 static void transition_to_ui_phase(const char *caller = "unknown") {
     if (g_ui_phase || !g_bb_3d_va) return;
+    if (__builtin_expect(g_cap_active.load(std::memory_order_relaxed) != 0, 0)) {
+        std::snprintf(g_cap_frame_ui_caller, sizeof(g_cap_frame_ui_caller), "%s", caller ? caller : "unk");
+    }
     if (g_diag_frame == 4499u || g_diag_frame == 5099u || g_diag_frame < 6u) {
         VKO_LOGI("[VK_UI_TRANSITION] f=%u caller=%s bb3d_drawn=%d bb3d_touched=%d saw_off_rt=%d seen_pfx=%d",
                  g_diag_frame + 1u, caller, g_bb_3d_drawn ? 1 : 0, g_bb_3d_touched ? 1 : 0,
@@ -5894,10 +6716,11 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
         if (!pipe) return VK_NULL_HANDLE;
         g_ctx.vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
         setup_fs_dyn_state(ext);
-        VkDeviceSize ubo_off = 0; uint8_t *uptr = nullptr;
-        if (g_ctx.frames[g_ctx.cur_frame_idx].const_ring.alloc(kUboSlotBytes, 256u, &ubo_off, &uptr)) {
-            std::memset(uptr, 0, kUboSlotBytes);
-            if (ubo_floats && ubo_bytes > 0u) std::memcpy(uptr, ubo_floats, std::min<size_t>(ubo_bytes, kUboSlotBytes));
+        VkDeviceSize ubo_off = 0, ubo_alloc = 0; uint8_t *uptr = nullptr;
+        const VkDeviceSize want_fs_bytes = std::max<VkDeviceSize>(256u, static_cast<VkDeviceSize>(ubo_bytes));
+        if (alloc_const_ubo(g_ctx.frames[g_ctx.cur_frame_idx].const_ring, want_fs_bytes, &ubo_off, &uptr, &ubo_alloc)) {
+            std::memset(uptr, 0, static_cast<size_t>(ubo_alloc));
+            if (ubo_floats && ubo_bytes > 0u) std::memcpy(uptr, ubo_floats, std::min<size_t>(ubo_bytes, static_cast<size_t>(ubo_alloc)));
             uint32_t offs[2] = {static_cast<uint32_t>(ubo_off), static_cast<uint32_t>(ubo_off)};
             g_ctx.vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ctx.pipeline_layout,
                                            0u, 1u, &g_frame_set0[g_ctx.cur_frame_idx], 2u, offs);
@@ -6571,8 +7394,8 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
         }
     }
 
-    /* Open fused 6-RT tile pass at #12 (4-MRT G-Buffer write) */
-    if (!g_in_fused_tile_pass && gbr_fusion_allowed && is_4mrt_gbuf) {
+    /* Open fused 6-RT tile pass at #12 (4-MRT G-Buffer write); never re-enter mid-frame after an exit! */
+    if (!g_in_fused_tile_pass && !g_fused_pass_started_this_frame && gbr_fusion_allowed && is_4mrt_gbuf) {
         VkSurfObj *hdr_s = lookup_as<VkSurfObj>(g_fused_hdr_surf_va);
         if (hdr_s && hdr_s->width == g_alloc_w && hdr_s->height == g_alloc_h) {
             (void)begin_fused_gbuf_pass(active_rt_surfs, hdr_s, active_ds_surf);
@@ -6835,28 +7658,30 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
         g_has_dma_queued.load(std::memory_order_acquire) != 0u) {
         drain_dma_to_pre_cmd();
     }
-    /* Flush queued dynamic/TV Bink texture uploads before draws so they never sample black dummy */
+    /* Flush queued dynamic/streamed texture uploads into f.pre_cmd first so Heap[2] fused G-Buffer stays intact! */
     if (g_in_fused_tile_pass &&
         g_has_pending_uploads.load(std::memory_order_acquire) != 0u) {
-        bool need_dyn_flush = false;
-        for (int s = 0; s < 20; ++s) {
-            if (!((active_samp_mask >> s) & 1u) || !g_tex_va[s]) continue;
-            if (auto *t = lookup_as<VkTexObj>(g_tex_va[s])) {
-                if (t->pending_uploads.load(std::memory_order_acquire) != 0u) {
-                    need_dyn_flush = true;
-                    break;
+        auto check_active_pending_up = [&]() -> bool {
+            for (int s = 0; s < 20; ++s) {
+                if (!((active_samp_mask >> s) & 1u) || !g_tex_va[s]) continue;
+                if (auto *t = lookup_as<VkTexObj>(g_tex_va[s])) {
+                    if (t->pending_uploads.load(std::memory_order_acquire) != 0u) return true;
                 }
             }
-        }
-        if (need_dyn_flush) {
-            log_fused_exit("pending_tex_up", active_samp_mask, draw_fused_phase);
-            end_render_pass();
-            flush_pending_uploads();
-            draw_fused_phase = 0u;
-            draw_fused_depth_in = false;
-            lr_opts = {};
-            lr_sig = 0u;
-            ps_var = base_ps_var;
+            return false;
+        };
+        if (check_active_pending_up()) {
+            flush_pending_img_uploads_to_pre_cmd();
+            if (check_active_pending_up()) {
+                log_fused_exit("pending_tex_up", active_samp_mask, draw_fused_phase);
+                end_render_pass();
+                flush_pending_uploads();
+                draw_fused_phase = 0u;
+                draw_fused_depth_in = false;
+                lr_opts = {};
+                lr_sig = 0u;
+                ps_var = base_ps_var;
+            }
         }
     }
 
@@ -7500,7 +8325,10 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
          (clip_en && !g_last_vs_ubo_clip_en) ||
          (g_vs_i_used && !g_last_vs_ubo_i_used))) {
         uint8_t *p = nullptr;
-        if (f.const_ring.alloc(kUboSlotBytes, 256u, &g_last_vs_ubo_off, &p)) {
+        const VkDeviceSize vs_need_bytes = clip_en
+            ? (272ull * 16ull + sizeof(g_clip_planes))
+            : (g_vs_i_used ? (272ull * 16ull) : (static_cast<VkDeviceSize>(want_vs_n) * 16ull));
+        if (alloc_const_ubo(f.const_ring, vs_need_bytes, &g_last_vs_ubo_off, &p)) {
             const uint32_t copy_n = std::min<uint32_t>(g_vs_f_hi, want_vs_n);
             std::memcpy(p, g_vs_f, static_cast<size_t>(copy_n) * 16u);
             if (copy_n < want_vs_n) {
@@ -7524,7 +8352,10 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
         (g_ps_c_dirty || want_ps_n > g_last_ps_ubo_count ||
          (g_ps_i_used && !g_last_ps_ubo_i_used))) {
         uint8_t *p = nullptr;
-        if (f.const_ring.alloc(kUboSlotBytes, 256u, &g_last_ps_ubo_off, &p)) {
+        const VkDeviceSize ps_need_bytes = g_ps_i_used
+            ? (272ull * 16ull)
+            : (static_cast<VkDeviceSize>(want_ps_n) * 16ull);
+        if (alloc_const_ubo(f.const_ring, ps_need_bytes, &g_last_ps_ubo_off, &p)) {
             const uint32_t copy_n = std::min<uint32_t>(g_ps_f_hi, want_ps_n);
             std::memcpy(p, g_ps_f, static_cast<size_t>(copy_n) * 16u);
             if (copy_n < want_ps_n) {
@@ -7741,7 +8572,8 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
     if (g_active_render_phase == GTA4_RP_REFLECTION) {
         g_refl_has_valid_frame = true;
     }
-    if (g_diag_frame == 4499u || g_diag_frame == 5099u) {
+    if (g_diag_frame == 4499u || g_diag_frame == 5099u ||
+        __builtin_expect(g_cap_active.load(std::memory_order_relaxed) != 0, 0)) {
         if (g_diag_pass_4500_draws == 0u) {
             g_diag_pass_4500_vs = job.key.vs_hash;
             g_diag_pass_4500_ps = job.key.ps_hash;
@@ -8019,6 +8851,8 @@ static void vk_shutdown(void) {
             g_img_ring_active_starts.clear();
             std::memset(g_frame_img_ring_end, 0, sizeof(g_frame_img_ring_end));
         }
+        (void)gta4_vk_capture_stop(nullptr, 0u);
+        destroy_capture_probe_slots();
         g_ctx.destroy_linear_ring(&g_img_upload_ring);
         if (g_dummy_view_cube) { g_ctx.vk.DestroyImageView(g_ctx.device, g_dummy_view_cube, nullptr); g_dummy_view_cube = VK_NULL_HANDLE; }
         if (g_dummy_img_cube)  { g_ctx.vk.DestroyImage(g_ctx.device, g_dummy_img_cube, nullptr); g_dummy_img_cube = VK_NULL_HANDLE; }
@@ -8760,6 +9594,7 @@ static uint32_t vk_dev_present_impl(uint32_t, uint32_t, uint32_t, uint32_t, uint
         g_frame_3d_drs_active = false; g_bb_3d_has_drs_subrect = false;
         g_saw_offscreen_rt = false; g_seen_postfx = false; g_hud_notified = false;
         g_ui_phase_requested = false;
+        g_fused_pass_started_this_frame = false;
         g_ctx.cur_frame_idx = (g_ctx.cur_frame_idx + 1u) % kFrameSlots;
         return HR_OK;
     }
@@ -8778,6 +9613,7 @@ static uint32_t vk_dev_present_impl(uint32_t, uint32_t, uint32_t, uint32_t, uint
         g_frame_3d_drs_active = false; g_bb_3d_has_drs_subrect = false;
         g_saw_offscreen_rt = false; g_seen_postfx = false; g_hud_notified = false;
         g_ui_phase_requested = false;
+        g_fused_pass_started_this_frame = false;
         g_ctx.cur_frame_idx = (g_ctx.cur_frame_idx + 1u) % kFrameSlots;
         return HR_OK;
     }
@@ -8836,6 +9672,71 @@ static uint32_t vk_dev_present_impl(uint32_t, uint32_t, uint32_t, uint32_t, uint
         }
     }
 
+    /* Async GPU 16x16 luma probe + 760x476 snapshot ring while in-game blackbox capture is active */
+    bool cap_probe_recorded = false;
+    const bool cap_on = (__builtin_expect(g_cap_active.load(std::memory_order_acquire) != 0, 0));
+    if (cap_on && sc_w >= kCapProbeW && sc_h >= kCapProbeH && ensure_capture_probe_slots()) {
+        auto &cslot = g_cap_slots[g_ctx.cur_frame_idx];
+        if (cslot.ready) {
+            if (g_sc_img_layout[g_sc_img_idx & 7u] != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+                img_barrier(f.cmd_buf, g_ctx.sc.images[g_sc_img_idx], VK_IMAGE_ASPECT_COLOR_BIT,
+                            g_sc_img_layout[g_sc_img_idx & 7u], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                g_sc_img_layout[g_sc_img_idx & 7u] = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            }
+            img_barrier(f.cmd_buf, cslot.snap_img, VK_IMAGE_ASPECT_COLOR_BIT,
+                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            img_barrier(f.cmd_buf, cslot.probe_img, VK_IMAGE_ASPECT_COLOR_BIT,
+                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+
+            VkImageBlit bl_snap{};
+            bl_snap.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+            bl_snap.srcOffsets[1] = {static_cast<int32_t>(sc_w), static_cast<int32_t>(sc_h), 1};
+            bl_snap.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+            bl_snap.dstOffsets[1] = {static_cast<int32_t>(kCapSnapW), static_cast<int32_t>(kCapSnapH), 1};
+            g_ctx.vk.CmdBlitImage(f.cmd_buf, g_ctx.sc.images[g_sc_img_idx], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                  cslot.snap_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &bl_snap, VK_FILTER_LINEAR);
+
+            img_barrier(f.cmd_buf, cslot.snap_img, VK_IMAGE_ASPECT_COLOR_BIT,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+
+            VkImageBlit bl_probe{};
+            bl_probe.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+            bl_probe.srcOffsets[1] = {static_cast<int32_t>(kCapSnapW), static_cast<int32_t>(kCapSnapH), 1};
+            bl_probe.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+            bl_probe.dstOffsets[1] = {static_cast<int32_t>(kCapProbeW), static_cast<int32_t>(kCapProbeH), 1};
+            g_ctx.vk.CmdBlitImage(f.cmd_buf, cslot.snap_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                  cslot.probe_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &bl_probe, VK_FILTER_LINEAR);
+
+            img_barrier(f.cmd_buf, cslot.probe_img, VK_IMAGE_ASPECT_COLOR_BIT,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+
+            VkBufferImageCopy bic_p{};
+            bic_p.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+            bic_p.imageExtent = {kCapProbeW, kCapProbeH, 1u};
+            g_ctx.vk.CmdCopyImageToBuffer(f.cmd_buf, cslot.probe_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                          cslot.probe_buf, 1u, &bic_p);
+
+            VkBufferImageCopy bic_s{};
+            bic_s.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+            bic_s.imageExtent = {kCapSnapW, kCapSnapH, 1u};
+            g_ctx.vk.CmdCopyImageToBuffer(f.cmd_buf, cslot.snap_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                          cslot.snap_buf, 1u, &bic_s);
+
+            VkMemoryBarrier2 hmb{};
+            hmb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+            hmb.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            hmb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            hmb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+            hmb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+            VkDependencyInfo hdep{};
+            hdep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            hdep.memoryBarrierCount = 1u;
+            hdep.pMemoryBarriers = &hmb;
+            g_ctx.vk.CmdPipelineBarrier2(f.cmd_buf, &hdep);
+            cap_probe_recorded = true;
+        }
+    }
+
     img_barrier(f.cmd_buf, g_ctx.sc.images[g_sc_img_idx], VK_IMAGE_ASPECT_COLOR_BIT,
                 g_sc_img_layout[g_sc_img_idx & 7u], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     g_sc_img_layout[g_sc_img_idx & 7u] = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
@@ -8875,6 +9776,7 @@ static uint32_t vk_dev_present_impl(uint32_t, uint32_t, uint32_t, uint32_t, uint
         g_frame_3d_drs_active = false; g_bb_3d_has_drs_subrect = false;
         g_saw_offscreen_rt = false; g_seen_postfx = false; g_hud_notified = false;
         g_ui_phase_requested = false;
+        g_fused_pass_started_this_frame = false;
         g_ctx.cur_frame_idx = (g_ctx.cur_frame_idx + 1u) % kFrameSlots;
         return HR_OK;
     }
@@ -9099,6 +10001,96 @@ static uint32_t vk_dev_present_impl(uint32_t, uint32_t, uint32_t, uint32_t, uint
     }
 
     ++g_diag_frame;
+    if (cap_on) {
+        const uint32_t cur_sess = g_cap_session_id.load(std::memory_order_acquire);
+        const uint64_t now_ns = cap_now_mono_ns();
+        if (cur_sess != g_cap_last_sess_seen) {
+            g_cap_last_sess_seen = cur_sess;
+            g_cap_prev_const_fails = g_stat_const_ring_fails;
+            g_cap_prev_set1_fails = g_stat_set1_alloc_fails;
+            g_cap_prev_precmd_ups = g_stat_precmd_tex_uploads;
+            g_cap_prev_sgsr2_ok = g_sgsr2_stat_frames;
+            g_cap_prev_sgsr2_cuts = g_sgsr2_stat_cuts;
+            g_cap_prev_sgsr2_fb = g_sgsr2_stat_fallbacks;
+            g_cap_prev_tile_demotes = g_stat_vk_tile_demote.load(std::memory_order_relaxed);
+            g_cap_prev_frame_mono_ns = now_ns;
+            g_cap_prev_3d_valid = false;
+            g_cap_prev_3d_luma_avg = 0.0f;
+            g_cap_prev_3d_center_luma = 0.0f;
+            g_cap_saved_start_snap = false;
+            g_cap_followup_snaps = 0u;
+        }
+        auto &cslot = g_cap_slots[g_ctx.cur_frame_idx];
+        auto &cm = cslot.meta;
+        cm = CaptureFrameMeta{};
+        cm.frame_num = g_diag_frame;
+        const uint64_t s0 = g_cap_start_mono_ns.load(std::memory_order_relaxed);
+        cm.t_ms = (now_ns > s0) ? static_cast<uint32_t>((now_ns - s0) / 1000000ull) : 0u;
+        cm.wall_ms = (g_cap_prev_frame_mono_ns > 0ull && now_ns > g_cap_prev_frame_mono_ns)
+            ? static_cast<float>(static_cast<double>(now_ns - g_cap_prev_frame_mono_ns) / 1000000.0) : 0.0f;
+        g_cap_prev_frame_mono_ns = now_ns;
+        cm.gpu_ms = static_cast<float>(static_cast<double>(g_last_vk_gpu_ns.load(std::memory_order_relaxed)) / 1000000.0);
+        cm.gbuf_ms = static_cast<float>(static_cast<double>(g_last_vk_gbuf_ns.load(std::memory_order_relaxed)) / 1000000.0);
+        cm.draws_ok = g_diag_draws_ok;
+        cm.draws_in = g_diag_draws_in;
+        cm.skip_pso = g_diag_skip_pso;
+        cm.skip_rp = g_diag_skip_rp;
+        cm.skip_vb = g_diag_skip_vb;
+        cm.skip_ib = g_diag_skip_ib;
+        cm.const_kb = static_cast<uint32_t>(f.const_ring.head / 1024ull);
+        cm.frame_kb = static_cast<uint32_t>(f.frame_ring.head / 1024ull);
+        cm.const_fail_delta = static_cast<uint32_t>(g_stat_const_ring_fails - g_cap_prev_const_fails);
+        g_cap_prev_const_fails = g_stat_const_ring_fails;
+        cm.set1_cnt = g_set1_slot_count[g_ctx.cur_frame_idx];
+        cm.set1_fail_delta = static_cast<uint32_t>(g_stat_set1_alloc_fails - g_cap_prev_set1_fails);
+        g_cap_prev_set1_fails = g_stat_set1_alloc_fails;
+        cm.precmd_up_delta = static_cast<uint32_t>(g_stat_precmd_tex_uploads - g_cap_prev_precmd_ups);
+        g_cap_prev_precmd_ups = g_stat_precmd_tex_uploads;
+        cm.drs_pct = g_drs_pct;
+        cm.guest_w = g_guest_w;
+        cm.guest_h = g_guest_h;
+        cm.ui_phase = g_ui_phase ? 1u : 0u;
+        cm.bb3d_drawn = g_bb_3d_drawn ? 1u : 0u;
+        cm.bb3d_touched = g_bb_3d_touched ? 1u : 0u;
+        cm.seen_pfx = g_seen_postfx ? 1u : 0u;
+        cm.fused_used = g_fused_pass_started_this_frame ? 1u : 0u;
+        cm.sgsr2_ok_delta = g_sgsr2_stat_frames - g_cap_prev_sgsr2_ok;
+        g_cap_prev_sgsr2_ok = g_sgsr2_stat_frames;
+        cm.sgsr2_cut_delta = g_sgsr2_stat_cuts - g_cap_prev_sgsr2_cuts;
+        g_cap_prev_sgsr2_cuts = g_sgsr2_stat_cuts;
+        cm.sgsr2_fb_delta = g_sgsr2_stat_fallbacks - g_cap_prev_sgsr2_fb;
+        g_cap_prev_sgsr2_fb = g_sgsr2_stat_fallbacks;
+        cm.fused_exits_delta = g_cap_frame_fused_exits;
+        cm.fused_exit_phase = g_cap_frame_fused_phase;
+        std::memcpy(cm.fused_exit_reason, g_cap_frame_fused_reason, sizeof(cm.fused_exit_reason));
+        std::memcpy(cm.ui_caller, g_cap_frame_ui_caller, sizeof(cm.ui_caller));
+        const uint64_t cur_td = g_stat_vk_tile_demote.load(std::memory_order_relaxed);
+        cm.tile_demotes_delta = static_cast<uint32_t>(cur_td - g_cap_prev_tile_demotes);
+        g_cap_prev_tile_demotes = cur_td;
+        cm.therm_stage = g_cap_host_therm_stage.load(std::memory_order_relaxed);
+        cm.soc_c = static_cast<float>(g_cap_host_soc_x10.load(std::memory_order_relaxed)) / 10.0f;
+        cm.skin_c = static_cast<float>(g_cap_host_skin_x10.load(std::memory_order_relaxed)) / 10.0f;
+        cm.disp_fps = g_cap_host_disp_fps.load(std::memory_order_relaxed);
+        cm.present_vr = static_cast<int32_t>(pr);
+        cap_read_player_ro(&cm.px, &cm.py, &cm.pz, &cm.in_veh);
+        if (g_cap_pending_mark_cnt.load(std::memory_order_acquire) > 0u) {
+            g_cap_pending_mark_cnt.fetch_sub(1u, std::memory_order_acq_rel);
+            cm.user_marked = 1u;
+            std::lock_guard<std::mutex> mlk(g_cap_mark_mtx);
+            std::snprintf(cm.mark_tag, sizeof(cm.mark_tag), "%s",
+                          g_cap_pending_mark_tag.empty() ? "user_mark" : g_cap_pending_mark_tag.c_str());
+        }
+        cm.has_gpu_probe = cap_probe_recorded ? 1u : 0u;
+        cm.passes.swap(g_cap_cur_passes);
+        g_cap_cur_passes.clear();
+        g_cap_frame_fused_exits = 0u;
+        g_cap_frame_fused_phase = 0u;
+        g_cap_frame_fused_reason[0] = '\0';
+        g_cap_frame_ui_caller[0] = '\0';
+        cslot.pending = true;
+    } else if (!g_cap_cur_passes.empty()) {
+        g_cap_cur_passes.clear();
+    }
     if (g_diag_frame <= 6u || g_diag_frame == 100u || g_diag_frame == 300u ||
         g_diag_frame == 1000u || (g_diag_frame >= 4400u && g_diag_frame <= 4404u) ||
         g_diag_frame == 4500u || g_diag_frame == 4800u || g_diag_frame == 5100u) {
@@ -9117,6 +10109,7 @@ static uint32_t vk_dev_present_impl(uint32_t, uint32_t, uint32_t, uint32_t, uint
     g_frame_3d_drs_active = false; g_bb_3d_has_drs_subrect = false;
     g_saw_offscreen_rt = false; g_seen_postfx = false; g_hud_notified = false;
     g_ui_phase_requested = false;
+    g_fused_pass_started_this_frame = false;
     g_cur_cam.valid = false;
     g_active_render_phase = GTA4_RP_UNKNOWN;
     g_guest_cam_override.active = false;
@@ -9173,6 +10166,12 @@ static uint32_t vk_dev_present_impl(uint32_t, uint32_t, uint32_t, uint32_t, uint
                  static_cast<unsigned long long>(g_stat_dma_acq_barriers.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_stat_dma_fallback_gfx.load(std::memory_order_relaxed)),
                  static_cast<double>(g_stat_heap_freed_bytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0));
+        VKO_LOGI("[VK_RING_TELEM] const_peak_mb=%.2f/%.0f const_fail=%llu set1_fail=%llu precmd_up=%llu",
+                 static_cast<double>(g_stat_const_ring_peak_bytes) / (1024.0 * 1024.0),
+                 static_cast<double>(kConstRingSz) / (1024.0 * 1024.0),
+                 static_cast<unsigned long long>(g_stat_const_ring_fails),
+                 static_cast<unsigned long long>(g_stat_set1_alloc_fails),
+                 static_cast<unsigned long long>(g_stat_precmd_tex_uploads));
         g_stat_submit_cpu_ns_sum = 0ull;
         g_stat_submit_wall_ns_sum = 0ull;
         g_stat_submit_wall_ns_max = 0ull;
@@ -9367,6 +10366,7 @@ static uint32_t vk_dev_reset(uint32_t dev_va, uint32_t pp_va) {
     g_frame_3d_drs_active = false; g_bb_3d_has_drs_subrect = false;
     g_saw_offscreen_rt = false; g_seen_postfx = false; g_hud_notified = false;
     g_ui_phase_requested = false;
+    g_fused_pass_started_this_frame = false;
     g_vp = {0u, 0u, g_alloc_w, g_alloc_h, 0.0f, 1.0f};
     g_scissor = {0, 0, static_cast<int32_t>(g_alloc_w), static_cast<int32_t>(g_alloc_h)};
     g_has_scissor = false;
@@ -14252,6 +15252,154 @@ extern "C" void gta4_vulkan_set_visual_knobs(int filter_taps, float softness, fl
 
 extern "C" void gta4_vulkan_set_reflection_cap(int max_dim) {
     g_refl_cap_dim.store(std::clamp(max_dim, 64, 2048), std::memory_order_release);
+}
+
+extern "C" void gta4_vk_capture_set_host_telemetry(int therm_stage, float soc_c, float skin_c, uint32_t disp_fps) {
+    g_cap_host_therm_stage.store(therm_stage, std::memory_order_relaxed);
+    g_cap_host_soc_x10.store(static_cast<int>(std::lround(soc_c * 10.0f)), std::memory_order_relaxed);
+    g_cap_host_skin_x10.store(static_cast<int>(std::lround(skin_c * 10.0f)), std::memory_order_relaxed);
+    g_cap_host_disp_fps.store(disp_fps, std::memory_order_relaxed);
+}
+
+extern "C" int gta4_vk_capture_start(const char *capture_dir, const char *meta_json) {
+    if (!capture_dir || !capture_dir[0]) return 0;
+    if (g_cap_active.load(std::memory_order_acquire) != 0) {
+        (void)gta4_vk_capture_stop(nullptr, 0u);
+    }
+    std::string dir(capture_dir);
+    while (dir.size() > 1u && dir.back() == '/') dir.pop_back();
+    std::string snaps = dir + "/snaps";
+    cap_mkdir_p(dir);
+    cap_mkdir_p(snaps);
+
+    FILE *ffp = std::fopen((dir + "/frames.jsonl").c_str(), "wb");
+    FILE *efp = std::fopen((dir + "/events.jsonl").c_str(), "wb");
+    if (!ffp || !efp) {
+        if (ffp) std::fclose(ffp);
+        if (efp) std::fclose(efp);
+        VKO_LOGE("[VK_CAPTURE] Failed to open capture files under %s (errno=%d)", dir.c_str(), errno);
+        return 0;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_cap_io_mtx);
+        g_cap_dir = dir;
+        g_cap_snaps_dir = snaps;
+        g_cap_frames_fp = ffp;
+        g_cap_events_fp = efp;
+        g_cap_q_frames.clear();
+        g_cap_q_events.clear();
+        g_cap_q_snaps.clear();
+        g_cap_writer_stop_req = false;
+        g_cap_writer_running = true;
+    }
+    g_cap_stat_frames.store(0u, std::memory_order_relaxed);
+    g_cap_stat_blacks.store(0u, std::memory_order_relaxed);
+    g_cap_stat_marks.store(0u, std::memory_order_relaxed);
+    g_cap_stat_fused_exits.store(0u, std::memory_order_relaxed);
+    g_cap_stat_snaps.store(0u, std::memory_order_relaxed);
+    g_cap_max_draws.store(0u, std::memory_order_relaxed);
+    g_cap_max_const_kb.store(0u, std::memory_order_relaxed);
+    g_cap_pending_mark_cnt.store(0u, std::memory_order_release);
+    g_cap_start_mono_ns.store(cap_now_mono_ns(), std::memory_order_release);
+    g_cap_session_id.fetch_add(1u, std::memory_order_acq_rel);
+
+    g_cap_writer_thr = std::thread(cap_writer_thread_fn);
+
+    char start_ev[1024];
+    std::snprintf(start_ev, sizeof(start_ev),
+                  "{\"event\":\"REC_START\",\"dir\":\"%s\",\"sc_w\":%u,\"sc_h\":%u,"
+                  "\"upscaler\":%d,\"qcom_mask\":\"0x%x\",\"tile_shading\":%d,\"meta\":%s}",
+                  dir.c_str(), g_ctx.sc.extent.width, g_ctx.sc.extent.height,
+                  g_upscaler_mode,
+                  g_stat_last_qcom_tile_mask.load(std::memory_order_relaxed),
+                  g_ctx.caps.has_tile_shading ? 1 : 0,
+                  (meta_json && meta_json[0]) ? meta_json : "{}");
+    cap_push_event_line(std::string(start_ev));
+
+    g_cap_active.store(1, std::memory_order_release);
+    VKO_LOGI("[VK_CAPTURE] Started capture -> %s", dir.c_str());
+    return 1;
+}
+
+extern "C" int gta4_vk_capture_mark(const char *tag) {
+    if (g_cap_active.load(std::memory_order_acquire) == 0) return 0;
+    {
+        std::lock_guard<std::mutex> mlk(g_cap_mark_mtx);
+        g_cap_pending_mark_tag = (tag && tag[0]) ? tag : "user_mark";
+    }
+    g_cap_pending_mark_cnt.fetch_add(1u, std::memory_order_acq_rel);
+    const uint32_t m = g_cap_stat_marks.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    VKO_LOGI("[VK_CAPTURE] User mark #%u tag=%s", m, (tag && tag[0]) ? tag : "user_mark");
+    return static_cast<int>(m);
+}
+
+extern "C" void gta4_vk_capture_get_status(int *out_active, uint32_t *out_frames,
+                                           uint32_t *out_black_flashes, uint32_t *out_marks,
+                                           uint32_t *out_fused_exits, uint32_t *out_elapsed_ms) {
+    const int act = g_cap_active.load(std::memory_order_acquire);
+    if (out_active)        *out_active = act;
+    if (out_frames)        *out_frames = g_cap_stat_frames.load(std::memory_order_relaxed);
+    if (out_black_flashes) *out_black_flashes = g_cap_stat_blacks.load(std::memory_order_relaxed);
+    if (out_marks)         *out_marks = g_cap_stat_marks.load(std::memory_order_relaxed);
+    if (out_fused_exits)   *out_fused_exits = g_cap_stat_fused_exits.load(std::memory_order_relaxed);
+    if (out_elapsed_ms) {
+        if (act) {
+            const uint64_t s0 = g_cap_start_mono_ns.load(std::memory_order_relaxed);
+            const uint64_t now = cap_now_mono_ns();
+            *out_elapsed_ms = (now > s0) ? static_cast<uint32_t>((now - s0) / 1000000ull) : 0u;
+        } else {
+            *out_elapsed_ms = 0u;
+        }
+    }
+}
+
+extern "C" int gta4_vk_capture_stop(char *summary_buf, size_t summary_cap) {
+    const int was_active = g_cap_active.exchange(0, std::memory_order_acq_rel);
+    if (!was_active) {
+        if (summary_buf && summary_cap > 0u) summary_buf[0] = '\0';
+        return 0;
+    }
+    const uint64_t s0 = g_cap_start_mono_ns.load(std::memory_order_relaxed);
+    const uint64_t now = cap_now_mono_ns();
+    const uint32_t elapsed_ms = (now > s0) ? static_cast<uint32_t>((now - s0) / 1000000ull) : 0u;
+    const uint32_t frames = g_cap_stat_frames.load(std::memory_order_relaxed);
+    const uint32_t blacks = g_cap_stat_blacks.load(std::memory_order_relaxed);
+    const uint32_t marks  = g_cap_stat_marks.load(std::memory_order_relaxed);
+    const uint32_t fexits = g_cap_stat_fused_exits.load(std::memory_order_relaxed);
+    const uint32_t snaps  = g_cap_stat_snaps.load(std::memory_order_relaxed);
+    const uint32_t mdraws = g_cap_max_draws.load(std::memory_order_relaxed);
+    const uint32_t mconst = g_cap_max_const_kb.load(std::memory_order_relaxed);
+
+    char stop_ev[512];
+    std::snprintf(stop_ev, sizeof(stop_ev),
+                  "{\"event\":\"REC_STOP\",\"elapsed_ms\":%u,\"frames\":%u,\"black_flashes\":%u,"
+                  "\"marks\":%u,\"fused_exits\":%u,\"snaps\":%u,\"max_draws\":%u,\"max_const_kb\":%u}",
+                  elapsed_ms, frames, blacks, marks, fexits, snaps, mdraws, mconst);
+    cap_push_event_line(std::string(stop_ev));
+
+    std::string dir_copy;
+    {
+        std::lock_guard<std::mutex> lk(g_cap_io_mtx);
+        dir_copy = g_cap_dir;
+        g_cap_writer_stop_req = true;
+    }
+    g_cap_io_cv.notify_all();
+    if (g_cap_writer_thr.joinable()) {
+        g_cap_writer_thr.join();
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_cap_io_mtx);
+        g_cap_writer_running = false;
+    }
+    VKO_LOGI("[VK_CAPTURE] Stopped capture %s: frames=%u blacks=%u marks=%u fexits=%u snaps=%u max_draws=%u max_const_kb=%u",
+             dir_copy.c_str(), frames, blacks, marks, fexits, snaps, mdraws, mconst);
+    if (summary_buf && summary_cap > 0u) {
+        std::snprintf(summary_buf, summary_cap,
+                      "%u\t%u\t%u\t%u\t%u\t%u\t%s",
+                      frames, blacks, marks, fexits, snaps, elapsed_ms, dir_copy.c_str());
+    }
+    return 1;
 }
 
 #endif /* GTA4_ENABLE_VULKAN_BACKEND */
