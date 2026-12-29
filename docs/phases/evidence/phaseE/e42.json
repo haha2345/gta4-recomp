@@ -1,0 +1,129 @@
+{
+  "schema_version": "2.1.0",
+  "milestone": "ME.4.2",
+  "step": "harvest-pgo",
+  "generated_utc": "2026-12-29T03:05:51Z",
+  "pass": true,
+  "gates": [
+    "cd",
+    "sv3",
+    "300s",
+    "rc0",
+    "mrg",
+    "sf"
+  ],
+  "total_3d_s": 346.02,
+  "crash_count": 0,
+  "anr_count": 0,
+  "player_untouched": true,
+  "app_force_stopped": true,
+  "merged_profdata": {
+    "path": "build/pgo/gta4_y700_full.profdata",
+    "bytes": 9098256,
+    "sha256": "12161b26fe888be39779c7ad86e2e0a255ab242cae151d7499abbcc50bb5a48e",
+    "total_functions": 50806,
+    "max_function_count": 1095374848,
+    "max_internal_block_count": 351540086
+  },
+  "episodes": [
+    {
+      "episode": "iv",
+      "save": "IV/SGTA4102",
+      "max_run_secs": 180,
+      "min_3d_secs": 120,
+      "cooldown_pass": true,
+      "cooldown": {
+        "schema_version": "2.1.0",
+        "model": "TB323FU",
+        "batt_c": 25.7,
+        "batt_c_max": 31.0,
+        "soc_c": 35.6,
+        "soc_c_max": 42.0,
+        "pass": true
+      },
+      "pgo_reset_seen": true,
+      "pgo_flush_rc0_count": 29,
+      "pgo_flush_nonzero_count": 0,
+      "pgo_flush_reasons": [
+        "3d_periodic",
+        "3d_periodic",
+        "3d_periodic",
+        "3d_periodic",
+        "max_run_secs"
+      ],
+      "watchdog_exit_seen": true,
+      "active_3d_s": 137.74,
+      "meets_min_3d_s": true,
+      "profraw_bytes": 7738168,
+      "profraw_sha256": "c56d6aa38cd95c824b242227c090970d988e08398abdf442ea7b1913f629b7bf",
+      "crash_count": 0,
+      "anr_count": 0
+    },
+    {
+      "episode": "tlad",
+      "save": "TLAD/SGTA424",
+      "max_run_secs": 150,
+      "min_3d_secs": 90,
+      "cooldown_pass": true,
+      "cooldown": {
+        "schema_version": "2.1.0",
+        "model": "TB323FU",
+        "batt_c": 25.7,
+        "batt_c_max": 31.0,
+        "soc_c": 39.5,
+        "soc_c_max": 42.0,
+        "pass": true
+      },
+      "pgo_reset_seen": true,
+      "pgo_flush_rc0_count": 21,
+      "pgo_flush_nonzero_count": 0,
+      "pgo_flush_reasons": [
+        "3d_periodic",
+        "3d_periodic",
+        "3d_periodic",
+        "3d_periodic",
+        "max_run_secs"
+      ],
+      "watchdog_exit_seen": true,
+      "active_3d_s": 105.14,
+      "meets_min_3d_s": true,
+      "profraw_bytes": 7744248,
+      "profraw_sha256": "f8b2b89dbae60220c797e016ddabe31fffa6855773d7f20b16b14bdcb61097ae",
+      "crash_count": 0,
+      "anr_count": 0
+    },
+    {
+      "episode": "tbogt",
+      "save": "TBoGT/SGTA428",
+      "max_run_secs": 150,
+      "min_3d_secs": 90,
+      "cooldown_pass": true,
+      "cooldown": {
+        "schema_version": "2.1.0",
+        "model": "TB323FU",
+        "batt_c": 26.3,
+        "batt_c_max": 31.0,
+        "soc_c": 41.5,
+        "soc_c_max": 42.0,
+        "pass": true
+      },
+      "pgo_reset_seen": true,
+      "pgo_flush_rc0_count": 22,
+      "pgo_flush_nonzero_count": 0,
+      "pgo_flush_reasons": [
+        "3d_periodic",
+        "3d_periodic",
+        "3d_periodic",
+        "3d_periodic",
+        "max_run_secs"
+      ],
+      "watchdog_exit_seen": true,
+      "active_3d_s": 103.14,
+      "meets_min_3d_s": true,
+      "profraw_bytes": 7755256,
+      "profraw_sha256": "6daefd80cbc64d2945c4888b82b55c0c7ba734235b37fc4b4d7a8d05e420ab98",
+      "crash_count": 0,
+      "anr_count": 0
+    }
+  ]
+}

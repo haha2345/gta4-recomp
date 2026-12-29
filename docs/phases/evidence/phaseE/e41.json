@@ -1,0 +1,116 @@
+{
+  "schema_version": "2.1.0",
+  "milestone": "ME.4.1",
+  "step": "ic-ab",
+  "generated_utc": "2026-12-29T02:48:20Z",
+  "pass": true,
+  "gates": [
+    "cd",
+    "st60",
+    "pmu",
+    "bs",
+    "sf"
+  ],
+  "selected_ic_slots": 16384,
+  "winner_tag": "ic256k",
+  "decision_reason": "16384 (256K) retained: pmu_128_better=True, p99_no_regression=False (l1d_refill_mpki 256k=5.631 vs 128k=5.6298, ipc 256k=1.7313 vs 128k=1.7294, p99_mean 256k=17.716 vs 128k=17.23 ms).",
+  "decision_file": "docs/phases/evidence/phaseE/ic_ab_decision.json",
+  "player_untouched": true,
+  "app_force_stopped": true,
+  "cooldown_ic256k": {
+    "schema_version": "2.1.0",
+    "model": "TB323FU",
+    "batt_c": 21.3,
+    "batt_c_max": 31.0,
+    "soc_c": 34.1,
+    "soc_c_max": 42.0,
+    "pass": true
+  },
+  "cooldown_ic128k": {
+    "schema_version": "2.1.0",
+    "model": "TB323FU",
+    "batt_c": 21.9,
+    "batt_c_max": 31.0,
+    "soc_c": 40.7,
+    "soc_c_max": 42.0,
+    "pass": true
+  },
+  "ic256k": {
+    "ic_slots": 16384,
+    "simpleperf_bin": "/system/bin/simpleperf",
+    "events": "cpu-cycles,instructions,branch-misses,raw-l1d-cache,raw-l1d-cache-refill",
+    "pmu": {
+      "duration_s": 60.06,
+      "raw_counters": {
+        "cpu-cycles": 106907991365,
+        "instructions": 185093208232,
+        "branch-misses": 573051524,
+        "raw-l1d-cache": 89564168906,
+        "raw-l1d-cache-refill": 1042266779
+      },
+      "cpu_cycles": 106907991365,
+      "instructions": 185093208232,
+      "branch_misses": 573051524,
+      "l1d_cache": 89564168906,
+      "l1d_cache_refill": 1042266779,
+      "ipc": 1.7313,
+      "l1d_refill_rate": 0.011637,
+      "l1d_refill_mpki": 5.631,
+      "branch_mpki": 3.096
+    },
+    "telemetry": {
+      "pid_before": "14312",
+      "pid_after": "14312",
+      "window_telem_samples": 59,
+      "frame_start": 1455,
+      "frame_end": 5023,
+      "fps_mean": 60.001,
+      "p99_ms_mean": 17.716,
+      "p99_ms_p95": 18.22,
+      "render_cpu_ms_mean": 2.452,
+      "soc_c_max": 38.2,
+      "skin_c_max": 26.3,
+      "crash_count": 0,
+      "anr_count": 0
+    }
+  },
+  "ic128k": {
+    "ic_slots": 8192,
+    "simpleperf_bin": "/system/bin/simpleperf",
+    "events": "cpu-cycles,instructions,branch-misses,raw-l1d-cache,raw-l1d-cache-refill",
+    "pmu": {
+      "duration_s": 60.043,
+      "raw_counters": {
+        "cpu-cycles": 106259880324,
+        "instructions": 183770087714,
+        "branch-misses": 568255416,
+        "raw-l1d-cache": 88184888174,
+        "raw-l1d-cache-refill": 1034582493
+      },
+      "cpu_cycles": 106259880324,
+      "instructions": 183770087714,
+      "branch_misses": 568255416,
+      "l1d_cache": 88184888174,
+      "l1d_cache_refill": 1034582493,
+      "ipc": 1.7294,
+      "l1d_refill_rate": 0.011732,
+      "l1d_refill_mpki": 5.6298,
+      "branch_mpki": 3.0922
+    },
+    "telemetry": {
+      "pid_before": "16377",
+      "pid_after": "16377",
+      "window_telem_samples": 58,
+      "frame_start": 1543,
+      "frame_end": 5110,
+      "fps_mean": 60.001,
+      "p99_ms_mean": 17.23,
+      "p99_ms_p95": 19.99,
+      "render_cpu_ms_mean": 2.394,
+      "soc_c_max": 73.3,
+      "skin_c_max": 27.3,
+      "crash_count": 0,
+      "anr_count": 0
+    }
+  }
+}
