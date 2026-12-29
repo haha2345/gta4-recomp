@@ -434,13 +434,13 @@ run_one_scene() {
         "$ADB" shell "rm -f '$DEVICE_GAME_DIR/Benchmarks/Benchmark'*.txt 2>/dev/null || true" >/dev/null
     fi
 
-    # Build safe max_run_secs: warmup/warp (<= 85s) + steady duration + 25s margin, capped <= 600
+    # Build safe max_run_secs: warmup/warp (<= 125s) + steady duration + 25s margin, capped <= 600
     local scene_duration="$DURATION_SECS"
-    if [[ "$is_bench" -eq 1 && "$scene_duration" -gt 55 ]]; then
-        # Official GTA IV -benchmark runs ~45s deterministic vehicle/city chase
+    if [[ "$is_bench" -eq 1 && "$scene_duration" -gt 48 ]]; then
+        # Official GTA IV -benchmark runs ~42-45s deterministic vehicle/city chase once 3D starts
         scene_duration=45
     fi
-    local max_run_secs=$((scene_duration + 110))
+    local max_run_secs=$((scene_duration + 145))
     if [[ "$max_run_secs" -gt 600 ]]; then
         max_run_secs=600
     fi
@@ -486,7 +486,7 @@ run_one_scene() {
 
     # Wait for 3D steady state
     local wait_s=0 steady_ready=0
-    local max_wait=95
+    local max_wait=125
     while [[ "$wait_s" -lt "$max_wait" ]]; do
         sleep 2
         wait_s=$((wait_s + 2))
@@ -497,14 +497,16 @@ run_one_scene() {
             break
         fi
         if [[ "$is_bench" -eq 1 ]]; then
-            if grep -qE '\[RP6_TELEM\] frame=[1-9][0-9]* fps=[1-9]' "$log_out" 2>/dev/null; then
-                local cur_f
-                cur_f="$(grep -oE '\[RP6_TELEM\] frame=[0-9]+' "$log_out" | tail -n 1 | cut -d= -f2 || echo 0)"
-                if [[ "${cur_f:-0}" -ge 150 ]]; then
-                    echo "[EXP:$EXP_ID:$sid] Benchmark 3D active at t=${wait_s}s (frame=${cur_f})"
-                    steady_ready=1
-                    break
-                fi
+            # Wait for real 3D benchmark frames (fdraws > 200 and is_loading == 0 in live JSONL)
+            local last_j
+            last_j="$("$ADB" shell "tail -n 1 '$remote_jsonl' 2>/dev/null" | tr -d '\r' || true)"
+            local cur_fd cur_load
+            cur_fd="$(printf '%s\n' "$last_j" | sed -n 's/.*"fdraws":\([0-9][0-9]*\).*/\1/p')"
+            cur_load="$(printf '%s\n' "$last_j" | sed -n 's/.*"is_loading":\([0-9][0-9]*\).*/\1/p')"
+            if [[ "${cur_fd:-0}" -gt 500 && "${cur_load:-1}" -eq 0 ]]; then
+                echo "[EXP:$EXP_ID:$sid] Benchmark 3D active at t=${wait_s}s (fdraws=${cur_fd})"
+                steady_ready=1
+                break
             fi
         else
             if grep -q '\[rgsc/QA\] Outdoor steady confirmed' "$log_out" 2>/dev/null; then
@@ -537,12 +539,12 @@ run_one_scene() {
         set -e
         sleep "$post_sp"
     else
-        # For SC2_DRIVE (-benchmark), capture screenshot mid-chase (~18s in) so it's active 3D, not results screen!
+        # For SC2_DRIVE (-benchmark), capture screenshot mid-chase (~12s into active 3D) so it's live action!
         if [[ "$is_bench" -eq 1 ]]; then
-            sleep 18
+            sleep 12
             "$ADB" shell cmd statusbar collapse >/dev/null 2>&1 || true
             "$ADB" exec-out screencap -p > "$png_out" || true
-            local rem=$((scene_duration - 18))
+            local rem=$((scene_duration - 12))
             if [[ "$rem" -gt 0 ]]; then
                 local waited=0
                 while [[ "$waited" -lt "$rem" ]]; do
