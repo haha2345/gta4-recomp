@@ -1,0 +1,143 @@
+#version 450
+// Arm Accuracy Super Resolution (Arm ASR) — Mobile 3-Pass Compute: Pass 1 (Prepare & DepthClip)
+// Derived from arm/accuracy-super-resolution-generic-library (MIT License, Copyright 2023 AMD / 2024-2025 Arm Limited)
+// Implements Arm ASR's mobile depth dilation, Ksep/Kfov view-space depth-clip separation,
+// motion/depth divergence reactivity, and FP16 tonemapped RGB prepared input color.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_color;    // rw x rh (or subrect in alloc_w x alloc_h)
+layout(set = 0, binding = 1) uniform sampler2D u_depth;    // rw x rh standard-Z or reverse-Z
+layout(set = 0, binding = 2) uniform sampler2D u_mvec;     // rw x rh UV velocity (PrevUV - CurUV)
+layout(set = 0, binding = 3) uniform sampler2D u_prev_depth; // rw x rh previous dilated depth
+layout(set = 0, binding = 4, rgba16f) writeonly uniform image2D u_prep_color; // tonemapped RGB + reactive
+layout(set = 0, binding = 5, rgba16f) writeonly uniform image2D u_dilated_mv_depth; // xy=vel, z=nearest_d, w=depth_clip
+
+layout(push_constant) uniform PC {
+    vec2  u_jitter;
+    vec2  u_mv_scale;
+    vec2  u_jitter_cancel;
+    float u_expo;
+    float u_sharp;
+    uint  rw;
+    uint  rh;
+    uint  ow;
+    uint  oh;
+    uint  flags; // bit0: has_depth, bit1: depth_inv, bit3: reset
+    float fov_hor;
+    uint  pad0;
+    uint  pad1;
+} pc;
+
+vec3 safeColor(vec3 c) {
+    if (any(isnan(c)) || any(isinf(c))) return vec3(0.0);
+    return clamp(c, vec3(0.0), vec3(64000.0));
+}
+
+float luma(vec3 c) {
+    return dot(max(c, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+}
+
+// Arm ASR SHADER_QUALITY_OPT_TONEMAPPED_RGB_PREPARED_INPUT_COLOR reversible tonemap
+vec3 tonemapArm(vec3 c) {
+    c = max(c, vec3(0.0));
+    return c / (1.0 + max(c.r, max(c.g, c.b)));
+}
+
+vec2 fetchVel(ivec2 q, ivec2 mv_lim) {
+    vec2 raw = texelFetch(u_mvec, clamp(q, ivec2(0), mv_lim), 0).xy;
+    vec2 v = raw * pc.u_mv_scale + pc.u_jitter_cancel;
+    if (any(isnan(v)) || any(isinf(v)) || abs(v.x) > 4.0 || abs(v.y) > 4.0) return vec2(0.0);
+    return v;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.rw) || p.y >= int(pc.rh)) return;
+
+    ivec2 r_lim = ivec2(int(pc.rw) - 1, int(pc.rh) - 1);
+    ivec2 c_lim = textureSize(u_color, 0) - ivec2(1);
+    ivec2 d_lim = textureSize(u_depth, 0) - ivec2(1);
+    ivec2 m_lim = textureSize(u_mvec, 0) - ivec2(1);
+    bool has_depth = (pc.flags & 1u) != 0u && d_lim.x > 0 && d_lim.y > 0;
+    bool dep_inv   = (pc.flags & 2u) != 0u;
+    bool is_reset  = (pc.flags & 8u) != 0u;
+
+    ivec2 best_q = p;
+    float center_d = dep_inv ? 0.0 : 1.0;
+    float best_d = center_d;
+    float far_d = center_d;
+
+    if (has_depth) {
+        center_d = texelFetch(u_depth, clamp(p, ivec2(0), d_lim), 0).r;
+        best_d = center_d;
+        far_d = center_d;
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                ivec2 pq = clamp(p + ivec2(dx, dy), ivec2(0), r_lim);
+                float d = texelFetch(u_depth, clamp(pq, ivec2(0), d_lim), 0).r;
+                if (dep_inv ? (d > best_d) : (d < best_d)) {
+                    best_d = d;
+                    best_q = pq;
+                }
+                if (dep_inv ? (d < far_d) : (d > far_d)) {
+                    far_d = d;
+                }
+            }
+        }
+    }
+
+    vec2 vel_dilated = fetchVel(best_q, m_lim);
+    vec2 vel_center  = fetchVel(p, m_lim);
+
+    // Arm ASR ComputeDepthClip (Ksep=1.37e-5 * Kfov * diag) using previous-frame dilated depth
+    float depth_clip = 0.0;
+    if (has_depth && !is_reset) {
+        vec2 cur_uv = (vec2(p) + vec2(0.5)) / vec2(pc.rw, pc.rh);
+        vec2 prev_uv = cur_uv + vel_dilated;
+        if (prev_uv.x >= 0.0 && prev_uv.x <= 1.0 && prev_uv.y >= 0.0 && prev_uv.y <= 1.0) {
+            vec2 pf = prev_uv * vec2(pc.rw, pc.rh) - vec2(0.5);
+            ivec2 base_p = ivec2(floor(pf));
+            vec2 fr = fract(pf);
+            float w_bi[4] = float[4](
+                (1.0 - fr.x) * (1.0 - fr.y),
+                fr.x * (1.0 - fr.y),
+                (1.0 - fr.x) * fr.y,
+                fr.x * fr.y
+            );
+            ivec2 offs[4] = ivec2[4](ivec2(0,0), ivec2(1,0), ivec2(0,1), ivec2(1,1));
+            float diag = length(vec2(pc.rw, pc.rh));
+            float ksep_kfov_diag = 1.37e-5 * max(pc.fov_hor, 0.5) * diag;
+            float w_keep = 0.0;
+            float w_sum = 0.0;
+            for (int i = 0; i < 4; ++i) {
+                ivec2 sp = clamp(base_p + offs[i], ivec2(0), r_lim);
+                float prev_d = texelFetch(u_prev_depth, sp, 0).z;
+                float d_diff = dep_inv ? (prev_d - best_d) : (best_d - prev_d);
+                if (d_diff > 0.0) {
+                    float near_ref = dep_inv ? max(prev_d, best_d) : max(1.0 - min(prev_d, best_d), 1e-4);
+                    float sep = ksep_kfov_diag * near_ref;
+                    w_keep += clamp(sep / (d_diff + 1e-6), 0.0, 1.0) * w_bi[i];
+                    w_sum += w_bi[i];
+                }
+            }
+            if (w_sum > 0.01) {
+                depth_clip = clamp(1.0 - (w_keep / w_sum), 0.0, 1.0);
+            }
+        } else {
+            depth_clip = 1.0;
+        }
+    }
+
+    // Arm ASR motion + depth divergence reactivity
+    float mv_diff_px = length((vel_dilated - vel_center) * vec2(pc.ow, pc.oh));
+    float vel_px = length(vel_dilated * vec2(pc.ow, pc.oh));
+    float depth_div = has_depth ? clamp(abs(best_d - far_d) / max(abs(best_d) + abs(far_d), 1e-4) * 3.5, 0.0, 1.0) : 0.0;
+    float reactive = clamp(max(mv_diff_px * 0.28, depth_div * clamp(vel_px * 0.20, 0.0, 1.0)), 0.0, 1.0);
+
+    vec3 col = safeColor(texelFetch(u_color, clamp(p, ivec2(0), c_lim), 0).rgb) * clamp(pc.u_expo, 1e-4, 1e4);
+    vec3 prep_rgb = tonemapArm(col);
+
+    imageStore(u_prep_color, p, vec4(prep_rgb, reactive));
+    imageStore(u_dilated_mv_depth, p, vec4(vel_dilated, best_d, depth_clip));
+}

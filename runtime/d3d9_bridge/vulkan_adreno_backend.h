@@ -338,6 +338,7 @@ struct VkAdrenoDispatch {
     PFN_vkDestroyPipelineCache           DestroyPipelineCache = nullptr;
     PFN_vkGetPipelineCacheData           GetPipelineCacheData = nullptr;
     PFN_vkCreateGraphicsPipelines        CreateGraphicsPipelines = nullptr;
+    PFN_vkCreateComputePipelines         CreateComputePipelines = nullptr;
     PFN_vkDestroyPipeline                DestroyPipeline = nullptr;
     PFN_vkCreateCommandPool              CreateCommandPool = nullptr;
     PFN_vkDestroyCommandPool             DestroyCommandPool = nullptr;
@@ -365,10 +366,12 @@ struct VkAdrenoDispatch {
     /* Commands */
     PFN_vkCmdBeginRendering              CmdBeginRendering = nullptr;
     PFN_vkCmdEndRendering                CmdEndRendering = nullptr;
+    PFN_vkCmdPipelineBarrier             CmdPipelineBarrier = nullptr;
     PFN_vkCmdPipelineBarrier2            CmdPipelineBarrier2 = nullptr;
     PFN_vkCmdBindPipeline                CmdBindPipeline = nullptr;
     PFN_vkCmdBindDescriptorSets          CmdBindDescriptorSets = nullptr;
     PFN_vkCmdPushConstants               CmdPushConstants = nullptr;
+    PFN_vkCmdDispatch                    CmdDispatch = nullptr;
     PFN_vkCmdSetViewport                 CmdSetViewport = nullptr;
     PFN_vkCmdSetScissor                  CmdSetScissor = nullptr;
     PFN_vkCmdSetCullMode                 CmdSetCullMode = nullptr;

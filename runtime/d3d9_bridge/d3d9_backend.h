@@ -23,12 +23,15 @@ typedef enum {
 } gta4_d3d9_backend_kind_t;
 
 typedef enum {
-    GTA4_UPSCALER_OFF     = 0,
-    GTA4_UPSCALER_METALFX = 1,
-    GTA4_UPSCALER_SGSR    = 1,
-    GTA4_UPSCALER_RCAS    = 2,
-    GTA4_UPSCALER_FSR1    = 2,
-    GTA4_UPSCALER_SGSR2   = 3
+    GTA4_UPSCALER_OFF          = 0,
+    GTA4_UPSCALER_METALFX      = 1,
+    GTA4_UPSCALER_SGSR         = 1,
+    GTA4_UPSCALER_RCAS         = 2,
+    GTA4_UPSCALER_FSR1         = 2,
+    GTA4_UPSCALER_SGSR2        = 3, /* sgsr2 / sgsr2_custom (2-pass frag) */
+    GTA4_UPSCALER_SGSR2_QCOM3P = 4, /* E04: Qualcomm official 3-pass compute SGSR2 */
+    GTA4_UPSCALER_FSR31_GPU    = 5, /* E04: 3-pass compute FSR 3.1 GPU */
+    GTA4_UPSCALER_ARM_ASR      = 6  /* E04: MIT Arm ASR mobile 5-tap temporal upscaler */
 } gta4_d3d9_upscaler_mode_t;
 
 typedef enum {

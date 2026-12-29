@@ -250,6 +250,7 @@ if(GTA4_LINK_RUNTIME)
         list(APPEND GTA4_RUNTIME_SOURCES
             "${GTA4_RUNTIME_DIR}/d3d9_bridge/vulkan_adreno_core.cpp"
             "${GTA4_RUNTIME_DIR}/d3d9_bridge/vulkan_adreno_ops.cpp"
+            "${GTA4_RUNTIME_DIR}/d3d9_bridge/upscalers/e04_compute_upscalers.cpp"
         )
     endif()
     if(EXISTS "${GTA4_RUNTIME_DIR}/qa/qa_autopilot.c")

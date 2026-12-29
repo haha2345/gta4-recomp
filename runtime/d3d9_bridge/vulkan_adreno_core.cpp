@@ -993,6 +993,7 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
     LOAD_D(DestroyPipelineCache);
     LOAD_D(GetPipelineCacheData);
     LOAD_D(CreateGraphicsPipelines);
+    LOAD_D(CreateComputePipelines);
     LOAD_D(DestroyPipeline);
     LOAD_D(CreateCommandPool);
     LOAD_D(DestroyCommandPool);
@@ -1018,10 +1019,12 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
     LOAD_D(AcquireNextImageKHR);
     LOAD_D(CmdBeginRendering);
     LOAD_D(CmdEndRendering);
+    LOAD_D(CmdPipelineBarrier);
     LOAD_D(CmdPipelineBarrier2);
     LOAD_D(CmdBindPipeline);
     LOAD_D(CmdBindDescriptorSets);
     LOAD_D(CmdPushConstants);
+    LOAD_D(CmdDispatch);
     LOAD_D(CmdSetViewport);
     LOAD_D(CmdSetScissor);
     LOAD_D(CmdSetCullMode);

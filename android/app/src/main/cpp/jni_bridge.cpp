@@ -3911,8 +3911,14 @@ Java_com_gta4recomp_MainActivity_nativeStartGame(
     uint32_t guest_w = disp_w;
     uint32_t guest_h = disp_h;
     int explicit_scale_pct = 0;
-    if (const char *sc_pct_env = std::getenv("GTA4_3D_SCALE"); sc_pct_env && sc_pct_env[0]) {
-        explicit_scale_pct = std::atoi(sc_pct_env);
+    if (const char *in_pct_env = std::getenv("GTA4_EXP_3D_IN_SCALE"); in_pct_env && in_pct_env[0]) {
+        const int v = std::atoi(in_pct_env);
+        if (v >= 25 && v <= 100) explicit_scale_pct = v;
+    }
+    if (explicit_scale_pct == 0) {
+        if (const char *sc_pct_env = std::getenv("GTA4_3D_SCALE"); sc_pct_env && sc_pct_env[0]) {
+            explicit_scale_pct = std::atoi(sc_pct_env);
+        }
     }
     if (explicit_scale_pct == 50) {
         guest_w = (disp_w == 3040u && disp_h == 1904u) ? 1520u : ((disp_w / 2u) & ~1u);
@@ -4022,6 +4028,10 @@ Java_com_gta4recomp_MainActivity_nativeStartGame(
         if (final_upscaler == "off" || final_upscaler == "linear") be_upscaler = GTA4_UPSCALER_OFF;
         else if (final_upscaler == "fsr1" || final_upscaler == "rcas") be_upscaler = GTA4_UPSCALER_FSR1;
         else if (final_upscaler == "sgsr" || final_upscaler == "sgsr1") be_upscaler = GTA4_UPSCALER_SGSR;
+        else if (final_upscaler == "sgsr2" || final_upscaler == "sgsr2_custom") be_upscaler = GTA4_UPSCALER_SGSR2;
+        else if (final_upscaler == "sgsr2_qcom3p" || final_upscaler == "sgsr2_3p") be_upscaler = GTA4_UPSCALER_SGSR2_QCOM3P;
+        else if (final_upscaler == "fsr31_gpu" || final_upscaler == "fsr3") be_upscaler = GTA4_UPSCALER_FSR31_GPU;
+        else if (final_upscaler == "arm_asr" || final_upscaler == "asr") be_upscaler = GTA4_UPSCALER_ARM_ASR;
         gta4_d3d9_set_upscale_config(be_upscaler, 1, disp_w, disp_h);
     }
     gta4_d3d9_refresh_env_config();
@@ -4869,6 +4879,17 @@ Java_com_gta4recomp_MainActivity_nativeSetDisplayConfig(
         case 2:  be_upscaler = GTA4_UPSCALER_FSR1;  break;
         case 3:
         default: be_upscaler = GTA4_UPSCALER_SGSR2; break;
+    }
+    /* Preserve explicit GTA4_UPSCALER overrides from dxvk_env (e.g. E04/E05 matrix) against UI spinner sync. */
+    if (const char *up_env = std::getenv("GTA4_UPSCALER"); up_env && up_env[0]) {
+        const std::string up_s(up_env);
+        if (up_s == "off" || up_s == "linear") be_upscaler = GTA4_UPSCALER_OFF;
+        else if (up_s == "fsr1" || up_s == "rcas") be_upscaler = GTA4_UPSCALER_FSR1;
+        else if (up_s == "sgsr" || up_s == "sgsr1") be_upscaler = GTA4_UPSCALER_SGSR;
+        else if (up_s == "sgsr2" || up_s == "sgsr2_custom") be_upscaler = GTA4_UPSCALER_SGSR2;
+        else if (up_s == "sgsr2_qcom3p" || up_s == "sgsr2_3p") be_upscaler = GTA4_UPSCALER_SGSR2_QCOM3P;
+        else if (up_s == "fsr31_gpu" || up_s == "fsr3") be_upscaler = GTA4_UPSCALER_FSR31_GPU;
+        else if (up_s == "arm_asr" || up_s == "asr") be_upscaler = GTA4_UPSCALER_ARM_ASR;
     }
     const int mapped_drs_tier = std::clamp(clamped_scale, 0, 2);
     gta4_d3d9_set_drs_tier(mapped_drs_tier);

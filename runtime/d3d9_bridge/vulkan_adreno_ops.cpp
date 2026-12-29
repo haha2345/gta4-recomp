@@ -18,6 +18,7 @@
 #include "vulkan_adreno_backend.h"
 #include "vulkan_sb_snapshot.h"
 #include "vulkan_shader_vkey.h"
+#include "upscalers/e04_compute_upscalers.h"
 #include "d3d9_api_telem.h"
 #include "dxvk_backend.h"
 #include "rp6_glyphs.h"
@@ -1704,9 +1705,32 @@ struct UpImg {
 };
 
 static UpImg    g_fsr_easu_img{};
+static UpImg    g_e04_out3d_img{};
 static UpImg    g_sgsr2_mv_img{};
 static UpImg    g_sgsr2_hist_img[2]{};
+static gta4::vk::E04ComputeUpscalers g_e04_compute{};
 static uint32_t g_sgsr2_ping = 0u;
+
+static inline bool is_temporal_upscaler_mode(int mode) {
+    return mode == GTA4_UPSCALER_SGSR2 ||
+           mode == GTA4_UPSCALER_SGSR2_QCOM3P ||
+           mode == GTA4_UPSCALER_FSR31_GPU ||
+           mode == GTA4_UPSCALER_ARM_ASR;
+}
+
+static inline bool is_e04_compute_upscaler_mode(int mode) {
+    return mode == GTA4_UPSCALER_SGSR2_QCOM3P ||
+           mode == GTA4_UPSCALER_FSR31_GPU ||
+           mode == GTA4_UPSCALER_ARM_ASR;
+}
+
+static uint32_t get_env_e04_3d_out_scale_pct() {
+    if (const char *e = std::getenv("GTA4_EXP_3D_OUT_SCALE"); e && e[0]) {
+        const int v = std::atoi(e);
+        if (v >= 50 && v <= 100) return static_cast<uint32_t>(v);
+    }
+    return 100u;
+}
 static bool     g_sgsr2_hist_valid = false;
 static VkFormat g_sgsr2_hist_fmt = VK_FORMAT_UNDEFINED;
 static bool     g_sgsr2_hist_fmt_probed = false;
@@ -1745,7 +1769,9 @@ static void destroy_up_img(UpImg &u) {
 }
 
 static void destroy_upscaler_targets() {
+    g_e04_compute.shutdown();
     destroy_up_img(g_fsr_easu_img);
+    destroy_up_img(g_e04_out3d_img);
     destroy_up_img(g_sgsr2_mv_img);
     destroy_up_img(g_sgsr2_hist_img[0]);
     destroy_up_img(g_sgsr2_hist_img[1]);
@@ -1913,7 +1939,7 @@ static bool snap_scene_camera_raw(uint32_t intz_tex_va, SpscCamSnap *out) {
 }
 
 static void latch_scene_camera_from_snap(const SpscCamSnap &raw_snap) {
-    if (g_cur_cam.valid || g_upscaler_mode != GTA4_UPSCALER_SGSR2) return;
+    if (g_cur_cam.valid || !is_temporal_upscaler_mode(g_upscaler_mode)) return;
     if (g_active_render_phase == GTA4_RP_SHADOW_CASCADE ||
         g_active_render_phase == GTA4_RP_REFLECTION ||
         g_active_render_phase == GTA4_RP_WATER ||
@@ -1984,7 +2010,7 @@ static void latch_scene_camera_from_snap(const SpscCamSnap &raw_snap) {
 }
 
 static void latch_scene_camera_for_sgsr2(uint32_t intz_tex_va) {
-    if (g_cur_cam.valid || g_upscaler_mode != GTA4_UPSCALER_SGSR2) return;
+    if (g_cur_cam.valid || !is_temporal_upscaler_mode(g_upscaler_mode)) return;
     if (g_active_render_phase == GTA4_RP_SHADOW_CASCADE ||
         g_active_render_phase == GTA4_RP_REFLECTION ||
         g_active_render_phase == GTA4_RP_WATER ||
@@ -6841,7 +6867,13 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
     const VkExtent2D g_ext{b3_src_w, b3_src_h};
     const float drs_sx = static_cast<float>(b3_src_w) / static_cast<float>(alloc_w);
     const float drs_sy = static_cast<float>(b3_src_h) / static_cast<float>(alloc_h);
-    const bool is_upscale = (b3_src_w < sc_ext.width || b3_src_h < sc_ext.height);
+    const uint32_t out3d_pct = get_env_e04_3d_out_scale_pct();
+    uint32_t out3d_w = sc_ext.width;
+    uint32_t out3d_h = sc_ext.height;
+    gta4::vk::resolve_e04_3d_out_extent_from_pct(sc_ext.width, sc_ext.height, out3d_pct, &out3d_w, &out3d_h);
+    const VkExtent2D out3d_ext{out3d_w, out3d_h};
+    const bool out3d_decoupled = (out3d_w < sc_ext.width || out3d_h < sc_ext.height);
+    const bool is_upscale = (b3_src_w < out3d_w || b3_src_h < out3d_h || b3_src_w < sc_ext.width || b3_src_h < sc_ext.height);
     bool upscaled_done = false;
     VkPipeline last_up_pipe = VK_NULL_HANDLE;
     auto &up_f = g_ctx.frames[g_ctx.cur_frame_idx];
@@ -6862,12 +6894,94 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
         }
     };
 
+    auto composite_3d_view_to_3k_sc = [&](VkImageView src_view) -> bool {
+        begin_simple_1rt_pass(g_ctx.sc.images[g_sc_img_idx], g_ctx.sc.views[g_sc_img_idx],
+                              g_ctx.sc.format, sc_phys_ext,
+                              VK_ATTACHMENT_LOAD_OP_DONT_CARE, &g_sc_img_layout[g_sc_img_idx & 7u]);
+        float p_blit[4] = {1.0f, 1.0f, 0.0f, 0.0f};
+        Set1Key sk{}; sk.views[0] = src_view; sk.samps[0] = g_sgsr_samp;
+        VkFormat scf = g_ctx.sc.format;
+        last_up_pipe = draw_fs_pass(0xB2000001u, g_ctx.mod_fs_blit, 1u, &scf,
+                                    p_blit, sizeof(p_blit), sk, sc_phys_ext, sc_rot);
+        mark_ts_up_end();
+        return last_up_pipe != VK_NULL_HANDLE;
+    };
+
     if (g_bb_3d_touched) {
         mark_ts_up_start();
+        /* E04 Compute Temporal Upscalers (sgsr2_qcom3p, fsr31_gpu, arm_asr) at decoupled 63%/70%/100% 3D output
+         * followed by single-pass composite into native 3K (3040x1904) HUD render pass (E01 preTransform aware). */
+        if (is_e04_compute_upscaler_mode(g_upscaler_mode) &&
+            (g_bb_3d_has_drs_subrect || (g_cur_cam.valid && g_cur_cam.intz_tex_va)) &&
+            g_cur_cam.valid && g_cur_cam.intz_tex_va) {
+            VkTexObj *intz_t = lookup_as<VkTexObj>(g_cur_cam.intz_tex_va);
+            const uint32_t mv_w = std::max(b3_src_w, 64u);
+            const uint32_t mv_h = std::max(b3_src_h, 64u);
+            if (intz_t && intz_t->srv_view &&
+                g_e04_compute.init(&g_ctx) &&
+                ensure_up_img(g_sgsr2_mv_img, mv_w, mv_h, VK_FORMAT_R16G16B16A16_SFLOAT)) {
+                transition_tex_to_layout(cmd, intz_t, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+                /* Generate exact FP64 camera motion vectors (PrevUV - CurUV) into g_sgsr2_mv_img */
+                begin_simple_1rt_pass(g_sgsr2_mv_img.image, g_sgsr2_mv_img.att_view,
+                                      g_sgsr2_mv_img.format, g_ext,
+                                      VK_ATTACHMENT_LOAD_OP_DONT_CARE, &g_sgsr2_mv_img.layout);
+                float ubo1[24]{};
+                ubo1[0] = 1.0f / static_cast<float>(b3_src_w);
+                ubo1[1] = 1.0f / static_cast<float>(b3_src_h);
+                ubo1[2] = g_cur_cam.cut ? 1.0f : 0.0f;
+                std::memcpy(&ubo1[4], g_cur_cam.reproj, 64u);
+                ubo1[20] = g_cur_cam.jit_uv[0];
+                ubo1[21] = g_cur_cam.jit_uv[1];
+                ubo1[22] = drs_sx;
+                ubo1[23] = drs_sy;
+                Set1Key sk1{};
+                sk1.views[0] = intz_t->srv_view;
+                sk1.samps[0] = g_point_clamp_samp ? g_point_clamp_samp : g_sgsr_samp;
+                sk1.ro_ds_mask = 1u;
+                VkFormat fmt1 = g_sgsr2_mv_img.format;
+                VkPipeline p1 = draw_fs_pass(0xB2000011u, g_ctx.mod_fs_sgsr2_conv, 1u, &fmt1,
+                                             ubo1, sizeof(ubo1), sk1, g_ext);
+                end_render_pass();
+
+                if (p1) {
+                    img_barrier(cmd, g_sgsr2_mv_img.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                                g_sgsr2_mv_img.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                    g_sgsr2_mv_img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+                    gta4::vk::E04UpscaleInputs ein{};
+                    ein.mode = g_upscaler_mode;
+                    ein.frame_slot = g_ctx.cur_frame_idx;
+                    ein.color_view = b3->srv_view;
+                    ein.depth_view = intz_t->srv_view;
+                    ein.mv_view    = g_sgsr2_mv_img.srv_view;
+                    ein.rw = b3_src_w;
+                    ein.rh = b3_src_h;
+                    ein.ow = out3d_ext.width;
+                    ein.oh = out3d_ext.height;
+                    ein.jitter_x = g_cur_cam.jit_px[0];
+                    ein.jitter_y = g_cur_cam.jit_px[1];
+                    ein.fov_hor_rad = (g_cur_cam.fov > 10.0f && g_cur_cam.fov < 140.0f)
+                        ? (g_cur_cam.fov * 0.0174532925f * (static_cast<float>(out3d_w) / static_cast<float>(out3d_h)))
+                        : 1.22173f;
+                    ein.sharpness = 0.25f;
+                    ein.reset = g_cur_cam.cut;
+
+                    VkImageView out_view = g_e04_compute.dispatch(cmd, ein);
+                    if (out_view != VK_NULL_HANDLE && composite_3d_view_to_3k_sc(out_view)) {
+                        g_sgsr2_hist_valid = true;
+                        g_prev_cam = g_cur_cam;
+                        g_has_prev_cam = true;
+                        upscaled_done = true;
+                        ++g_sgsr2_stat_frames;
+                        if (g_cur_cam.cut) ++g_sgsr2_stat_cuts;
+                    }
+                }
+            }
+        }
+
         /* 2-Pass Fragment SGSR v2 Temporal Upscaler / 1x1 Native TAA (Heap[0] targets, 0 B in Heap[2]).
-         * D-C6: allocate g_sgsr2_mv_img at max(tier_cap, b3_src) instead of full 3040x1904 (saves >= 22.5 MiB in Tier 0
-         * while expanding safely to 3040x1904 on non-DRS frames so g_ext <= mv_w x mv_h always holds). */
-        if (g_upscaler_mode == GTA4_UPSCALER_SGSR2 &&
+         * Supports both native 3K direct 2-MRT (B0 fast path) and decoupled 63%/70% 3D output + 3K HUD composite (E04). */
+        if (!upscaled_done && g_upscaler_mode == GTA4_UPSCALER_SGSR2 &&
             (g_bb_3d_has_drs_subrect || (g_cur_cam.valid && g_cur_cam.intz_tex_va)) &&
             g_cur_cam.valid && g_cur_cam.intz_tex_va) {
             VkTexObj *intz_t = lookup_as<VkTexObj>(g_cur_cam.intz_tex_va);
@@ -6883,10 +6997,15 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
             const uint64_t cur_mv_bytes  = static_cast<uint64_t>(mv_w) * static_cast<uint64_t>(mv_h) * 8ull;
             g_stat_mv_bytes_saved.store((full_mv_bytes > cur_mv_bytes) ? (full_mv_bytes - cur_mv_bytes) : 0ull,
                                         std::memory_order_relaxed);
-            if (intz_t && intz_t->srv_view &&
+            const VkExtent2D s2_log_ext  = out3d_decoupled ? out3d_ext : sc_ext;
+            const VkExtent2D s2_phys_ext = out3d_decoupled ? out3d_ext : sc_phys_ext;
+            const uint8_t    s2_rot      = out3d_decoupled ? 0u : sc_rot;
+            const bool out3d_ok = !out3d_decoupled ||
+                ensure_up_img(g_e04_out3d_img, out3d_ext.width, out3d_ext.height, g_ctx.sc.format);
+            if (intz_t && intz_t->srv_view && out3d_ok &&
                 ensure_up_img(g_sgsr2_mv_img, mv_w, mv_h, VK_FORMAT_R16G16B16A16_SFLOAT) &&
-                ensure_up_img(g_sgsr2_hist_img[0], sc_phys_ext.width, sc_phys_ext.height, hfmt) &&
-                ensure_up_img(g_sgsr2_hist_img[1], sc_phys_ext.width, sc_phys_ext.height, hfmt)) {
+                ensure_up_img(g_sgsr2_hist_img[0], s2_phys_ext.width, s2_phys_ext.height, hfmt) &&
+                ensure_up_img(g_sgsr2_hist_img[1], s2_phys_ext.width, s2_phys_ext.height, hfmt)) {
                 const uint32_t wr_i = g_sgsr2_ping & 1u;
                 const uint32_t rd_i = wr_i ^ 1u;
                 transition_tex_to_layout(cmd, intz_t, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
@@ -6924,14 +7043,17 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
                     img_barrier(cmd, g_sgsr2_hist_img[wr_i].image, VK_IMAGE_ASPECT_COLOR_BIT,
                                 g_sgsr2_hist_img[wr_i].layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
                     g_sgsr2_hist_img[wr_i].layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-                    img_barrier(cmd, g_ctx.sc.images[g_sc_img_idx], VK_IMAGE_ASPECT_COLOR_BIT,
-                                g_sc_img_layout[g_sc_img_idx & 7u], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-                    g_sc_img_layout[g_sc_img_idx & 7u] = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                    VkImage rt0_img = out3d_decoupled ? g_e04_out3d_img.image : g_ctx.sc.images[g_sc_img_idx];
+                    VkImageView rt0_view = out3d_decoupled ? g_e04_out3d_img.att_view : g_ctx.sc.views[g_sc_img_idx];
+                    VkImageLayout &rt0_layout = out3d_decoupled ? g_e04_out3d_img.layout : g_sc_img_layout[g_sc_img_idx & 7u];
+                    img_barrier(cmd, rt0_img, VK_IMAGE_ASPECT_COLOR_BIT,
+                                rt0_layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                    rt0_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 
-                    /* Pass 2: Dedicated 2-MRT (RT0 = sharpened sc_image, RT1 = unsharpened hist_img[write]) */
+                    /* Pass 2: Dedicated 2-MRT (RT0 = sharpened out3d/sc_image, RT1 = unsharpened hist_img[write]) */
                     VkRenderingAttachmentInfo cas[2]{};
                     cas[0].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-                    cas[0].imageView = g_ctx.sc.views[g_sc_img_idx];
+                    cas[0].imageView = rt0_view;
                     cas[0].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
                     cas[0].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
                     cas[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -6942,7 +7064,7 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
                     cas[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
                     VkRenderingInfo ri2{};
                     ri2.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-                    ri2.renderArea = {{0, 0}, sc_phys_ext};
+                    ri2.renderArea = {{0, 0}, s2_phys_ext};
                     ri2.layerCount = 1u;
                     ri2.colorAttachmentCount = 2u;
                     ri2.pColorAttachments = cas;
@@ -6951,11 +7073,11 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
                     g_rp_has_fdm = false;
                     g_cmd_shadow.reset();
                     g_rp_rt_count = 2u;
-                    g_rp_rt_imgs[0] = g_ctx.sc.images[g_sc_img_idx]; g_rp_rt_views[0] = cas[0].imageView; g_rp_rt_fmts[0] = g_ctx.sc.format;
+                    g_rp_rt_imgs[0] = rt0_img; g_rp_rt_views[0] = cas[0].imageView; g_rp_rt_fmts[0] = g_ctx.sc.format;
                     g_rp_rt_imgs[1] = g_sgsr2_hist_img[wr_i].image; g_rp_rt_views[1] = cas[1].imageView; g_rp_rt_fmts[1] = hfmt;
                     g_rp_ds_view = VK_NULL_HANDLE; g_rp_ds_fmt = VK_FORMAT_UNDEFINED; g_rp_ds_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-                    g_rp_w = sc_phys_ext.width; g_rp_h = sc_phys_ext.height;
-                    g_rp_ra_w = sc_phys_ext.width; g_rp_ra_h = sc_phys_ext.height;
+                    g_rp_w = s2_phys_ext.width; g_rp_h = s2_phys_ext.height;
+                    g_rp_ra_w = s2_phys_ext.width; g_rp_ra_h = s2_phys_ext.height;
 
                     const float mv_sx = static_cast<float>(b3_src_w) / static_cast<float>(std::max(1u, g_sgsr2_mv_img.w));
                     const float mv_sy = static_cast<float>(b3_src_h) / static_cast<float>(std::max(1u, g_sgsr2_mv_img.h));
@@ -6963,7 +7085,7 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
                         1.0f / static_cast<float>(b3_src_w), 1.0f / static_cast<float>(b3_src_h),
                         static_cast<float>(b3_src_w), static_cast<float>(b3_src_h),
                         g_cur_cam.jit_uv[0], g_cur_cam.jit_uv[1], g_cur_cam.cut ? 1.0f : 0.0f, 0.35f,
-                        1.0f / static_cast<float>(sc_ext.width), 1.0f / static_cast<float>(sc_ext.height),
+                        1.0f / static_cast<float>(s2_log_ext.width), 1.0f / static_cast<float>(s2_log_ext.height),
                         0.85f, 1.25f,
                         drs_sx, drs_sy, mv_sx, mv_sy
                     };
@@ -6972,41 +7094,50 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
                     sk2.views[1] = g_sgsr2_mv_img.srv_view;          sk2.samps[1] = g_point_clamp_samp ? g_point_clamp_samp : g_sgsr_samp;
                     sk2.views[2] = g_sgsr2_hist_img[rd_i].srv_view;  sk2.samps[2] = g_sgsr_samp;
                     VkFormat fmts2[2] = {g_ctx.sc.format, hfmt};
-                    const uint64_t up_psh = sc_rot ? (0xB2000012u + 0x20u + sc_rot) : 0xB2000012u;
-                    last_up_pipe = draw_fs_pass(up_psh, g_ctx.mod_fs_sgsr2_up_rot[sc_rot], 2u, fmts2,
-                                                ubo2, sizeof(ubo2), sk2, sc_phys_ext, sc_rot);
+                    const uint64_t up_psh = s2_rot ? (0xB2000012u + 0x20u + s2_rot) : 0xB2000012u;
+                    last_up_pipe = draw_fs_pass(up_psh, g_ctx.mod_fs_sgsr2_up_rot[s2_rot], 2u, fmts2,
+                                                ubo2, sizeof(ubo2), sk2, s2_phys_ext, s2_rot);
                     end_render_pass(); /* Immediately end 2-MRT pass before 1-RT UI pass (0 VUID-06179!) */
-                    mark_ts_up_end();
                     img_barrier(cmd, g_sgsr2_hist_img[wr_i].image, VK_IMAGE_ASPECT_COLOR_BIT,
                                 g_sgsr2_hist_img[wr_i].layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                     g_sgsr2_hist_img[wr_i].layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                     if (last_up_pipe) {
-                        g_sgsr2_ping ^= 1u;
-                        g_sgsr2_hist_valid = true;
-                        g_prev_cam = g_cur_cam;
-                        g_has_prev_cam = true;
-                        upscaled_done = true;
-                        ++g_sgsr2_stat_frames;
-                        if (g_cur_cam.cut) ++g_sgsr2_stat_cuts;
+                        if (out3d_decoupled) {
+                            img_barrier(cmd, g_e04_out3d_img.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                                        g_e04_out3d_img.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                            g_e04_out3d_img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                            upscaled_done = composite_3d_view_to_3k_sc(g_e04_out3d_img.srv_view);
+                        } else {
+                            mark_ts_up_end();
+                            upscaled_done = true;
+                        }
+                        if (upscaled_done) {
+                            g_sgsr2_ping ^= 1u;
+                            g_sgsr2_hist_valid = true;
+                            g_prev_cam = g_cur_cam;
+                            g_has_prev_cam = true;
+                            ++g_sgsr2_stat_frames;
+                            if (g_cur_cam.cut) ++g_sgsr2_stat_cuts;
+                        }
                     }
                 }
             }
         }
-        if (!upscaled_done && g_upscaler_mode == GTA4_UPSCALER_SGSR2) {
+        if (!upscaled_done && is_temporal_upscaler_mode(g_upscaler_mode)) {
             ++g_sgsr2_stat_fallbacks;
         }
 
         /* Try 2-Pass AMD FSR 1.0 (EASU + RCAS FP16) */
         if (!upscaled_done && (g_upscaler_mode == GTA4_UPSCALER_FSR1) && is_upscale &&
-            ensure_up_img(g_fsr_easu_img, sc_ext.width, sc_ext.height, g_ctx.sc.format)) {
+            ensure_up_img(g_fsr_easu_img, out3d_ext.width, out3d_ext.height, g_ctx.sc.format)) {
             begin_simple_1rt_pass(g_fsr_easu_img.image, g_fsr_easu_img.att_view,
-                                  g_fsr_easu_img.format, sc_ext,
+                                  g_fsr_easu_img.format, out3d_ext,
                                   VK_ATTACHMENT_LOAD_OP_DONT_CARE, &g_fsr_easu_img.layout);
             float eu[4] = {1.0f / static_cast<float>(alloc_w), 1.0f / static_cast<float>(alloc_h),
                            static_cast<float>(b3_src_w), static_cast<float>(b3_src_h)};
             Set1Key sk_e{}; sk_e.views[0] = b3->srv_view; sk_e.samps[0] = g_sgsr_samp;
             VkFormat ef = g_fsr_easu_img.format;
-            VkPipeline pe = draw_fs_pass(0xB2000009u, g_ctx.mod_fs_fsr1_easu, 1u, &ef, eu, sizeof(eu), sk_e, sc_ext);
+            VkPipeline pe = draw_fs_pass(0xB2000009u, g_ctx.mod_fs_fsr1_easu, 1u, &ef, eu, sizeof(eu), sk_e, out3d_ext);
             end_render_pass();
             if (pe) {
                 img_barrier(cmd, g_fsr_easu_img.image, VK_IMAGE_ASPECT_COLOR_BIT,
@@ -7015,12 +7146,35 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
                 begin_simple_1rt_pass(g_ctx.sc.images[g_sc_img_idx], g_ctx.sc.views[g_sc_img_idx],
                                       g_ctx.sc.format, sc_phys_ext,
                                       VK_ATTACHMENT_LOAD_OP_DONT_CARE, &g_sc_img_layout[g_sc_img_idx & 7u]);
-                float ru[4] = {1.0f / static_cast<float>(sc_ext.width), 1.0f / static_cast<float>(sc_ext.height), 0.35f, 0.0f};
+                float ru[4] = {1.0f / static_cast<float>(out3d_ext.width), 1.0f / static_cast<float>(out3d_ext.height), 0.35f, 0.0f};
                 Set1Key sk_r{}; sk_r.views[0] = g_fsr_easu_img.srv_view; sk_r.samps[0] = g_sgsr_samp;
                 VkFormat rf = g_ctx.sc.format;
                 last_up_pipe = draw_fs_pass(0xB200000Au, g_ctx.mod_fs_fsr1_rcas, 1u, &rf, ru, sizeof(ru), sk_r, sc_phys_ext, sc_rot);
                 upscaled_done = (last_up_pipe != VK_NULL_HANDLE);
                 if (upscaled_done) mark_ts_up_end();
+            }
+        }
+
+        /* Decoupled 63%/70% 3D output path for SGSR v1 spatial upscaler */
+        if (!upscaled_done && out3d_decoupled && g_upscaler_mode == GTA4_UPSCALER_SGSR &&
+            ensure_up_img(g_e04_out3d_img, out3d_ext.width, out3d_ext.height, g_ctx.sc.format)) {
+            begin_simple_1rt_pass(g_e04_out3d_img.image, g_e04_out3d_img.att_view,
+                                  g_e04_out3d_img.format, out3d_ext,
+                                  VK_ATTACHMENT_LOAD_OP_DONT_CARE, &g_e04_out3d_img.layout);
+            float p_sgsr1[8] = {1.0f / static_cast<float>(alloc_w),
+                                1.0f / static_cast<float>(alloc_h),
+                                0.75f, 0.15f,
+                                drs_sx, drs_sy, 0.0f, 0.0f};
+            Set1Key sk{}; sk.views[0] = b3->srv_view; sk.samps[0] = g_sgsr_samp;
+            VkFormat of = g_e04_out3d_img.format;
+            VkPipeline ps1 = draw_fs_pass(0xB2000002u, g_ctx.mod_fs_sgsr1, 1u, &of,
+                                          p_sgsr1, sizeof(p_sgsr1), sk, out3d_ext, 0u);
+            end_render_pass();
+            if (ps1) {
+                img_barrier(cmd, g_e04_out3d_img.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                            g_e04_out3d_img.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                g_e04_out3d_img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                upscaled_done = composite_3d_view_to_3k_sc(g_e04_out3d_img.srv_view);
             }
         }
     }
@@ -7034,7 +7188,7 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
         if (g_bb_3d_touched && !upscaled_done) {
             const bool use_sgsr1 = is_upscale &&
                                    (g_upscaler_mode == GTA4_UPSCALER_SGSR ||
-                                    g_upscaler_mode == GTA4_UPSCALER_SGSR2 ||
+                                    is_temporal_upscaler_mode(g_upscaler_mode) ||
                                     g_upscaler_mode == GTA4_UPSCALER_FSR1);
             float p_sgsr1[8] = {1.0f / static_cast<float>(alloc_w),
                                 1.0f / static_cast<float>(alloc_h),
@@ -7054,10 +7208,13 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
     }
     if (g_diag_frame < 6u || g_diag_frame == 300u || g_diag_frame == 4500u ||
         (g_sgsr2_stat_frames == 1u || g_sgsr2_stat_frames == 120u)) {
-        VKO_LOGI("[VK_UI_DIAG] frame=%u bb3d_drawn=%d upscaler=%d sgsr2_ok=%u cuts=%u fb=%u id_err=%.2e pipe=%p sc=%ux%u idx=%u",
+        VKO_LOGI("[VK_UI_DIAG] frame=%u bb3d_drawn=%d upscaler=%d in=%ux%u out3d=%ux%u(%u%%) sc=%ux%u sgsr2_ok=%u e04_disp=%llu cuts=%u fb=%u id_err=%.2e pipe=%p idx=%u",
                  g_diag_frame, g_bb_3d_drawn ? 1 : 0, g_upscaler_mode,
-                 g_sgsr2_stat_frames, g_sgsr2_stat_cuts, g_sgsr2_stat_fallbacks, g_sgsr2_last_id_err,
-                 static_cast<void *>(last_up_pipe), sc_ext.width, sc_ext.height, g_sc_img_idx);
+                 b3_src_w, b3_src_h, out3d_w, out3d_h, out3d_pct,
+                 sc_ext.width, sc_ext.height,
+                 g_sgsr2_stat_frames, static_cast<unsigned long long>(g_e04_compute.dispatch_count()),
+                 g_sgsr2_stat_cuts, g_sgsr2_stat_fallbacks, g_sgsr2_last_id_err,
+                 static_cast<void *>(last_up_pipe), g_sc_img_idx);
     }
 }
 
@@ -8703,7 +8860,7 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
     const bool phase_allows_jit = (g_active_render_phase != GTA4_RP_SHADOW_CASCADE &&
                                    g_active_render_phase != GTA4_RP_REFLECTION &&
                                    g_active_render_phase != GTA4_RP_HUD);
-    if (g_upscaler_mode == GTA4_UPSCALER_SGSR2 && !g_ui_phase && !is_rhw &&
+    if (is_temporal_upscaler_mode(g_upscaler_mode) && !g_ui_phase && !is_rhw &&
         g_rp_w == g_alloc_w && g_rp_h == g_alloc_h && phase_allows_jit &&
         (is_fused_geom || is_fwd_3d) && g_cur_cam.valid) {
         pc.vs_jitter_ndc[0] = g_cur_cam.jit_ndc[0];
@@ -9194,6 +9351,10 @@ static uint32_t vk_get_adapter_identifier(uint32_t, uint32_t, uint32_t, uint32_t
     return HR_OK;
 }
 static uint32_t get_env_3d_scale_pct_override() {
+    if (const char *ie = std::getenv("GTA4_EXP_3D_IN_SCALE"); ie && ie[0]) {
+        const int v = std::atoi(ie);
+        if (v >= 25 && v <= 100) return static_cast<uint32_t>(v);
+    }
     if (const char *se = std::getenv("GTA4_3D_SCALE"); se && se[0]) {
         const int v = std::atoi(se);
         if (v >= 25 && v <= 100) return static_cast<uint32_t>(v);
@@ -13853,7 +14014,7 @@ static void spsc_mark_bound_dyn_bufs_used() {
 }
 
 static void spsc_maybe_snap_camera() {
-    if (g_prod.cam_snapped || g_prod.upscaler_mode != GTA4_UPSCALER_SGSR2) return;
+    if (g_prod.cam_snapped || !is_temporal_upscaler_mode(g_prod.upscaler_mode)) return;
     if (!g_prod.rt_va[0] || !g_prod.rt_va[1] || !g_prod.rt_va[2] || !g_prod.rt_va[3] || !g_prod.ds_va) return;
     auto *r0 = lookup_as<VkSurfObj>(g_prod.rt_va[0]);
     auto *ds = lookup_as<VkSurfObj>(g_prod.ds_va);

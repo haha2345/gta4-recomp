@@ -187,6 +187,7 @@ if(NOT APPLE AND NOT ANDROID AND GTA4_ENABLE_VK_ADRENO_HOST)
         runtime/d3d9_bridge/vulkan_shader_spv.cpp
         runtime/d3d9_bridge/vulkan_adreno_core.cpp
         runtime/d3d9_bridge/vulkan_adreno_ops.cpp
+        runtime/d3d9_bridge/upscalers/e04_compute_upscalers.cpp
     )
     set(_GTA4_VK_ADRENO_HOST_ACTIVE TRUE)
     if(EXISTS "${_GTA4_Y700_SIM_KIT_DIR}/src/y700_sim.c")
