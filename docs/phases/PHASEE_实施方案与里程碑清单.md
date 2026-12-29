@@ -31,8 +31,8 @@ flowchart LR
 - [x] `ME.3.2` [MAC-HOST] `D-E1,6` Stage-1/`x28`: `bash tools/android/build_phaseE_stage1.sh --json docs/phases/evidence/phaseE/e32.json`
 - [x] `ME.4.1` [Y700-DEVICE] `D-E1` IC裁决: `bash tools/android/y700_phaseE_profile.sh --step ic-ab --json docs/phases/evidence/phaseE/e41.json`
 - [x] `ME.4.2` [Y700-DEVICE] `D-E1` 采`.profraw`: `bash tools/android/y700_phaseE_profile.sh --step harvest-pgo --json docs/phases/evidence/phaseE/e42.json`
-- [ ] `ME.5.1` [MAC-HOST] `D-E1,6` BOLT双包: `bash tools/android/build_phaseE_bolt.sh --json docs/phases/evidence/phaseE/e51.json`
-- [ ] `ME.5.2` [MAC-HOST] `D-E6` `L1`+`75/12`: `bash tools/qa/run_l1_mac.sh --phase E --with-fault-injection --json docs/phases/evidence/phaseE/e52.json && python3 -m unittest tests/test_gates_fault_injection.py`
+- [x] `ME.5.1` [MAC-HOST] `D-E1,6` BOLT双包: `bash tools/android/build_phaseE_bolt.sh --json docs/phases/evidence/phaseE/e51.json`
+- [x] `ME.5.2` [MAC-HOST] `D-E6` `L1`+`75/12`: `bash tools/qa/run_l1_mac.sh --phase E --with-fault-injection --json docs/phases/evidence/phaseE/e52.json && python3 -m unittest tests/test_gates_fault_injection.py`
 - [ ] `ME.6.1` [Y700-DEVICE] `D-E1..3` 收益/`90Hz`: `bash tools/android/y700_phaseE_verify.sh --step 90hz-physics --json docs/phases/evidence/phaseE/e61.json`
 - [ ] `ME.6.2` [Y700-DEVICE] `D-E2,4,5` 拔线SOP: `bash tools/android/y700_phaseE_verify.sh --step eco-bal-sop --json docs/phases/evidence/phaseE/e62.json`
 - [ ] `ME.6.3` [Y700-DEVICE] `D-E2,4,5` 旁路`90FPS`: `bash tools/android/y700_phaseE_verify.sh --step bypass-90hz --json docs/phases/evidence/phaseE/e63.json`

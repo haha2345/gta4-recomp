@@ -17,7 +17,9 @@ Pure Python 3 stdlib only. Exit 0 iff all faults caught & all positive controls 
 from __future__ import annotations
 
 import argparse
+import copy
 import json
+import os
 import pathlib
 import struct
 import subprocess
@@ -31,8 +33,11 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import audit_audio_haptics as aah  # noqa: E402
+import audit_display_timing as adt  # noqa: E402
 import audit_fusionfix_parity as aff  # noqa: E402
 import audit_g4vk_cache as agc  # noqa: E402
+import audit_highfps_physics as ahp  # noqa: E402
+import audit_mode_bypass_ui as amb  # noqa: E402
 import audit_ops_resilience as aor  # noqa: E402
 import audit_shadow_striping as ass  # noqa: E402
 import audit_surface_power as asp  # noqa: E402
@@ -40,14 +45,18 @@ import audit_tbdr_fdm_contract as atf  # noqa: E402
 import audit_touch_debrand as atd  # noqa: E402
 import audit_ui_wiring as auw  # noqa: E402
 import img_compare as ic  # noqa: E402
+import locate_phaseE_vas as lpv  # noqa: E402
 import mac_y700_shard_runner as sr  # noqa: E402
 import ui_ergonomics_audit as uea  # noqa: E402
 import userdata_vault_manifest as uvm  # noqa: E402
+import validate_y700_power_sop as vps  # noqa: E402
 import verify_phase_completion as vpc  # noqa: E402
 
 REAL_GATES = REPO_ROOT / "docs" / "y700_gates_v2.json"
 REAL_PHASE_C_PLAN = REPO_ROOT / "docs" / "phases" / "PHASEC_实施方案与里程碑清单.md"
 REAL_PHASE_D_PLAN = REPO_ROOT / "docs" / "phases" / "PHASED_实施方案与里程碑清单.md"
+REAL_PHASE_E_PLAN = REPO_ROOT / "docs" / "phases" / "PHASEE_实施方案与里程碑清单.md"
+REAL_PHASE_E_MANIFEST = REPO_ROOT / "docs" / "phases" / "phaseE_va_manifest.json"
 L0_SCRIPT = REPO_ROOT / "tools" / "qa" / "run_l0_ci.sh"
 MAC_GATES_SCRIPT = REPO_ROOT / "tools" / "qa" / "run_mac_gates.py"
 SHARD_SCRIPT = REPO_ROOT / "tools" / "qa" / "mac_y700_shard_runner.py"
@@ -55,6 +64,11 @@ TRILOGY_SCRIPT = REPO_ROOT / "tools" / "qa" / "run_trilogy_regression.py"
 VAULT_SCRIPT = REPO_ROOT / "tools" / "qa" / "userdata_vault_manifest.py"
 MIGRATE_SCRIPT = REPO_ROOT / "tools" / "android" / "migrate_y700_userdata.sh"
 FLIGHT_REC_SCRIPT = REPO_ROOT / "tools" / "qa" / "verify_flight_recorder.py"
+ELF_AUDIT_SCRIPT = REPO_ROOT / "tools" / "qa" / "audit_android_arm64_elf.sh"
+BUILD_APK_SCRIPT = REPO_ROOT / "tools" / "android" / "build_apk.sh"
+POWER_SOP_VALIDATOR = REPO_ROOT / "tools" / "qa" / "validate_y700_power_sop.py"
+TELEM_SCHEMA_VALIDATOR = REPO_ROOT / "tools" / "qa" / "validate_telemetry_schema.py"
+POWER_SOP_CAPTURE_SCRIPT = REPO_ROOT / "tools" / "android" / "y700_power_sop_capture.sh"
 
 
 def _init_clean_l0_sandbox(root: pathlib.Path, gates_version: str = "2.1.0") -> None:
@@ -160,8 +174,8 @@ def _make_fake_tce_save(path: pathlib.Path, unk8: int) -> None:
 
 def run_suite(phase: str = "D") -> Dict[str, Any]:
     phase_norm = phase.strip().upper()
-    if phase_norm not in ("B", "C", "D"):
-        raise ValueError(f"Unsupported phase {phase!r}; expected 'B', 'C', or 'D'")
+    if phase_norm not in ("B", "C", "D", "E"):
+        raise ValueError(f"Unsupported phase {phase!r}; expected 'B', 'C', 'D', or 'E'")
     faults: List[Dict[str, Any]] = []
     positives: List[Dict[str, Any]] = []
 
@@ -544,7 +558,7 @@ def run_suite(phase: str = "D") -> Dict[str, Any]:
         rc, data = _run_fr("f3", base_hang, jank_missing_bucket)
         rec_fault("FR_F3_JANK_MISSING_BUCKET", "FR", rc != 0 and bool(data and data.get("pass") is False), f"rc={rc}")
 
-    if phase_norm in ("C", "D"):
+    if phase_norm in ("C", "D", "E"):
         gates_doc = json.loads(REAL_GATES.read_text(encoding="utf-8"))
         s00_spec = gates_doc["shards"][0]
 
@@ -835,7 +849,7 @@ def run_suite(phase: str = "D") -> Dict[str, Any]:
                 f"mut_ok={shim_mut_ok}",
             )
 
-    if phase_norm == "D":
+    if phase_norm in ("D", "E"):
         # === 10. L1-Mac Phase D & Plan Verifier Positive + 4 Faults ===
         with tempfile.TemporaryDirectory(prefix="fi_l1d_") as td:
             d = pathlib.Path(td)
@@ -1235,8 +1249,592 @@ def run_suite(phase: str = "D") -> Dict[str, Any]:
                 f"mut_ok={byog_mut_ok}",
             )
 
-    min_faults = 60 if phase_norm == "D" else (42 if phase_norm == "C" else 34)
-    min_pos = 10 if phase_norm == "D" else (8 if phase_norm == "C" else 7)
+    if phase_norm == "E":
+        # === 12. Phase E (ME.5.2 / D-E6): 3 Positive Controls + 16 Negative Fault Cases ===
+        with tempfile.TemporaryDirectory(prefix="fi_pe_") as td:
+            d = pathlib.Path(td)
+
+            def _wje(name: str, obj: Dict[str, Any]) -> pathlib.Path:
+                p = d / name
+                p.write_text(json.dumps(obj), encoding="utf-8")
+                return p
+
+            def _wjsonl(name: str, rows: List[Dict[str, Any]]) -> pathlib.Path:
+                p = d / name
+                p.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+                return p
+
+            # Resolve NDK clang path via tools/android/_env.sh (for PE_F02 / PE_F03)
+            ndk_probe = subprocess.run(
+                ["bash", "-c", 'source "$1" >/dev/null 2>&1 && printf "%s" "${NDK_TOOLCHAIN_BIN:-}"', "_", str(REPO_ROOT / "tools" / "android" / "_env.sh")],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            ndk_bin = pathlib.Path(ndk_probe.stdout.strip()) if ndk_probe.returncode == 0 and ndk_probe.stdout.strip() else pathlib.Path("")
+            ndk_clang = ndk_bin / "aarch64-linux-android35-clang"
+
+            smoke_ok_e = d / "smoke_86.log"
+            _make_smoke_log(smoke_ok_e, 86, 86)
+            base_elf_e: Dict[str, Any] = {
+                "sve": 0,
+                "mops": 0,
+                "cssc": 0,
+                "bionic_collisions": 0,
+                "unresolved_weak_L_syms": 0,
+                "aot_orig_count": 120,
+                "crt_runtime_overrides": 5,
+                "rage_fixes_hooks": 18,
+                "phaseE_hooks_count": 8,
+                "ic_slots_sentinel": "gta4_abi_ic_slots_16384",
+                "bolt_applied": True,
+                "x28_writes_in_lifted": 0,
+                "rwe_segments": 0,
+                "build_id_present": True,
+                "build_id_match": True,
+                "pass": True,
+            }
+            base_tso_e: Dict[str, Any] = {
+                "pass": True,
+                "mac_litmus_pass": True,
+                "spin_hoist_pass": True,
+                "strict_tso_sb_iriw_pass": True,
+            }
+            base_fpcr_e: Dict[str, Any] = {
+                "pass": True,
+                "fpcr_host_leak_count": 0,
+                "fpcr_nested_hle_pass": True,
+                "wri_rounding_pass": True,
+                "seh_unwind_pass": True,
+                "xmm_context_roundtrip_pass": True,
+                "safeseh_invalid_rejected": True,
+            }
+            base_neon_e: Dict[str, Any] = {"pass": True, "rc": 0}
+            base_metal_e: Dict[str, Any] = {"pass": True, "rc": 0}
+            base_bolt_e: Dict[str, Any] = {"pass": True, "ndk_llvm_bolt_present": True}
+            base_apk_e: Dict[str, Any] = {
+                "pass": True,
+                "apk_packaging_ready": True,
+                "signature_verified": True,
+                "version_code": 6,
+            }
+
+            def _run_l1e(tag: str, apk_obj: Dict[str, Any], elf_obj: Optional[Dict[str, Any]] = None) -> tuple[int, Optional[Dict[str, Any]]]:
+                out = d / f"{tag}.json"
+                proc = subprocess.run(
+                    [
+                        sys.executable, str(MAC_GATES_SCRIPT),
+                        "--levels", "L1", "--phase", "E",
+                        "--gates", str(REAL_GATES),
+                        "--smoke-log", str(smoke_ok_e), "--smoke-rc", "0",
+                        "--elf-json", str(_wje(f"{tag}_elf.json", elf_obj or base_elf_e)),
+                        "--tso-json", str(_wje(f"{tag}_tso.json", base_tso_e)),
+                        "--fpcr-json", str(_wje(f"{tag}_fpcr.json", base_fpcr_e)),
+                        "--neon-json", str(_wje(f"{tag}_neon.json", base_neon_e)),
+                        "--metal-boot-json", str(_wje(f"{tag}_metal.json", base_metal_e)),
+                        "--bolt-json", str(_wje(f"{tag}_bolt.json", base_bolt_e)),
+                        "--apk-json", str(_wje(f"{tag}_apk.json", apk_obj)),
+                        "--json", str(out),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                data = json.loads(out.read_text(encoding="utf-8")) if out.is_file() else None
+                return proc.returncode, data
+
+            # PE_POS01: Clean run_mac_gates.py --phase E with replayed vc=6 APK + clean Phase E plan bijection
+            rc_l1e, data_l1e = _run_l1e("pe_pos01", base_apk_e)
+            real_pe_rc, real_pe_rep = vpc.run_audit(
+                plan_path=REAL_PHASE_E_PLAN,
+                gates_path=REAL_GATES,
+                evidence_dir=REPO_ROOT / "docs" / "phases" / "evidence" / "phaseE",
+                repo_root=REPO_ROOT,
+                scope="ALL",
+                strict=False,
+                phase="E",
+            )
+            rec_pos(
+                "PE_POS01_L1E_AND_PLAN_CLEAN",
+                "L1_E",
+                rc_l1e == 0
+                and bool(data_l1e and data_l1e["l1"]["status"] == "PASS")
+                and real_pe_rc == 0
+                and real_pe_rep.get("total_checkboxes") == 17
+                and bool(real_pe_rep.get("registry_bijection_ok")),
+                f"l1_rc={rc_l1e} pe_rc={real_pe_rc} total={real_pe_rep.get('total_checkboxes')}",
+            )
+
+            # Prepare synthetic Power SOP captures (pure isolated tmp files)
+            eco_recs, eco_meta = vps._make_synthetic_unplugged_capture(5, 20, watts=5.85, skin_c=35.8, dt_p99_ms=16.9)
+            bal_recs, bal_meta = vps._make_synthetic_unplugged_capture(5, 20, watts=6.75, skin_c=38.9, dt_p99_ms=16.9)
+            tur_recs = vps._make_synthetic_turbo_capture(20, cur_ma=-12.0, dt_p99_ms=11.6, dt_p99_9_ms=18.2, skin_c=39.2)
+            eco_p = _wjsonl("pe_eco_ok.jsonl", eco_recs)
+            eco_meta_p = _wje("pe_eco_ok_meta.json", eco_meta)
+            bal_p = _wjsonl("pe_bal_ok.jsonl", bal_recs)
+            bal_meta_p = _wje("pe_bal_ok_meta.json", bal_meta)
+            tur_p = _wjsonl("pe_tur_ok.jsonl", tur_recs)
+
+            # PE_POS02: Clean validate_y700_power_sop.py bundle on Eco (<6.5W), Balanced (<=7.0W), Bypass Turbo (90Hz)
+            out_pos02 = d / "pe_pos02.json"
+            proc_pos02 = subprocess.run(
+                [
+                    sys.executable, str(POWER_SOP_VALIDATOR),
+                    "--gates", str(REAL_GATES),
+                    "--eco-jsonl", str(eco_p), "--eco-meta", str(eco_meta_p),
+                    "--balanced-jsonl", str(bal_p), "--balanced-meta", str(bal_meta_p),
+                    "--turbo-jsonl", str(tur_p),
+                    "--json-out", str(out_pos02),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            rep_pos02 = json.loads(out_pos02.read_text(encoding="utf-8")) if out_pos02.is_file() else {}
+            rec_pos(
+                "PE_POS02_POWER_SOP_BUNDLE_CLEAN",
+                "POWER_E",
+                proc_pos02.returncode == 0
+                and rep_pos02.get("pass") is True
+                and rep_pos02.get("eco_wattage_gate_pass") is True
+                and rep_pos02.get("unplugged_during_bypass") == 0
+                and rep_pos02.get("bypass_lost_during_capture") == 0,
+                f"rc={proc_pos02.returncode} pass={rep_pos02.get('pass')}",
+            )
+
+            # PE_POS03: Eco 6.80 W WITH non-empty spike1_contingency_root_cause -> PASS
+            eco68_recs, eco68_meta = vps._make_synthetic_unplugged_capture(5, 20, watts=6.80, skin_c=36.0, dt_p99_ms=16.9)
+            eco68_p = _wjsonl("pe_eco68.jsonl", eco68_recs)
+            eco68_meta_p = _wje("pe_eco68_meta.json", eco68_meta)
+            out_pos03 = d / "pe_pos03.json"
+            proc_pos03 = subprocess.run(
+                [
+                    sys.executable, str(POWER_SOP_VALIDATOR),
+                    "--gates", str(REAL_GATES),
+                    "--input", str(eco68_p), "--mode", "eco", "--meta", str(eco68_meta_p),
+                    "--spike1-contingency-root-cause", "SM8850P 3040x1904 DDIC baseline floor +0.35W verified",
+                    "--json-out", str(out_pos03),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            rep_pos03 = json.loads(out_pos03.read_text(encoding="utf-8")) if out_pos03.is_file() else {}
+            rec_pos(
+                "PE_POS03_ECO_6P8W_WITH_ROOT_CAUSE",
+                "POWER_E",
+                proc_pos03.returncode == 0
+                and rep_pos03.get("pass") is True
+                and rep_pos03.get("eco_wattage_gate_pass") is True
+                and rep_pos03.get("spike1_contingency_used") is True,
+                f"rc={proc_pos03.returncode} pass={rep_pos03.get('pass')}",
+            )
+
+            # PE_F01: 768B JSONL line truncation / overflow
+            trunc_p = d / "pe_f01_trunc.jsonl"
+            full_ln = json.dumps(eco_recs[6])
+            trunc_p.write_text(json.dumps(eco_recs[5]) + "\n" + full_ln[:767] + "\n", encoding="utf-8")
+            out_f01 = d / "pe_f01.json"
+            proc_f01 = subprocess.run(
+                [
+                    sys.executable, str(POWER_SOP_VALIDATOR),
+                    "--gates", str(REAL_GATES),
+                    "--input", str(trunc_p), "--mode", "eco", "--meta", str(eco_meta_p),
+                    "--json-out", str(out_f01),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            rep_f01 = json.loads(out_f01.read_text(encoding="utf-8")) if out_f01.is_file() else {}
+            rec_fault(
+                "PE_F01_JSONL_768B_TRUNCATION",
+                "POWER_E",
+                proc_f01.returncode != 0
+                and rep_f01.get("pass") is False
+                and any("truncat" in str(e).lower() for e in rep_f01.get("errors", [])),
+                f"rc={proc_f01.returncode} errs={rep_f01.get('errors', [])[:1]}",
+            )
+
+            # PE_F02: Post-BOLT / lifted L_* ARM64 function writing x28 -> audit_android_arm64_elf.sh --phase E
+            f02_caught = False
+            f02_detail = "ndk_clang_missing"
+            if ndk_clang.is_file() and os.access(ndk_clang, os.X_OK):
+                bad_x28_s = d / "bad_x28.s"
+                bad_x28_so = d / "libbad_x28.so"
+                bad_x28_json = d / "pe_f02.json"
+                bad_x28_s.write_text(
+                    ".text\n.global L_00401000\n.type L_00401000, %function\n"
+                    "L_00401000:\n    mov x28, x0\n    ret\n",
+                    encoding="utf-8",
+                )
+                c_f02 = subprocess.run(
+                    [str(ndk_clang), "-shared", "-fuse-ld=lld", "-Wl,--build-id=sha1", str(bad_x28_s), "-o", str(bad_x28_so)],
+                    capture_output=True,
+                    text=True,
+                )
+                if c_f02.returncode == 0 and bad_x28_so.is_file():
+                    p_f02 = subprocess.run(
+                        ["bash", str(ELF_AUDIT_SCRIPT), "--phase", "E", str(bad_x28_so), "--json", str(bad_x28_json)],
+                        capture_output=True,
+                        text=True,
+                    )
+                    r_f02 = json.loads(bad_x28_json.read_text(encoding="utf-8")) if bad_x28_json.is_file() else {}
+                    f02_caught = (
+                        p_f02.returncode != 0
+                        and r_f02.get("pass") is False
+                        and int(r_f02.get("x28_writes_in_lifted", 0)) >= 1
+                    )
+                    f02_detail = f"rc={p_f02.returncode} x28_writes={r_f02.get('x28_writes_in_lifted')}"
+                else:
+                    f02_detail = f"compile_rc={c_f02.returncode} err={c_f02.stderr[:120]}"
+            rec_fault("PE_F02_LIFTED_X28_WRITE_ELF", "ELF_E", f02_caught, f02_detail)
+
+            # PE_F03: Un-BOLTed .so passed to audit_android_arm64_elf.sh --phase E --require-pgo-bolt
+            f03_caught = False
+            f03_detail = "ndk_clang_missing"
+            if ndk_clang.is_file() and os.access(ndk_clang, os.X_OK):
+                clean_s = d / "unbolted.s"
+                clean_so = d / "libunbolted.so"
+                f03_json = d / "pe_f03.json"
+                clean_s.write_text(
+                    ".text\n.global L_00401000\n.type L_00401000, %function\n"
+                    "L_00401000:\n    mov x0, x1\n    ret\n",
+                    encoding="utf-8",
+                )
+                c_f03 = subprocess.run(
+                    [str(ndk_clang), "-shared", "-fuse-ld=lld", "-Wl,--build-id=sha1", str(clean_s), "-o", str(clean_so)],
+                    capture_output=True,
+                    text=True,
+                )
+                if c_f03.returncode == 0 and clean_so.is_file():
+                    p_f03 = subprocess.run(
+                        ["bash", str(ELF_AUDIT_SCRIPT), "--phase", "E", "--require-pgo-bolt", str(clean_so), "--json", str(f03_json)],
+                        capture_output=True,
+                        text=True,
+                    )
+                    r_f03 = json.loads(f03_json.read_text(encoding="utf-8")) if f03_json.is_file() else {}
+                    f03_caught = (
+                        p_f03.returncode != 0
+                        and r_f03.get("pass") is False
+                        and r_f03.get("require_pgo_bolt") is True
+                        and r_f03.get("bolt_applied") is False
+                    )
+                    f03_detail = f"rc={p_f03.returncode} bolt_applied={r_f03.get('bolt_applied')}"
+                else:
+                    f03_detail = f"compile_rc={c_f03.returncode} err={c_f03.stderr[:120]}"
+            rec_fault("PE_F03_UNBOLTED_SO_REQUIRED_BOLT", "ELF_E", f03_caught, f03_detail)
+
+            # PE_F04: build_apk.sh with GTA4_REQUIRE_BOLT=1 and PGO_MODE=off
+            env_f04 = dict(os.environ)
+            env_f04["GTA4_REQUIRE_BOLT"] = "1"
+            env_f04["PGO_MODE"] = "off"
+            env_f04["GTA4_PGO_MODE"] = "off"
+            p_f04 = subprocess.run(
+                ["bash", str(BUILD_APK_SCRIPT), "--require-bolt", "--pgo-mode", "off"],
+                capture_output=True,
+                text=True,
+                env=env_f04,
+            )
+            f04_out = (p_f04.stdout + "\n" + p_f04.stderr)
+            rec_fault(
+                "PE_F04_BUILD_APK_REQUIRE_BOLT_PGO_OFF",
+                "ELF_E",
+                p_f04.returncode != 0 and "GTA4_PGO_MODE=use" in f04_out,
+                f"rc={p_f04.returncode}",
+            )
+
+            # PE_F05: Eco mean power 6.80 W WITHOUT spike1_contingency_root_cause
+            out_f05 = d / "pe_f05.json"
+            p_f05 = subprocess.run(
+                [
+                    sys.executable, str(POWER_SOP_VALIDATOR),
+                    "--gates", str(REAL_GATES),
+                    "--input", str(eco68_p), "--mode", "eco", "--meta", str(eco68_meta_p),
+                    "--json-out", str(out_f05),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            r_f05 = json.loads(out_f05.read_text(encoding="utf-8")) if out_f05.is_file() else {}
+            rec_fault(
+                "PE_F05_ECO_6P8W_NO_ROOT_CAUSE",
+                "POWER_E",
+                p_f05.returncode != 0
+                and r_f05.get("pass") is False
+                and r_f05.get("eco_wattage_gate_pass") is False,
+                f"rc={p_f05.returncode} eco_gate={r_f05.get('eco_wattage_gate_pass')}",
+            )
+
+            # PE_F06: delta_charge_uah <= 0
+            f06_recs, f06_meta = vps._make_synthetic_unplugged_capture(5, 20, watts=5.85)
+            for r in f06_recs:
+                r["charge_uah"] = 5_200_000
+            f06_p = _wjsonl("pe_f06.jsonl", f06_recs)
+            f06_meta_p = _wje("pe_f06_meta.json", f06_meta)
+            out_f06 = d / "pe_f06.json"
+            p_f06 = subprocess.run(
+                [
+                    sys.executable, str(POWER_SOP_VALIDATOR),
+                    "--gates", str(REAL_GATES),
+                    "--input", str(f06_p), "--mode", "eco", "--meta", str(f06_meta_p),
+                    "--json-out", str(out_f06),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            r_f06 = json.loads(out_f06.read_text(encoding="utf-8")) if out_f06.is_file() else {}
+            rec_fault(
+                "PE_F06_DELTA_CHARGE_UAH_LE_0",
+                "POWER_E",
+                p_f06.returncode != 0
+                and r_f06.get("pass") is False
+                and any("delta_charge_uah" in str(e) for e in r_f06.get("errors", [])),
+                f"rc={p_f06.returncode}",
+            )
+
+            # PE_F07: charge_uah == -2147483648 (Int.MIN_VALUE) rejected by BOTH validators
+            f07_recs, f07_meta = vps._make_synthetic_unplugged_capture(5, 20, watts=5.85)
+            f07_recs[10]["charge_uah"] = vps.INT32_MIN_SENTINEL
+            f07_p = _wjsonl("pe_f07.jsonl", f07_recs)
+            f07_meta_p = _wje("pe_f07_meta.json", f07_meta)
+            out_f07_sop = d / "pe_f07_sop.json"
+            p_f07_sop = subprocess.run(
+                [
+                    sys.executable, str(POWER_SOP_VALIDATOR),
+                    "--gates", str(REAL_GATES),
+                    "--input", str(f07_p), "--mode", "eco", "--meta", str(f07_meta_p),
+                    "--json-out", str(out_f07_sop),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            p_f07_sch = subprocess.run(
+                [
+                    sys.executable, str(TELEM_SCHEMA_VALIDATOR),
+                    "--gates", str(REAL_GATES),
+                    "--input", str(f07_p), "--mode", "phaseE_eco",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            rec_fault(
+                "PE_F07_CHARGE_UAH_INT_MIN_VALUE",
+                "POWER_E",
+                p_f07_sop.returncode != 0 and p_f07_sch.returncode != 0,
+                f"sop_rc={p_f07_sop.returncode} sch_rc={p_f07_sch.returncode}",
+            )
+
+            # PE_F08: coulomb_delta_pct >= 10.0%
+            f08_recs, f08_meta = vps._make_synthetic_unplugged_capture(5, 20, watts=5.85, coulomb_scale=1.14)
+            f08_p = _wjsonl("pe_f08.jsonl", f08_recs)
+            f08_meta_p = _wje("pe_f08_meta.json", f08_meta)
+            out_f08 = d / "pe_f08.json"
+            p_f08 = subprocess.run(
+                [
+                    sys.executable, str(POWER_SOP_VALIDATOR),
+                    "--gates", str(REAL_GATES),
+                    "--input", str(f08_p), "--mode", "eco", "--meta", str(f08_meta_p),
+                    "--json-out", str(out_f08),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            r_f08 = json.loads(out_f08.read_text(encoding="utf-8")) if out_f08.is_file() else {}
+            rec_fault(
+                "PE_F08_COULOMB_DELTA_GE_10PCT",
+                "POWER_E",
+                p_f08.returncode != 0
+                and r_f08.get("pass") is False
+                and float(r_f08.get("coulomb_delta_pct", 0.0)) >= 10.0,
+                f"rc={p_f08.returncode} delta_pct={r_f08.get('coulomb_delta_pct')}",
+            )
+
+            # PE_F09: Unprotected loadPrefs .edit() in sandboxed MainActivity.kt copy
+            main_kt_e = (REPO_ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "gta4recomp" / "MainActivity.kt").read_text(encoding="utf-8")
+            lp_guard_old = "if (userdataProfile == UserDataVault.PROFILE_PLAYER) {\n                    p.edit()"
+            lp_guard_new = "if (true) {\n                    p.edit()"
+            mut_main_f09 = main_kt_e.replace(lp_guard_old, lp_guard_new, 1)
+            qa_ro_ok, qa_ro_det = amb.audit_qa_ro(mut_main_f09)
+            unguarded_cnt = int(qa_ro_det.get("unguarded_edit_calls", 0))
+            unguarded_fns = [e.get("function") for e in qa_ro_det.get("unguarded_edit_details", [])]
+            rec_fault(
+                "PE_F09_LOADPREFS_UNGUARDED_EDIT",
+                "UI_E",
+                (mut_main_f09 != main_kt_e)
+                and (not qa_ro_ok)
+                and unguarded_cnt >= 1
+                and "loadPrefs" in unguarded_fns,
+                f"qa_ro_ok={qa_ro_ok} unguarded={unguarded_cnt} fns={unguarded_fns}",
+            )
+
+            # PE_F10 & PE_F11: Real phaseE_va_manifest.json + rage_fixes.{h,cpp} + gta4_lifted_table.c
+            pe_manifest = json.loads(REAL_PHASE_E_MANIFEST.read_text(encoding="utf-8"))
+            aot_orig_vas_e, lifted_map_e, _ = lpv.parse_lifted_table(REPO_ROOT / "generated" / "chunks" / "gta4_lifted_table.c")
+            rf_h_e = (REPO_ROOT / "runtime" / "rage_fixes" / "rage_fixes.h").read_text(encoding="utf-8")
+            rf_cpp_e = (REPO_ROOT / "runtime" / "rage_fixes" / "rage_fixes.cpp").read_text(encoding="utf-8")
+            e11_data = json.loads((REPO_ROOT / "docs" / "phases" / "evidence" / "phaseE" / "e11.json").read_text(encoding="utf-8"))
+            clean_metrics_e = dict(e11_data["host_unit_test"]["metrics"])
+            clean_stdout_e = str(e11_data["host_unit_test"]["stdout"])
+
+            # Sanity check baseline passes before mutating
+            base_hp_gates = ahp.evaluate_static_and_manifest_contracts(
+                pe_manifest, pe_manifest, aot_orig_vas_e, lifted_map_e,
+                rf_h_e, rf_cpp_e, clean_metrics_e, clean_stdout_e, True, True,
+            )
+
+            # PE_F10: Phase E VA manifest overlapping one of 120 _orig AND one of 18 baseline hooks
+            bad_mf_orig = copy.deepcopy(pe_manifest)
+            bad_mf_orig["phaseE_hook_table"]["hooks"][0]["va"] = "0x00D9BA60"
+            g_f10_orig = ahp.evaluate_static_and_manifest_contracts(
+                bad_mf_orig, pe_manifest, aot_orig_vas_e, lifted_map_e,
+                rf_h_e, rf_cpp_e, clean_metrics_e, clean_stdout_e, True, True,
+            )
+            bad_mf_base = copy.deepcopy(pe_manifest)
+            bad_mf_base["phaseE_hook_table"]["hooks"][0]["va"] = "0x01528490"
+            g_f10_base = ahp.evaluate_static_and_manifest_contracts(
+                bad_mf_base, pe_manifest, aot_orig_vas_e, lifted_map_e,
+                rf_h_e, rf_cpp_e, clean_metrics_e, clean_stdout_e, True, True,
+            )
+            rec_fault(
+                "PE_F10_PHASEE_VA_MANIFEST_OVERLAP",
+                "PHYS_E",
+                all(base_hp_gates.values()) and (not g_f10_orig["0ovlp"]) and (not g_f10_base["0ovlp"]),
+                f"base_ok={all(base_hp_gates.values())} orig_ovlp={g_f10_orig['0ovlp']} base_hook_ovlp={g_f10_base['0ovlp']}",
+            )
+
+            # PE_F11: High-FPS 60v90Hz physics drift >= 3.0%
+            bad_metrics_f11 = dict(clean_metrics_e)
+            bad_metrics_f11["cheli_flight_vz_drift_pct"] = 3.25
+            bad_metrics_f11["max_60_90_drift_pct"] = 3.25
+            g_f11 = ahp.evaluate_static_and_manifest_contracts(
+                pe_manifest, pe_manifest, aot_orig_vas_e, lifted_map_e,
+                rf_h_e, rf_cpp_e, bad_metrics_f11, clean_stdout_e, True, True,
+            )
+            rec_fault(
+                "PE_F11_HIGHFPS_DRIFT_GE_3PCT",
+                "PHYS_E",
+                all(base_hp_gates.values()) and (not g_f11["lt3"]),
+                f"lt3={g_f11['lt3']}",
+            )
+
+            # PE_F12: g_dt_ring_mtx nested inside swapchain_mtx AND cutscene latching gov_out.stepdown_to_60hz
+            be_src_e = (REPO_ROOT / "runtime" / "d3d9_bridge" / "vulkan_adreno_backend.h").read_text(encoding="utf-8")
+            ops_src_e = (REPO_ROOT / "runtime" / "d3d9_bridge" / "vulkan_adreno_ops.cpp").read_text(encoding="utf-8")
+            mut_ops_lk = ops_src_e.replace(
+                "std::lock_guard<std::mutex> slk(g_ctx.swapchain_mtx);\n        const bool rate_dirty =",
+                "std::lock_guard<std::mutex> slk(g_ctx.swapchain_mtx);\n        std::lock_guard<std::mutex> bad_dtlk(g_dt_ring_mtx);\n        const bool rate_dirty =",
+                1,
+            )
+            lk_mut_ok, _ = adt.eval_leaf_lk_static(be_src_e, mut_ops_lk)
+            mut_ops_latch = ops_src_e.replace(
+                "is_cutscene ? std::min(eff_cap, 60u) : eff_cap",
+                "is_cutscene ? (gov_out.stepdown_to_60hz = true, std::min(eff_cap, 60u)) : eff_cap",
+                1,
+            )
+            if mut_ops_latch == ops_src_e:
+                mut_ops_latch = ops_src_e + "\nstatic void _fi_bad_latch() { gov_out.stepdown_to_60hz = true; }\n"
+            cut_mut_ok, _ = adt.eval_cut_post_static(be_src_e, mut_ops_latch)
+            rec_fault(
+                "PE_F12_DT_RING_LOCK_NEST_AND_CUTSCENE_LATCH",
+                "DISP_E",
+                (mut_ops_lk != ops_src_e) and (not lk_mut_ok) and (not cut_mut_ok),
+                f"lk_mut_ok={lk_mut_ok} cut_mut_ok={cut_mut_ok}",
+            )
+
+            # PE_F13: Wireless --mode eco passed to tools/android/y700_power_sop_capture.sh
+            p_f13 = subprocess.run(
+                ["bash", str(POWER_SOP_CAPTURE_SCRIPT), "--mode", "eco", "--out", str(d / "f13.jsonl")],
+                capture_output=True,
+                text=True,
+            )
+            rec_fault(
+                "PE_F13_CAPTURE_WIRELESS_MODE_ECO",
+                "POWER_E",
+                p_f13.returncode != 0 and "nowifi" in (p_f13.stdout + p_f13.stderr).lower(),
+                f"rc={p_f13.returncode}",
+            )
+
+            # PE_F14: unplugged_during_bypass == 1 OR bypass_lost_during_capture == 1 in Bypass Turbo capture
+            f14a_recs = vps._make_synthetic_turbo_capture(20)
+            f14a_recs[5]["unplugged_during_bypass"] = 1
+            f14a_recs[5]["plugged"] = 0
+            f14a_p = _wjsonl("pe_f14a.jsonl", f14a_recs)
+            p_f14a_sop = subprocess.run(
+                [sys.executable, str(POWER_SOP_VALIDATOR), "--gates", str(REAL_GATES), "--input", str(f14a_p), "--mode", "bypass_turbo"],
+                capture_output=True,
+                text=True,
+            )
+            p_f14a_sch = subprocess.run(
+                [sys.executable, str(TELEM_SCHEMA_VALIDATOR), "--gates", str(REAL_GATES), "--input", str(f14a_p), "--mode", "bypass_turbo"],
+                capture_output=True,
+                text=True,
+            )
+            f14b_recs = vps._make_synthetic_turbo_capture(20)
+            f14b_recs[7]["bypass_lost_during_capture"] = 1
+            f14b_recs[7]["power_class"] = "PLUGGED_SUPPLEMENTAL_DRAIN"
+            f14b_p = _wjsonl("pe_f14b.jsonl", f14b_recs)
+            p_f14b_sop = subprocess.run(
+                [sys.executable, str(POWER_SOP_VALIDATOR), "--gates", str(REAL_GATES), "--input", str(f14b_p), "--mode", "bypass_turbo"],
+                capture_output=True,
+                text=True,
+            )
+            p_f14b_sch = subprocess.run(
+                [sys.executable, str(TELEM_SCHEMA_VALIDATOR), "--gates", str(REAL_GATES), "--input", str(f14b_p), "--mode", "bypass_turbo"],
+                capture_output=True,
+                text=True,
+            )
+            rec_fault(
+                "PE_F14_BYPASS_UNPLUG_OR_LOST",
+                "POWER_E",
+                p_f14a_sop.returncode != 0 and p_f14a_sch.returncode != 0 and p_f14b_sop.returncode != 0 and p_f14b_sch.returncode != 0,
+                f"unplug=({p_f14a_sop.returncode},{p_f14a_sch.returncode}) lost=({p_f14b_sop.returncode},{p_f14b_sch.returncode})",
+            )
+
+            # PE_F15: Phase E APK version_code == 5 (stale Phase D versionCode under --phase E)
+            rc_f15, data_f15 = _run_l1e("pe_f15_vc5", {**base_apk_e, "version_code": 5})
+            rec_fault(
+                "PE_F15_APK_VERSION_CODE_5_STALE",
+                "L1_E",
+                rc_f15 != 0 and bool(data_f15 and data_f15["l1"]["status"] == "FAIL"),
+                f"rc={rc_f15}",
+            )
+
+            # PE_F16: IC ABI slot mismatch (dispatch.c compiled with 8192u linked against consumer TU with 16384u)
+            f16_caught = False
+            f16_detail = "ndk_clang_missing"
+            if ndk_clang.is_file() and os.access(ndk_clang, os.X_OK):
+                cons_c = d / "ic_consumer.c"
+                cons_c.write_text(
+                    '#include "runtime/core/dispatch.h"\n'
+                    "uint32_t _fi_ic_probe(void) { return gta4_dispatch_get_ic_slots(); }\n",
+                    encoding="utf-8",
+                )
+                disp_8k_o = d / "dispatch_8k.o"
+                disp_16k_o = d / "dispatch_16k.o"
+                mem_o = d / "mem_ic.o"
+                cons_16k_o = d / "cons_16k.o"
+                so_ok = d / "libic_ok.so"
+                so_bad = d / "libic_bad.so"
+                inc_flags = [f"-I{REPO_ROOT}", f"-I{REPO_ROOT / 'runtime'}", f"-I{REPO_ROOT / 'runtime' / 'core'}"]
+                ndk_c_flags = ["-std=c11", "-O1", "-fPIC", "-ffixed-x28", "-march=armv8.2-a+nosve", *inc_flags]
+                c_m = subprocess.run([str(ndk_clang), *ndk_c_flags, "-c", str(REPO_ROOT / "runtime" / "core" / "mem.c"), "-o", str(mem_o)], capture_output=True, text=True)
+                c_d8 = subprocess.run([str(ndk_clang), *ndk_c_flags, "-DGTA4_CPU_IC_SIZE=8192u", "-c", str(REPO_ROOT / "runtime" / "core" / "dispatch.c"), "-o", str(disp_8k_o)], capture_output=True, text=True)
+                c_d16 = subprocess.run([str(ndk_clang), *ndk_c_flags, "-DGTA4_CPU_IC_SIZE=16384u", "-c", str(REPO_ROOT / "runtime" / "core" / "dispatch.c"), "-o", str(disp_16k_o)], capture_output=True, text=True)
+                c_u16 = subprocess.run([str(ndk_clang), *ndk_c_flags, "-DGTA4_CPU_IC_SIZE=16384u", "-DGTA4_REQUIRE_IC_ABI_SENTINEL=1", "-c", str(cons_c), "-o", str(cons_16k_o)], capture_output=True, text=True)
+                l_ok = subprocess.run([str(ndk_clang), "-shared", "-fuse-ld=lld", "-Wl,--gc-sections", str(disp_16k_o), str(mem_o), str(cons_16k_o), "-o", str(so_ok)], capture_output=True, text=True)
+                l_bad = subprocess.run([str(ndk_clang), "-shared", "-fuse-ld=lld", "-Wl,--gc-sections", str(disp_8k_o), str(mem_o), str(cons_16k_o), "-o", str(so_bad)], capture_output=True, text=True)
+                l_bad_out = l_bad.stderr + "\n" + l_bad.stdout
+                f16_caught = (
+                    c_m.returncode == 0
+                    and c_d8.returncode == 0
+                    and c_d16.returncode == 0
+                    and c_u16.returncode == 0
+                    and l_ok.returncode == 0
+                    and l_bad.returncode != 0
+                    and "gta4_abi_ic_slots_16384" in l_bad_out
+                )
+                f16_detail = f"ok_rc={l_ok.returncode} bad_rc={l_bad.returncode}"
+            rec_fault("PE_F16_IC_ABI_SLOT_MISMATCH_LINK", "IC_E", f16_caught, f16_detail)
+
+    min_faults = 75 if phase_norm == "E" else (60 if phase_norm == "D" else (42 if phase_norm == "C" else 34))
+    min_pos = 12 if phase_norm == "E" else (10 if phase_norm == "D" else (8 if phase_norm == "C" else 7))
     caught = sum(1 for f in faults if f["caught"])
     pos_passed = sum(1 for p in positives if p["pass"])
     all_caught = (caught == len(faults)) and (len(faults) >= min_faults)
@@ -1261,9 +1859,9 @@ def run_suite(phase: str = "D") -> Dict[str, Any]:
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run phase-aware fault-injection gate suite (B:>=34/7, C:>=42/8, D:>=60/10)"
+        description="Run phase-aware fault-injection gate suite (B:>=34/7, C:>=42/8, D:>=60/10, E:>=75/12)"
     )
-    parser.add_argument("--phase", default="D", choices=("B", "C", "D"))
+    parser.add_argument("--phase", default="D", choices=("B", "C", "D", "E"))
     parser.add_argument("--json", dest="json_out", type=pathlib.Path)
     args = parser.parse_args(argv)
 

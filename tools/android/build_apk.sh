@@ -608,7 +608,9 @@ cp -f "$LIBCPP_SHARED"                         "$ABI_DIR/"
 has_bolt_elf_marker() {
     local cand="$1"
     [[ -s "$cand" ]] || return 1
-    "$READELF_BIN" -S "$cand" 2>/dev/null | grep -Eq '\.(note\.bolt_info|bolt\.org\.(text|eh_frame))'
+    local shdrs
+    shdrs="$("$READELF_BIN" -S "$cand" 2>/dev/null)" || return 1
+    printf '%s\n' "$shdrs" | grep -Eq '\.(note\.bolt_info|bolt\.org\.(text|eh_frame))'
 }
 
 validate_bolt_so() {

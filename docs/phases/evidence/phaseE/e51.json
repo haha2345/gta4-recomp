@@ -1,0 +1,219 @@
+{
+  "schema_version": "2.1.0",
+  "phase": "E",
+  "milestone": "ME.5.1",
+  "decisions": [
+    "D-E1",
+    "D-E6"
+  ],
+  "generated_utc": "2026-12-29T03:35:04Z",
+  "elapsed_ms": 600570,
+  "pass": true,
+  "version_code": 6,
+  "version_name": "2.1-phaseE-pgo-bolt-90hz-sop",
+  "bolt_applied": true,
+  "sve": 0,
+  "mops": 0,
+  "cssc": 0,
+  "gates": [
+    "icj",
+    "a2l",
+    "x28_0",
+    "rwe0",
+    "h18e",
+    "crt"
+  ],
+  "selected_ic_slots": 16384,
+  "winner_tag": "ic256k",
+  "ic_slots_sentinel": "gta4_abi_ic_slots_16384",
+  "profdata": {
+    "path": "build/pgo/gta4_y700_full.profdata",
+    "bytes": 9098256,
+    "sha256": "12161b26fe888be39779c7ad86e2e0a255ab242cae151d7499abbcc50bb5a48e"
+  },
+  "bolt": {
+    "bolt_applied_prod": true,
+    "bolt_applied_vvl": true,
+    "bolt_pass_used": "pass1_split",
+    "bolt_sections_found": [
+      ".bolt.org.eh_frame",
+      ".bolt.org.eh_frame_hdr",
+      ".bolt.org.gcc_except_table",
+      ".bolt.org.text",
+      ".note.bolt_info",
+      ".text.cold"
+    ],
+    "bolt_note_version": "BOLT revision: 97a699bf4812a18fb657c2779f5296a4ab2694d2, command line: /Users/mysterio/Library/Android/sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-bolt /tmp/gta4_phaseE_bolt/bolt_prod_ic16384/cmake_arm64/libgta4recomp.so -o /tmp/gta4_phaseE_bolt/bolt_prod_ic16384/libgta4recomp.so.bolt --no-threads --lite=1 --skip-funcs=.*\\.cold\\..*,__CortexA53843419_.*,ff_tx_fft_.* --data=/tmp/gta4_phaseE_bolt/bolt_prod_ic16384/gta4_y700.fdata --reorder-blocks=ext-tsp --reorder-functions=cdsort --split-functions --split-all-cold --icf=1 --no-huge-pages --align-text=16384 --use-gnu-stack",
+    "bolt_hot_start": "0x06ab0000",
+    "bolt_hot_end": "0x06d6ea18",
+    "fdata_edges": 32158,
+    "fdata_bytes": 1620163,
+    "bolt_info_lines": [
+      "BOLT-INFO: BOLT version: 97a699bf4812a18fb657c2779f5296a4ab2694d2",
+      "BOLT-INFO: 6006 out of 195760 functions in the binary (3.1%) have non-empty execution profile",
+      "BOLT-INFO: ICF folded 2 out of 196178 functions in 3 passes. 0 functions had jump tables.",
+      "BOLT-INFO: basic block reordering modified layout of 1807 functions (30.09% of profiled, 0.92% of total)",
+      "BOLT-INFO: 17 Functions were reordered by LoopInversionPass",
+      "BOLT-INFO: setting __hot_start to 0x6ab0000",
+      "BOLT-INFO: setting __hot_end to 0x6d6ea18",
+      "BOLT-INFO: patched build-id (flipped last bit)"
+    ]
+  },
+  "post_bolt_audit": {
+    "build_id": "e898dddf0938eb908dc62c7d3bc6d4dd2963dbfe",
+    "symbols_build_id": "e898dddf0938eb908dc62c7d3bc6d4dd2963dbfe",
+    "vvl_build_id": "e898dddf0938eb908dc62c7d3bc6d4dd2963dbfe",
+    "build_id_match": true,
+    "vvl_same_build_id": true,
+    "stripped_so_sha256_identical": true,
+    "lifted_functions_audited": 57520,
+    "x28_writes_in_lifted": 0,
+    "rwe_segments_prod": 0,
+    "rwe_segments_vvl": 0,
+    "aot_orig_count": 120,
+    "has_L_012AC1E0_orig": true,
+    "crt_runtime_overrides": 5,
+    "rage_fixes_hooks": 18,
+    "phaseE_hooks_count": 8,
+    "phaseE_hook_symbols": [
+      "override_phaseE_CAutomobile_ProcessPhysics",
+      "override_phaseE_CBoat_ProcessPhysics",
+      "override_phaseE_CHeli_ProcessFlyingCarStuff",
+      "override_phaseE_CTaskComplexDie_CreateFirstSubTask",
+      "override_phaseE_CTaskComplexDie_CreateNextSubTask",
+      "override_phaseE_CTimer_Update",
+      "override_phaseE_fragInstNMGta_PreSimUpdate",
+      "override_phaseE_fragInstNMGta_SwitchToNM"
+    ],
+    "pgo_profile_hooks_count": 0,
+    "bionic_collisions": 0,
+    "unresolved_weak_L_syms": 0,
+    "insn_count": 11756586,
+    "apk_cert_sha256": "53e2431b37f1f685e508a9efc50e7d985eb962c1c323bb5e125e5956f7c182da",
+    "same_signing_cert": true
+  },
+  "symmap": {
+    "path": "docs/phases/evidence/phaseE/e51_symmap.txt",
+    "bytes": 4679,
+    "sha256": "6f4eaa8e564ca46f9d41525fa1a9b7488f971937e2d506c656c8690955ec8b30",
+    "line_count": 42,
+    "targeted_count": 26,
+    "resolved_count": 26,
+    "unresolved_count": 0,
+    "bolt_hot_symbols_resolved": 7,
+    "category_counts": {
+      "lifted": 8,
+      "phaseE_hook": 8,
+      "jni_bridge": 5,
+      "vulkan_adreno_ops": 5
+    }
+  },
+  "apks": {
+    "y700Prod": {
+      "apk_path": "build/android_arm64/gta4-recomp-y700.apk",
+      "apk_bytes": 41354344,
+      "apk_sha256": "43c90e87e60fefd5a10fa90e4dccac3607a088b94320156995f8263403475425",
+      "stripped_so_bytes": 62751320,
+      "stripped_so_sha256": "40a0ad73543283f05f32a57eb992be8ddb52e2db424c18cede0b0479e28a8a18",
+      "symbols_path": "build/android_arm64/symbols/libgta4recomp.so",
+      "symbols_bytes": 78104368,
+      "symbols_sha256": "20a0c1094c2558cb207ffaf7ca4733781a7e0713a3163eb7e8d69af2b3eeaaa4",
+      "version_code": 6,
+      "version_name": "2.1-phaseE-pgo-bolt-90hz-sop",
+      "debuggable": false,
+      "has_vvl_so": false,
+      "bolt_applied": true,
+      "build_id": "e898dddf0938eb908dc62c7d3bc6d4dd2963dbfe",
+      "cert_sha256": "53e2431b37f1f685e508a9efc50e7d985eb962c1c323bb5e125e5956f7c182da",
+      "sve": 0,
+      "mops": 0,
+      "cssc": 0,
+      "rwe_segments": 0,
+      "work_dir": "/tmp/gta4_phaseE_bolt/bolt_prod_ic16384"
+    },
+    "y700VvlAudit": {
+      "apk_path": "build/android_arm64/gta4-recomp-y700-vvl-audit.apk",
+      "apk_bytes": 48592068,
+      "apk_sha256": "d31ab8f52d7b472509f8df5c443488766397080fecc6a6122190f2b6191b69b1",
+      "stripped_so_bytes": 62751320,
+      "stripped_so_sha256": "40a0ad73543283f05f32a57eb992be8ddb52e2db424c18cede0b0479e28a8a18",
+      "symbols_path": "build/android_arm64/symbols/libgta4recomp.so",
+      "version_code": 6,
+      "version_name": "2.1-phaseE-pgo-bolt-90hz-sop",
+      "debuggable": true,
+      "has_vvl_so": true,
+      "vvl_layer_isa_clean": true,
+      "bolt_applied": true,
+      "build_id": "e898dddf0938eb908dc62c7d3bc6d4dd2963dbfe",
+      "cert_sha256": "53e2431b37f1f685e508a9efc50e7d985eb962c1c323bb5e125e5956f7c182da",
+      "sve": 0,
+      "mops": 0,
+      "cssc": 0,
+      "rwe_segments": 0,
+      "work_dir": "/tmp/gta4_phaseE_bolt/bolt_vvl_ic16384"
+    }
+  },
+  "cleanroom": {
+    "audit_rc": 0,
+    "passed": true,
+    "cleanroom_violations": 0,
+    "stray_data_or_bin_files": [],
+    "nested_apk_files": []
+  },
+  "gate_details": {
+    "icj": {
+      "pass": true,
+      "ic_decision_valid": true,
+      "selected_ic_slots": 16384,
+      "cmake_ic_wired": true,
+      "cmake_pgo_use_wired": true,
+      "cmake_bolt_on_wired": true,
+      "elf_ic_slots": 16384,
+      "elf_ic_sentinel": "gta4_abi_ic_slots_16384",
+      "pgo_profile_hooks_count": 0
+    },
+    "a2l": {
+      "pass": true,
+      "resolved_count": 26,
+      "unresolved_count": 0,
+      "category_counts": {
+        "lifted": 8,
+        "phaseE_hook": 8,
+        "jni_bridge": 5,
+        "vulkan_adreno_ops": 5
+      }
+    },
+    "x28_0": {
+      "pass": true,
+      "both_bolt_applied": true,
+      "prod_isa_clean": true,
+      "vvl_isa_clean": true,
+      "lifted_functions_audited": 57520,
+      "x28_writes_in_lifted": 0
+    },
+    "rwe0": {
+      "pass": true,
+      "prod_rwe_segments": 0,
+      "vvl_rwe_segments": 0
+    },
+    "h18e": {
+      "pass": true,
+      "aot_orig_count": 120,
+      "crt_runtime_overrides": 5,
+      "rage_fixes_hooks": 18,
+      "phaseE_hooks_count": 8,
+      "bionic_collisions": 0,
+      "unresolved_weak_L_syms": 0
+    },
+    "crt": {
+      "pass": true,
+      "same_signing_cert": true,
+      "apk_cert_sha256": "53e2431b37f1f685e508a9efc50e7d985eb962c1c323bb5e125e5956f7c182da",
+      "build_id_match": true,
+      "vvl_same_build_id": true,
+      "stripped_so_sha256_identical": true,
+      "apks_flat_allowed": true,
+      "cleanroom_ok": true
+    }
+  }
+}
