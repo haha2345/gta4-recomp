@@ -6134,6 +6134,34 @@ static VkSurfObj *resolve_effective_rt0() {
 
 static void ensure_ui_ds_ready_for_extent(VkExtent2D ext, bool arm_clear);
 
+static VkExtent2D get_sc_phys_extent() {
+    if (g_ctx.sc.physical_extent.width > 0u && g_ctx.sc.physical_extent.height > 0u) {
+        return g_ctx.sc.physical_extent;
+    }
+    return g_ctx.sc.extent;
+}
+
+static void rotate_logical_rect_to_phys(int32_t l, int32_t t, int32_t r, int32_t b,
+                                        uint32_t lw, uint32_t lh, uint32_t pw, uint32_t ph,
+                                        uint8_t rot,
+                                        int32_t &ol, int32_t &ot, int32_t &orr, int32_t &ob) {
+    const int32_t ilw = static_cast<int32_t>(lw), ilh = static_cast<int32_t>(lh);
+    const int32_t ipw = static_cast<int32_t>(pw), iph = static_cast<int32_t>(ph);
+    if (rot == 1u) {        /* ROTATE_90:  (px, py) = (H_l - ly, lx) */
+        ol = std::clamp(ilh - b, 0, ipw); orr = std::clamp(ilh - t, ol, ipw);
+        ot = std::clamp(l, 0, iph);       ob  = std::clamp(r, ot, iph);
+    } else if (rot == 2u) { /* ROTATE_180: (px, py) = (W_l - lx, H_l - ly) */
+        ol = std::clamp(ilw - r, 0, ipw); orr = std::clamp(ilw - l, ol, ipw);
+        ot = std::clamp(ilh - b, 0, iph); ob  = std::clamp(ilh - t, ot, iph);
+    } else if (rot == 3u) { /* ROTATE_270: (px, py) = (ly, W_l - lx) */
+        ol = std::clamp(t, 0, ipw);       orr = std::clamp(b, ol, ipw);
+        ot = std::clamp(ilw - r, 0, iph); ob  = std::clamp(ilw - l, ot, iph);
+    } else {
+        ol = std::clamp(l, 0, ipw); orr = std::clamp(r, ol, ipw);
+        ot = std::clamp(t, 0, iph); ob  = std::clamp(b, ot, iph);
+    }
+}
+
 static VkSurfObj *resolve_effective_ds(bool force_ui_ds = false) {
     if (g_ui_phase && g_rt_va[0] == g_bb_va) {
         if (!force_ui_ds && !g_rs[RS_ZENABLE] && !g_rs[RS_STENCILENABLE]) {
@@ -6142,8 +6170,9 @@ static VkSurfObj *resolve_effective_ds(bool force_ui_ds = false) {
         VkSurfObj *ds = (g_cur_ds_va == g_ds_va && g_ds_va != 0u)
             ? lookup_as<VkSurfObj>(g_ds_va)
             : lookup_as<VkSurfObj>(g_cur_ds_va);
-        const uint32_t tw = g_ctx.sc.extent.width  ? g_ctx.sc.extent.width  : g_native_w;
-        const uint32_t th = g_ctx.sc.extent.height ? g_ctx.sc.extent.height : g_native_h;
+        const VkExtent2D pe = get_sc_phys_extent();
+        const uint32_t tw = pe.width  ? pe.width  : g_native_w;
+        const uint32_t th = pe.height ? pe.height : g_native_h;
         if (ds && ds->width == tw && ds->height == th) return ds;
         VkSurfObj *nds = g_ds_va ? lookup_as<VkSurfObj>(g_ds_va) : nullptr;
         if (nds && (nds->width != tw || nds->height != th)) {
@@ -6353,8 +6382,9 @@ static bool begin_render_pass_for_current(bool clear_c = false, uint32_t clear_r
             rt_fmts[i]  = g_ctx.sc.format;
             rt_lps[i]   = &g_sc_img_layout[g_sc_img_idx & 7u];
             rt_is_sc[i] = true;
-            if (pass_w == 0u) { pass_w = g_ctx.sc.extent.width; pass_h = g_ctx.sc.extent.height; }
-            else { pass_w = std::min(pass_w, g_ctx.sc.extent.width); pass_h = std::min(pass_h, g_ctx.sc.extent.height); }
+            const VkExtent2D pe = get_sc_phys_extent();
+            if (pass_w == 0u) { pass_w = pe.width; pass_h = pe.height; }
+            else { pass_w = std::min(pass_w, pe.width); pass_h = std::min(pass_h, pe.height); }
         } else {
             VkImageLayout *lp = nullptr;
             VkImage img = get_surf_image(s, &lp);
@@ -6753,9 +6783,11 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
     auto draw_fs_pass = [&](uint64_t ps_hash, VkShaderModule ps_mod,
                             uint32_t rt_cnt, const VkFormat *rt_fmts,
                             const float *ubo_floats, size_t ubo_bytes,
-                            const Set1Key &sk, VkExtent2D ext) -> VkPipeline {
+                            const Set1Key &sk, VkExtent2D ext,
+                            uint8_t rot = 0u) -> VkPipeline {
+        const uint8_t r = rot & 3u;
         VkAdrenoPsoJob job{};
-        job.key.vs_hash = 0xB1000001u;
+        job.key.vs_hash = r ? (0xB1000001u + 0x20u + r) : 0xB1000001u;
         job.key.ps_hash = ps_hash;
         job.key.rt_count = rt_cnt;
         for (uint32_t i = 0u; i < rt_cnt; ++i) {
@@ -6763,7 +6795,7 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
             job.blend_atts[i].colorWriteMask = 0xFu;
         }
         job.key.topology = static_cast<uint32_t>(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-        job.vs_mod = g_ctx.mod_vs_quad;
+        job.vs_mod = g_ctx.mod_vs_quad_rot[r];
         job.ps_mod = ps_mod;
         VkPipeline pipe = g_ctx.get_or_queue_pso(job, true);
         if (!pipe) return VK_NULL_HANDLE;
@@ -6797,6 +6829,8 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
     };
 
     const VkExtent2D sc_ext = g_ctx.sc.extent;
+    const VkExtent2D sc_phys_ext = get_sc_phys_extent();
+    const uint8_t sc_rot = g_ctx.sc.pre_rot_mode & 3u;
     const uint32_t alloc_w = std::max(1u, g_alloc_w);
     const uint32_t alloc_h = std::max(1u, g_alloc_h);
     const uint32_t b3_src_w = g_bb_3d_has_drs_subrect ? g_guest_w : alloc_w;
@@ -6848,8 +6882,8 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
                                         std::memory_order_relaxed);
             if (intz_t && intz_t->srv_view &&
                 ensure_up_img(g_sgsr2_mv_img, mv_w, mv_h, VK_FORMAT_R16G16B16A16_SFLOAT) &&
-                ensure_up_img(g_sgsr2_hist_img[0], sc_ext.width, sc_ext.height, hfmt) &&
-                ensure_up_img(g_sgsr2_hist_img[1], sc_ext.width, sc_ext.height, hfmt)) {
+                ensure_up_img(g_sgsr2_hist_img[0], sc_phys_ext.width, sc_phys_ext.height, hfmt) &&
+                ensure_up_img(g_sgsr2_hist_img[1], sc_phys_ext.width, sc_phys_ext.height, hfmt)) {
                 const uint32_t wr_i = g_sgsr2_ping & 1u;
                 const uint32_t rd_i = wr_i ^ 1u;
                 transition_tex_to_layout(cmd, intz_t, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
@@ -6905,7 +6939,7 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
                     cas[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
                     VkRenderingInfo ri2{};
                     ri2.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-                    ri2.renderArea = {{0, 0}, sc_ext};
+                    ri2.renderArea = {{0, 0}, sc_phys_ext};
                     ri2.layerCount = 1u;
                     ri2.colorAttachmentCount = 2u;
                     ri2.pColorAttachments = cas;
@@ -6917,8 +6951,8 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
                     g_rp_rt_imgs[0] = g_ctx.sc.images[g_sc_img_idx]; g_rp_rt_views[0] = cas[0].imageView; g_rp_rt_fmts[0] = g_ctx.sc.format;
                     g_rp_rt_imgs[1] = g_sgsr2_hist_img[wr_i].image; g_rp_rt_views[1] = cas[1].imageView; g_rp_rt_fmts[1] = hfmt;
                     g_rp_ds_view = VK_NULL_HANDLE; g_rp_ds_fmt = VK_FORMAT_UNDEFINED; g_rp_ds_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-                    g_rp_w = sc_ext.width; g_rp_h = sc_ext.height;
-                    g_rp_ra_w = sc_ext.width; g_rp_ra_h = sc_ext.height;
+                    g_rp_w = sc_phys_ext.width; g_rp_h = sc_phys_ext.height;
+                    g_rp_ra_w = sc_phys_ext.width; g_rp_ra_h = sc_phys_ext.height;
 
                     const float mv_sx = static_cast<float>(b3_src_w) / static_cast<float>(std::max(1u, g_sgsr2_mv_img.w));
                     const float mv_sy = static_cast<float>(b3_src_h) / static_cast<float>(std::max(1u, g_sgsr2_mv_img.h));
@@ -6935,8 +6969,9 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
                     sk2.views[1] = g_sgsr2_mv_img.srv_view;          sk2.samps[1] = g_point_clamp_samp ? g_point_clamp_samp : g_sgsr_samp;
                     sk2.views[2] = g_sgsr2_hist_img[rd_i].srv_view;  sk2.samps[2] = g_sgsr_samp;
                     VkFormat fmts2[2] = {g_ctx.sc.format, hfmt};
-                    last_up_pipe = draw_fs_pass(0xB2000012u, g_ctx.mod_fs_sgsr2_up, 2u, fmts2,
-                                                ubo2, sizeof(ubo2), sk2, sc_ext);
+                    const uint64_t up_psh = sc_rot ? (0xB2000012u + 0x20u + sc_rot) : 0xB2000012u;
+                    last_up_pipe = draw_fs_pass(up_psh, g_ctx.mod_fs_sgsr2_up_rot[sc_rot], 2u, fmts2,
+                                                ubo2, sizeof(ubo2), sk2, sc_phys_ext, sc_rot);
                     end_render_pass(); /* Immediately end 2-MRT pass before 1-RT UI pass (0 VUID-06179!) */
                     mark_ts_up_end();
                     img_barrier(cmd, g_sgsr2_hist_img[wr_i].image, VK_IMAGE_ASPECT_COLOR_BIT,
@@ -6975,12 +7010,12 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
                             g_fsr_easu_img.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                 g_fsr_easu_img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                 begin_simple_1rt_pass(g_ctx.sc.images[g_sc_img_idx], g_ctx.sc.views[g_sc_img_idx],
-                                      g_ctx.sc.format, sc_ext,
+                                      g_ctx.sc.format, sc_phys_ext,
                                       VK_ATTACHMENT_LOAD_OP_DONT_CARE, &g_sc_img_layout[g_sc_img_idx & 7u]);
                 float ru[4] = {1.0f / static_cast<float>(sc_ext.width), 1.0f / static_cast<float>(sc_ext.height), 0.35f, 0.0f};
                 Set1Key sk_r{}; sk_r.views[0] = g_fsr_easu_img.srv_view; sk_r.samps[0] = g_sgsr_samp;
                 VkFormat rf = g_ctx.sc.format;
-                last_up_pipe = draw_fs_pass(0xB200000Au, g_ctx.mod_fs_fsr1_rcas, 1u, &rf, ru, sizeof(ru), sk_r, sc_ext);
+                last_up_pipe = draw_fs_pass(0xB200000Au, g_ctx.mod_fs_fsr1_rcas, 1u, &rf, ru, sizeof(ru), sk_r, sc_phys_ext, sc_rot);
                 upscaled_done = (last_up_pipe != VK_NULL_HANDLE);
                 if (upscaled_done) mark_ts_up_end();
             }
@@ -6992,7 +7027,7 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
         const VkAttachmentLoadOp lop = upscaled_done ? VK_ATTACHMENT_LOAD_OP_LOAD
                                      : (g_bb_3d_touched ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_CLEAR);
         begin_simple_1rt_pass(g_ctx.sc.images[g_sc_img_idx], g_ctx.sc.views[g_sc_img_idx],
-                              g_ctx.sc.format, sc_ext, lop, &g_sc_img_layout[g_sc_img_idx & 7u]);
+                              g_ctx.sc.format, sc_phys_ext, lop, &g_sc_img_layout[g_sc_img_idx & 7u]);
         if (g_bb_3d_touched && !upscaled_done) {
             const bool use_sgsr1 = is_upscale &&
                                    (g_upscaler_mode == GTA4_UPSCALER_SGSR ||
@@ -7010,7 +7045,7 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
                                         1u, &scf,
                                         use_sgsr1 ? p_sgsr1 : p_blit,
                                         use_sgsr1 ? sizeof(p_sgsr1) : sizeof(p_blit),
-                                        sk, sc_ext);
+                                        sk, sc_phys_ext, sc_rot);
             mark_ts_up_end();
         }
     }
@@ -7171,6 +7206,7 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
     gta4_vk_spv_options_t vs_opts{};
     vs_opts.enable_clip_distance = (g_ctx.caps.has_clip_distance && (g_rs[RS_CLIPPLANEENABLE] & 0x3Fu) != 0u) ? 1u : 0u;
     vs_opts.emit_point_size = (prim_type == 1u) ? 1u : 0u;
+    vs_opts.vs_pre_rot = (g_ui_phase && g_rt_va[0] == g_bb_va) ? (g_ctx.sc.pre_rot_mode & 3u) : 0u;
     if (!is_rhw) {
         if (!vs_obj) { ++g_diag_skip_vs; return true; }
         vs_var = get_shader_variant(vs_obj, 0xFFFFFFFFu, 0u, &vs_opts, &vs_vkey);
@@ -7338,6 +7374,13 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
                                        g_seen_postfx ? "draw_post_pfx" :
                                        g_hud_notified ? "draw_hud_notify" :
                                        g_ui_phase_requested ? "draw_ui_req" : "draw_hud_ortho");
+                /* Re-fetch rotated VS variant for the draw that triggered UI transition! */
+                if (!is_rhw && vs_obj && g_ui_phase && g_rt_va[0] == g_bb_va &&
+                    g_ctx.sc.pre_rot_mode != 0u && vs_opts.vs_pre_rot != (g_ctx.sc.pre_rot_mode & 3u)) {
+                    vs_opts.vs_pre_rot = g_ctx.sc.pre_rot_mode & 3u;
+                    vs_var = get_shader_variant(vs_obj, 0xFFFFFFFFu, 0u, &vs_opts, &vs_vkey);
+                    if (!vs_var) { ++g_diag_skip_vs; return true; }
+                }
             }
         }
     }
@@ -8036,10 +8079,14 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
     VkCommandBuffer cmd = g_ctx.frames[g_ctx.cur_frame_idx].cmd_buf;
 
     /* Build PSO Job */
+    const uint8_t cur_sc_rot = (g_ui_phase && g_rt_va[0] == g_bb_va) ? (g_ctx.sc.pre_rot_mode & 3u) : 0u;
     VkAdrenoPsoJob job{};
     job.key.vs_hash = is_rhw
-        ? 0xB1000000u
-        : hash64_mix(vs_obj->hash64, (static_cast<uint64_t>(vs_opts.enable_clip_distance) << 1) | vs_opts.emit_point_size);
+        ? (cur_sc_rot ? (0xB1000000u + 0x10u + cur_sc_rot) : 0xB1000000u)
+        : hash64_mix(vs_obj->hash64,
+                     (static_cast<uint64_t>(vs_opts.enable_clip_distance) << 1) |
+                     vs_opts.emit_point_size |
+                     (static_cast<uint64_t>(vs_opts.vs_pre_rot) << 8));
     if (ps_var) {
         job.key.ps_hash = hash64_mix(ps_obj->hash64, (static_cast<uint64_t>(ps_mask) << 32) | fp32_rt_mask);
         job.key.ps_hash = hash64_mix(job.key.ps_hash, ps_vkey);
@@ -8064,7 +8111,7 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
     for (uint32_t i = 0; i < g_rp_rt_count; ++i) job.key.rt_fmts[i] = static_cast<uint32_t>(g_rp_rt_fmts[i]);
     job.key.ds_fmt = static_cast<uint32_t>(g_rp_ds_fmt);
     job.key.topology = static_cast<uint32_t>(map_topology(prim_type));
-    job.vs_mod = is_rhw ? g_ctx.mod_vs_rhw : vs_var->module;
+    job.vs_mod = is_rhw ? g_ctx.mod_vs_rhw_rot[cur_sc_rot] : vs_var->module;
 
     uint32_t dec3n_mask = 0u;
     uint32_t bound_loc_mask = 0u;
@@ -8248,10 +8295,12 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
     const bool apply_drs_vp = (!g_ui_phase && g_frame_3d_drs_active &&
                                g_rp_w == g_alloc_w && g_rp_h == g_alloc_h &&
                                (g_guest_w < g_alloc_w || g_guest_h < g_alloc_h));
-    float sx = scale_to_native_ui ? (static_cast<float>(g_rp_w) / static_cast<float>(g_alloc_w))
+    const uint32_t ui_log_w = (scale_to_native_ui && g_ctx.sc.extent.width > 0u) ? g_ctx.sc.extent.width : g_rp_w;
+    const uint32_t ui_log_h = (scale_to_native_ui && g_ctx.sc.extent.height > 0u) ? g_ctx.sc.extent.height : g_rp_h;
+    float sx = scale_to_native_ui ? (static_cast<float>(ui_log_w) / static_cast<float>(g_alloc_w))
              : apply_drs_vp       ? (static_cast<float>(g_guest_w) / static_cast<float>(g_alloc_w))
              : 1.0f;
-    float sy = scale_to_native_ui ? (static_cast<float>(g_rp_h) / static_cast<float>(g_alloc_h))
+    float sy = scale_to_native_ui ? (static_cast<float>(ui_log_h) / static_cast<float>(g_alloc_h))
              : apply_drs_vp       ? (static_cast<float>(g_guest_h) / static_cast<float>(g_alloc_h))
              : 1.0f;
     if (g_active_render_phase == GTA4_RP_REFLECTION && g_rp_w > 0u && g_rp_h > 0u &&
@@ -8268,20 +8317,41 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
     float vpx = g_vp.x * sx, vpy = g_vp.y * sy;
     float vpw = std::max(1.0f, g_vp.w * sx), vph = std::max(1.0f, g_vp.h * sy);
     VkViewport vp{vpx, vpy + vph, vpw, -vph, g_vp.minz, g_vp.maxz};
+    if (scale_to_native_ui && cur_sc_rot != 0u) {
+        const float lw = static_cast<float>(ui_log_w);
+        const float lh = static_cast<float>(ui_log_h);
+        float px = vpx, py = vpy, pw = vpw, ph = vph;
+        if (cur_sc_rot == 1u) {
+            px = lh - (vpy + vph); py = vpx; pw = vph; ph = vpw;
+        } else if (cur_sc_rot == 2u) {
+            px = lw - (vpx + vpw); py = lh - (vpy + vph);
+        } else if (cur_sc_rot == 3u) {
+            px = vpy; py = lw - (vpx + vpw); pw = vph; ph = vpw;
+        }
+        vp = VkViewport{px, py + ph, pw, -ph, g_vp.minz, g_vp.maxz};
+    }
     if (!g_cmd_shadow.valid_vp || std::memcmp(&g_cmd_shadow.vp, &vp, sizeof(vp)) != 0) {
         g_ctx.vk.CmdSetViewport(cmd, 0u, 1u, &vp);
         g_cmd_shadow.vp = vp; g_cmd_shadow.valid_vp = true;
     }
 
-    const uint32_t max_sc_w = apply_drs_vp ? g_guest_w : g_rp_w;
-    const uint32_t max_sc_h = apply_drs_vp ? g_guest_h : g_rp_h;
-    VkRect2D sc{{0, 0}, {max_sc_w, max_sc_h}};
+    const uint32_t max_sc_w = apply_drs_vp ? g_guest_w : (scale_to_native_ui ? ui_log_w : g_rp_w);
+    const uint32_t max_sc_h = apply_drs_vp ? g_guest_h : (scale_to_native_ui ? ui_log_h : g_rp_h);
+    VkRect2D sc{{0, 0}, {g_rp_w, g_rp_h}};
     if (g_rs[RS_SCISSORTESTENABLE] && g_has_scissor) {
         int32_t l = std::clamp(static_cast<int32_t>(g_scissor.l * sx), 0, static_cast<int32_t>(max_sc_w));
         int32_t t = std::clamp(static_cast<int32_t>(g_scissor.t * sy), 0, static_cast<int32_t>(max_sc_h));
         int32_t r = std::clamp(static_cast<int32_t>(g_scissor.r * sx), l, static_cast<int32_t>(max_sc_w));
         int32_t b = std::clamp(static_cast<int32_t>(g_scissor.b * sy), t, static_cast<int32_t>(max_sc_h));
-        sc = {{l, t}, {static_cast<uint32_t>(r - l), static_cast<uint32_t>(b - t)}};
+        if (scale_to_native_ui && cur_sc_rot != 0u) {
+            int32_t pl = 0, pt = 0, pr = 0, pb = 0;
+            rotate_logical_rect_to_phys(l, t, r, b, ui_log_w, ui_log_h, g_rp_w, g_rp_h, cur_sc_rot, pl, pt, pr, pb);
+            sc = {{pl, pt}, {static_cast<uint32_t>(pr - pl), static_cast<uint32_t>(pb - pt)}};
+        } else {
+            sc = {{l, t}, {static_cast<uint32_t>(r - l), static_cast<uint32_t>(b - t)}};
+        }
+    } else if (apply_drs_vp) {
+        sc = {{0, 0}, {max_sc_w, max_sc_h}};
     }
     if (!g_cmd_shadow.valid_sc || std::memcmp(&g_cmd_shadow.sc, &sc, sizeof(sc)) != 0) {
         g_ctx.vk.CmdSetScissor(cmd, 0u, 1u, &sc);
@@ -8579,11 +8649,11 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
         g_cmd_shadow.valid_set2 = true;
     }
 
-    /* Push 64-byte constants */
+    /* Push 72-byte constants */
     gta4_vk_push_constants_t pc{};
     if (scale_to_native_ui && !is_rhw && (g_vp.w < g_alloc_w || g_vp.h < g_alloc_h)) {
-        const float vpw_native = std::max(1.0f, static_cast<float>(g_vp.w) * static_cast<float>(g_rp_w) / static_cast<float>(std::max(1u, g_alloc_w)));
-        const float vph_native = std::max(1.0f, static_cast<float>(g_vp.h) * static_cast<float>(g_rp_h) / static_cast<float>(std::max(1u, g_alloc_h)));
+        const float vpw_native = std::max(1.0f, static_cast<float>(g_vp.w) * static_cast<float>(ui_log_w) / static_cast<float>(std::max(1u, g_alloc_w)));
+        const float vph_native = std::max(1.0f, static_cast<float>(g_vp.h) * static_cast<float>(ui_log_h) / static_cast<float>(std::max(1u, g_alloc_h)));
         pc.vs_inv_vp[0] = 1.0f / vpw_native;
         pc.vs_inv_vp[1] = 1.0f / vph_native;
     } else if (apply_drs_vp && !is_rhw) {
@@ -8626,9 +8696,9 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
     pc.vs_point_max  = std::clamp(pmax_rs, 1.0f, pmax_hw);
     pc.vs_point_size = std::clamp(g_rs[RS_POINTSIZE] ? bits_to_f32(g_rs[RS_POINTSIZE]) : 1.0f,
                                   std::min(pmin_rs, pc.vs_point_max), pc.vs_point_max);
-    if (scale_to_native_ui && g_rp_w > 0u && g_rp_h > 0u) {
-        pc.ps_vpos_scale[0] = static_cast<float>(g_alloc_w) / static_cast<float>(g_rp_w);
-        pc.ps_vpos_scale[1] = static_cast<float>(g_alloc_h) / static_cast<float>(g_rp_h);
+    if (scale_to_native_ui && ui_log_w > 0u && ui_log_h > 0u) {
+        pc.ps_vpos_scale[0] = static_cast<float>(g_alloc_w) / static_cast<float>(ui_log_w);
+        pc.ps_vpos_scale[1] = static_cast<float>(g_alloc_h) / static_cast<float>(ui_log_h);
     } else if (apply_drs_vp && g_guest_w > 0u && g_guest_h > 0u) {
         pc.ps_vpos_scale[0] = static_cast<float>(g_alloc_w) / static_cast<float>(g_guest_w);
         pc.ps_vpos_scale[1] = static_cast<float>(g_alloc_h) / static_cast<float>(g_guest_h);
@@ -9699,8 +9769,9 @@ static uint32_t vk_dev_present_impl(uint32_t, uint32_t, uint32_t, uint32_t, uint
     VkBuffer       dump_buf = VK_NULL_HANDLE;
     VkDeviceMemory dump_mem = VK_NULL_HANDLE;
     const uint32_t cur_present_frame = g_diag_frame + 1u;
-    const uint32_t sc_w = g_ctx.sc.extent.width;
-    const uint32_t sc_h = g_ctx.sc.extent.height;
+    const VkExtent2D sc_pe = get_sc_phys_extent();
+    const uint32_t sc_w = sc_pe.width;
+    const uint32_t sc_h = sc_pe.height;
     {
         std::lock_guard<std::mutex> dlk(g_vk_dump_mtx);
         for (auto &req : g_vk_dump_reqs) {
@@ -11294,6 +11365,17 @@ static uint32_t vk_color_fill(uint32_t, uint32_t surf_va, uint32_t rect_va, uint
         if (rr <= l || b <= t) return HR_OK;
         area = {{l, t}, {static_cast<uint32_t>(rr - l), static_cast<uint32_t>(b - t)}};
     }
+    if (ds->is_backbuf && g_ui_phase && g_ctx.sc.pre_rot_mode != 0u) {
+        const VkExtent2D pe = get_sc_phys_extent();
+        int32_t pl = 0, pt = 0, pr = 0, pb = 0;
+        rotate_logical_rect_to_phys(area.offset.x, area.offset.y,
+                                    area.offset.x + static_cast<int32_t>(area.extent.width),
+                                    area.offset.y + static_cast<int32_t>(area.extent.height),
+                                    tw, th, pe.width, pe.height, g_ctx.sc.pre_rot_mode,
+                                    pl, pt, pr, pb);
+        if (pr <= pl || pb <= pt) return HR_OK;
+        area = {{pl, pt}, {static_cast<uint32_t>(pr - pl), static_cast<uint32_t>(pb - pt)}};
+    }
 
     VkCommandBuffer cmd = g_ctx.frames[g_ctx.cur_frame_idx].cmd_buf;
     if (dlp) {
@@ -11423,15 +11505,45 @@ static uint32_t vk_stretch_rect(uint32_t, uint32_t src_va, uint32_t src_rect_va,
     VkCommandBuffer cmd = g_ctx.frames[g_ctx.cur_frame_idx].cmd_buf;
     if (slp) img_barrier(cmd, si, VK_IMAGE_ASPECT_COLOR_BIT, *slp, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ss->mip, 1u, ss->layer, 1u);
     if (dlp) img_barrier(cmd, di, VK_IMAGE_ASPECT_COLOR_BIT, *dlp, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, ds->mip, 1u, ds->layer, 1u);
-    VkImageBlit bl{};
-    bl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, ss->mip, ss->layer, 1u};
-    bl.srcOffsets[0] = {sr.l, sr.t, 0};
-    bl.srcOffsets[1] = {sr.r, sr.b, 1};
-    bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, ds->mip, ds->layer, 1u};
-    bl.dstOffsets[0] = {dr.l, dr.t, 0};
-    bl.dstOffsets[1] = {dr.r, dr.b, 1};
     VkFilter vk_filter = (filter <= 1u) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
-    g_ctx.vk.CmdBlitImage(cmd, si, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, di, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &bl, vk_filter);
+    if (ds->is_backbuf && g_ui_phase && g_sc_acquired && g_ctx.sc.pre_rot_mode != 0u &&
+        g_ctx.caps.has_rotated_copy && g_ctx.vk.CmdBlitImage2) {
+        const VkExtent2D pe = get_sc_phys_extent();
+        int32_t dl = 0, dt = 0, drx = 0, db = 0;
+        rotate_logical_rect_to_phys(dr.l, dr.t, dr.r, dr.b, dw, dh, pe.width, pe.height,
+                                    g_ctx.sc.pre_rot_mode, dl, dt, drx, db);
+        VkCopyCommandTransformInfoQCOM xci{};
+        xci.sType = VK_STRUCTURE_TYPE_COPY_COMMAND_TRANSFORM_INFO_QCOM;
+        xci.transform = g_ctx.sc.pre_transform;
+        VkImageBlit2 bl2{};
+        bl2.sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2;
+        bl2.pNext = &xci;
+        bl2.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, ss->mip, ss->layer, 1u};
+        bl2.srcOffsets[0] = {sr.l, sr.t, 0};
+        bl2.srcOffsets[1] = {sr.r, sr.b, 1};
+        bl2.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, ds->mip, ds->layer, 1u};
+        bl2.dstOffsets[0] = {dl, dt, 0};
+        bl2.dstOffsets[1] = {drx, db, 1};
+        VkBlitImageInfo2 bi2{};
+        bi2.sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2;
+        bi2.srcImage = si;
+        bi2.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        bi2.dstImage = di;
+        bi2.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        bi2.regionCount = 1u;
+        bi2.pRegions = &bl2;
+        bi2.filter = vk_filter;
+        g_ctx.vk.CmdBlitImage2(cmd, &bi2);
+    } else {
+        VkImageBlit bl{};
+        bl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, ss->mip, ss->layer, 1u};
+        bl.srcOffsets[0] = {sr.l, sr.t, 0};
+        bl.srcOffsets[1] = {sr.r, sr.b, 1};
+        bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, ds->mip, ds->layer, 1u};
+        bl.dstOffsets[0] = {dr.l, dr.t, 0};
+        bl.dstOffsets[1] = {dr.r, dr.b, 1};
+        g_ctx.vk.CmdBlitImage(cmd, si, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, di, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &bl, vk_filter);
+    }
     if (slp) *slp = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     if (dlp) *dlp = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     mark_rt_tex_dirty(ss);
@@ -11696,28 +11808,33 @@ static uint32_t vk_clear(uint32_t, uint32_t count, uint32_t rects_va, uint32_t f
     }
     if (att_cnt == 0u) return HR_OK;
 
+    const uint8_t clr_sc_rot = (scale_ui && g_ctx.sc.pre_rot_mode != 0u) ? (g_ctx.sc.pre_rot_mode & 3u) : 0u;
     std::vector<VkClearRect> vk_rects;
+    auto push_clr_rect = [&](int32_t l, int32_t t, int32_t r, int32_t b) {
+        if (clr_sc_rot != 0u) {
+            int32_t pl = 0, pt = 0, pr = 0, pb = 0;
+            rotate_logical_rect_to_phys(l, t, r, b, tw, th, g_rp_w, g_rp_h, clr_sc_rot, pl, pt, pr, pb);
+            l = pl; t = pt; r = pr; b = pb;
+        }
+        if (r > l && b > t) {
+            VkClearRect cr_item{};
+            cr_item.rect = {{l, t}, {static_cast<uint32_t>(r - l), static_cast<uint32_t>(b - t)}};
+            cr_item.baseArrayLayer = 0u;
+            cr_item.layerCount = 1u;
+            vk_rects.push_back(cr_item);
+        }
+    };
     if (count == 0u || rects_va == 0u) {
-        VkClearRect cr_item{};
-        cr_item.rect = {{cl, ct}, {static_cast<uint32_t>(cr - cl), static_cast<uint32_t>(cb - ct)}};
-        cr_item.baseArrayLayer = 0u;
-        cr_item.layerCount = 1u;
-        vk_rects.push_back(cr_item);
+        push_clr_rect(cl, ct, cr, cb);
     } else {
         const GRect *in_r = static_cast<const GRect *>(GTA4_PTR(rects_va));
         vk_rects.reserve(count);
         for (uint32_t i = 0u; i < count; ++i) {
-            int32_t rl = std::max(cl, std::clamp(static_cast<int32_t>(std::lround(in_r[i].l * sx)), 0, static_cast<int32_t>(g_rp_w)));
-            int32_t rt = std::max(ct, std::clamp(static_cast<int32_t>(std::lround(in_r[i].t * sy)), 0, static_cast<int32_t>(g_rp_h)));
-            int32_t rr = std::min(cr, std::clamp(static_cast<int32_t>(std::lround(in_r[i].r * sx)), 0, static_cast<int32_t>(g_rp_w)));
-            int32_t rb = std::min(cb, std::clamp(static_cast<int32_t>(std::lround(in_r[i].b * sy)), 0, static_cast<int32_t>(g_rp_h)));
-            if (rr > rl && rb > rt) {
-                VkClearRect cr_item{};
-                cr_item.rect = {{rl, rt}, {static_cast<uint32_t>(rr - rl), static_cast<uint32_t>(rb - rt)}};
-                cr_item.baseArrayLayer = 0u;
-                cr_item.layerCount = 1u;
-                vk_rects.push_back(cr_item);
-            }
+            int32_t rl = std::max(cl, std::clamp(static_cast<int32_t>(std::lround(in_r[i].l * sx)), 0, static_cast<int32_t>(tw)));
+            int32_t rt = std::max(ct, std::clamp(static_cast<int32_t>(std::lround(in_r[i].t * sy)), 0, static_cast<int32_t>(th)));
+            int32_t rr = std::min(cr, std::clamp(static_cast<int32_t>(std::lround(in_r[i].r * sx)), 0, static_cast<int32_t>(tw)));
+            int32_t rb = std::min(cb, std::clamp(static_cast<int32_t>(std::lround(in_r[i].b * sy)), 0, static_cast<int32_t>(th)));
+            push_clr_rect(rl, rt, rr, rb);
         }
     }
     if (!vk_rects.empty()) {

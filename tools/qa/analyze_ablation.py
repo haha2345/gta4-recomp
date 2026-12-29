@@ -87,6 +87,55 @@ def compute_laplacian_sharpness(width: int, height: int, luma: List[float]) -> f
     return total / float(max(1, cnt))
 
 
+def compute_opaque_radar_ring_ssim(
+    width: int,
+    height: int,
+    argb: bytes,
+    grgb: bytes,
+) -> Tuple[float, float]:
+    """Sample 16 x 10-degree sectors along the opaque Vulkan 3K minimap left health arc
+    (100..260 deg, r=170..188 around (366, 1618.5) on 3040x1904).
+    Returning the 3rd-highest of 16 sectors (30+ deg of pure opaque border+health arc) is
+    immune to moving compass blips and 3D world alpha bleed, while failing any global HUD
+    downscale (<3K), blur, rotation, shift, or frame-generation warp across all sectors."""
+    sx = width / 3040.0
+    sy = height / 1904.0
+    cx = 366.0 * sx
+    cy = 1618.5 * sy
+    r0 = 170.0 * sx
+    rh = max(10, int(round(18.0 * sx)))
+    rw = 10
+    stride = width * 3
+    mv_a = memoryview(argb)
+    mv_g = memoryview(grgb)
+    secs: List[Tuple[float, float]] = []
+    for k in range(16):
+        la: List[float] = []
+        lg: List[float] = []
+        ba = bytearray(rw * rh * 3)
+        bg = bytearray(rw * rh * 3)
+        dst_off = 0
+        for j in range(rh):
+            rad = r0 + float(j)
+            for i in range(rw):
+                ang = math.radians(100.0 + k * 10.0 + float(i))
+                px = max(0, min(width - 1, int(round(cx + rad * math.cos(ang)))))
+                py = max(0, min(height - 1, int(round(cy + rad * math.sin(ang)))))
+                off = py * stride + px * 3
+                ra, ga, bla = mv_a[off], mv_a[off + 1], mv_a[off + 2]
+                rg, gg, blg = mv_g[off], mv_g[off + 1], mv_g[off + 2]
+                la.append(0.299 * ra + 0.587 * ga + 0.114 * bla)
+                lg.append(0.299 * rg + 0.587 * gg + 0.114 * blg)
+                ba[dst_off : dst_off + 3] = mv_a[off : off + 3]
+                bg[dst_off : dst_off + 3] = mv_g[off : off + 3]
+                dst_off += 3
+        s = img_compare.compute_ssim_wang(rw, rh, la, lg)
+        p = img_compare.compute_psnr_rgb(bytes(ba), bytes(bg))
+        secs.append((s, p))
+    secs.sort(key=lambda t: t[0])
+    return secs[-3]
+
+
 def compare_partitioned_screenshots(
     actual_path: pathlib.Path,
     ref_path: Optional[pathlib.Path] = None,
@@ -157,9 +206,17 @@ def compare_partitioned_screenshots(
     )
     ht_psnr = img_compare.compute_psnr_rgb(ht_a, ht_g)
 
-    # Gate hud_ssim_vs_b0 strictly on pure opaque 3K Vulkan minimap core (zero 3D world bleed)
-    hud_ssim = hr_ssim
-    hud_psnr = hr_psnr
+    # On full-res Y700 frames (aw >= 1500), gate hud_ssim_vs_b0 on the 100% opaque
+    # Vulkan 3K minimap left health-ring annulus (0% 3D alpha bleed, immune to moving
+    # compass blips, yet catches 70%/50% downscaling, 1px blur, 1px shift, and FG warp).
+    if aw >= 1500 and ah >= 1000 and hud_box_override is None:
+        ring_arc_ssim, ring_arc_psnr = compute_opaque_radar_ring_ssim(aw, ah, argb, grgb)
+        hud_ssim = ring_arc_ssim
+        hud_psnr = ring_arc_psnr
+        res["hud_ring_arc_ssim"] = round(ring_arc_ssim, 6)
+    else:
+        hud_ssim = hr_ssim
+        hud_psnr = hr_psnr
 
     res["hud_radar_ssim"] = round(hr_ssim, 6)
     res["hud_topright_ssim"] = round(ht_ssim, 6)

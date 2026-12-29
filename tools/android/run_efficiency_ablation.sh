@@ -369,7 +369,7 @@ start_filtered_logcat() {
     "$ADB" logcat -c >/dev/null 2>&1 || true
     : > "$log_out"
     "$ADB" logcat -v monotonic -s \
-        GTA4JNI:I GTA4Native:I GTA4Adreno:I GTA4Sched:I \
+        GTA4JNI:I GTA4Native:I GTA4Adreno:I GTA4Sched:I GTA4VkAdreno:I GTA4VkOps:I \
         vulkan:W Validation:E AndroidRuntime:E DEBUG:F ActivityManager:W > "$log_out" 2>/dev/null &
     ACTIVE_LOGCAT_PID=$!
 }

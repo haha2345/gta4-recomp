@@ -705,12 +705,14 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
     const bool ext_fdmo = has_ext(avail_exts, VK_QCOM_FRAGMENT_DENSITY_MAP_OFFSET_EXTENSION_NAME);
     const bool ext_m5   = has_ext(avail_exts, VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
     const bool ext_dt   = has_ext(avail_exts, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+    const bool ext_rcc  = has_ext(avail_exts, VK_QCOM_ROTATED_COPY_COMMANDS_EXTENSION_NAME);
     if (ext_lr)   en_exts.push_back(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME);
     if (ext_tmh)  en_exts.push_back(VK_QCOM_TILE_MEMORY_HEAP_EXTENSION_NAME);
     if (ext_fdm)  en_exts.push_back(VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME);
     if (ext_fdmo) en_exts.push_back(VK_QCOM_FRAGMENT_DENSITY_MAP_OFFSET_EXTENSION_NAME);
     if (ext_m5)   en_exts.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
     if (ext_dt)   en_exts.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+    if (ext_rcc)  en_exts.push_back(VK_QCOM_ROTATED_COPY_COMMANDS_EXTENSION_NAME);
 
     /* Feature chain (supports both Vulkan 1.3+ core and Vulkan 1.2 KHR/EXT fallback) */
     VkPhysicalDeviceVulkan13Features f13{}; f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
@@ -844,6 +846,7 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
     caps.has_clip_distance     = f2.features.shaderClipDistance != 0;
     caps.has_large_points      = f2.features.largePoints != 0;
     caps.has_display_timing    = ext_dt;
+    caps.has_rotated_copy      = ext_rcc;
     caps.point_size_min        = std::max(1.0f, props.limits.pointSizeRange[0]);
     caps.point_size_max        = std::max(1.0f, props.limits.pointSizeRange[1]);
     {
@@ -1021,6 +1024,7 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
     LOAD_D(CmdCopyBufferToImage);
     LOAD_D(CmdCopyImageToBuffer);
     LOAD_D(CmdBlitImage);
+    LOAD_D(CmdBlitImage2);
     LOAD_D(CmdClearColorImage);
     LOAD_D(CmdClearDepthStencilImage);
     LOAD_D(CmdClearAttachments);
@@ -1043,6 +1047,7 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
     LOAD_D_FALLBACK(CmdSetDepthCompareOp,   "vkCmdSetDepthCompareOpEXT");
     LOAD_D_FALLBACK(CmdSetStencilTestEnable,"vkCmdSetStencilTestEnableEXT");
     LOAD_D_FALLBACK(CmdSetStencilOp,        "vkCmdSetStencilOpEXT");
+    LOAD_D_FALLBACK(CmdBlitImage2,          "vkCmdBlitImage2KHR");
 #undef LOAD_D_FALLBACK
     if (caps.has_local_read) {
         vk.CmdSetRenderingAttachmentLocations = reinterpret_cast<PFN_vkCmdSetRenderingAttachmentLocationsKHR>(
@@ -1880,9 +1885,24 @@ bool VkAdrenoContext::init_layouts_and_helpers() {
     mod_fs_fsr1_rcas  = make_builtin_mod(this, GTA4_VK_BUILTIN_FS_FSR1_RCAS);
     mod_fs_sgsr2_conv = make_builtin_mod(this, GTA4_VK_BUILTIN_FS_SGSR2_CONVERT);
     mod_fs_sgsr2_up   = make_builtin_mod(this, GTA4_VK_BUILTIN_FS_SGSR2_UPSCALE);
+    mod_vs_quad_rot[0] = mod_vs_quad;
+    mod_vs_quad_rot[1] = make_builtin_mod(this, GTA4_VK_BUILTIN_VS_FULLSCREEN_QUAD_R90);
+    mod_vs_quad_rot[2] = make_builtin_mod(this, GTA4_VK_BUILTIN_VS_FULLSCREEN_QUAD_R180);
+    mod_vs_quad_rot[3] = make_builtin_mod(this, GTA4_VK_BUILTIN_VS_FULLSCREEN_QUAD_R270);
+    mod_vs_rhw_rot[0] = mod_vs_rhw;
+    mod_vs_rhw_rot[1] = make_builtin_mod(this, GTA4_VK_BUILTIN_VS_PASSTHRU_RHW_R90);
+    mod_vs_rhw_rot[2] = make_builtin_mod(this, GTA4_VK_BUILTIN_VS_PASSTHRU_RHW_R180);
+    mod_vs_rhw_rot[3] = make_builtin_mod(this, GTA4_VK_BUILTIN_VS_PASSTHRU_RHW_R270);
+    mod_fs_sgsr2_up_rot[0] = mod_fs_sgsr2_up;
+    mod_fs_sgsr2_up_rot[1] = make_builtin_mod(this, GTA4_VK_BUILTIN_FS_SGSR2_UPSCALE_R90);
+    mod_fs_sgsr2_up_rot[2] = make_builtin_mod(this, GTA4_VK_BUILTIN_FS_SGSR2_UPSCALE_R180);
+    mod_fs_sgsr2_up_rot[3] = make_builtin_mod(this, GTA4_VK_BUILTIN_FS_SGSR2_UPSCALE_R270);
     return mod_vs_rhw && mod_vs_quad && mod_vs_stretch && mod_fs_blit && mod_fs_sgsr1 &&
            mod_fs_null && mod_fs_vcol && mod_fs_white && mod_fs_local_copy &&
-           mod_fs_fsr1_easu && mod_fs_fsr1_rcas && mod_fs_sgsr2_conv && mod_fs_sgsr2_up;
+           mod_fs_fsr1_easu && mod_fs_fsr1_rcas && mod_fs_sgsr2_conv && mod_fs_sgsr2_up &&
+           mod_vs_quad_rot[1] && mod_vs_quad_rot[2] && mod_vs_quad_rot[3] &&
+           mod_vs_rhw_rot[1] && mod_vs_rhw_rot[2] && mod_vs_rhw_rot[3] &&
+           mod_fs_sgsr2_up_rot[1] && mod_fs_sgsr2_up_rot[2] && mod_fs_sgsr2_up_rot[3];
 }
 
 bool VkAdrenoContext::init_frame_slices() {
@@ -3348,9 +3368,9 @@ void VkAdrenoContext::prewarm_builtin_helper_psos(VkFormat hist_fmt) {
             pso_map[job.key] = p;
         }
     };
-    auto make_fs_job = [&](uint64_t ps_hash, VkShaderModule ps_mod, uint32_t rt_cnt, const VkFormat *fmts) {
+    auto make_fs_job = [&](uint64_t ps_hash, VkShaderModule ps_mod, uint32_t rt_cnt, const VkFormat *fmts, uint8_t rot = 0u) {
         VkAdrenoPsoJob job{};
-        job.key.vs_hash = 0xB1000001u;
+        job.key.vs_hash = rot ? (0xB1000001u + 0x20u + rot) : 0xB1000001u;
         job.key.ps_hash = ps_hash;
         job.key.rt_count = rt_cnt;
         for (uint32_t i = 0u; i < rt_cnt; ++i) {
@@ -3358,19 +3378,23 @@ void VkAdrenoContext::prewarm_builtin_helper_psos(VkFormat hist_fmt) {
             job.blend_atts[i].colorWriteMask = 0xFu;
         }
         job.key.topology = static_cast<uint32_t>(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-        job.vs_mod = mod_vs_quad;
+        job.vs_mod = mod_vs_quad_rot[rot & 3u];
         job.ps_mod = ps_mod;
         return job;
     };
     const VkFormat scf = sc.format;
     const VkFormat mvf = VK_FORMAT_R16G16B16A16_SFLOAT;
     const VkFormat up2[2] = {scf, hist_fmt};
-    if (mod_fs_blit)       prewarm_one(make_fs_job(0xB2000001u, mod_fs_blit, 1u, &scf));
-    if (mod_fs_sgsr1)      prewarm_one(make_fs_job(0xB2000002u, mod_fs_sgsr1, 1u, &scf));
-    if (mod_fs_fsr1_easu)  prewarm_one(make_fs_job(0xB2000009u, mod_fs_fsr1_easu, 1u, &scf));
-    if (mod_fs_fsr1_rcas)  prewarm_one(make_fs_job(0xB200000Au, mod_fs_fsr1_rcas, 1u, &scf));
-    if (mod_fs_sgsr2_conv) prewarm_one(make_fs_job(0xB2000011u, mod_fs_sgsr2_conv, 1u, &mvf));
-    if (mod_fs_sgsr2_up)   prewarm_one(make_fs_job(0xB2000012u, mod_fs_sgsr2_up, 2u, up2));
+    const uint8_t sc_rot = sc.pre_rot_mode & 3u;
+    if (mod_fs_blit)       prewarm_one(make_fs_job(0xB2000001u, mod_fs_blit, 1u, &scf, sc_rot));
+    if (mod_fs_sgsr1)      prewarm_one(make_fs_job(0xB2000002u, mod_fs_sgsr1, 1u, &scf, sc_rot));
+    if (mod_fs_fsr1_easu)  prewarm_one(make_fs_job(0xB2000009u, mod_fs_fsr1_easu, 1u, &scf, 0u));
+    if (mod_fs_fsr1_rcas)  prewarm_one(make_fs_job(0xB200000Au, mod_fs_fsr1_rcas, 1u, &scf, sc_rot));
+    if (mod_fs_sgsr2_conv) prewarm_one(make_fs_job(0xB2000011u, mod_fs_sgsr2_conv, 1u, &mvf, 0u));
+    if (mod_fs_sgsr2_up_rot[sc_rot]) {
+        const uint64_t up_psh = sc_rot ? (0xB2000012u + 0x20u + sc_rot) : 0xB2000012u;
+        prewarm_one(make_fs_job(up_psh, mod_fs_sgsr2_up_rot[sc_rot], 2u, up2, sc_rot));
+    }
     if (mod_fs_local_copy) {
         VkAdrenoPsoJob cj{};
         cj.key.vs_hash = 0xB1000001u;
@@ -3618,6 +3642,26 @@ bool VkAdrenoContext::create_or_recreate_swapchain(ANativeWindow *native_win, ui
         }
     }
 
+    const bool want_pretransform = env_flag("GTA4_EXP_PRETRANSFORM");
+    uint8_t rot_mode = 0u;
+    if (want_pretransform) {
+        if (scaps.currentTransform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR)       rot_mode = 1u;
+        else if (scaps.currentTransform == VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR) rot_mode = 2u;
+        else if (scaps.currentTransform == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR) rot_mode = 3u;
+    }
+    VkSurfaceTransformFlagBitsKHR chosen_pre_xform = (rot_mode != 0u)
+        ? scaps.currentTransform
+        : ((scaps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
+               ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+               : scaps.currentTransform);
+    const bool swapped_dims = (rot_mode == 1u || rot_mode == 3u);
+    VkExtent2D logical_ext = ext;
+    VkExtent2D phys_ext = swapped_dims ? VkExtent2D{logical_ext.height, logical_ext.width} : logical_ext;
+    if (scaps.minImageExtent.width > 0u && scaps.maxImageExtent.width > 0u) {
+        phys_ext.width  = std::clamp(phys_ext.width,  scaps.minImageExtent.width,  scaps.maxImageExtent.width);
+        phys_ext.height = std::clamp(phys_ext.height, scaps.minImageExtent.height, scaps.maxImageExtent.height);
+    }
+
     VkSwapchainKHR old_sc = sc.swapchain;
     VkSwapchainCreateInfoKHR swci{};
     swci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
@@ -3625,16 +3669,14 @@ bool VkAdrenoContext::create_or_recreate_swapchain(ANativeWindow *native_win, ui
     swci.minImageCount = img_cnt;
     swci.imageFormat = chosen_fmt;
     swci.imageColorSpace = chosen_cs;
-    swci.imageExtent = ext;
+    swci.imageExtent = phys_ext;
     swci.imageArrayLayers = 1u;
     swci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (scaps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) {
         swci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     }
     swci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    swci.preTransform = (scaps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
-        ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
-        : scaps.currentTransform;
+    swci.preTransform = chosen_pre_xform;
     swci.compositeAlpha = alpha_bit;
     swci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
     swci.clipped = VK_TRUE;
@@ -3649,7 +3691,10 @@ bool VkAdrenoContext::create_or_recreate_swapchain(ANativeWindow *native_win, ui
     if (old_sc) vk.DestroySwapchainKHR(device, old_sc, nullptr);
     sc.swapchain = new_sc;
     sc.format = swci.imageFormat;
-    sc.extent = ext;
+    sc.extent = logical_ext;
+    sc.physical_extent = phys_ext;
+    sc.pre_transform = chosen_pre_xform;
+    sc.pre_rot_mode = rot_mode;
 
     uint32_t actual = 0;
     vk.GetSwapchainImagesKHR(device, new_sc, &actual, nullptr);
@@ -3670,7 +3715,13 @@ bool VkAdrenoContext::create_or_recreate_swapchain(ANativeWindow *native_win, ui
     }
     recreate_frame_acquire_semaphores();
     sc.recreate_pending.store(false, std::memory_order_release);
-    VK_LOGI("Swapchain ready: %ux%u images=%u (baseMin=%u)", ext.width, ext.height, actual, scaps.minImageCount);
+    VK_LOGI("Swapchain ready: logical=%ux%u physical=%ux%u images=%u (baseMin=%u) curXform=0x%x preXform=0x%x preRot=%u rccExt=%d",
+            sc.extent.width, sc.extent.height, sc.physical_extent.width, sc.physical_extent.height,
+            actual, scaps.minImageCount,
+            static_cast<unsigned>(scaps.currentTransform),
+            static_cast<unsigned>(sc.pre_transform),
+            static_cast<unsigned>(sc.pre_rot_mode),
+            caps.has_rotated_copy ? 1 : 0);
     return true;
 #elif defined(GTA4_VK_SDL2_WSI)
     if (!native_win) return false;
@@ -3784,6 +3835,9 @@ bool VkAdrenoContext::create_or_recreate_swapchain(ANativeWindow *native_win, ui
     sc.swapchain = new_sc;
     sc.format = swci.imageFormat;
     sc.extent = ext;
+    sc.physical_extent = ext;
+    sc.pre_transform = swci.preTransform;
+    sc.pre_rot_mode = 0u;
 
     uint32_t actual = 0;
     vk.GetSwapchainImagesKHR(device, new_sc, &actual, nullptr);
@@ -3820,6 +3874,9 @@ void VkAdrenoContext::destroy_swapchain() {
     sc.views.clear(); sc.images.clear();
     if (sc.swapchain) { vk.DestroySwapchainKHR(device, sc.swapchain, nullptr); sc.swapchain = VK_NULL_HANDLE; }
     if (sc.surface)   { vk.DestroySurfaceKHR(instance, sc.surface, nullptr); sc.surface = VK_NULL_HANDLE; }
+    sc.physical_extent = {0u, 0u};
+    sc.pre_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    sc.pre_rot_mode = 0u;
     ANativeWindow *old_bound = sc.bound_window;
     sc.bound_window = nullptr;
     sc.bound_gen = 0u;
@@ -4023,6 +4080,14 @@ void VkAdrenoContext::shutdown() {
         drop_mod(mod_fs_blit); drop_mod(mod_fs_sgsr1);
         drop_mod(mod_fs_null); drop_mod(mod_fs_vcol); drop_mod(mod_fs_white); drop_mod(mod_fs_local_copy);
         drop_mod(mod_fs_fsr1_easu); drop_mod(mod_fs_fsr1_rcas); drop_mod(mod_fs_sgsr2_conv); drop_mod(mod_fs_sgsr2_up);
+        for (int r = 1; r < 4; ++r) {
+            drop_mod(mod_vs_quad_rot[r]);
+            drop_mod(mod_vs_rhw_rot[r]);
+            drop_mod(mod_fs_sgsr2_up_rot[r]);
+        }
+        mod_vs_quad_rot[0] = VK_NULL_HANDLE;
+        mod_vs_rhw_rot[0] = VK_NULL_HANDLE;
+        mod_fs_sgsr2_up_rot[0] = VK_NULL_HANDLE;
         {
             std::lock_guard<std::mutex> lk(slab_mtx);
             for (uint32_t p = 0u; p < kSlabPoolCount; ++p) {

@@ -141,7 +141,8 @@ typedef struct {
     uint32_t r32f_shadow_samp_mask;/* bit s: PS 2D sampler s reads daytime FMT_R32F shadow map (NO OpImageSampleDref!) */
     uint8_t  r32f_vogel_taps;      /* 0=off, 4=Tier 0/1 4-tap IGN Vogel PCF, 8=Tier 2 8-tap IGN Vogel PCF */
     uint8_t  enable_schlick_fresnel;/* 1: modulate env reflection sample with Schlick Fresnel F(N,V) */
-    uint16_t _pad_r32f;
+    uint8_t  vs_pre_rot;          /* 0=identity, 1=rot90, 2=rot180, 3=rot270 (manual swapchain preTransform) */
+    uint8_t  _pad_r32f;
     uint32_t schlick_refl_samp_mask;/* bit s: PS env reflection sampler bitmask for Schlick Fresnel clearcoat */
     uint32_t rt_uv_scale_samp_mask; /* bit s: PS sampler s scales 2D UV by pc.ps_rt_uv_scale (when !uses_vpos, zero-copy DRS) */
     float    r32f_vogel_radius;    /* Vogel disk radius in texels (default 1.5f) */
@@ -188,8 +189,17 @@ typedef enum {
     GTA4_VK_BUILTIN_FS_LOCAL_COPY      = 8,
     GTA4_VK_BUILTIN_FS_FSR1_EASU       = 9,
     GTA4_VK_BUILTIN_FS_FSR1_RCAS       = 10,
-    GTA4_VK_BUILTIN_FS_SGSR2_CONVERT   = 11,
-    GTA4_VK_BUILTIN_FS_SGSR2_UPSCALE   = 12
+    GTA4_VK_BUILTIN_FS_SGSR2_CONVERT      = 11,
+    GTA4_VK_BUILTIN_FS_SGSR2_UPSCALE      = 12,
+    GTA4_VK_BUILTIN_VS_FULLSCREEN_QUAD_R90  = 13,
+    GTA4_VK_BUILTIN_VS_FULLSCREEN_QUAD_R180 = 14,
+    GTA4_VK_BUILTIN_VS_FULLSCREEN_QUAD_R270 = 15,
+    GTA4_VK_BUILTIN_VS_PASSTHRU_RHW_R90     = 16,
+    GTA4_VK_BUILTIN_VS_PASSTHRU_RHW_R180    = 17,
+    GTA4_VK_BUILTIN_VS_PASSTHRU_RHW_R270    = 18,
+    GTA4_VK_BUILTIN_FS_SGSR2_UPSCALE_R90    = 19,
+    GTA4_VK_BUILTIN_FS_SGSR2_UPSCALE_R180   = 20,
+    GTA4_VK_BUILTIN_FS_SGSR2_UPSCALE_R270   = 21
 } gta4_vk_builtin_spv_kind_t;
 
 /* Translate D3D9 SM2.0/SM3.0 bytecode to binary SPIR-V 1.5.

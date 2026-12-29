@@ -368,6 +368,7 @@ struct VkAdrenoDispatch {
     PFN_vkCmdCopyBufferToImage           CmdCopyBufferToImage = nullptr;
     PFN_vkCmdCopyImageToBuffer           CmdCopyImageToBuffer = nullptr;
     PFN_vkCmdBlitImage                   CmdBlitImage = nullptr;
+    PFN_vkCmdBlitImage2                  CmdBlitImage2 = nullptr;
     PFN_vkCmdClearColorImage             CmdClearColorImage = nullptr;
     PFN_vkCmdClearDepthStencilImage      CmdClearDepthStencilImage = nullptr;
     PFN_vkCmdClearAttachments            CmdClearAttachments = nullptr;
@@ -589,17 +590,20 @@ struct G4VkRecipeEntry {
 };
 
 struct VkAdrenoSwapchain {
-    ANativeWindow            *bound_window     = nullptr;
-    uint32_t                  bound_gen        = 0u;
-    VkSurfaceKHR              surface          = VK_NULL_HANDLE;
-    VkSwapchainKHR            swapchain        = VK_NULL_HANDLE;
-    VkFormat                  format           = VK_FORMAT_R8G8B8A8_UNORM;
-    VkExtent2D                extent           = {0u, 0u};
-    std::vector<VkImage>      images;
-    std::vector<VkImageView>  views;
-    std::vector<VkSemaphore>  render_done_sems;
-    uint32_t                  surface_gen      = 0u;
-    std::atomic<bool>         recreate_pending{false};
+    ANativeWindow                *bound_window     = nullptr;
+    uint32_t                      bound_gen        = 0u;
+    VkSurfaceKHR                  surface          = VK_NULL_HANDLE;
+    VkSwapchainKHR                swapchain        = VK_NULL_HANDLE;
+    VkFormat                      format           = VK_FORMAT_R8G8B8A8_UNORM;
+    VkExtent2D                    extent           = {0u, 0u}; /* logical unrotated extent (3040x1904) */
+    VkExtent2D                    physical_extent  = {0u, 0u}; /* physical swapchain image extent (1904x3040 when 90/270) */
+    VkSurfaceTransformFlagBitsKHR pre_transform    = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    uint8_t                       pre_rot_mode     = 0u;       /* 0=id, 1=rot90, 2=rot180, 3=rot270 */
+    std::vector<VkImage>          images;
+    std::vector<VkImageView>      views;
+    std::vector<VkSemaphore>      render_done_sems;
+    uint32_t                      surface_gen      = 0u;
+    std::atomic<bool>             recreate_pending{false};
 };
 
 struct VkAdrenoCaps {
@@ -614,6 +618,7 @@ struct VkAdrenoCaps {
     bool     has_tile_shading        = false;
     uint32_t tile_shading_gran_w     = 0u;
     uint32_t tile_shading_gran_h     = 0u;
+    bool     has_rotated_copy        = false;
     bool     has_fdm                 = false;
     bool     has_fdm_offset          = false;
     bool     has_float16             = false;
@@ -715,6 +720,9 @@ public:
     VkShaderModule mod_fs_fsr1_rcas  = VK_NULL_HANDLE;
     VkShaderModule mod_fs_sgsr2_conv = VK_NULL_HANDLE;
     VkShaderModule mod_fs_sgsr2_up   = VK_NULL_HANDLE;
+    VkShaderModule mod_vs_quad_rot[4]{};
+    VkShaderModule mod_vs_rhw_rot[4]{};
+    VkShaderModule mod_fs_sgsr2_up_rot[4]{};
 
     /* 3-pool slab suballocator (prevents Adreno maxMemoryAllocationCount=4096 exhaustion) */
     std::mutex             slab_mtx;

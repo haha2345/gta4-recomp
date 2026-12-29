@@ -97,6 +97,11 @@ GTA4_VK_VKEY_INLINE uint64_t compute_shader_vkey(
             vkey,
             ((uint64_t)lr_opts->enable_clip_distance << 1) |
             (lr_opts->emit_point_size ? 1ULL : 0ULL));
+        if (lr_opts->vs_pre_rot != 0u) {
+            vkey = gta4_vk_vkey_hash64_mix(
+                vkey,
+                (uint64_t)(lr_opts->vs_pre_rot & 3u) | (0x50524F54ULL << 32));
+        }
     }
 
     if (is_ps && lr_opts != NULL && lr_opts->local_read_mask != 0u) {
