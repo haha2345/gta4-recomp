@@ -78,7 +78,7 @@
     "ran": true,
     "ok": true,
     "compiler": "aarch64-linux-android35-clang++",
-    "isa_check_output": "[PASS] vulkan_adreno_ops.o: SVE=0 MOPS=0 CSSC=0 (insns=69538)",
+    "isa_check_output": "[PASS] vulkan_adreno_ops.o: SVE=0 MOPS=0 CSSC=0 (insns=69618)",
     "error": ""
   },
   "gate_details": {

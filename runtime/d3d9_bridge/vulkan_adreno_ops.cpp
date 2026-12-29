@@ -8207,7 +8207,7 @@ static void resolve_3d_preset_extent(uint32_t nat_w, uint32_t nat_h, uint32_t *o
         if (env_p >= 0 && env_p <= 2) tier = env_p;
         else if (env_p >= 3) tier = 2;
     }
-    uint32_t pct = (tier == 0) ? 70u : (tier == 1) ? 75u : 100u;
+    uint32_t pct = (tier == 0) ? 50u : (tier == 1) ? 56u : 64u;
     if (const uint32_t ov = get_env_3d_scale_pct_override(); ov > 0u) {
         pct = ov;
     }
@@ -8251,13 +8251,6 @@ static void update_drs_viewport_extent() {
     const int tier = g_enc_drs_tier;
     const int therm = std::clamp(g_vk_thermal_stage.load(std::memory_order_relaxed), 0, 2);
     const bool paused_ui = is_pause_menu_overlay_active();
-    if (tier == 2) {
-        g_drs_pct = 100u;
-        g_vk_pub_drs_pct.store(100u, std::memory_order_relaxed);
-        g_guest_w = std::min(g_alloc_w, g_native_w);
-        g_guest_h = std::min(g_alloc_h, g_native_h);
-        return;
-    }
     struct timespec mts{};
     uint64_t now_mono_ns = 0ull;
     if (clock_gettime(CLOCK_MONOTONIC, &mts) == 0) {
@@ -8290,8 +8283,42 @@ static void update_drs_viewport_extent() {
     cfg_fps = gta4::display_timing::compute_display_target_fps(cfg_fps, drs_is_load, drs_is_cutscene);
     const double budget_ns = gta4::display_timing::compute_drs_budget_ns(cfg_fps); /* 1e9 / std::max(30u, cfg_fps) */
 
+    if (tier == 2) {
+        /* Tier 2 (Bypass Turbo 90Hz): 90Hz-budget DRS (46%..64%, init 56% = 1702x1066)
+         * Keeps Adreno 840 GPU frame time cleanly within 11.111ms @ 90Hz while allowing
+         * DRS < 50% for 3s to feed ThermalGovernor's 90Hz -> 60Hz auto-stepdown. */
+        const uint32_t min_pct = 46u;
+        const uint32_t max_pct = (therm >= 2) ? 54u : (therm == 1 ? 58u : 64u);
+        if (g_drs_pct < min_pct || g_drs_pct > max_pct) g_drs_pct = std::min(56u, max_pct);
+        if (!paused_ui && (g_drs_gpu_ema_ns > 0.0 || g_drs_frame_ema_ns > 0.0)) {
+            const bool gpu_hot = (g_drs_gpu_ema_ns > budget_ns * 0.80);
+            const bool gpu_very_hot = (g_drs_gpu_ema_ns > budget_ns * 0.92);
+            const bool frame_hot = (g_drs_frame_ema_ns > budget_ns * 1.03);
+            const bool frame_very_hot = (g_drs_frame_ema_ns > budget_ns * 1.10);
+            const bool can_grow = (g_drs_gpu_ema_ns > 0.0 && g_drs_gpu_ema_ns < budget_ns * 0.65) &&
+                                  (g_drs_frame_ema_ns <= 0.0 || g_drs_frame_ema_ns < budget_ns * 0.96);
+            if (g_drs_cooldown_frames > 0u) {
+                --g_drs_cooldown_frames;
+            } else if ((frame_very_hot || gpu_very_hot || frame_hot || gpu_hot) && g_drs_pct > min_pct) {
+                const uint32_t step = (frame_very_hot || gpu_very_hot) ? 3u : 2u;
+                g_drs_pct = (g_drs_pct > min_pct + step) ? (g_drs_pct - step) : min_pct;
+                g_drs_cooldown_frames = (frame_very_hot || gpu_very_hot) ? 2u : 4u;
+            } else if (can_grow && g_drs_pct < max_pct) {
+                ++g_drs_pct;
+                g_drs_cooldown_frames = 30u;
+            }
+        }
+        const uint32_t eff_pct = paused_ui ? 46u : g_drs_pct;
+        g_vk_pub_drs_pct.store(eff_pct, std::memory_order_relaxed);
+        const uint32_t nw = static_cast<uint32_t>((static_cast<uint64_t>(g_native_w) * eff_pct / 100u + 1u) & ~1u);
+        const uint32_t nh = static_cast<uint32_t>((static_cast<uint64_t>(g_native_h) * eff_pct / 100u + 1u) & ~1u);
+        g_guest_w = std::min(g_alloc_w, nw);
+        g_guest_h = std::min(g_alloc_h, nh);
+        return;
+    }
+
     if (tier == 1) {
-        if (g_drs_pct < 62u || g_drs_pct > 75u) g_drs_pct = 75u;
+        if (g_drs_pct < 50u || g_drs_pct > 56u) g_drs_pct = 56u;
         if (!paused_ui && therm >= 2 && (g_drs_gpu_ema_ns > 0.0 || g_drs_frame_ema_ns > 0.0)) {
             const bool gpu_hot = (g_drs_gpu_ema_ns > budget_ns * 0.80);
             const bool frame_hot = (g_drs_frame_ema_ns > budget_ns * 1.03);
@@ -8299,15 +8326,15 @@ static void update_drs_viewport_extent() {
                                   (g_drs_frame_ema_ns <= 0.0 || g_drs_frame_ema_ns < budget_ns * 0.98);
             if (g_drs_cooldown_frames > 0u) {
                 --g_drs_cooldown_frames;
-            } else if ((frame_hot || gpu_hot) && g_drs_pct > 62u) {
-                g_drs_pct = (g_drs_pct > 64u) ? (g_drs_pct - 2u) : 62u;
+            } else if ((frame_hot || gpu_hot) && g_drs_pct > 50u) {
+                g_drs_pct = (g_drs_pct > 52u) ? (g_drs_pct - 2u) : 50u;
                 g_drs_cooldown_frames = 4u;
-            } else if (can_grow && g_drs_pct < 75u) {
+            } else if (can_grow && g_drs_pct < 56u) {
                 ++g_drs_pct;
                 g_drs_cooldown_frames = 30u;
             }
         } else if (therm < 2) {
-            g_drs_pct = 75u;
+            g_drs_pct = 56u;
         }
         const uint32_t eff_pct = paused_ui ? 50u : g_drs_pct;
         g_vk_pub_drs_pct.store(eff_pct, std::memory_order_relaxed);

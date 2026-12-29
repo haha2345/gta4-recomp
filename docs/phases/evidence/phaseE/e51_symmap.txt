@@ -1,42 +1,42 @@
 # GTA IV Recomp Y700 — Phase E ME.5.1 Post-BOLT pc_rel Symbol Map
-# generated_utc: 2026-12-29T03:32:35Z
+# generated_utc: 2026-12-29T04:26:06Z
 # symbols_elf: libgta4recomp.so
-# symbols_bytes: 78104368
-# symbols_sha256: 20a0c1094c2558cb207ffaf7ca4733781a7e0713a3163eb7e8d69af2b3eeaaa4
-# build_id: e898dddf0938eb908dc62c7d3bc6d4dd2963dbfe
+# symbols_bytes: 78102384
+# symbols_sha256: d3c5d2e759b250daaa4a895aacb4be46125d416d6f85d5667b013b5ee7f8aba4
+# build_id: 31a349cf348b4352542bcdd929721ff9c8b86f0d
 # selected_ic_slots: 16384
 # ic_slots_sentinel: gta4_abi_ic_slots_16384
 # bolt_note_version: BOLT revision: 97a699bf4812a18fb657c2779f5296a4ab2694d2, command line: /Users/mysterio/Library/Android/sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-bolt /tmp/gta4_phaseE_bolt/bolt_prod_ic16384/cmake_arm64/libgta4recomp.so -o /tmp/gta4_phaseE_bolt/bolt_prod_ic16384/libgta4recomp.so.bolt --no-threads --lite=1 --skip-funcs=.*\.cold\..*,__CortexA53843419_.*,ff_tx_fft_.* --data=/tmp/gta4_phaseE_bolt/bolt_prod_ic16384/gta4_y700.fdata --reorder-blocks=ext-tsp --reorder-functions=cdsort --split-functions --split-all-cold --icf=1 --no-huge-pages --align-text=16384 --use-gnu-stack
 # bolt_sections: .bolt.org.eh_frame,.bolt.org.eh_frame_hdr,.bolt.org.gcc_except_table,.bolt.org.text,.note.bolt_info,.text.cold
-# bolt_hot_range: 0x06ab0000..0x06d6ea18
+# bolt_hot_range: 0x06ab0000..0x06d6dc18
 # addr2line_tool: llvm-addr2line
 # resolved_count: 26
 # unresolved_count: 0
 #
 # category	pc_rel	bolt_zone	nm_symbol	addr2line_function	addr2line_location
 lifted	0x06b07b90	BOLT_HOT	L_012AC1E0	L_012AC1E0	gta4_chunk_062.c:0
-lifted	0x00e6c420	BOLT_ORG	L_012AC1E0_orig	L_012AC1E0_orig	gta4_chunk_035.c:0
+lifted	0x00e6b6a0	BOLT_ORG	L_012AC1E0_orig	L_012AC1E0_orig	gta4_chunk_035.c:0
 lifted	0x06ab0014	BOLT_HOT	L_010CEA20	L_010CEA20	gta4_chunk_131.c:0
 lifted	0x06ab0040	BOLT_HOT	L_00D965E0	L_00D965E0	gta4_chunk_060.c:0
 lifted	0x06ab01c0	BOLT_HOT	L_00E2C500	L_00E2C500	gta4_chunk_254.c:0
 lifted	0x06ab01d8	BOLT_HOT	L_00D91700	L_00D91700	gta4_chunk_076.c:0
-lifted	0x0076e9e0	BOLT_ORG	L_013C5280	L_013C5280	gta4_chunk_198.c:0
-lifted	0x0076ef60	BOLT_ORG	L_00D93CD0	L_00D93CD0	gta4_chunk_112.c:0
-phaseE_hook	0x02ea1c70	BOLT_ORG	_ZL29override_phaseE_CTimer_UpdateP3CPU	override_phaseE_CTimer_Update(CPU*)	rage_fixes.cpp:0
-phaseE_hook	0x02ea1c90	BOLT_ORG	_ZL42override_phaseE_CAutomobile_ProcessPhysicsP3CPU	override_phaseE_CAutomobile_ProcessPhysics(CPU*)	rage_fixes.cpp:0
-phaseE_hook	0x02ea2230	BOLT_ORG	_ZL43override_phaseE_CHeli_ProcessFlyingCarStuffP3CPU	override_phaseE_CHeli_ProcessFlyingCarStuff(CPU*)	rage_fixes.cpp:0
-phaseE_hook	0x02ea2630	BOLT_ORG	_ZL36override_phaseE_CBoat_ProcessPhysicsP3CPU	override_phaseE_CBoat_ProcessPhysics(CPU*)	rage_fixes.cpp:0
-phaseE_hook	0x02ea2a80	BOLT_ORG	_ZL40override_phaseE_fragInstNMGta_SwitchToNMP3CPU	override_phaseE_fragInstNMGta_SwitchToNM(CPU*)	rage_fixes.cpp:0
-phaseE_hook	0x02ea2c10	BOLT_ORG	_ZL42override_phaseE_fragInstNMGta_PreSimUpdateP3CPU	override_phaseE_fragInstNMGta_PreSimUpdate(CPU*)	rage_fixes.cpp:0
-phaseE_hook	0x02ea2d40	BOLT_ORG	_ZL50override_phaseE_CTaskComplexDie_CreateFirstSubTaskP3CPU	override_phaseE_CTaskComplexDie_CreateFirstSubTask(CPU*)	rage_fixes.cpp:0
-phaseE_hook	0x02ea2dc0	BOLT_ORG	_ZL49override_phaseE_CTaskComplexDie_CreateNextSubTaskP3CPU	override_phaseE_CTaskComplexDie_CreateNextSubTask(CPU*)	rage_fixes.cpp:0
-jni_bridge	0x013a1960	BOLT_ORG	_ZN12_GLOBAL__N_120PowerSopRingRecorderD2Ev	(anonymous namespace)::PowerSopRingRecorder::~PowerSopRingRecorder()	jni_bridge.cpp:0
-jni_bridge	0x013a1a10	BOLT_ORG	_ZL19ApplyTextHugepageCbP12dl_phdr_infomPv	ApplyTextHugepageCb(dl_phdr_info*, unsigned long, void*)	jni_bridge.cpp:0
-jni_bridge	0x013a1c00	BOLT_ORG	gta4_qa_trigger_simulated_sigsegv	gta4_qa_trigger_simulated_sigsegv	jni_bridge.cpp:0
-jni_bridge	0x013a2910	BOLT_ORG	_ZN12_GLOBAL__N_119RegisterActivityRefEP7_JNIEnvP8_jobject	(anonymous namespace)::RegisterActivityRef(_JNIEnv*, _jobject*)	jni_bridge.cpp:0
-jni_bridge	0x013a2fc0	BOLT_ORG	ApplyAllowListedDxvkEnvLocked	ApplyAllowListedDxvkEnvLocked	jni_bridge.cpp:0
-vulkan_adreno_ops	0x02f15160	BOLT_ORG	_ZN4gta414display_timing21DisplayTimingRing131kC2Ev	gta4::display_timing::DisplayTimingRing131k::DisplayTimingRing131k()	vulkan_adreno_ops.cpp:0
-vulkan_adreno_ops	0x06b3d640	BOLT_HOT	_ZN12_GLOBAL__N_123submit_gfx_slice_lockedERN4gta42vk18VkAdrenoFrameSliceEP13VkSemaphore_TjS5_	(anonymous namespace)::submit_gfx_slice_locked(gta4::vk::VkAdrenoFrameSlice&, VkSemaphore_T*, unsigned int, VkSemaphore_T*)	vulkan_adreno_ops.cpp:0
-vulkan_adreno_ops	0x02f147d0	BOLT_ORG	_ZN4gta42vk15VkAdrenoContextC2Ev	gta4::vk::VkAdrenoContext::VkAdrenoContext()	vulkan_adreno_ops.cpp:0
-vulkan_adreno_ops	0x06ac4fc0	BOLT_HOT	_ZN12_GLOBAL__N_123drain_deferred_destroysEv	(anonymous namespace)::drain_deferred_destroys()	vulkan_adreno_ops.cpp:0
-vulkan_adreno_ops	0x02f1e300	BOLT_ORG	_ZN12_GLOBAL__N_117destroy_tile_poolEv	(anonymous namespace)::destroy_tile_pool()	vulkan_adreno_ops.cpp:0
+lifted	0x0076eaa0	BOLT_ORG	L_013C5280	L_013C5280	gta4_chunk_198.c:0
+lifted	0x0076f020	BOLT_ORG	L_00D93CD0	L_00D93CD0	gta4_chunk_112.c:0
+phaseE_hook	0x02ea0f50	BOLT_ORG	_ZL29override_phaseE_CTimer_UpdateP3CPU	override_phaseE_CTimer_Update(CPU*)	rage_fixes.cpp:0
+phaseE_hook	0x02ea0f70	BOLT_ORG	_ZL42override_phaseE_CAutomobile_ProcessPhysicsP3CPU	override_phaseE_CAutomobile_ProcessPhysics(CPU*)	rage_fixes.cpp:0
+phaseE_hook	0x02ea1510	BOLT_ORG	_ZL43override_phaseE_CHeli_ProcessFlyingCarStuffP3CPU	override_phaseE_CHeli_ProcessFlyingCarStuff(CPU*)	rage_fixes.cpp:0
+phaseE_hook	0x02ea1910	BOLT_ORG	_ZL36override_phaseE_CBoat_ProcessPhysicsP3CPU	override_phaseE_CBoat_ProcessPhysics(CPU*)	rage_fixes.cpp:0
+phaseE_hook	0x02ea1d60	BOLT_ORG	_ZL40override_phaseE_fragInstNMGta_SwitchToNMP3CPU	override_phaseE_fragInstNMGta_SwitchToNM(CPU*)	rage_fixes.cpp:0
+phaseE_hook	0x02ea1ef0	BOLT_ORG	_ZL42override_phaseE_fragInstNMGta_PreSimUpdateP3CPU	override_phaseE_fragInstNMGta_PreSimUpdate(CPU*)	rage_fixes.cpp:0
+phaseE_hook	0x02ea2020	BOLT_ORG	_ZL50override_phaseE_CTaskComplexDie_CreateFirstSubTaskP3CPU	override_phaseE_CTaskComplexDie_CreateFirstSubTask(CPU*)	rage_fixes.cpp:0
+phaseE_hook	0x02ea20a0	BOLT_ORG	_ZL49override_phaseE_CTaskComplexDie_CreateNextSubTaskP3CPU	override_phaseE_CTaskComplexDie_CreateNextSubTask(CPU*)	rage_fixes.cpp:0
+jni_bridge	0x013a0c80	BOLT_ORG	_ZN12_GLOBAL__N_120PowerSopRingRecorderD2Ev	(anonymous namespace)::PowerSopRingRecorder::~PowerSopRingRecorder()	jni_bridge.cpp:0
+jni_bridge	0x013a0d30	BOLT_ORG	_ZL19ApplyTextHugepageCbP12dl_phdr_infomPv	ApplyTextHugepageCb(dl_phdr_info*, unsigned long, void*)	jni_bridge.cpp:0
+jni_bridge	0x013a0f10	BOLT_ORG	gta4_qa_trigger_simulated_sigsegv	gta4_qa_trigger_simulated_sigsegv	jni_bridge.cpp:0
+jni_bridge	0x013a1c20	BOLT_ORG	_ZN12_GLOBAL__N_119RegisterActivityRefEP7_JNIEnvP8_jobject	(anonymous namespace)::RegisterActivityRef(_JNIEnv*, _jobject*)	jni_bridge.cpp:0
+jni_bridge	0x013a22d0	BOLT_ORG	ApplyAllowListedDxvkEnvLocked	ApplyAllowListedDxvkEnvLocked	jni_bridge.cpp:0
+vulkan_adreno_ops	0x02f14440	BOLT_ORG	_ZN4gta414display_timing21DisplayTimingRing131kC2Ev	gta4::display_timing::DisplayTimingRing131k::DisplayTimingRing131k()	vulkan_adreno_ops.cpp:0
+vulkan_adreno_ops	0x06b3d600	BOLT_HOT	_ZN12_GLOBAL__N_123submit_gfx_slice_lockedERN4gta42vk18VkAdrenoFrameSliceEP13VkSemaphore_TjS5_	(anonymous namespace)::submit_gfx_slice_locked(gta4::vk::VkAdrenoFrameSlice&, VkSemaphore_T*, unsigned int, VkSemaphore_T*)	vulkan_adreno_ops.cpp:0
+vulkan_adreno_ops	0x02f13ab0	BOLT_ORG	_ZN4gta42vk15VkAdrenoContextC2Ev	gta4::vk::VkAdrenoContext::VkAdrenoContext()	vulkan_adreno_ops.cpp:0
+vulkan_adreno_ops	0x06ac4f40	BOLT_HOT	_ZN12_GLOBAL__N_123drain_deferred_destroysEv	(anonymous namespace)::drain_deferred_destroys()	vulkan_adreno_ops.cpp:0
+vulkan_adreno_ops	0x02f1d7c0	BOLT_ORG	_ZN12_GLOBAL__N_117destroy_tile_poolEv	(anonymous namespace)::destroy_tile_pool()	vulkan_adreno_ops.cpp:0

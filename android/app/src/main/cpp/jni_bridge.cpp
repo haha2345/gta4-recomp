@@ -2254,7 +2254,7 @@ void StartTelemetryThread() {
                 "usb_w=%.3f batt_w=%.3f soc_c=%.1f skin_c=%.1f cpu7_mhz=%d cpu6_mhz=%d cpu0_mhz=%d headroom=%.2f kgsl_mhz=%d kgsl_busy=%d "
                 "gpu_ms=%.2f gbuf_ms=%.2f p6_max=%d p6_min=%d adpf_rc=%d adpf_rate_us=%lld "
                 "cpu5_mhz=%d cpu4_mhz=%d p0_max=%d p0_min=%d oryon_mode=%d render_cpu_ms=%.2f "
-                "current_source=%s voltage_age_ms=%lld board_w_synth=%d wattage_gate_valid=%d eff_mode=%s therm_yield=%d stepdown60=%d",
+                "current_source=%s voltage_age_ms=%lld board_w_synth=%d wattage_gate_valid=%d eff_mode=%s therm_yield=%d stepdown60=%d disp_fps=%u cutscene=%d",
                 frame_num, fps, p99_ms, pwr.est_w, pwr.real_batt_w, pwr.watts_source,
                 gta4::power::PowerClassName(pwr.power_class), pwr.estimated_bypass ? 1 : 0, therm_stage, eff_cap,
                 live_drs_pct,
@@ -2269,7 +2269,9 @@ void StartTelemetryThread() {
                 pwr.wattage_gate_valid ? 1 : 0,
                 gta4::power::OperatingModeName(gov_out.effective_mode),
                 gov_out.thermal_yield ? 1 : 0,
-                gov_out.stepdown_to_60hz ? 1 : 0);
+                gov_out.stepdown_to_60hz ? 1 : 0,
+                display_target_fps,
+                is_cutscene ? 1 : 0);
 
             bool sop_transitioned_to_done = false;
             if (g_power_sop_recorder.IsArmedOrActive()) {
@@ -2495,8 +2497,10 @@ void gta4_android_get_window_size(uint32_t *out_w, uint32_t *out_h) {
 
 __attribute__((visibility("default")))
 uint32_t gta4_android_get_target_refresh_hz(void) {
+    const int eff = g_effective_fps_cap.load(std::memory_order_acquire);
+    if (eff > 0) return static_cast<uint32_t>(eff);
     const int tfps = g_target_fps.load(std::memory_order_acquire);
-    return (tfps > 0) ? static_cast<uint32_t>(tfps) : 120u;
+    return (tfps > 0) ? static_cast<uint32_t>(tfps) : 60u;
 }
 
 __attribute__((visibility("default")))
@@ -4451,7 +4455,7 @@ Java_com_gta4recomp_MainActivity_nativeSetDisplayConfig(
         case 3:
         default: be_upscaler = GTA4_UPSCALER_SGSR2; break;
     }
-    const int mapped_drs_tier = (clamped_scale <= 1) ? 0 : ((clamped_scale == 2) ? 1 : 2);
+    const int mapped_drs_tier = std::clamp(clamped_scale, 0, 2);
     gta4_d3d9_set_drs_tier(mapped_drs_tier);
     gta4_d3d9_set_upscale_config(be_upscaler, 1 /*hud_native_res*/, out_w, out_h);
     gta4_d3d9_refresh_env_config();

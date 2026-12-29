@@ -578,7 +578,9 @@ ThermalGovernorOutput ThermalGovernor::Update(const ThermalGovernorInput &in) {
         (therm_stage_ >= 1 && out.effective_mode == OperatingMode::BYPASS_TURBO) ||
         (therm_stage_ >= 2);
 
-    if (out.stepdown_to_60hz || therm_stage_ >= 1) {
+    const bool mode_capped_at_60 =
+        (out.effective_mode != OperatingMode::BYPASS_TURBO);
+    if (out.stepdown_to_60hz || therm_stage_ >= 1 || mode_capped_at_60) {
         out.effective_fps_cap =
             (in.user_target_fps > 0) ? std::min(in.user_target_fps, 60) : 60;
     } else {
