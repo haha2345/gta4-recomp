@@ -26,6 +26,7 @@ REAL_PHASE_A_PLAN = REPO_ROOT / "docs" / "phases" / "PHASEA_实施方案与里�
 REAL_PHASE_B_PLAN = REPO_ROOT / "docs" / "phases" / "PHASEB_实施方案与里程碑清单.md"
 REAL_PHASE_C_PLAN = REPO_ROOT / "docs" / "phases" / "PHASEC_实施方案与里程碑清单.md"
 REAL_PHASE_D_PLAN = REPO_ROOT / "docs" / "phases" / "PHASED_实施方案与里程碑清单.md"
+REAL_PHASE_E_PLAN = REPO_ROOT / "docs" / "phases" / "PHASEE_实施方案与里程碑清单.md"
 REAL_GATES = REPO_ROOT / "docs" / "y700_gates_v2.json"
 
 
@@ -89,6 +90,18 @@ def _write_phase_d_plan(root: pathlib.Path, lines: list[str], registry: dict) ->
     content = (
         "\n".join(lines)
         + "\n\n```json phaseD-registry\n"
+        + json.dumps(registry, indent=2)
+        + "\n```\n"
+    )
+    p.write_text(content, encoding="utf-8")
+    return p
+
+
+def _write_phase_e_plan(root: pathlib.Path, lines: list[str], registry: dict) -> pathlib.Path:
+    p = root / "PHASEE.md"
+    content = (
+        "\n".join(lines)
+        + "\n\n```json phaseE-registry\n"
         + json.dumps(registry, indent=2)
         + "\n```\n"
     )
@@ -1510,6 +1523,382 @@ class TestVerifyPhaseDCompletion(unittest.TestCase):
         self.assertTrue(report["gates_file_valid"])
         self.assertEqual(report["total_checkboxes"], 15)
         self.assertEqual(report["registry_entries"], 15)
+        self.assertTrue(report["registry_bijection_ok"])
+        self.assertEqual(report["invalid_checked_count"], 0)
+        self.assertEqual(report["exit_code"], 0)
+
+
+class TestVerifyPhaseECompletion(unittest.TestCase):
+    def test_phase_e_exit_0_non_strict_with_unchecked(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            ev = root / "ev"
+            ev.mkdir()
+            (ev / "e01_l0.json").write_text(json.dumps({"pass": True}), encoding="utf-8")
+            (ev / "e01.json").write_text(json.dumps({"total_checkboxes": 17}), encoding="utf-8")
+            gates = _write_valid_gates(root)
+            plan = _write_phase_e_plan(
+                root,
+                [
+                    "- [x] `ME.0.1` [MAC-HOST] register phase E gates",
+                    "- [ ] `ME.4.1` [Y700-DEVICE] pending device IC A/B check",
+                ],
+                {
+                    "ME.0.1": {
+                        "tag": "MAC-HOST",
+                        "required_files": ["ev/e01_l0.json", "ev/e01.json"],
+                        "json_assertions": [
+                            {"file": "ev/e01_l0.json", "path": "pass", "op": "==", "value": True},
+                            {"file": "ev/e01.json", "path": "total_checkboxes", "op": "==", "value": 17},
+                        ],
+                    },
+                    "ME.4.1": {"tag": "Y700-DEVICE", "required_files": [], "json_assertions": []},
+                },
+            )
+            rc, report, _ = _run(
+                [
+                    "--phase", "E",
+                    "--plan", str(plan),
+                    "--gates", str(gates),
+                    "--evidence-dir", str(ev),
+                    "--repo-root", str(root),
+                    "--scope", "ALL",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(report["phase"], "E")
+            self.assertTrue(report["registry_bijection_ok"])
+            self.assertEqual(report["checked_count"], 1)
+            self.assertEqual(report["unchecked_count"], 1)
+            self.assertEqual(report["invalid_checked_count"], 0)
+
+    def test_phase_e_exit_2_strict_with_unchecked(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            ev = root / "ev"
+            ev.mkdir()
+            gates = _write_valid_gates(root)
+            plan = _write_phase_e_plan(
+                root,
+                ["- [ ] `ME.1.1` [MAC-HOST] not done"],
+                {"ME.1.1": {"tag": "MAC-HOST", "required_files": [], "json_assertions": []}},
+            )
+            rc, report, _ = _run(
+                [
+                    "--phase", "E",
+                    "--plan", str(plan),
+                    "--gates", str(gates),
+                    "--evidence-dir", str(ev),
+                    "--repo-root", str(root),
+                    "--scope", "MAC-HOST",
+                    "--strict",
+                ]
+            )
+            self.assertEqual(rc, 2)
+            self.assertEqual(report["phase"], "E")
+            self.assertEqual(report["unchecked_count"], 1)
+
+    def test_phase_e_exit_1_bijection_tag_and_duplicate_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            ev = root / "ev"
+            ev.mkdir()
+            gates = _write_valid_gates(root)
+
+            plan_extra = _write_phase_e_plan(
+                root,
+                ["- [ ] `ME.1.1` [MAC-HOST] item"],
+                {
+                    "ME.1.1": {"tag": "MAC-HOST", "required_files": [], "json_assertions": []},
+                    "ME.1.2": {"tag": "MAC-HOST", "required_files": [], "json_assertions": []},
+                },
+            )
+            rc, report, _ = _run(
+                [
+                    "--phase", "E",
+                    "--plan", str(plan_extra),
+                    "--gates", str(gates),
+                    "--evidence-dir", str(ev),
+                    "--repo-root", str(root),
+                ]
+            )
+            self.assertEqual(rc, 1)
+            self.assertEqual(report["phase"], "E")
+            self.assertFalse(report["registry_bijection_ok"])
+
+            plan_tag = _write_phase_e_plan(
+                root,
+                ["- [ ] `ME.4.1` [MAC-HOST] wrong tag"],
+                {"ME.4.1": {"tag": "Y700-DEVICE", "required_files": [], "json_assertions": []}},
+            )
+            rc_tag, report_tag, _ = _run(
+                [
+                    "--phase", "E",
+                    "--plan", str(plan_tag),
+                    "--gates", str(gates),
+                    "--evidence-dir", str(ev),
+                    "--repo-root", str(root),
+                ]
+            )
+            self.assertEqual(rc_tag, 1)
+            self.assertFalse(report_tag["registry_bijection_ok"])
+
+            plan_dup = _write_phase_e_plan(
+                root,
+                [
+                    "- [ ] `ME.1.1` [MAC-HOST] first",
+                    "- [ ] `ME.1.1` [MAC-HOST] second",
+                ],
+                {"ME.1.1": {"tag": "MAC-HOST", "required_files": [], "json_assertions": []}},
+            )
+            rc_dup, report_dup, _ = _run(
+                [
+                    "--phase", "E",
+                    "--plan", str(plan_dup),
+                    "--gates", str(gates),
+                    "--evidence-dir", str(ev),
+                    "--repo-root", str(root),
+                ]
+            )
+            self.assertEqual(rc_dup, 1)
+            self.assertFalse(report_dup["registry_bijection_ok"])
+
+    def test_phase_e_exit_1_missing_evidence_and_assertion_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            ev = root / "ev"
+            ev.mkdir()
+            (ev / "e52.json").write_text(json.dumps({"fault_cases_total": 60}), encoding="utf-8")
+            gates = _write_valid_gates(root)
+            plan = _write_phase_e_plan(
+                root,
+                [
+                    "- [x] `ME.0.1` [MAC-HOST] missing file",
+                    "- [x] `ME.5.2` [MAC-HOST] bad assertion",
+                ],
+                {
+                    "ME.0.1": {"tag": "MAC-HOST", "required_files": ["ev/missing.txt"], "json_assertions": []},
+                    "ME.5.2": {
+                        "tag": "MAC-HOST",
+                        "required_files": ["ev/e52.json"],
+                        "json_assertions": [{"file": "ev/e52.json", "path": "fault_cases_total", "op": ">=", "value": 75}],
+                    },
+                },
+            )
+            rc, report, _ = _run(
+                [
+                    "--phase", "E",
+                    "--plan", str(plan),
+                    "--gates", str(gates),
+                    "--evidence-dir", str(ev),
+                    "--repo-root", str(root),
+                ]
+            )
+            self.assertEqual(rc, 1)
+            self.assertEqual(report["invalid_checked_count"], 2)
+
+    def test_phase_e_me72_sha256_trigger_and_self_exclusion(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            ev = root / "ev"
+            ev.mkdir()
+            artifact = ev / "proof.txt"
+            artifact.write_text("clean-phaseE-evidence", encoding="utf-8")
+            good_sha = hashlib.sha256(b"clean-phaseE-evidence").hexdigest()
+            audit_out = ev / "phaseE_audit_final.json"
+            sums = ev / "sha256sums.txt"
+            sums.write_text(
+                f"{good_sha}  ev/proof.txt\n"
+                f"{'0'*64}  ev/sha256sums.txt\n"
+                f"{'f'*64}  ev/phaseE_audit_final.json\n",
+                encoding="utf-8",
+            )
+            gates = _write_valid_gates(root)
+            plan = _write_phase_e_plan(
+                root,
+                ["- [x] `ME.7.2` [EXIT-GATE] sums"],
+                {"ME.7.2": {"tag": "EXIT-GATE", "required_files": ["ev/sha256sums.txt"], "json_assertions": []}},
+            )
+            rc_ok, report_ok, _ = _run(
+                [
+                    "--phase", "E",
+                    "--plan", str(plan),
+                    "--gates", str(gates),
+                    "--evidence-dir", str(ev),
+                    "--repo-root", str(root),
+                    "--scope", "ALL",
+                    "--strict",
+                    "--json-out", str(audit_out),
+                ]
+            )
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(report_ok["sha256_mismatches"], [])
+
+            rc_no_out, report_no_out, _ = _run(
+                [
+                    "--phase", "E",
+                    "--plan", str(plan),
+                    "--gates", str(gates),
+                    "--evidence-dir", str(ev),
+                    "--repo-root", str(root),
+                    "--scope", "ALL",
+                    "--strict",
+                ]
+            )
+            self.assertEqual(rc_no_out, 0)
+            self.assertEqual(report_no_out["sha256_mismatches"], [])
+
+            artifact.write_text("tampered-phaseE-evidence", encoding="utf-8")
+            rc_bad, report_bad, _ = _run(
+                [
+                    "--phase", "E",
+                    "--plan", str(plan),
+                    "--gates", str(gates),
+                    "--evidence-dir", str(ev),
+                    "--repo-root", str(root),
+                    "--scope", "ALL",
+                    "--strict",
+                    "--json-out", str(audit_out),
+                ]
+            )
+            self.assertEqual(rc_bad, 1)
+            self.assertEqual(len(report_bad["sha256_mismatches"]), 1)
+
+            plan_unchecked = _write_phase_e_plan(
+                root,
+                ["- [ ] `ME.7.2` [EXIT-GATE] sums"],
+                {"ME.7.2": {"tag": "EXIT-GATE", "required_files": ["ev/sha256sums.txt"], "json_assertions": []}},
+            )
+            rc_skip, report_skip, _ = _run(
+                [
+                    "--phase", "E",
+                    "--plan", str(plan_unchecked),
+                    "--gates", str(gates),
+                    "--evidence-dir", str(ev),
+                    "--repo-root", str(root),
+                    "--scope", "ALL",
+                ]
+            )
+            self.assertEqual(rc_skip, 0)
+            self.assertEqual(report_skip["sha256_mismatches"], [])
+
+    def test_phase_e_me73_self_assertion_bootstrap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            ev = root / "ev"
+            ev.mkdir()
+            audit_out = ev / "phaseE_audit_final.json"
+            gates = _write_valid_gates(root)
+            registry = {
+                "ME.7.3": {
+                    "tag": "EXIT-GATE",
+                    "required_files": ["ev/phaseE_audit_final.json"],
+                    "json_assertions": [
+                        {"file": "ev/phaseE_audit_final.json", "path": "exit_code", "op": "==", "value": 0},
+                    ],
+                }
+            }
+            plan_checked = _write_phase_e_plan(root, ["- [x] `ME.7.3` [EXIT-GATE] final audit"], registry)
+            rc_ok, report_ok, _ = _run(
+                [
+                    "--phase", "E",
+                    "--plan", str(plan_checked),
+                    "--gates", str(gates),
+                    "--evidence-dir", str(ev),
+                    "--repo-root", str(root),
+                    "--scope", "ALL",
+                    "--strict",
+                    "--json-out", str(audit_out),
+                ]
+            )
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(report_ok["phase"], "E")
+            self.assertEqual(report_ok["exit_code"], 0)
+            self.assertEqual(report_ok["invalid_checked_count"], 0)
+            self.assertTrue(audit_out.is_file())
+
+            plan_unchecked = _write_phase_e_plan(root, ["- [ ] `ME.7.3` [EXIT-GATE] final audit"], registry)
+            rc_un, report_un, _ = _run(
+                [
+                    "--phase", "E",
+                    "--plan", str(plan_unchecked),
+                    "--gates", str(gates),
+                    "--evidence-dir", str(ev),
+                    "--repo-root", str(root),
+                    "--scope", "ALL",
+                    "--strict",
+                    "--json-out", str(audit_out),
+                ]
+            )
+            self.assertEqual(rc_un, 2)
+            self.assertEqual(report_un["unchecked_count"], 1)
+
+            reg_fail = dict(registry)
+            reg_fail["ME.0.1"] = {
+                "tag": "MAC-HOST",
+                "required_files": ["ev/missing.txt"],
+                "json_assertions": [],
+            }
+            plan_fail = _write_phase_e_plan(
+                root,
+                [
+                    "- [x] `ME.0.1` [MAC-HOST] broken",
+                    "- [x] `ME.7.3` [EXIT-GATE] final audit",
+                ],
+                reg_fail,
+            )
+            rc_fail, report_fail, _ = _run(
+                [
+                    "--phase", "E",
+                    "--plan", str(plan_fail),
+                    "--gates", str(gates),
+                    "--evidence-dir", str(ev),
+                    "--repo-root", str(root),
+                    "--scope", "ALL",
+                    "--strict",
+                    "--json-out", str(audit_out),
+                ]
+            )
+            self.assertEqual(rc_fail, 1)
+            self.assertEqual(report_fail["invalid_checked_count"], 2)
+
+    def test_phase_e_exit_3_wrong_registry_block(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            ev = root / "ev"
+            ev.mkdir()
+            gates = _write_valid_gates(root)
+            bad_plan = root / "bad_phaseE.md"
+            bad_plan.write_text(
+                "- [ ] `ME.0.1` [MAC-HOST] item\n\n```json phaseD-registry\n{}\n```\n",
+                encoding="utf-8",
+            )
+            rc, _, _ = _run(
+                [
+                    "--phase", "E",
+                    "--plan", str(bad_plan),
+                    "--gates", str(gates),
+                    "--evidence-dir", str(ev),
+                ]
+            )
+            self.assertEqual(rc, 3)
+
+    def test_real_phase_e_plan_structure(self) -> None:
+        rc, report, _ = _run(
+            [
+                "--phase", "E",
+                "--plan", str(REAL_PHASE_E_PLAN),
+                "--gates", str(REAL_GATES),
+                "--evidence-dir", str(REPO_ROOT / "docs" / "phases" / "evidence" / "phaseE"),
+                "--repo-root", str(REPO_ROOT),
+                "--scope", "ALL",
+            ]
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(report["phase"], "E")
+        self.assertTrue(report["gates_file_valid"])
+        self.assertEqual(report["total_checkboxes"], 17)
+        self.assertEqual(report["registry_entries"], 17)
         self.assertTrue(report["registry_bijection_ok"])
         self.assertEqual(report["invalid_checked_count"], 0)
         self.assertEqual(report["exit_code"], 0)

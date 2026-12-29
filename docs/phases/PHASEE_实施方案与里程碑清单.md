@@ -22,7 +22,7 @@ flowchart LR
 
 ### 0.3 里程碑清单 (1:1 双射)
 
-- [ ] `ME.0.1` [MAC-HOST] 注册`E`: `python3 -m unittest tests/test_verify_phase_completion.py && bash tools/qa/run_l0_ci.sh --phase E --json docs/phases/evidence/phaseE/e01_l0.json && python3 tools/qa/verify_phase_completion.py --phase E --plan docs/phases/PHASEE_实施方案与里程碑清单.md --gates docs/y700_gates_v2.json --json-out docs/phases/evidence/phaseE/e01.json`
+- [x] `ME.0.1` [MAC-HOST] 注册`E`: `python3 -m unittest tests/test_verify_phase_completion.py && bash tools/qa/run_l0_ci.sh --phase E --json docs/phases/evidence/phaseE/e01_l0.json && python3 tools/qa/verify_phase_completion.py --phase E --plan docs/phases/PHASEE_实施方案与里程碑清单.md --gates docs/y700_gates_v2.json --json-out docs/phases/evidence/phaseE/e01.json`
 - [ ] `ME.1.1` [MAC-HOST] `D-E3` VA/物理: `python3 tools/qa/locate_phaseE_vas.py && python3 tools/qa/audit_highfps_physics.py --json docs/phases/evidence/phaseE/e11.json`
 - [ ] `ME.1.2` [MAC-HOST] `D-E2` 呈现/DRS: `python3 tools/qa/audit_display_timing.py --json docs/phases/evidence/phaseE/e12.json`
 - [ ] `ME.2.1` [MAC-HOST] `D-E1` IC/哨兵: `python3 tools/qa/audit_pgo_bolt_ic.py --json docs/phases/evidence/phaseE/e21.json`

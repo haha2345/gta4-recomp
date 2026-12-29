@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # tools/qa/run_l1_mac.sh
 #
-# Zero-fake-PASS L0/L1 Mac gate runner wrapper for Phase B (MB.5.2), Phase C (MC.4.2), & Phase D (MD.4.2).
-# Executes tools/qa/run_mac_gates.py --levels L0,L1 --phase <B|C|D> and optionally
-# tools/qa/run_gate_fault_injection.py --phase <B|C|D>, emitting a combined JSON
+# Zero-fake-PASS L0/L1 Mac gate runner wrapper for Phase B (MB.5.2), Phase C (MC.4.2), Phase D (MD.4.2), & Phase E (ME.5.2).
+# Executes tools/qa/run_mac_gates.py --levels L0,L1 --phase <B|C|D|E> and optionally
+# tools/qa/run_gate_fault_injection.py --phase <B|C|D|E>, emitting a combined JSON
 # report matching the active phase registry assertions.
 #
 # Pure macOS /bin/bash 3.2 & BSD userland compatible.
@@ -20,7 +20,7 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --phase)
             if [[ $# -lt 2 ]]; then
-                echo "[ERROR] --phase requires B, C, or D" >&2
+                echo "[ERROR] --phase requires B, C, D, or E" >&2
                 exit 2
             fi
             PHASE="$2"
@@ -47,7 +47,7 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         -h|--help)
-            echo "Usage: $(basename "$0") [--phase <B|C|D>] [--with-fault-injection] [--repo-root <dir>] [--json <output.json>]"
+            echo "Usage: $(basename "$0") [--phase <B|C|D|E>] [--with-fault-injection] [--repo-root <dir>] [--json <output.json>]"
             exit 0
             ;;
         *)
@@ -58,9 +58,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$PHASE" in
-    B|C|D) ;;
+    B|C|D|E) ;;
     *)
-        echo "[ERROR] Unsupported --phase '$PHASE' (expected B, C, or D)" >&2
+        echo "[ERROR] Unsupported --phase '$PHASE' (expected B, C, D, or E)" >&2
         exit 2
         ;;
 esac
@@ -140,7 +140,11 @@ else:
     positive_controls_total = 0
     pos_controls_ok = False
 
-if phase == "D":
+if phase == "E":
+    min_fi_cases = 75
+    min_pos_controls = 12
+    milestone = "ME.5.2"
+elif phase == "D":
     min_fi_cases = 60
     min_pos_controls = 10
     milestone = "MD.4.2"
