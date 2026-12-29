@@ -63,6 +63,7 @@ static gta4_rage_fixes_config_t g_cfg;
 static atomic_int g_initialized(0);
 static atomic_int g_loading_active(0);
 static atomic_int g_guest_loading_active(0);
+static atomic_int g_cutscene_active(0);
 static atomic_int g_guest_cutscene_active(0);
 static atomic_int g_cutscene_cam_hold(0);
 static atomic_uint64_t g_last_scripted_cam_ns(0);
@@ -70,6 +71,7 @@ static atomic_int g_autoload_transition_loading(0);
 static atomic_int g_paused(0);
 static atomic_int g_live_target_fps(60);
 static atomic_int g_last_dt_bits(0); /* IEEE-754 float bits */
+static atomic_int g_phaseE_fixed_dt_bits(0); /* optional QA/deterministic fixed dt override */
 
 #if !defined(_WIN32)
 extern "C" int gta4_d3d9_get_frame_pacer(void) __attribute__((weak));
@@ -479,11 +481,68 @@ static inline int rf_cur_script_name(char out[25])
     return out[0] != '\0';
 }
 
-static inline int rf_is_finale_qte_script(void)
+int gta4_fixes_is_qte_sco_script(const char *name)
+{
+    if (!name || !name[0]) return 0;
+    const char *base = name;
+    for (const char *p = name; *p != '\0'; ++p) {
+        if (*p == '/' || *p == '\\') {
+            base = p + 1;
+        }
+    }
+    while (*base == ' ' || *base == '\t') ++base;
+    if (!base[0]) return 0;
+
+    char stem[32];
+    size_t len = 0u;
+    while (base[len] != '\0' && base[len] != ' ' && base[len] != '\t' &&
+           base[len] != '\r' && base[len] != '\n') {
+        if (len + 1u >= sizeof(stem)) {
+            return 0;
+        }
+        stem[len] = base[len];
+        ++len;
+    }
+    stem[len] = '\0';
+    if (len > 4u && strcasecmp(stem + (len - 4u), ".sco") == 0) {
+        len -= 4u;
+        stem[len] = '\0';
+    }
+    if (len == 0u) return 0;
+
+    /* Verified decrypted trilogy script.img QTE .sco scripts calling IS_BUTTON_JUST_PRESSED
+     * (0x01528490, hash 0x4CB729F1) / IS_CONTROL_JUST_PRESSED (0x01528450, hash 0x016C37CD):
+     *   IV:    finale2.sco, finale1b.sco (+ legacy test aliases finalea, finaleb)
+     *   TLAD:  arm_wrestling.sco (S24), stubbs4.sco (S22), billy5.sco, ray3.sco,
+     *          malcrace.sco, roadrash.sco
+     *   TBoGT: dancing.sco, fightclubring.sco, mum1.sco (S26), tony11.sco (S30),
+     *          drinking.sco, tony4b.sco */
+    if (strcasecmp(stem, "finale2") == 0 ||
+        strcasecmp(stem, "finale1b") == 0 ||
+        strcasecmp(stem, "finalea") == 0 ||
+        strcasecmp(stem, "finaleb") == 0 ||
+        strcasecmp(stem, "arm_wrestling") == 0 ||
+        strcasecmp(stem, "stubbs4") == 0 ||
+        strcasecmp(stem, "billy5") == 0 ||
+        strcasecmp(stem, "ray3") == 0 ||
+        strcasecmp(stem, "malcrace") == 0 ||
+        strcasecmp(stem, "roadrash") == 0 ||
+        strcasecmp(stem, "dancing") == 0 ||
+        strcasecmp(stem, "fightclubring") == 0 ||
+        strcasecmp(stem, "mum1") == 0 ||
+        strcasecmp(stem, "tony11") == 0 ||
+        strcasecmp(stem, "drinking") == 0 ||
+        strcasecmp(stem, "tony4b") == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+static inline int rf_is_active_qte_script(void)
 {
     char name[25];
     if (!rf_cur_script_name(name)) return 0;
-    return (strcasecmp(name, "finalea") == 0 || strcasecmp(name, "finaleb") == 0);
+    return gta4_fixes_is_qte_sco_script(name);
 }
 
 static inline int rf_is_cursor_scale_script(void)
@@ -816,9 +875,9 @@ static int      s_door_tick_now = 1;
 
 static void qte_apply_pulse_stretcher(int kind, uint32_t ctx_va)
 {
-    if (!g_cfg.helicopter_qte_fix || ctx_va < 0x00400000u || !rf_is_finale_qte_script()) return;
+    if (!g_cfg.helicopter_qte_fix || ctx_va < 0x00400000u || !rf_is_active_qte_script()) return;
     const float dt = rf_read_guest_dt(0x01B035CCu);
-    if (dt <= 0.0f || dt >= (1.0f / 30.5f)) return;
+    if (dt <= 0.0f || dt >= (GTA4_PHASEE_DT_REF_30HZ - 5e-4f)) return;
     if (!rf_range_ok(ctx_va, 12u, 0)) return;
     const uint32_t ret_va  = rd32(ctx_va + 0x00u);
     const uint32_t arg_cnt = rd32(ctx_va + 0x04u);
@@ -831,7 +890,7 @@ static void qte_apply_pulse_stretcher(int kind, uint32_t ctx_va)
     float *debt = &s_qte_debt[kind & 1][pad_idx][btn_id];
     uint32_t *lf = &s_qte_last_frame[kind & 1][pad_idx][btn_id];
     if (val != 0u) {
-        const float s = fmaxf(0.1f, 30.0f * dt);
+        const float s = fmaxf(0.1f, dt / GTA4_PHASEE_DT_REF_30HZ);
         float add = (1.0f / s) - 1.0f;
         if (add < 0.0f) add = 0.0f;
         *debt = fminf(8.0f, *debt + add);
@@ -839,6 +898,9 @@ static void qte_apply_pulse_stretcher(int kind, uint32_t ctx_va)
     } else if (*debt >= 0.999f) {
         if (*lf != frame) {
             *debt -= 1.0f;
+            if (*debt < 1e-4f) {
+                *debt = 0.0f;
+            }
             *lf = frame;
             wr32(ret_va, 1u);
         }
@@ -1360,6 +1422,436 @@ static int register_fix_hook(uint32_t va, gta4_lifted_fn *slot, gta4_lifted_fn o
     return 0;
 }
 
+/* ============================================================================
+ * Phase E (D-E3 / GAP-P1-17): Real-VA High-FPS Physics & Ragdoll/Death Hooks
+ *   - Separate g_rage_fixes_phaseE_hook_table[8] keeps baseline 18 hooks intact
+ *   - Anchored to dt_ref = 1/30s (GTA4_PHASEE_DT_REF_30HZ) for <3.0% 60v90Hz drift
+ * ============================================================================ */
+static gta4_lifted_fn s_orig_phaseE_ctimer_update    = NULL;
+static gta4_lifted_fn s_orig_phaseE_cauto_physics    = NULL;
+static gta4_lifted_fn s_orig_phaseE_cheli_flying     = NULL;
+static gta4_lifted_fn s_orig_phaseE_cboat_physics    = NULL;
+static gta4_lifted_fn s_orig_phaseE_nm_switch        = NULL;
+static gta4_lifted_fn s_orig_phaseE_nm_presim        = NULL;
+static gta4_lifted_fn s_orig_phaseE_die_first_sub    = NULL;
+static gta4_lifted_fn s_orig_phaseE_die_next_sub     = NULL;
+
+static uint32_t s_phaseE_ctimer_last_fc = 0xFFFFFFFFu;
+static float    s_phaseE_ctimer_ms_rem = 0.0f;
+static float    s_phaseE_ctimer_ui_ms_rem = 0.0f;
+
+float gta4_fixes_phaseE_damping_retention(float base_retention_30hz, float dt)
+{
+    ensure_initialized();
+    if (!isfinite(dt) || dt <= 0.0f || g_paused.load()) return 1.0f;
+    if (!isfinite(base_retention_30hz) || base_retention_30hz <= 0.0f) return 0.0f;
+    if (base_retention_30hz >= 1.0f) return 1.0f;
+    const float cdt = (dt < 0.0005f) ? 0.0005f : ((dt > 0.1f) ? 0.1f : dt);
+    const double s = (double)cdt / (double)GTA4_PHASEE_DT_REF_30HZ;
+    return (float)pow((double)base_retention_30hz, s);
+}
+
+float gta4_fixes_phaseE_step_loss_scale(float per_step_loss_30hz, float dt)
+{
+    ensure_initialized();
+    if (!isfinite(per_step_loss_30hz) || per_step_loss_30hz == 0.0f) return 0.0f;
+    if (!isfinite(dt) || dt <= 0.0f || g_paused.load()) return 0.0f;
+    const float cdt = (dt < 0.0005f) ? 0.0005f : ((dt > 0.1f) ? 0.1f : dt);
+    const double s = (double)cdt / (double)GTA4_PHASEE_DT_REF_30HZ;
+    if (per_step_loss_30hz > 0.0f && per_step_loss_30hz < 1.0f) {
+        const double ret = pow(1.0 - (double)per_step_loss_30hz, s);
+        return (float)(1.0 - ret);
+    }
+    return (float)((double)per_step_loss_30hz * s);
+}
+
+static inline float rf_phaseE_resolve_fixed_dt(void)
+{
+    const float api_dt = bits_to_float(g_phaseE_fixed_dt_bits.load(std::memory_order_relaxed));
+    if (isfinite(api_dt) && api_dt >= (1.0f / 240.0f) && api_dt <= (1.0f / 15.0f)) {
+        return api_dt;
+    }
+    const char *env = getenv("GTA4_FIXED_DT_SEC");
+    if (env && env[0]) {
+        const float parsed = strtof(env, NULL);
+        if (isfinite(parsed) && parsed >= (1.0f / 240.0f) && parsed <= (1.0f / 15.0f)) {
+            return parsed;
+        }
+    }
+    return 0.0f;
+}
+
+static void rf_phaseE_post_ctimer_step(int from_ctimer_hook)
+{
+    if (!g_gta4_mem_base || !rf_range_ok(0x01B035CCu, 4u, 1) || !rf_range_ok(0x01B035BCu, 4u, 1)) {
+        return;
+    }
+    const uint32_t fc = rf_read_frame_counter();
+    if (!from_ctimer_hook && fc == s_phaseE_ctimer_last_fc) {
+        return;
+    }
+    const int already_applied_this_fc = (fc != 0u && fc == s_phaseE_ctimer_last_fc);
+    s_phaseE_ctimer_last_fc = fc;
+    if (already_applied_this_fc) {
+        return;
+    }
+
+    if (g_paused.load()) {
+        rf_wr_f32(0x01B035CCu, 0.0f);
+        rf_wr_f32(0x01B035BCu, 0.0f);
+        return;
+    }
+
+    const float raw_dt = rf_rd_f32(0x01B035CCu);
+    const float raw_phys_dt = rf_rd_f32(0x01B035BCu);
+    const float fixed_dt = rf_phaseE_resolve_fixed_dt();
+
+    float min_dt = 1.0f / 240.0f;
+    const float max_dt = 1.0f / 15.0f;
+    if (fixed_dt <= 0.0f) {
+        if (g_loading_active.load() || g_guest_loading_active.load() ||
+            g_autoload_transition_loading.load(std::memory_order_relaxed)) {
+            min_dt = GTA4_PHASEE_DT_REF_30HZ;
+        }
+    }
+
+    float eff_dt = (fixed_dt > 0.0f) ? fixed_dt : raw_dt;
+    if (!isfinite(eff_dt) || eff_dt <= 0.0f) {
+        eff_dt = 1.0f / 60.0f;
+    }
+    if (eff_dt < min_dt) eff_dt = min_dt;
+    if (eff_dt > max_dt) eff_dt = max_dt;
+
+    float eff_phys_dt = (fixed_dt > 0.0f) ? fixed_dt : raw_phys_dt;
+    if (!isfinite(eff_phys_dt) || eff_phys_dt <= 0.0f) {
+        eff_phys_dt = eff_dt;
+    }
+    if (eff_phys_dt < min_dt) eff_phys_dt = min_dt;
+    if (eff_phys_dt > max_dt) eff_phys_dt = max_dt;
+
+    rf_wr_f32(0x01B035CCu, eff_dt);
+    rf_wr_f32(0x01B035BCu, eff_phys_dt);
+    if (rf_range_ok(0x01B035C0u, 4u, 1)) {
+        rf_wr_f32(0x01B035C0u, eff_dt * 1000.0f);
+    }
+    if (rf_range_ok(0x01B035ECu, 4u, 1)) {
+        rf_wr_f32(0x01B035ECu, eff_phys_dt / GTA4_PHASEE_DT_REF_30HZ);
+    }
+
+    /* Fix L_01260CC0 @ 0x01260E26 & 0x0126101B cvttss2si(dt * 1000.0f) sub-ms truncation
+     * (which otherwise loses 40 ms/s at 60Hz vs 10 ms/s at 90Hz -> 3.125% clock drift) */
+    const int32_t orig_trunc_ms = (isfinite(raw_dt) && raw_dt > 0.0f && raw_dt <= 1.0f)
+                                      ? (int32_t)(raw_dt * 1000.0f)
+                                      : 0;
+    const float exact_ms = eff_dt * 1000.0f;
+    if (rf_range_ok(0x01B035B4u, 4u, 1)) {
+        const float diff_ms = (exact_ms - (float)orig_trunc_ms) + s_phaseE_ctimer_ms_rem;
+        const int32_t corr_ms = (int32_t)floorf(diff_ms + 1e-5f);
+        s_phaseE_ctimer_ms_rem = diff_ms - (float)corr_ms;
+        if (s_phaseE_ctimer_ms_rem < -1.0f || s_phaseE_ctimer_ms_rem > 2.0f) {
+            s_phaseE_ctimer_ms_rem = 0.0f;
+        }
+        if (corr_ms != 0) {
+            const uint32_t cur_ms = rd32(0x01B035B4u);
+            wr32(0x01B035B4u, (uint32_t)((int64_t)cur_ms + (int64_t)corr_ms));
+        }
+    }
+    if (rf_range_ok(0x01B035C4u, 4u, 1)) {
+        const float diff_ui_ms = (exact_ms - (float)orig_trunc_ms) + s_phaseE_ctimer_ui_ms_rem;
+        const int32_t corr_ui_ms = (int32_t)floorf(diff_ui_ms + 1e-5f);
+        s_phaseE_ctimer_ui_ms_rem = diff_ui_ms - (float)corr_ui_ms;
+        if (s_phaseE_ctimer_ui_ms_rem < -1.0f || s_phaseE_ctimer_ui_ms_rem > 2.0f) {
+            s_phaseE_ctimer_ui_ms_rem = 0.0f;
+        }
+        if (corr_ui_ms != 0) {
+            const uint32_t cur_ui_ms = rd32(0x01B035C4u);
+            wr32(0x01B035C4u, (uint32_t)((int64_t)cur_ui_ms + (int64_t)corr_ui_ms));
+        }
+    }
+}
+
+static GTA4_NOINLINE __attribute__((used)) void override_phaseE_CTimer_Update(CPU *c)
+{
+    gta4_call_lifted_orig(s_orig_phaseE_ctimer_update, c);
+    rf_phaseE_post_ctimer_step(1);
+}
+
+static GTA4_NOINLINE __attribute__((used)) void override_phaseE_CAutomobile_ProcessPhysics(CPU *c)
+{
+    /* __thiscall ret 0xC: ecx=veh_va, [esp+4]=step_dt, [esp+8]=bCanPostpone, [esp+12]=nSlice */
+    const uint32_t veh_va = c->ecx;
+    float step_dt = rf_range_ok(c->esp + 4u, 4u, 1) ? rf_rd_f32(c->esp + 4u) : 0.0f;
+    if (rf_range_ok(c->esp + 4u, 4u, 1)) {
+        if (!isfinite(step_dt) || step_dt <= 0.0f) {
+            step_dt = 1.0f / 120.0f;
+            rf_wr_f32(c->esp + 4u, step_dt);
+        } else if (step_dt < (1.0f / 480.0f)) {
+            step_dt = 1.0f / 480.0f;
+            rf_wr_f32(c->esp + 4u, step_dt);
+        } else if (step_dt > GTA4_PHASEE_DT_REF_30HZ) {
+            step_dt = GTA4_PHASEE_DT_REF_30HZ;
+            rf_wr_f32(c->esp + 4u, step_dt);
+        }
+    }
+    uint32_t num_slices = rf_range_ok(0x019CB694u, 4u, 0) ? rd32(0x019CB694u) : 2u;
+    if (num_slices < 1u || num_slices > 8u) num_slices = 2u;
+    const float eff_frame_dt = step_dt * (float)num_slices;
+    const uint32_t sub_type = (veh_va >= 0x00400000u && rf_range_ok(veh_va + 0x1304u, 4u, 0))
+                                  ? rd32(veh_va + 0x1304u)
+                                  : 0u;
+
+    /* Skip land-wheel lateral/brake/suspension scaling for CHeli (4) & CPlane (5) */
+    if (sub_type != 4u && sub_type != 5u &&
+        veh_va >= 0x00400000u &&
+        isfinite(eff_frame_dt) && eff_frame_dt > 1e-4f &&
+        eff_frame_dt < (GTA4_PHASEE_DT_REF_30HZ - 5e-4f) &&
+        rf_range_ok(veh_va + 0xDC8u, 4u, 0)) {
+        const uint32_t h_va = rd32(veh_va + 0xDC8u);
+        if (h_va >= 0x00400000u && rf_range_ok(h_va + 0x74u, 0x4Cu, 1)) {
+            const float orig_74 = rf_rd_f32(h_va + 0x74u);
+            const float orig_7c = rf_rd_f32(h_va + 0x7Cu);
+            const float orig_9c = rf_rd_f32(h_va + 0x9Cu);
+            const float orig_a0 = rf_rd_f32(h_va + 0xA0u);
+            const float orig_b8 = rf_rd_f32(h_va + 0xB8u);
+            const float orig_bc = rf_rd_f32(h_va + 0xBCu);
+            const float grip_s  = sqrtf(eff_frame_dt / GTA4_PHASEE_DT_REF_30HZ);
+
+            if (g_cfg.motorcycle_grip_fix && isfinite(grip_s) && grip_s > 0.05f && grip_s < 1.0f &&
+                isfinite(orig_9c) && isfinite(orig_a0) && orig_9c > 0.0f && orig_a0 > 0.0f) {
+                rf_wr_f32(h_va + 0x9Cu, orig_9c * grip_s);
+                rf_wr_f32(h_va + 0xA0u, orig_a0 / grip_s);
+            }
+            if (isfinite(orig_74) && orig_74 > 0.0f) {
+                rf_wr_f32(h_va + 0x74u, gta4_fixes_phaseE_step_loss_scale(orig_74, eff_frame_dt));
+            }
+            if (isfinite(orig_7c) && orig_7c > 0.0f) {
+                rf_wr_f32(h_va + 0x7Cu, gta4_fixes_phaseE_step_loss_scale(orig_7c, eff_frame_dt));
+            }
+            if (isfinite(orig_b8) && orig_b8 > 0.0f) {
+                rf_wr_f32(h_va + 0xB8u, gta4_fixes_phaseE_step_loss_scale(orig_b8, eff_frame_dt));
+            }
+            if (isfinite(orig_bc) && orig_bc > 0.0f) {
+                rf_wr_f32(h_va + 0xBCu, gta4_fixes_phaseE_step_loss_scale(orig_bc, eff_frame_dt));
+            }
+
+            gta4_call_lifted_orig(s_orig_phaseE_cauto_physics, c);
+
+            rf_wr_f32(h_va + 0x74u, orig_74);
+            rf_wr_f32(h_va + 0x7Cu, orig_7c);
+            rf_wr_f32(h_va + 0x9Cu, orig_9c);
+            rf_wr_f32(h_va + 0xA0u, orig_a0);
+            rf_wr_f32(h_va + 0xB8u, orig_b8);
+            rf_wr_f32(h_va + 0xBCu, orig_bc);
+            return;
+        }
+    }
+    gta4_call_lifted_orig(s_orig_phaseE_cauto_physics, c);
+}
+
+static GTA4_NOINLINE __attribute__((used)) void override_phaseE_CHeli_ProcessFlyingCarStuff(CPU *c)
+{
+    /* __thiscall ret 4: ecx=heli_va, [esp+4]=step_dt; calls CVehicle::FlyingControl (0x013D5CD0) */
+    const uint32_t heli_va = c->ecx;
+    float step_dt = rf_range_ok(c->esp + 4u, 4u, 0) ? rf_rd_f32(c->esp + 4u) : 0.0f;
+    uint32_t num_slices = rf_range_ok(0x019CB694u, 4u, 0) ? rd32(0x019CB694u) : 2u;
+    if (num_slices < 1u || num_slices > 8u) num_slices = 2u;
+    float eff_frame_dt = (isfinite(step_dt) && step_dt > 0.0f)
+                             ? (step_dt * (float)num_slices)
+                             : rf_read_guest_dt(0x01B035BCu);
+
+    if (heli_va >= 0x00400000u &&
+        isfinite(eff_frame_dt) && eff_frame_dt > 1e-4f &&
+        eff_frame_dt < (GTA4_PHASEE_DT_REF_30HZ - 5e-4f) &&
+        rf_range_ok(heli_va + 0xDC8u, 4u, 0)) {
+        const uint32_t h_va = rd32(heli_va + 0xDC8u);
+        if (h_va >= 0x00400000u && rf_range_ok(h_va + 0xFCu, 4u, 0)) {
+            const uint32_t fly_va = rd32(h_va + 0xFCu);
+            if (fly_va >= 0x00400000u && rf_range_ok(fly_va + 0x10u, 0x30u, 1)) {
+                const float orig_14 = rf_rd_f32(fly_va + 0x14u);
+                const float orig_18 = rf_rd_f32(fly_va + 0x18u);
+                const float orig_20 = rf_rd_f32(fly_va + 0x20u);
+                const float orig_28 = rf_rd_f32(fly_va + 0x28u);
+                const float orig_38 = rf_rd_f32(fly_va + 0x38u);
+
+                if (isfinite(orig_14) && orig_14 != 0.0f) {
+                    rf_wr_f32(fly_va + 0x14u, gta4_fixes_phaseE_step_loss_scale(orig_14, eff_frame_dt));
+                }
+                if (isfinite(orig_18) && orig_18 != 0.0f) {
+                    rf_wr_f32(fly_va + 0x18u, gta4_fixes_phaseE_step_loss_scale(orig_18, eff_frame_dt));
+                }
+                if (isfinite(orig_20) && orig_20 != 0.0f) {
+                    rf_wr_f32(fly_va + 0x20u, gta4_fixes_phaseE_step_loss_scale(orig_20, eff_frame_dt));
+                }
+                if (isfinite(orig_28) && orig_28 != 0.0f) {
+                    rf_wr_f32(fly_va + 0x28u, gta4_fixes_phaseE_step_loss_scale(orig_28, eff_frame_dt));
+                }
+                if (isfinite(orig_38) && orig_38 != 0.0f) {
+                    rf_wr_f32(fly_va + 0x38u, gta4_fixes_phaseE_step_loss_scale(orig_38, eff_frame_dt));
+                }
+
+                gta4_call_lifted_orig(s_orig_phaseE_cheli_flying, c);
+
+                rf_wr_f32(fly_va + 0x14u, orig_14);
+                rf_wr_f32(fly_va + 0x18u, orig_18);
+                rf_wr_f32(fly_va + 0x20u, orig_20);
+                rf_wr_f32(fly_va + 0x28u, orig_28);
+                rf_wr_f32(fly_va + 0x38u, orig_38);
+                return;
+            }
+        }
+    }
+    gta4_call_lifted_orig(s_orig_phaseE_cheli_flying, c);
+}
+
+static GTA4_NOINLINE __attribute__((used)) void override_phaseE_CBoat_ProcessPhysics(CPU *c)
+{
+    /* __thiscall ret 0xC: ecx=boat_va, [esp+4]=step_dt, [esp+8]=bCanPostpone, [esp+12]=nSlice */
+    const uint32_t boat_va = c->ecx;
+    const float step_dt = rf_range_ok(c->esp + 4u, 4u, 0) ? rf_rd_f32(c->esp + 4u) : 0.0f;
+    uint32_t num_slices = rf_range_ok(0x019CB694u, 4u, 0) ? rd32(0x019CB694u) : 2u;
+    if (num_slices < 1u || num_slices > 8u) num_slices = 2u;
+    const float eff_frame_dt = (isfinite(step_dt) && step_dt > 0.0f)
+                                   ? (step_dt * (float)num_slices)
+                                   : rf_read_guest_dt(0x01B035BCu);
+
+    if (boat_va >= 0x00400000u &&
+        isfinite(eff_frame_dt) && eff_frame_dt > 1e-4f &&
+        eff_frame_dt < (GTA4_PHASEE_DT_REF_30HZ - 5e-4f)) {
+        const int has_124 = rf_range_ok(boat_va + 0x124u, 4u, 1);
+        const float pre_124 = has_124 ? rf_rd_f32(boat_va + 0x124u) : 0.0f;
+        uint32_t boat_h_va = 0u;
+        float orig_24 = 0.0f, orig_28 = 0.0f;
+        int patched_bh = 0;
+
+        if (rf_range_ok(boat_va + 0xDC8u, 4u, 0)) {
+            const uint32_t h_va = rd32(boat_va + 0xDC8u);
+            if (h_va >= 0x00400000u && rf_range_ok(h_va + 0x100u, 4u, 0)) {
+                boat_h_va = rd32(h_va + 0x100u);
+                if (boat_h_va >= 0x00400000u && rf_range_ok(boat_h_va + 0x24u, 8u, 1)) {
+                    orig_24 = rf_rd_f32(boat_h_va + 0x24u);
+                    orig_28 = rf_rd_f32(boat_h_va + 0x28u);
+                    patched_bh = 1;
+                    if (isfinite(orig_24) && orig_24 != 0.0f) {
+                        rf_wr_f32(boat_h_va + 0x24u, gta4_fixes_phaseE_step_loss_scale(orig_24, eff_frame_dt));
+                    }
+                    if (isfinite(orig_28) && orig_28 != 0.0f) {
+                        rf_wr_f32(boat_h_va + 0x28u, gta4_fixes_phaseE_step_loss_scale(orig_28, eff_frame_dt));
+                    }
+                }
+            }
+        }
+
+        gta4_call_lifted_orig(s_orig_phaseE_cboat_physics, c);
+
+        if (patched_bh) {
+            rf_wr_f32(boat_h_va + 0x24u, orig_24);
+            rf_wr_f32(boat_h_va + 0x28u, orig_28);
+        }
+        /* Normalize unscaled per-slice subtraction `subss [boat+0x124], [0x019786D0]` @ 0x0172A52A */
+        if (has_124 && isfinite(pre_124) && pre_124 > 0.0f) {
+            const float post_124 = rf_rd_f32(boat_va + 0x124u);
+            if (isfinite(post_124) && post_124 < pre_124) {
+                const float s = eff_frame_dt / GTA4_PHASEE_DT_REF_30HZ;
+                const float fixed_124 = fmaxf(0.0f, pre_124 - (pre_124 - post_124) * s);
+                rf_wr_f32(boat_va + 0x124u, fixed_124);
+            }
+        }
+        return;
+    }
+    gta4_call_lifted_orig(s_orig_phaseE_cboat_physics, c);
+}
+
+static GTA4_NOINLINE __attribute__((used)) void override_phaseE_fragInstNMGta_SwitchToNM(CPU *c)
+{
+    /* __thiscall ret 4: anchors 0x01658BF9 `divss xmm3, [0x01B035BC]` to dt_ref = 1/30s
+     * so 30Hz-cached animation pose deltas never explode 3x at 90Hz on ragdoll activation */
+    int restored_dt = 0;
+    float saved_dt_phys = 0.0f;
+    if (rf_range_ok(0x01B035BCu, 4u, 1)) {
+        saved_dt_phys = rf_rd_f32(0x01B035BCu);
+        if (!isfinite(saved_dt_phys) || saved_dt_phys < GTA4_PHASEE_DT_REF_30HZ) {
+            rf_wr_f32(0x01B035BCu, GTA4_PHASEE_DT_REF_30HZ);
+            restored_dt = 1;
+        } else if (saved_dt_phys > 0.1f) {
+            rf_wr_f32(0x01B035BCu, 0.1f);
+            restored_dt = 1;
+        }
+    }
+
+    int restored_ep = 0;
+    uint32_t saved_ep = 0u;
+    if (g_cfg.ped_death_anim_fix_tbogt && rf_range_ok(0x01B66FD4u, 4u, 1)) {
+        saved_ep = rd32(0x01B66FD4u);
+        if (saved_ep < 2u) {
+            wr32(0x01B66FD4u, 2u);
+            restored_ep = 1;
+        }
+    }
+
+    gta4_call_lifted_orig(s_orig_phaseE_nm_switch, c);
+
+    if (restored_ep) {
+        wr32(0x01B66FD4u, saved_ep);
+    }
+    if (restored_dt) {
+        rf_wr_f32(0x01B035BCu, saved_dt_phys);
+    }
+}
+
+static GTA4_NOINLINE __attribute__((used)) void override_phaseE_fragInstNMGta_PreSimUpdate(CPU *c)
+{
+    /* __thiscall ret 4: clamps [esp+4] step_dt into [1/240s, 1/30s] before fragInstNM::PreSimUpdate */
+    if (rf_range_ok(c->esp + 4u, 4u, 1)) {
+        float step_dt = rf_rd_f32(c->esp + 4u);
+        if (!isfinite(step_dt) || step_dt <= 0.0f) {
+            rf_wr_f32(c->esp + 4u, 1.0f / 60.0f);
+        } else if (step_dt < (1.0f / 240.0f)) {
+            rf_wr_f32(c->esp + 4u, 1.0f / 240.0f);
+        } else if (step_dt > GTA4_PHASEE_DT_REF_30HZ) {
+            rf_wr_f32(c->esp + 4u, GTA4_PHASEE_DT_REF_30HZ);
+        }
+    }
+    gta4_call_lifted_orig(s_orig_phaseE_nm_presim, c);
+}
+
+static GTA4_NOINLINE __attribute__((used)) void override_phaseE_CTaskComplexDie_CreateFirstSubTask(CPU *c)
+{
+    /* __thiscall ret 4: promotes 0x01B66FD4 -> 2 (TBoGT 0.8f/-0.5f death anim blend) when
+     * ped_death_anim_fix_tbogt is enabled */
+    int restored_ep = 0;
+    uint32_t saved_ep = 0u;
+    if (g_cfg.ped_death_anim_fix_tbogt && rf_range_ok(0x01B66FD4u, 4u, 1)) {
+        saved_ep = rd32(0x01B66FD4u);
+        if (saved_ep < 2u) {
+            wr32(0x01B66FD4u, 2u);
+            restored_ep = 1;
+        }
+    }
+    gta4_call_lifted_orig(s_orig_phaseE_die_first_sub, c);
+    if (restored_ep) {
+        wr32(0x01B66FD4u, saved_ep);
+    }
+}
+
+static GTA4_NOINLINE __attribute__((used)) void override_phaseE_CTaskComplexDie_CreateNextSubTask(CPU *c)
+{
+    /* __thiscall ret 4: promotes 0x01B66FD4 -> 2 @ 0x0165BE93 so IV/TLAD dying peds transition
+     * cleanly into NaturalMotion ragdoll rather than freezing at 0.99f anim end */
+    int restored_ep = 0;
+    uint32_t saved_ep = 0u;
+    if (g_cfg.ped_death_anim_fix_tbogt && rf_range_ok(0x01B66FD4u, 4u, 1)) {
+        saved_ep = rd32(0x01B66FD4u);
+        if (saved_ep < 2u) {
+            wr32(0x01B66FD4u, 2u);
+            restored_ep = 1;
+        }
+    }
+    gta4_call_lifted_orig(s_orig_phaseE_die_next_sub, c);
+    if (restored_ep) {
+        wr32(0x01B66FD4u, saved_ep);
+    }
+}
+
 extern "C" {
 
 __attribute__((used)) extern const gta4_func_entry_t g_rage_fixes_hook_table[18] = {
@@ -1382,6 +1874,81 @@ __attribute__((used)) extern const gta4_func_entry_t g_rage_fixes_hook_table[18]
     { 0x00F3EF20u, override_CMenuManager_RenderHelperQueued },
     { 0x00F405E0u, override_CMenuManager_DrawHelperText },
 };
+
+__attribute__((used)) extern const gta4_func_entry_t g_rage_fixes_phaseE_hook_table[GTA4_RAGE_FIXES_PHASEE_HOOK_COUNT] = {
+    { 0x01260CC0u, override_phaseE_CTimer_Update },
+    { 0x015C54D0u, override_phaseE_CAutomobile_ProcessPhysics },
+    { 0x014FB920u, override_phaseE_CHeli_ProcessFlyingCarStuff },
+    { 0x0172A4B0u, override_phaseE_CBoat_ProcessPhysics },
+    { 0x01658830u, override_phaseE_fragInstNMGta_SwitchToNM },
+    { 0x01659110u, override_phaseE_fragInstNMGta_PreSimUpdate },
+    { 0x0165B600u, override_phaseE_CTaskComplexDie_CreateFirstSubTask },
+    { 0x0165BE90u, override_phaseE_CTaskComplexDie_CreateNextSubTask },
+};
+
+void gta4_register_rage_fixes_phaseE(void)
+{
+    ensure_initialized();
+    int hooked = 0;
+    hooked += register_fix_hook(0x01260CC0u, &s_orig_phaseE_ctimer_update, override_phaseE_CTimer_Update);
+    hooked += register_fix_hook(0x015C54D0u, &s_orig_phaseE_cauto_physics, override_phaseE_CAutomobile_ProcessPhysics);
+    hooked += register_fix_hook(0x014FB920u, &s_orig_phaseE_cheli_flying,  override_phaseE_CHeli_ProcessFlyingCarStuff);
+    hooked += register_fix_hook(0x0172A4B0u, &s_orig_phaseE_cboat_physics, override_phaseE_CBoat_ProcessPhysics);
+    hooked += register_fix_hook(0x01658830u, &s_orig_phaseE_nm_switch,     override_phaseE_fragInstNMGta_SwitchToNM);
+    hooked += register_fix_hook(0x01659110u, &s_orig_phaseE_nm_presim,     override_phaseE_fragInstNMGta_PreSimUpdate);
+    hooked += register_fix_hook(0x0165B600u, &s_orig_phaseE_die_first_sub, override_phaseE_CTaskComplexDie_CreateFirstSubTask);
+    hooked += register_fix_hook(0x0165BE90u, &s_orig_phaseE_die_next_sub,  override_phaseE_CTaskComplexDie_CreateNextSubTask);
+    if (hooked > 0) {
+        fprintf(stderr, "[rage_fixes] Registered %d/%u Phase E (D-E3) high-FPS physics/ragdoll/death hooks\n",
+                hooked, (unsigned)GTA4_RAGE_FIXES_PHASEE_HOOK_COUNT);
+        fflush(stderr);
+    }
+}
+
+uint32_t gta4_fixes_get_baseline_hook_count(void)
+{
+    return (uint32_t)(sizeof(g_rage_fixes_hook_table) / sizeof(g_rage_fixes_hook_table[0]));
+}
+
+uint32_t gta4_fixes_get_phaseE_hook_count(void)
+{
+    return (uint32_t)(sizeof(g_rage_fixes_phaseE_hook_table) / sizeof(g_rage_fixes_phaseE_hook_table[0]));
+}
+
+uint32_t gta4_fixes_get_phaseE_hook_va(uint32_t idx)
+{
+    if (idx >= GTA4_RAGE_FIXES_PHASEE_HOOK_COUNT) return 0u;
+    return g_rage_fixes_phaseE_hook_table[idx].va;
+}
+
+void gta4_fixes_reset_phaseE_state(void)
+{
+    ensure_initialized();
+    memset(s_qte_debt, 0, sizeof(s_qte_debt));
+    memset(s_qte_last_frame, 0, sizeof(s_qte_last_frame));
+    s_phaseE_ctimer_last_fc = 0xFFFFFFFFu;
+    s_phaseE_ctimer_ms_rem = 0.0f;
+    s_phaseE_ctimer_ui_ms_rem = 0.0f;
+}
+
+void gta4_fixes_set_fixed_dt_override(float fixed_dt_sec)
+{
+    ensure_initialized();
+    if (!isfinite(fixed_dt_sec) || fixed_dt_sec <= 0.0f) {
+        g_phaseE_fixed_dt_bits.store(float_to_bits(0.0f), std::memory_order_release);
+        return;
+    }
+    float c = fixed_dt_sec;
+    if (c < (1.0f / 240.0f)) c = 1.0f / 240.0f;
+    if (c > (1.0f / 15.0f))  c = 1.0f / 15.0f;
+    g_phaseE_fixed_dt_bits.store(float_to_bits(c), std::memory_order_release);
+}
+
+float gta4_fixes_get_fixed_dt_override(void)
+{
+    ensure_initialized();
+    return bits_to_float(g_phaseE_fixed_dt_bits.load(std::memory_order_acquire));
+}
 
 void gta4_register_rage_fixes(void)
 {
@@ -1410,6 +1977,7 @@ void gta4_register_rage_fixes(void)
         fprintf(stderr, "[rage_fixes] Registered %d/18 60+ FPS physics/QTE/camera/cursor/16:10/prompt hooks\n", hooked);
         fflush(stderr);
     }
+    gta4_register_rage_fixes_phaseE();
 #if !defined(_WIN32)
     if (gta4_register_m1_rage_hooks) {
         gta4_register_m1_rage_hooks();
@@ -1639,6 +2207,35 @@ int gta4_fixes_is_loading_active(void)
     return g_loading_active.load() ? 1 : 0;
 }
 
+void gta4_fixes_set_cutscene_active(int active)
+{
+    ensure_initialized();
+    const int norm = active ? 1 : 0;
+    const int prev = g_cutscene_active.exchange(norm, std::memory_order_acq_rel);
+    if (prev != norm) {
+        g_has_deadline = 0;
+    }
+}
+
+int gta4_fixes_is_cutscene_active(void)
+{
+    ensure_initialized();
+    if (g_cutscene_active.load(std::memory_order_acquire) ||
+        g_guest_cutscene_active.load(std::memory_order_acquire)) {
+        return 1;
+    }
+    if (g_gta4_mem_base &&
+        rf_range_ok(0x01933688u, 4u, 0) &&
+        rd32(0x01933688u) == 0x61A90B24u) {
+        const uint32_t cs_state = rf_range_ok(0x01C2475Cu, 4u, 0) ? rd32(0x01C2475Cu) : 0u;
+        const uint32_t cs_queue = rf_range_ok(0x01C25760u, 4u, 0) ? rd32(0x01C25760u) : 0u;
+        if (cs_state != 0u || cs_queue != 0u) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 void gta4_fixes_set_paused(int paused)
 {
     ensure_initialized();
@@ -1662,15 +2259,16 @@ int gta4_fixes_get_active_fps_limit(void)
         return g_cfg.loading_fps_limit > 0 ? g_cfg.loading_fps_limit : 30;
     }
     const int live_fps = g_live_target_fps.load(std::memory_order_acquire);
+    const int cutscene_now = gta4_fixes_is_cutscene_active();
 #if !defined(_WIN32)
     if (gta4_d3d9_get_frame_pacer && gta4_d3d9_get_frame_pacer() == 0) {
-        if (g_guest_cutscene_active.load() && live_fps > 60) {
+        if (cutscene_now && live_fps > 60) {
             return g_cfg.cutscene_fps_limit > 0 ? g_cfg.cutscene_fps_limit : 60;
         }
         return 0;
     }
 #endif
-    if (g_guest_cutscene_active.load()) {
+    if (cutscene_now) {
         /* Keep scripted/mocap cutscenes capped at 60 FPS for audio/camera sync */
         return g_cfg.cutscene_fps_limit > 0 ? g_cfg.cutscene_fps_limit : 60;
     }
@@ -3034,6 +3632,9 @@ void gta4_fixes_on_main_thread_input_tick(void *cpu_ctx)
     if (cpu && cpu->ebx == GVA(0x01B1D3B0u)) {
         return; /* Skip duplicate merged-XInput call inside CPad::UpdatePads() */
     }
+
+    /* 0. Idempotent TL-05 CTimer sub-ms / fixed-dt step guard when L_01260CC0 ran via direct call */
+    rf_phaseE_post_ctimer_step(0);
 
     /* 1. Fast native 3K UI/ortho/mouse-unprojection drift guard */
     uint32_t nat_w = 0u, nat_h = 0u;

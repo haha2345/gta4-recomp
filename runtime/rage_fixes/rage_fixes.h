@@ -124,9 +124,11 @@ int  gta4_fixes_get_upscaler_mode(void);
 void gta4_fixes_set_hud_native_res(int enabled);
 int  gta4_fixes_get_hud_native_res(void);
 
-/* Frame-pacing, CLoadingScreens 30 FPS guard & pause freeze (called from sc_Present) */
+/* Frame-pacing, CLoadingScreens 30 FPS guard, cutscene 60 FPS cap & pause freeze (called from sc_Present) */
 void gta4_fixes_set_loading_active(int active);
 int  gta4_fixes_is_loading_active(void);
+void gta4_fixes_set_cutscene_active(int active);
+int  gta4_fixes_is_cutscene_active(void);
 void gta4_fixes_set_paused(int paused);
 int  gta4_fixes_is_paused(void);
 void gta4_fixes_on_frame_present(void);
@@ -185,6 +187,23 @@ float gta4_fixes_motorcycle_grip_scale(float dt);
 float gta4_fixes_dt_scale_30hz(float dt);
 float gta4_fixes_heli_qte_decay(float base_decay_30hz, float dt);
 float gta4_fixes_clamp_cutscene_fov(float fov_deg);
+
+/* Phase E (D-E3 / GAP-P1-17): 30 Hz physics reference step, separate Phase E hook table
+ * (keeping baseline g_rage_fixes_hook_table[18] intact), and decrypted trilogy QTE .sco predicate */
+#define GTA4_PHASEE_DT_REF_30HZ             (1.0f / 30.0f)
+#define GTA4_RAGE_FIXES_BASELINE_HOOK_COUNT 18u
+#define GTA4_RAGE_FIXES_PHASEE_HOOK_COUNT   8u
+
+void     gta4_register_rage_fixes_phaseE(void);
+uint32_t gta4_fixes_get_baseline_hook_count(void);
+uint32_t gta4_fixes_get_phaseE_hook_count(void);
+uint32_t gta4_fixes_get_phaseE_hook_va(uint32_t idx);
+void     gta4_fixes_reset_phaseE_state(void);
+void     gta4_fixes_set_fixed_dt_override(float fixed_dt_sec);
+float    gta4_fixes_get_fixed_dt_override(void);
+float    gta4_fixes_phaseE_damping_retention(float base_retention_30hz, float dt);
+float    gta4_fixes_phaseE_step_loss_scale(float per_step_loss_30hz, float dt);
+int      gta4_fixes_is_qte_sco_script(const char *name);
 
 /* Console+ shader/sampler query helpers (for d3d9_shim.c) */
 void  gta4_fixes_get_shadow_params(int *out_filter_taps, float *out_softness,

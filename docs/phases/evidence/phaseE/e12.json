@@ -1,0 +1,138 @@
+{
+  "schema_version": "2.1.0",
+  "milestone": "ME.1.2",
+  "decision": "D-E2",
+  "pass": true,
+  "gates": [
+    "drs11",
+    "m90",
+    "cut_post",
+    "drn4",
+    "leaf_lk",
+    "h131k",
+    "miss"
+  ],
+  "required_gates_count": 7,
+  "passed_gates_count": 7,
+  "builtin_negative_selftests_ok": true,
+  "builtin_negative_selftests_count": 8,
+  "builtin_negative_selftests": [
+    {
+      "gate": "drs11",
+      "fault": "hardcoded_drs_budget",
+      "caught": true
+    },
+    {
+      "gate": "m90",
+      "fault": "missing_90u_sc_ref_snap",
+      "caught": true
+    },
+    {
+      "gate": "cut_post",
+      "fault": "cutscene_latches_stepdown_or_zero_pacer",
+      "caught": true
+    },
+    {
+      "gate": "drn4",
+      "fault": "single_batch_only_drain",
+      "caught": true
+    },
+    {
+      "gate": "leaf_lk",
+      "fault": "g_dt_ring_mtx_nested_in_swapchain_mtx",
+      "caught": true
+    },
+    {
+      "gate": "leaf_lk",
+      "fault": "g_dt_ring_mtx_nested_with_g_state_mutex",
+      "caught": true
+    },
+    {
+      "gate": "h131k",
+      "fault": "shrunk_ring_below_131072",
+      "caught": true
+    },
+    {
+      "gate": "miss",
+      "fault": "single_miss_miscounted_as_consecutive",
+      "caught": true
+    }
+  ],
+  "host_unit_test": {
+    "ok": true,
+    "error": "",
+    "compiler": "clang++ -std=c++17",
+    "stdout": "[PASS] drs11: DRS budget_ns verified (30Hz=33.333ms, 60Hz=16.667ms, 90Hz=11.111ms, 120Hz=8.333ms)\n[PASS] m90: sc_ref 90u snap & harmonic guard verified\n[PASS] cut_post: post-governor cutscene 60Hz clamp (60.00 FPS, stepdown_to_60hz=false) & 90Hz restore verified\n[PASS] drn4: 4-batch VK_INCOMPLETE drain cap, actualPresentTime==0 skip & monotonic dedup verified\n[PASS] leaf_lk: g_dt_ring_mtx strict leaf lock verified (static scope + 32k MT stress)\n[PASS] h131k: 131072 ring wrap + O(1) 0.1ms histogram + exact sorted p99=12.40ms p99.9=19.60ms max=33.40ms verified\n[PASS] miss: single vs consecutive missed VSync detection at 60Hz & 90Hz verified\nALL 7 DISPLAY TIMING UNIT TESTS PASSED",
+    "metrics": {
+      "unit_test_pass": true,
+      "drs11": true,
+      "m90": true,
+      "cut_post": true,
+      "drn4": true,
+      "leaf_lk": true,
+      "h131k": true,
+      "miss": true
+    }
+  },
+  "ndk_arm64_compile_isa": {
+    "ran": true,
+    "ok": true,
+    "compiler": "aarch64-linux-android35-clang++",
+    "isa_check_output": "[PASS] vulkan_adreno_ops.o: SVE=0 MOPS=0 CSSC=0 (insns=69538)",
+    "error": ""
+  },
+  "gate_details": {
+    "drs11": {
+      "old_hardcoded_removed": true,
+      "helper_formula_ok": true,
+      "ops_calls_budget_ok": true
+    },
+    "m90": {
+      "ops_metronome_has_90u": true,
+      "ops_metronome_has_30_60_120": true,
+      "backend_snap_helper_has_90u": true
+    },
+    "cut_post": {
+      "weak_decl_ok": true,
+      "query_calls_cutscene": true,
+      "metronome_overlay_ok": true,
+      "drs_overlay_ok": true,
+      "present_overlay_ok": true,
+      "backend_formula_ok": true,
+      "overlay_60f_120f_live_pacer_ok": true,
+      "no_stepdown_to_60hz_latch": true
+    },
+    "drn4": {
+      "max_4_batches": true,
+      "handles_vk_incomplete": true,
+      "skips_actual_present_time_0": true,
+      "strict_ascending_dedup": true,
+      "ops_uses_multi_batch_drain": true
+    },
+    "leaf_lk": {
+      "g_dt_ring_mtx_declared": true,
+      "g_dt_ring_declared": true,
+      "dt_lock_acquisition_sites": 5,
+      "dt_helper_functions": [
+        "gta4_vk_adreno_get_display_timing_sample_count",
+        "gta4_vk_adreno_get_display_timing_snapshot",
+        "gta4_vk_adreno_reset_display_timing_stats",
+        "record_drained_display_timing_leaf"
+      ],
+      "unguarded_ring_touches": 0,
+      "lock_order_violations": []
+    },
+    "h131k": {
+      "ring_capacity_131072": true,
+      "hist_bin_0p1ms_100000ns": true,
+      "required_snapshot_fields": true,
+      "has_o1_histogram_and_exact_sort": true,
+      "exact_sort_outside_leaf_lock": true
+    },
+    "miss": {
+      "has_1p5x_cadence_threshold": true,
+      "resets_streak_on_ontime_frame": true,
+      "distinguishes_single_vs_consecutive": true
+    }
+  }
+}

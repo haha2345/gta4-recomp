@@ -70,6 +70,7 @@ __attribute__((weak)) uint32_t gta4_android_get_surface_generation(void);
 __attribute__((weak)) int      gta4_android_wait_for_surface(uint32_t timeout_ms);
 __attribute__((weak)) uint32_t gta4_android_get_target_refresh_hz(void);
 __attribute__((weak)) int      gta4_fixes_is_loading_active(void);
+__attribute__((weak)) int      gta4_fixes_is_cutscene_active(void);
 __attribute__((weak)) uint64_t gta4_fixes_get_touch_context_word(void);
 __attribute__((weak)) void     gta4_user32_get_display_size(uint32_t *out_w, uint32_t *out_h);
 __attribute__((weak)) int      gta4_sched_pin_vk_enc_thread(void);
@@ -79,6 +80,8 @@ __attribute__((weak)) void    *gta4_sdl_get_window(uint32_t guest_hwnd);
 __attribute__((weak)) uint32_t gta4_sdl_get_focus_guest_hwnd(void);
 __attribute__((weak)) void     gta4_host_pump_events(void);
 __attribute__((weak)) int      gta4_fixes_is_loading_active(void);
+__attribute__((weak)) int      gta4_fixes_is_cutscene_active(void);
+__attribute__((weak)) uint64_t gta4_fixes_get_touch_context_word(void);
 __attribute__((weak)) void     gta4_user32_get_display_size(uint32_t *out_w, uint32_t *out_h);
 __attribute__((weak)) int      gta4_sched_pin_vk_enc_thread(void);
 __attribute__((weak)) void     gta4_sched_clear_vk_enc_thread(void);
@@ -1411,16 +1414,51 @@ static void latch_scene_camera_for_sgsr2(uint32_t intz_tex_va) {
 }
 static uint64_t              g_sc_refresh_ns = 8333333ull;
 static uint64_t              g_last_actual_present_ns = 0ull;
+static uint64_t              g_dt_prev_actual_present_ns = 0ull;
+static bool                  g_dt_reanchor_on_next_present = true;
+static std::atomic<bool>     g_dt_reset_anchor_req{false};
 static uint64_t              g_next_target_vsync_ns = 0ull;
 static uint64_t              g_next_pace_deadline_ns = 0ull;
 static uint32_t              g_prev_pace_fps = 0u;
 static std::atomic<uint64_t> g_published_sc_refresh_ns{8333333ull};
+static std::atomic<uint32_t> g_published_display_target_fps{60u};
 static std::atomic<uint64_t> g_last_enc_pres_wait_ns{0ull};
 static std::atomic<bool>     g_pace_reset_req{true};
 static uint32_t              g_google_present_id = 0u;
 static bool                  g_dt_disable_env_checked = false;
 static bool                  g_dt_disable_env_val = false;
 static void                 *g_sc_refresh_for_sc = nullptr;
+
+/* Dedicated leaf lock for 131072-entry presentation timing ring buffer (D-E2 / MISSING-E4).
+ * Lock-order invariant: NEVER hold swapchain_mtx, g_surface_mutex, g_state_mutex,
+ * gfx_queue_mtx, or any other mutex while acquiring or holding g_dt_ring_mtx. */
+static std::mutex                                   g_dt_ring_mtx;
+static gta4::display_timing::DisplayTimingRing131k  g_dt_ring;
+
+static bool query_is_cutscene_active(void) {
+    if (gta4_fixes_is_cutscene_active) {
+        return gta4_fixes_is_cutscene_active() != 0;
+    }
+    if (gta4_fixes_get_touch_context_word) {
+        const bool is_load = (gta4_fixes_is_loading_active && gta4_fixes_is_loading_active() != 0);
+        if (!is_load && (gta4_fixes_get_touch_context_word() & 0xFull) == 8ull) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void record_drained_display_timing_leaf(
+    const gta4::display_timing::DrainedPresentBatch &batch,
+    uint64_t expected_cadence_ns,
+    uint64_t refresh_duration_ns,
+    uint32_t target_fps) {
+    if (batch.batches_executed == 0u) {
+        return;
+    }
+    std::lock_guard<std::mutex> dtlk(g_dt_ring_mtx);
+    g_dt_ring.record_drained_batch(batch, expected_cadence_ns, refresh_duration_ns, target_fps);
+}
 
 static uint64_t vk_monotonic_now_ns() {
     struct timespec ts{};
@@ -1431,8 +1469,11 @@ static uint64_t vk_monotonic_now_ns() {
 static uint64_t run_frame_metronome_sleep(void) {
 #ifdef __ANDROID__
     const bool is_load = (gta4_fixes_is_loading_active && gta4_fixes_is_loading_active() != 0);
-    const uint32_t cfg_fps = gta4_android_get_target_refresh_hz ? gta4_android_get_target_refresh_hz() : 60u;
-    const uint32_t pace_target_fps = is_load ? 30u : cfg_fps;
+    const bool is_cutscene = query_is_cutscene_active();
+    const uint32_t eff_cap = gta4_android_get_target_refresh_hz ? gta4_android_get_target_refresh_hz() : 60u;
+    const uint32_t display_target_fps =
+        is_load ? 30u : (is_cutscene ? std::min(eff_cap, 60u) : eff_cap);
+    const uint32_t pace_target_fps = display_target_fps;
     if (g_pace_reset_req.exchange(false, std::memory_order_acq_rel) || pace_target_fps != g_prev_pace_fps) {
         g_next_pace_deadline_ns = 0ull;
         g_prev_pace_fps = pace_target_fps;
@@ -1442,10 +1483,8 @@ static uint64_t run_frame_metronome_sleep(void) {
     const bool use_dt = (g_vk_disp_timing_active.load(std::memory_order_relaxed) != 0);
     uint64_t pace_period_ns = 1000000000ull / pace_target_fps;
     if (use_dt && sc_ref >= 4000000ull &&
-        (pace_target_fps == 60u || pace_target_fps == 120u || pace_target_fps == 30u)) {
-        const uint64_t period_ns = 1000000000ull / pace_target_fps;
-        const uint64_t mult = std::max<uint64_t>(1ull, (period_ns + sc_ref / 2ull) / sc_ref);
-        pace_period_ns = mult * sc_ref;
+        (pace_target_fps == 60u || pace_target_fps == 90u || pace_target_fps == 120u || pace_target_fps == 30u)) {
+        pace_period_ns = gta4::display_timing::snap_pace_period_ns(pace_target_fps, sc_ref, use_dt);
     }
     const uint64_t post_pres_ns = vk_monotonic_now_ns();
     if (g_next_pace_deadline_ns == 0ull) {
@@ -1473,6 +1512,7 @@ static uint64_t run_frame_metronome_sleep(void) {
 static void refresh_display_timing_cycle() {
     g_sc_refresh_ns = 8333333ull;
     g_last_actual_present_ns = 0ull;
+    g_dt_reanchor_on_next_present = true;
     g_next_target_vsync_ns = 0ull;
     g_pace_reset_req.store(true, std::memory_order_release);
     g_sc_refresh_for_sc = reinterpret_cast<void *>(g_ctx.sc.swapchain);
@@ -8245,7 +8285,10 @@ static void update_drs_viewport_extent() {
 #ifdef __ANDROID__
     if (gta4_android_get_target_refresh_hz) cfg_fps = gta4_android_get_target_refresh_hz();
 #endif
-    const double budget_ns = (cfg_fps >= 90u) ? 8333333.0 : 16666666.0;
+    const bool drs_is_load = (gta4_fixes_is_loading_active && gta4_fixes_is_loading_active() != 0);
+    const bool drs_is_cutscene = query_is_cutscene_active();
+    cfg_fps = gta4::display_timing::compute_display_target_fps(cfg_fps, drs_is_load, drs_is_cutscene);
+    const double budget_ns = gta4::display_timing::compute_drs_budget_ns(cfg_fps); /* 1e9 / std::max(30u, cfg_fps) */
 
     if (tier == 1) {
         if (g_drs_pct < 62u || g_drs_pct > 75u) g_drs_pct = 75u;
@@ -8793,6 +8836,10 @@ static uint32_t vk_dev_present_impl(uint32_t, uint32_t, uint32_t, uint32_t, uint
         return HR_OK;
     }
     uint64_t pace_sleep_ns = 0ull;
+    gta4::display_timing::DrainedPresentBatch pending_dt_batch{};
+    uint64_t pending_dt_cadence_ns = 16666667ull;
+    uint64_t pending_dt_refresh_ns = 0ull;
+    uint32_t pending_dt_target_fps = 60u;
     {
         if (!g_dt_disable_env_checked) {
             const char *e = std::getenv("GTA4_VK_DISABLE_DISPLAY_TIMING");
@@ -8830,68 +8877,95 @@ static uint32_t vk_dev_present_impl(uint32_t, uint32_t, uint32_t, uint32_t, uint
 #ifdef __ANDROID__
         if (g_ctx.caps.has_display_timing && !g_dt_disable_env_val &&
             g_ctx.vk.GetPastPresentationTimingGOOGLE && g_ctx.sc.swapchain) {
-            VkPastPresentationTimingGOOGLE past[16]{};
-            uint32_t past_cnt = 16u;
-            if (g_ctx.vk.GetPastPresentationTimingGOOGLE(g_ctx.device, g_ctx.sc.swapchain, &past_cnt, past) == VK_SUCCESS ||
-                past_cnt > 0u) {
-                if (past_cnt > 16u) past_cnt = 16u;
-                for (uint32_t pi_i = 0u; pi_i < past_cnt; ++pi_i) {
-                    if (past[pi_i].actualPresentTime > g_last_actual_present_ns) {
-                        g_last_actual_present_ns = past[pi_i].actualPresentTime;
+            if (g_dt_reset_anchor_req.exchange(false, std::memory_order_acq_rel)) {
+                g_dt_reanchor_on_next_present = true;
+            }
+            /* Bounded 4-batch vkGetPastPresentationTimingGOOGLE drain (D-E2 / MISSING-E4).
+             * Collects strictly ascending non-zero presentation deltas into stack-local
+             * pending_dt_batch; g_dt_ring_mtx is NEVER acquired inside swapchain_mtx. */
+            pending_dt_batch = gta4::display_timing::drain_past_presentation_timings(
+                g_dt_prev_actual_present_ns,
+                g_dt_reanchor_on_next_present,
+                [&](uint32_t *inout_cnt, uint64_t *out_actual_ns) -> int32_t {
+                    VkPastPresentationTimingGOOGLE past[gta4::display_timing::kPastTimingBatchSize]{};
+                    uint32_t past_cnt = gta4::display_timing::kPastTimingBatchSize;
+                    const VkResult vr = g_ctx.vk.GetPastPresentationTimingGOOGLE(
+                        g_ctx.device, g_ctx.sc.swapchain, &past_cnt, past);
+                    const uint32_t safe_cnt = std::min<uint32_t>(
+                        past_cnt, gta4::display_timing::kPastTimingBatchSize);
+                    for (uint32_t pi_i = 0u; pi_i < safe_cnt; ++pi_i) {
+                        out_actual_ns[pi_i] = past[pi_i].actualPresentTime;
                     }
-                }
+                    *inout_cnt = safe_cnt;
+                    return static_cast<int32_t>(vr);
+                });
+            if (pending_dt_batch.latest_actual_present_ns > g_last_actual_present_ns) {
+                g_last_actual_present_ns = pending_dt_batch.latest_actual_present_ns;
             }
             const bool is_load = (gta4_fixes_is_loading_active && gta4_fixes_is_loading_active() != 0);
-            const uint32_t cfg_fps = gta4_android_get_target_refresh_hz ? gta4_android_get_target_refresh_hz() : 60u;
-            const uint32_t target_fps = is_load ? 30u : cfg_fps;
+            const bool is_cutscene = query_is_cutscene_active();
+            const uint32_t eff_cap = gta4_android_get_target_refresh_hz ? gta4_android_get_target_refresh_hz() : 60u;
+            const uint32_t display_target_fps =
+                is_load ? 30u : (is_cutscene ? std::min(eff_cap, 60u) : eff_cap);
+            const uint32_t target_fps = display_target_fps;
+            g_published_display_target_fps.store(display_target_fps, std::memory_order_relaxed);
+            pending_dt_target_fps = display_target_fps;
+            pending_dt_refresh_ns = g_sc_refresh_ns;
+            pending_dt_cadence_ns = (target_fps > 0u) ? (1000000000ull / target_fps) : 16666667ull;
             if (target_fps > 0u && g_sc_refresh_ns >= 4000000ull) {
                 const uint64_t period_ns = 1000000000ull / target_fps;
                 const uint64_t mult = std::max<uint64_t>(1ull, (period_ns + g_sc_refresh_ns / 2ull) / g_sc_refresh_ns);
                 const uint64_t cadence_ns = mult * g_sc_refresh_ns;
-                const uint64_t now_ns = vk_monotonic_now_ns();
-                const uint64_t min_target = now_ns + (cadence_ns / 2ull);
-                if (g_next_target_vsync_ns == 0ull ||
-                    g_next_target_vsync_ns > now_ns + cadence_ns * 2ull + (g_sc_refresh_ns / 2ull)) {
-                    if (g_last_actual_present_ns > 0ull && g_last_actual_present_ns <= now_ns) {
-                        uint64_t k = (min_target > g_last_actual_present_ns)
-                            ? ((min_target - g_last_actual_present_ns + cadence_ns - 1ull) / cadence_ns)
-                            : 1ull;
-                        g_next_target_vsync_ns = g_last_actual_present_ns + k * cadence_ns;
+                const bool harmonic_ok = gta4::display_timing::is_refresh_harmonic_for_target(period_ns, g_sc_refresh_ns);
+                if (harmonic_ok) {
+                    pending_dt_cadence_ns = cadence_ns;
+                    const uint64_t now_ns = vk_monotonic_now_ns();
+                    const uint64_t min_target = now_ns + (cadence_ns / 2ull);
+                    if (g_next_target_vsync_ns == 0ull ||
+                        g_next_target_vsync_ns > now_ns + cadence_ns * 2ull + (g_sc_refresh_ns / 2ull)) {
+                        if (g_last_actual_present_ns > 0ull && g_last_actual_present_ns <= now_ns) {
+                            uint64_t k = (min_target > g_last_actual_present_ns)
+                                ? ((min_target - g_last_actual_present_ns + cadence_ns - 1ull) / cadence_ns)
+                                : 1ull;
+                            g_next_target_vsync_ns = g_last_actual_present_ns + k * cadence_ns;
+                        } else {
+                            g_next_target_vsync_ns = min_target + cadence_ns;
+                        }
                     } else {
-                        g_next_target_vsync_ns = min_target + cadence_ns;
+                        g_next_target_vsync_ns += cadence_ns;
+                        if (g_last_actual_present_ns > 0ull && g_last_actual_present_ns <= g_next_target_vsync_ns) {
+                            uint64_t rem = (g_next_target_vsync_ns - g_last_actual_present_ns) % g_sc_refresh_ns;
+                            if (rem > g_sc_refresh_ns / 2ull) g_next_target_vsync_ns += (g_sc_refresh_ns - rem);
+                            else g_next_target_vsync_ns -= rem;
+                        }
+                        while (g_next_target_vsync_ns < min_target) {
+                            g_next_target_vsync_ns += g_sc_refresh_ns;
+                        }
                     }
-                } else {
-                    g_next_target_vsync_ns += cadence_ns;
-                    if (g_last_actual_present_ns > 0ull && g_last_actual_present_ns <= g_next_target_vsync_ns) {
-                        uint64_t rem = (g_next_target_vsync_ns - g_last_actual_present_ns) % g_sc_refresh_ns;
-                        if (rem > g_sc_refresh_ns / 2ull) g_next_target_vsync_ns += (g_sc_refresh_ns - rem);
-                        else g_next_target_vsync_ns -= rem;
+                    const uint64_t early_margin = g_sc_refresh_ns / 4ull;
+                    pt.presentID = ++g_google_present_id;
+                    pt.desiredPresentTime = (g_next_target_vsync_ns > early_margin)
+                        ? (g_next_target_vsync_ns - early_margin)
+                        : g_next_target_vsync_ns;
+                    pti.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE;
+                    pti.pNext = nullptr;
+                    pti.swapchainCount = 1u;
+                    pti.pTimes = &pt;
+                    use_dt = true;
+                    if (g_diag_frame == 120u || g_diag_frame == 300u) {
+                        VKO_LOGI("[VK_DISP_TIMING] f=%u target_fps=%u refresh_ns=%llu mult=%llu cadence_ns=%llu early_ns=%llu last_actual=%llu",
+                                 g_diag_frame, target_fps,
+                                 static_cast<unsigned long long>(g_sc_refresh_ns),
+                                 static_cast<unsigned long long>(mult),
+                                 static_cast<unsigned long long>(cadence_ns),
+                                 static_cast<unsigned long long>(early_margin),
+                                 static_cast<unsigned long long>(g_last_actual_present_ns));
                     }
-                    while (g_next_target_vsync_ns < min_target) {
-                        g_next_target_vsync_ns += g_sc_refresh_ns;
-                    }
-                }
-                const uint64_t early_margin = g_sc_refresh_ns / 4ull;
-                pt.presentID = ++g_google_present_id;
-                pt.desiredPresentTime = (g_next_target_vsync_ns > early_margin)
-                    ? (g_next_target_vsync_ns - early_margin)
-                    : g_next_target_vsync_ns;
-                pti.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE;
-                pti.pNext = nullptr;
-                pti.swapchainCount = 1u;
-                pti.pTimes = &pt;
-                use_dt = true;
-                if (g_diag_frame == 120u || g_diag_frame == 300u) {
-                    VKO_LOGI("[VK_DISP_TIMING] f=%u target_fps=%u refresh_ns=%llu mult=%llu cadence_ns=%llu early_ns=%llu last_actual=%llu",
-                             g_diag_frame, target_fps,
-                             static_cast<unsigned long long>(g_sc_refresh_ns),
-                             static_cast<unsigned long long>(mult),
-                             static_cast<unsigned long long>(cadence_ns),
-                             static_cast<unsigned long long>(early_margin),
-                             static_cast<unsigned long long>(g_last_actual_present_ns));
                 }
             }
         }
+#else
+        (void)g_dt_prev_actual_present_ns;
 #endif
         g_vk_disp_timing_active.store(use_dt ? 1 : 0, std::memory_order_relaxed);
         VkSemaphore rd_sem = (g_sc_img_idx < g_ctx.sc.render_done_sems.size())
@@ -8953,6 +9027,10 @@ static uint32_t vk_dev_present_impl(uint32_t, uint32_t, uint32_t, uint32_t, uint
             }
         }
     }
+    /* Commit drained presentation timing deltas OUTSIDE swapchain_mtx & gfx_queue_mtx
+     * so g_dt_ring_mtx remains a strict leaf lock (never nested with any mutex). */
+    record_drained_display_timing_leaf(
+        pending_dt_batch, pending_dt_cadence_ns, pending_dt_refresh_ns, pending_dt_target_fps);
     if (spsc_pseq != 0ull) {
         spsc_notify_present_submitted(spsc_pseq);
     }
@@ -13986,6 +14064,50 @@ extern "C" uint64_t gta4_vk_adreno_get_last_enc_cpu_ns(void) {
 
 extern "C" int gta4_vk_adreno_is_display_timing_active(void) {
     return g_vk_disp_timing_active.load(std::memory_order_relaxed);
+}
+
+extern "C" void gta4_vk_adreno_reset_display_timing_stats(void) {
+    g_dt_reset_anchor_req.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> dtlk(g_dt_ring_mtx);
+    g_dt_ring.reset();
+}
+
+extern "C" uint64_t gta4_vk_adreno_get_display_timing_sample_count(void) {
+    std::lock_guard<std::mutex> dtlk(g_dt_ring_mtx);
+    return g_dt_ring.active_sample_count();
+}
+
+extern "C" int gta4_vk_adreno_get_display_timing_snapshot(
+    gta4_vk_display_timing_snapshot_t *out_snap,
+    int exact_sort) {
+    if (!out_snap) {
+        return 0;
+    }
+    if (!exact_sort) {
+        std::lock_guard<std::mutex> dtlk(g_dt_ring_mtx);
+        g_dt_ring.fill_snapshot_histogram_o1(out_snap);
+        return 1;
+    }
+    std::vector<uint64_t> copied_samples;
+    {
+        std::lock_guard<std::mutex> dtlk(g_dt_ring_mtx);
+        g_dt_ring.copy_active_samples_locked(&copied_samples, out_snap);
+    }
+    gta4::display_timing::DisplayTimingRing131k::finalize_exact_sorted_snapshot(
+        copied_samples, out_snap);
+    return 1;
+}
+
+extern "C" uint32_t gta4_vk_adreno_get_display_target_fps(void) {
+    return g_published_display_target_fps.load(std::memory_order_relaxed);
+}
+
+extern "C" uint32_t gta4_vk_compute_display_target_fps(
+    uint32_t eff_cap,
+    int is_load,
+    int is_cutscene) {
+    return gta4::display_timing::compute_display_target_fps(
+        eff_cap, is_load != 0, is_cutscene != 0);
 }
 
 extern "C" void gta4_vulkan_notify_display_rate_changed(void) {

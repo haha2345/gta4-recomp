@@ -1,0 +1,137 @@
+{
+  "schema_version": "2.1.0",
+  "phase": "E",
+  "milestone": "ME.1.1",
+  "decision": "D-E3",
+  "closes_gap": "GAP-P1-17",
+  "pass": true,
+  "gates": [
+    "0ovlp",
+    "nofab",
+    "h18",
+    "tl05",
+    "lt3",
+    "hb",
+    "nm",
+    "dth",
+    "qte"
+  ],
+  "required_gates_count": 9,
+  "passed_gates_count": 9,
+  "dt_ref_sec": 0.03333333333333333,
+  "manifest_path": "docs/phases/phaseE_va_manifest.json",
+  "baseline_hook_count": 18,
+  "phaseE_hook_count": 8,
+  "aot_orig_overlap_count": 0,
+  "baseline_hook_overlap_count": 0,
+  "max_60_90_drift_pct": 0.429819,
+  "c11_header_clean": true,
+  "ndk_arm64_compile_isa": {
+    "ran": true,
+    "ok": true,
+    "compiler": "aarch64-linux-android35-clang++ -ffixed-x28 +nosve",
+    "isa_gate_stdout": "[PASS] rage_fixes_arm64.o: SVE=0 MOPS=0 CSSC=0 (insns=18098)",
+    "baseline_18_symbols_in_elf": true,
+    "phaseE_8_symbols_in_elf": true
+  },
+  "host_unit_test": {
+    "ok": true,
+    "returncode": 0,
+    "compiler": "clang++ -std=c++20 -fsanitize=address,undefined",
+    "lifted_entries_linked": 47333,
+    "stdout": "[PASS] 0ovlp: 0/120 AOT _orig overlap & 0/18 baseline hook overlap across all 8 Phase E VAs\n[PASS] nofab: all 8 Phase E VAs verified in 47,333-entry dispatch table pre & post registration\n[PASS] h18: all 18 baseline rage_fixes hooks intact & cutscene 90Hz->60Hz->90Hz cap verified\n[PASS] tl05: CTimer::Update (0x01260CC0) 10s ms 60Hz=10000 vs 90Hz=10000 (drift=0.0000%) & clamps verified\n[PASS] hb: CHeli (0x014FB920) drift=0.4298%/0.0013% & CBoat (0x0172A4B0) drift=0.0526%/0.0006%/0.0009% verified\n[PASS] nm: fragInstNMGta SwitchToNM (0x01658830) vx=6.00/6.00 m/s (drift=0.0000%) & PreSimUpdate (0x01659110) verified\n[PASS] dth: ped_death_anim_fix_tbogt (0x0165B600 & 0x0165BE90) verified across IV/TLAD/TBoGT + toggle\n[PASS] qte: 14 decrypted trilogy QTE .sco predicates, 0 duplicate hooks, 1080-tap 90Hz stress & 60v90Hz drift=0.0000% verified\n[PASS] lt3: max 60Hz vs 90Hz drift = 0.4298% (< 3.0%, worst=cheli_flight_vz) across all 14 physics/QTE metrics\nHIGHFPS_METRICS_JSON:{\"max_60_90_drift_pct\":0.429819,\"worst_metric\":\"cheli_flight_vz\",\"ctimer_ms_drift_pct\":0.000000,\"cauto_stop_dist_drift_pct\":0.385814,\"cauto_susp_settle_drift_pct\":0.000870,\"cauto_lateral_grip_drift_pct\":0.000000,\"cbike_lateral_grip_drift_pct\":0.000006,\"cheli_flight_vz_drift_pct\":0.429819,\"cheli_roll_stab_drift_pct\":0.001289,\"cboat_speed_drag_drift_pct\":0.052625,\"cboat_yaw_turn_drift_pct\":0.000577,\"cboat_wake_timer_drift_pct\":0.000857,\"nm_ragdoll_launch_drift_pct\":0.000000,\"nm_joint_damping_drift_pct\":0.000322,\"qte_duty_window_drift_pct\":0.000000,\"qte_win_ratio_drift_pct\":0.000000}\nALL 9 HIGH-FPS PHYSICS & REAL-VA GATES PASSED",
+    "stderr": "",
+    "metrics": {
+      "max_60_90_drift_pct": 0.429819,
+      "worst_metric": "cheli_flight_vz",
+      "ctimer_ms_drift_pct": 0.0,
+      "cauto_stop_dist_drift_pct": 0.385814,
+      "cauto_susp_settle_drift_pct": 0.00087,
+      "cauto_lateral_grip_drift_pct": 0.0,
+      "cbike_lateral_grip_drift_pct": 6e-06,
+      "cheli_flight_vz_drift_pct": 0.429819,
+      "cheli_roll_stab_drift_pct": 0.001289,
+      "cboat_speed_drag_drift_pct": 0.052625,
+      "cboat_yaw_turn_drift_pct": 0.000577,
+      "cboat_wake_timer_drift_pct": 0.000857,
+      "nm_ragdoll_launch_drift_pct": 0.0,
+      "nm_joint_damping_drift_pct": 0.000322,
+      "qte_duty_window_drift_pct": 0.0,
+      "qte_win_ratio_drift_pct": 0.0
+    }
+  },
+  "builtin_fault_injection_selftests_ok": true,
+  "builtin_fault_injection_selftests": [
+    {
+      "kind": "positive_control",
+      "gate": "ALL",
+      "ok": true
+    },
+    {
+      "kind": "fault",
+      "gate": "0ovlp",
+      "fault": "collide_with_aot_120_orig",
+      "caught": true
+    },
+    {
+      "kind": "fault",
+      "gate": "nofab",
+      "fault": "fabricated_unmapped_va",
+      "caught": true
+    },
+    {
+      "kind": "fault",
+      "gate": "h18",
+      "fault": "mutated_baseline_18_hook_count",
+      "caught": true
+    },
+    {
+      "kind": "fault",
+      "gate": "tl05",
+      "fault": "missing_ctimer_update_hook",
+      "caught": true
+    },
+    {
+      "kind": "fault",
+      "gate": "lt3",
+      "fault": "drift_3_125_pct_exceeds_3_0_limit",
+      "caught": true
+    },
+    {
+      "kind": "fault",
+      "gate": "hb",
+      "fault": "missing_cboat_physics_hook",
+      "caught": true
+    },
+    {
+      "kind": "fault",
+      "gate": "nm",
+      "fault": "missing_fraginstnmgta_hook",
+      "caught": true
+    },
+    {
+      "kind": "fault",
+      "gate": "dth",
+      "fault": "missing_tbogt_death_anim_hook",
+      "caught": true
+    },
+    {
+      "kind": "fault",
+      "gate": "qte",
+      "fault": "duplicate_button_hook_0x01528490",
+      "caught": true
+    }
+  ],
+  "gate_results": {
+    "0ovlp": true,
+    "nofab": true,
+    "h18": true,
+    "tl05": true,
+    "lt3": true,
+    "hb": true,
+    "nm": true,
+    "dth": true,
+    "qte": true
+  },
+  "errors": []
+}

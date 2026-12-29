@@ -873,13 +873,545 @@ void gta4_vk_get_prewarm_progress(uint32_t *done_out, uint32_t *total_out);
 
 #endif /* GTA4_ENABLE_VULKAN_BACKEND */
 
+#include <stdint.h>
+
 #ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Phase E (D-E2 / ME.1.2 & ME.3.1): VK_GOOGLE_display_timing presentation delta
+ * telemetry snapshot & post-ThermalGovernor cutscene 60Hz overlay C ABI.
+ * Declared outside GTA4_ENABLE_VULKAN_BACKEND so jni_bridge.cpp and host tests
+ * can include vulkan_adreno_backend.h without pulling in NDK Vulkan headers. */
+typedef struct gta4_vk_display_timing_snapshot_s {
+    uint64_t sample_count;                 /* Active samples in 131072 ring window (0..131072) */
+    uint64_t total_samples_seen;           /* Total monotonic valid deltas recorded since reset */
+    uint64_t skipped_zero_count;           /* Samples skipped due to actualPresentTime == 0 */
+    uint64_t skipped_non_monotonic_count;  /* Samples skipped due to actualPresentTime <= prev */
+    uint64_t drain_batches_total;          /* Total vkGetPastPresentationTimingGOOGLE calls */
+    uint64_t drain_capped_events;          /* Times 4-batch drain cap was hit on VK_INCOMPLETE */
+    uint64_t window_duration_ns;           /* Sum of delta_ns in active 131072 ring window */
+    uint64_t last_actual_present_ns;       /* Most recent valid actualPresentTime */
+    uint64_t last_refresh_duration_ns;     /* Active swapchain refresh cycle duration */
+    double   dt_mean_ms;                   /* Mean presentation interval in ms */
+    double   dt_p50_ms;                    /* Median presentation interval in ms */
+    double   dt_p95_ms;                    /* P95 presentation interval in ms */
+    double   dt_p99_ms;                    /* P99 presentation interval in ms */
+    double   dt_p99_9_ms;                  /* P99.9 presentation interval in ms */
+    double   dt_max_ms;                    /* Max presentation interval in ms (active window) */
+    double   dt_jank_25ms_per_min;         /* Frames > 25.0 ms per minute */
+    double   dt_jank_18ms_per_min;         /* Frames > 18.0 ms per minute */
+    uint64_t dt_jank_25ms_count;           /* Raw count of frames > 25.0 ms in active window */
+    uint64_t dt_jank_18ms_count;           /* Raw count of frames > 18.0 ms in active window */
+    uint64_t dt_total_missed_vsyncs;       /* Total missed VSyncs (single + consecutive) */
+    uint64_t dt_max_missed_vsync_streak;   /* Longest unbroken run of missed VSyncs */
+    uint64_t dt_consecutive_missed_vsyncs; /* Consecutive missed VSync count (0 for isolated single drops) */
+    uint32_t display_target_fps;           /* Current post-governor target FPS (30/60/90/120) */
+    int      exact_sorted;                 /* 1 if sorted percentiles (DONE), 0 if 1Hz O(1) 0.1ms histogram */
+} gta4_vk_display_timing_snapshot_t;
+
+int      gta4_vk_adreno_is_display_timing_active(void);
+void     gta4_vk_adreno_reset_display_timing_stats(void);
+int      gta4_vk_adreno_get_display_timing_snapshot(gta4_vk_display_timing_snapshot_t *out_snap, int exact_sort);
+uint64_t gta4_vk_adreno_get_display_timing_sample_count(void);
+uint32_t gta4_vk_adreno_get_display_target_fps(void);
+uint32_t gta4_vk_compute_display_target_fps(uint32_t eff_cap, int is_load, int is_cutscene);
+
+#ifdef __cplusplus
+}
+#endif
+
+#ifdef __cplusplus
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
+
+namespace gta4::display_timing {
+
+static constexpr uint32_t kDtRingCapacity            = 131072u; /* 2^17 samples (>24 min @ 90Hz) */
+static constexpr uint32_t kDtRingMask                = kDtRingCapacity - 1u;
+static constexpr uint64_t kDtHistBinNs               = 100000ull; /* 0.1 ms = 100,000 ns */
+static constexpr uint32_t kDtHistBins                = 2501u;     /* 0.0 ms .. 250.0+ ms */
+static constexpr uint64_t kDtJank25msNs              = 25000000ull;
+static constexpr uint64_t kDtJank18msNs              = 18000000ull;
+static constexpr uint32_t kMaxPastTimingDrainBatches = 4u;
+static constexpr uint32_t kPastTimingBatchSize       = 16u;
+static constexpr uint32_t kMaxDrainedDeltasPerCall   = kMaxPastTimingDrainBatches * kPastTimingBatchSize;
+static constexpr int32_t  kVkResultSuccess           = 0; /* VK_SUCCESS */
+static constexpr int32_t  kVkResultIncomplete        = 5; /* VK_INCOMPLETE */
+
+/* BUG-E1: Dynamic DRS frame budget (90Hz -> 11,111,111.11 ns = 11.111 ms). */
+inline double compute_drs_budget_ns(uint32_t cfg_fps) {
+    return 1e9 / std::max(30u, cfg_fps);
+}
+
+/* BUG-E2: 90u included alongside 30u / 60u / 120u for sc_ref refresh-rate snapping. */
+inline bool is_snappable_target_fps(uint32_t pace_target_fps) {
+    return pace_target_fps == 30u ||
+           pace_target_fps == 60u ||
+           pace_target_fps == 90u ||
+           pace_target_fps == 120u;
+}
+
+inline bool is_refresh_harmonic_for_target(uint64_t target_period_ns, uint64_t sc_ref_ns) {
+    if (target_period_ns == 0ull || sc_ref_ns < 4000000ull) {
+        return false;
+    }
+    const uint64_t mult = std::max<uint64_t>(1ull, (target_period_ns + sc_ref_ns / 2ull) / sc_ref_ns);
+    const uint64_t snapped_ns = mult * sc_ref_ns;
+    const uint64_t diff_ns = (snapped_ns > target_period_ns)
+        ? (snapped_ns - target_period_ns)
+        : (target_period_ns - snapped_ns);
+    /* Permit <= 8.33% panel clock tolerance while rejecting non-integer harmonics (e.g. 90Hz vs 60Hz = 33.3%). */
+    return diff_ns <= (target_period_ns / 12ull);
+}
+
+inline uint64_t snap_pace_period_ns(uint32_t pace_target_fps, uint64_t sc_ref_ns, bool use_dt) {
+    if (pace_target_fps == 0u) {
+        return 0ull;
+    }
+    const uint64_t period_ns = 1000000000ull / pace_target_fps;
+    if (use_dt && sc_ref_ns >= 4000000ull && is_snappable_target_fps(pace_target_fps)) {
+        const uint64_t mult = std::max<uint64_t>(1ull, (period_ns + sc_ref_ns / 2ull) / sc_ref_ns);
+        if (is_refresh_harmonic_for_target(period_ns, sc_ref_ns)) {
+            return mult * sc_ref_ns;
+        }
+    }
+    return period_ns;
+}
+
+/* BUG-E3: Post-ThermalGovernor::Update() cutscene/loading overlay without latching stepdown_to_60hz. */
+inline uint32_t compute_display_target_fps(uint32_t eff_cap, bool is_load, bool is_cutscene) {
+    const uint32_t base_cap = (eff_cap > 0u) ? eff_cap : 60u;
+    return is_load ? 30u : (is_cutscene ? std::min(base_cap, 60u) : base_cap);
+}
+
+struct PostGovernorDisplayOverlay {
+    uint32_t display_target_fps = 60u;
+    float    window_target_hz   = 60.0f;
+    int      live_pacer_fps     = 0;
+    bool     cutscene_clamped   = false;
+    bool     loading_clamped    = false;
+};
+
+inline PostGovernorDisplayOverlay evaluate_post_governor_display_overlay(
+    uint32_t governor_eff_cap,
+    bool is_load,
+    bool is_cutscene,
+    bool panel_supports_60hz = true,
+    int actual_panel_hz = 0,
+    bool vk_dt_active = true,
+    bool prefer_120hz_2to1_outside_eco = false) {
+    PostGovernorDisplayOverlay out{};
+    const uint32_t eff_cap = (governor_eff_cap > 0u) ? governor_eff_cap : 60u;
+    out.loading_clamped = is_load;
+    out.cutscene_clamped = (!is_load && is_cutscene && eff_cap > 60u);
+    out.display_target_fps = compute_display_target_fps(eff_cap, is_load, is_cutscene);
+
+    if (is_cutscene && !is_load && out.display_target_fps == 60u) {
+        /* 90Hz -> cutscene clamp: request 60.0f directly (or 120.0f 2:1 when 60Hz mode is unavailable). */
+        out.window_target_hz = panel_supports_60hz ? 60.0f : 120.0f;
+    } else if (out.display_target_fps == 60u && (!panel_supports_60hz || prefer_120hz_2to1_outside_eco)) {
+        out.window_target_hz = 120.0f;
+    } else {
+        out.window_target_hz = static_cast<float>(out.display_target_fps);
+    }
+
+    if (!is_load && is_cutscene) {
+        /* Engage live_pacer_fps = 60 during cutscenes so cutscene pacing locks to 58..62 FPS immediately. */
+        out.live_pacer_fps = static_cast<int>(out.display_target_fps);
+    } else if (out.display_target_fps > 0u) {
+        const int tfps = static_cast<int>(out.display_target_fps);
+        bool hw_matches = false;
+        if (actual_panel_hz > 0) {
+            const int mult = (actual_panel_hz + tfps / 2) / tfps;
+            const bool exact_mult = (mult >= 1 && std::abs(actual_panel_hz - mult * tfps) <= 3);
+            hw_matches = (mult == 1 && exact_mult) || (vk_dt_active && exact_mult && tfps <= 120);
+        } else {
+            hw_matches = (vk_dt_active && tfps <= 120);
+        }
+        out.live_pacer_fps = hw_matches ? 0 : tfps;
+    }
+    return out;
+}
+
+/* MISSING-E4: Bounded 4-batch vkGetPastPresentationTimingGOOGLE drain helper. */
+struct DrainedPresentBatch {
+    uint64_t deltas_ns[kMaxDrainedDeltasPerCall]{};
+    uint32_t delta_count              = 0u;
+    uint32_t batches_executed         = 0u;
+    uint32_t skipped_zero             = 0u;
+    uint32_t skipped_non_monotonic    = 0u;
+    bool     hit_batch_cap_incomplete = false;
+    uint64_t latest_actual_present_ns = 0ull;
+};
+
+template <typename FetchBatchFn>
+inline DrainedPresentBatch drain_past_presentation_timings(
+    uint64_t &io_prev_actual_ns,
+    bool &io_reanchor_next_valid,
+    FetchBatchFn &&fetch_batch) {
+    DrainedPresentBatch out{};
+    for (uint32_t batch = 0u; batch < kMaxPastTimingDrainBatches; ++batch) {
+        uint64_t batch_times[kPastTimingBatchSize]{};
+        uint32_t cnt = kPastTimingBatchSize;
+        const int32_t vr = fetch_batch(&cnt, batch_times);
+        ++out.batches_executed;
+        if (vr != kVkResultSuccess && vr != kVkResultIncomplete) {
+            break;
+        }
+        if (cnt > kPastTimingBatchSize) {
+            cnt = kPastTimingBatchSize;
+        }
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            const uint64_t actual_ns = batch_times[i];
+            if (actual_ns == 0ull) {
+                ++out.skipped_zero;
+                continue;
+            }
+            if (actual_ns <= io_prev_actual_ns) {
+                ++out.skipped_non_monotonic;
+                continue;
+            }
+            if (io_reanchor_next_valid || io_prev_actual_ns == 0ull) {
+                io_prev_actual_ns = actual_ns;
+                io_reanchor_next_valid = false;
+                out.latest_actual_present_ns = actual_ns;
+                continue;
+            }
+            const uint64_t delta_ns = actual_ns - io_prev_actual_ns;
+            io_prev_actual_ns = actual_ns;
+            out.latest_actual_present_ns = actual_ns;
+            if (out.delta_count < kMaxDrainedDeltasPerCall) {
+                out.deltas_ns[out.delta_count++] = delta_ns;
+            }
+        }
+        if (vr == kVkResultSuccess) {
+            break;
+        }
+        if (cnt == 0u) {
+            break;
+        }
+        if (batch + 1u == kMaxPastTimingDrainBatches) {
+            out.hit_batch_cap_incomplete = true;
+        }
+    }
+    return out;
+}
+
+/* Nearest-rank percentile index: ceil((num / den) * N) - 1 on sorted array of length N >= 1. */
+inline size_t nearest_rank_index(size_t n, uint64_t pct_num, uint64_t pct_den) {
+    if (n <= 1u) {
+        return 0u;
+    }
+    const uint64_t rank1 = (pct_num * static_cast<uint64_t>(n) + (pct_den - 1ull)) / pct_den;
+    if (rank1 <= 1ull) {
+        return 0u;
+    }
+    const size_t idx = static_cast<size_t>(rank1 - 1ull);
+    return (idx < n) ? idx : (n - 1u);
+}
+
+/* MISSING-E4: 131072-entry presentation delta ring + O(1) 0.1ms histogram + exact sorted percentiles. */
+class DisplayTimingRing131k {
+public:
+    DisplayTimingRing131k()
+        : ring_ns_(kDtRingCapacity, 0ull),
+          max_dq_val_(kDtRingCapacity, 0ull),
+          max_dq_seq_(kDtRingCapacity, 0ull) {
+        reset();
+    }
+
+    void reset() {
+        write_seq_ = 0ull;
+        window_sum_ns_ = 0ull;
+        window_jank_25ms_ = 0ull;
+        window_jank_18ms_ = 0ull;
+        skipped_zero_count_ = 0ull;
+        skipped_non_monotonic_count_ = 0ull;
+        drain_batches_total_ = 0ull;
+        drain_capped_events_ = 0ull;
+        last_actual_present_ns_ = 0ull;
+        last_refresh_duration_ns_ = 0ull;
+        prev_expected_cadence_ns_ = 0ull;
+        cur_missed_streak_ = 0ull;
+        max_missed_vsync_streak_ = 0ull;
+        total_missed_vsyncs_ = 0ull;
+        consecutive_missed_vsyncs_ = 0ull;
+        display_target_fps_ = 60u;
+        max_dq_head_ = 0u;
+        max_dq_size_ = 0u;
+        std::memset(hist_0p1ms_, 0, sizeof(hist_0p1ms_));
+    }
+
+    void record_drain_metadata(uint32_t batches_executed,
+                               uint32_t skipped_zero,
+                               uint32_t skipped_non_monotonic,
+                               bool hit_cap_incomplete,
+                               uint64_t latest_actual_ns,
+                               uint64_t refresh_duration_ns,
+                               uint32_t target_fps) {
+        drain_batches_total_ += batches_executed;
+        skipped_zero_count_ += skipped_zero;
+        skipped_non_monotonic_count_ += skipped_non_monotonic;
+        if (hit_cap_incomplete) {
+            ++drain_capped_events_;
+        }
+        if (latest_actual_ns > 0ull) {
+            last_actual_present_ns_ = latest_actual_ns;
+        }
+        if (refresh_duration_ns > 0ull) {
+            last_refresh_duration_ns_ = refresh_duration_ns;
+        }
+        if (target_fps > 0u) {
+            display_target_fps_ = target_fps;
+        }
+    }
+
+    void push_delta_ns(uint64_t delta_ns, uint64_t expected_cadence_ns) {
+        if (write_seq_ >= kDtRingCapacity) {
+            const uint64_t evicted_seq = write_seq_ - kDtRingCapacity;
+            const uint64_t old_ns = ring_ns_[static_cast<size_t>(evicted_seq & kDtRingMask)];
+            const uint32_t old_bin = hist_bin_of(old_ns);
+            if (hist_0p1ms_[old_bin] > 0u) {
+                --hist_0p1ms_[old_bin];
+            }
+            window_sum_ns_ = (window_sum_ns_ >= old_ns) ? (window_sum_ns_ - old_ns) : 0ull;
+            if (old_ns > kDtJank25msNs && window_jank_25ms_ > 0ull) {
+                --window_jank_25ms_;
+            }
+            if (old_ns > kDtJank18msNs && window_jank_18ms_ > 0ull) {
+                --window_jank_18ms_;
+            }
+            while (max_dq_size_ > 0u && max_dq_seq_[max_dq_head_] <= evicted_seq) {
+                max_dq_head_ = (max_dq_head_ + 1u) & kDtRingMask;
+                --max_dq_size_;
+            }
+        }
+
+        const uint64_t cur_seq = write_seq_;
+        ring_ns_[static_cast<size_t>(cur_seq & kDtRingMask)] = delta_ns;
+        ++write_seq_;
+
+        ++hist_0p1ms_[hist_bin_of(delta_ns)];
+        window_sum_ns_ += delta_ns;
+        if (delta_ns > kDtJank25msNs) {
+            ++window_jank_25ms_;
+        }
+        if (delta_ns > kDtJank18msNs) {
+            ++window_jank_18ms_;
+        }
+
+        /* Maintain O(1) sliding-window monotonic max deque (zero heap allocation). */
+        while (max_dq_size_ > 0u) {
+            const uint32_t back_idx = (max_dq_head_ + max_dq_size_ - 1u) & kDtRingMask;
+            if (max_dq_val_[back_idx] <= delta_ns) {
+                --max_dq_size_;
+            } else {
+                break;
+            }
+        }
+        const uint32_t push_idx = (max_dq_head_ + max_dq_size_) & kDtRingMask;
+        max_dq_val_[push_idx] = delta_ns;
+        max_dq_seq_[push_idx] = cur_seq;
+        ++max_dq_size_;
+
+        /* Missed-VSync tracking (single vs consecutive at 60Hz / 90Hz / active cadence). */
+        const uint64_t raw_cadence_ns = (expected_cadence_ns >= 2000000ull) ? expected_cadence_ns : 16666667ull;
+        const uint64_t eff_cadence_ns = (prev_expected_cadence_ns_ > raw_cadence_ns)
+            ? prev_expected_cadence_ns_
+            : raw_cadence_ns;
+        prev_expected_cadence_ns_ = raw_cadence_ns;
+
+        const uint64_t miss_threshold_ns = eff_cadence_ns + (eff_cadence_ns / 2ull);
+        if (delta_ns > miss_threshold_ns) {
+            const uint64_t vsync_span = (delta_ns + (eff_cadence_ns / 2ull)) / eff_cadence_ns;
+            const uint64_t missed_in_frame = (vsync_span > 1ull) ? (vsync_span - 1ull) : 1ull;
+            const uint64_t prev_streak = cur_missed_streak_;
+            cur_missed_streak_ += missed_in_frame;
+            total_missed_vsyncs_ += missed_in_frame;
+            if (cur_missed_streak_ > max_missed_vsync_streak_) {
+                max_missed_vsync_streak_ = cur_missed_streak_;
+            }
+            const uint64_t newly_consecutive = (prev_streak > 0ull) ? missed_in_frame : (missed_in_frame - 1ull);
+            consecutive_missed_vsyncs_ += newly_consecutive;
+        } else {
+            cur_missed_streak_ = 0ull;
+        }
+    }
+
+    void record_drained_batch(const DrainedPresentBatch &batch,
+                              uint64_t expected_cadence_ns,
+                              uint64_t refresh_duration_ns = 0ull,
+                              uint32_t target_fps = 0u) {
+        record_drain_metadata(batch.batches_executed,
+                              batch.skipped_zero,
+                              batch.skipped_non_monotonic,
+                              batch.hit_batch_cap_incomplete,
+                              batch.latest_actual_present_ns,
+                              refresh_duration_ns,
+                              target_fps);
+        for (uint32_t i = 0u; i < batch.delta_count; ++i) {
+            push_delta_ns(batch.deltas_ns[i], expected_cadence_ns);
+        }
+    }
+
+    uint64_t active_sample_count() const {
+        return std::min<uint64_t>(write_seq_, kDtRingCapacity);
+    }
+
+    /* O(1) 1Hz live snapshot using 0.1ms histogram + sliding window max deque (zero sorting / zero alloc). */
+    void fill_snapshot_histogram_o1(gta4_vk_display_timing_snapshot_t *out) const {
+        if (!out) return;
+        std::memset(out, 0, sizeof(*out));
+        fill_common_metadata(out);
+        out->exact_sorted = 0;
+
+        const uint64_t n = out->sample_count;
+        if (n == 0ull) {
+            return;
+        }
+        const uint64_t rank50  = static_cast<uint64_t>(nearest_rank_index(static_cast<size_t>(n), 50ull, 100ull)) + 1ull;
+        const uint64_t rank95  = static_cast<uint64_t>(nearest_rank_index(static_cast<size_t>(n), 95ull, 100ull)) + 1ull;
+        const uint64_t rank99  = static_cast<uint64_t>(nearest_rank_index(static_cast<size_t>(n), 99ull, 100ull)) + 1ull;
+        const uint64_t rank999 = static_cast<uint64_t>(nearest_rank_index(static_cast<size_t>(n), 999ull, 1000ull)) + 1ull;
+
+        uint64_t cum = 0ull;
+        bool got50 = false, got95 = false, got99 = false, got999 = false;
+        for (uint32_t b = 0u; b < kDtHistBins; ++b) {
+            const uint32_t c = hist_0p1ms_[b];
+            if (c == 0u) continue;
+            cum += c;
+            const double bin_ms = (static_cast<double>(b) + 0.5) * 0.1;
+            if (!got50 && cum >= rank50)   { out->dt_p50_ms   = bin_ms; got50 = true; }
+            if (!got95 && cum >= rank95)   { out->dt_p95_ms   = bin_ms; got95 = true; }
+            if (!got99 && cum >= rank99)   { out->dt_p99_ms   = bin_ms; got99 = true; }
+            if (!got999 && cum >= rank999) { out->dt_p99_9_ms = bin_ms; got999 = true; break; }
+        }
+        const uint64_t win_max_ns = (max_dq_size_ > 0u) ? max_dq_val_[max_dq_head_] : 0ull;
+        out->dt_max_ms = static_cast<double>(win_max_ns) / 1e6;
+        if (out->dt_p99_9_ms > out->dt_max_ms) out->dt_p99_9_ms = out->dt_max_ms;
+        if (out->dt_p99_ms > out->dt_p99_9_ms) out->dt_p99_ms = out->dt_p99_9_ms;
+        if (out->dt_p95_ms > out->dt_p99_ms)   out->dt_p95_ms = out->dt_p99_ms;
+        if (out->dt_p50_ms > out->dt_p95_ms)   out->dt_p50_ms = out->dt_p95_ms;
+    }
+
+    /* Step 1 of exact sorted snapshot (called under leaf lock g_dt_ring_mtx: fast contiguous copy only). */
+    void copy_active_samples_locked(std::vector<uint64_t> *out_samples,
+                                    gta4_vk_display_timing_snapshot_t *out_meta) const {
+        if (out_meta) {
+            std::memset(out_meta, 0, sizeof(*out_meta));
+            fill_common_metadata(out_meta);
+            out_meta->exact_sorted = 1;
+        }
+        if (!out_samples) return;
+        const size_t n = static_cast<size_t>(active_sample_count());
+        out_samples->resize(n);
+        if (n == 0u) return;
+        if (write_seq_ <= kDtRingCapacity) {
+            std::memcpy(out_samples->data(), ring_ns_.data(), n * sizeof(uint64_t));
+        } else {
+            const size_t start = static_cast<size_t>((write_seq_ - kDtRingCapacity) & kDtRingMask);
+            const size_t first_chunk = kDtRingCapacity - start;
+            std::memcpy(out_samples->data(), ring_ns_.data() + start, first_chunk * sizeof(uint64_t));
+            if (start > 0u) {
+                std::memcpy(out_samples->data() + first_chunk, ring_ns_.data(), start * sizeof(uint64_t));
+            }
+        }
+    }
+
+    /* Step 2 of exact sorted snapshot (can run OUTSIDE g_dt_ring_mtx so sorting never blocks Present). */
+    static void finalize_exact_sorted_snapshot(std::vector<uint64_t> &samples,
+                                               gta4_vk_display_timing_snapshot_t *inout_snap) {
+        if (!inout_snap) return;
+        inout_snap->exact_sorted = 1;
+        const size_t n = samples.size();
+        if (n == 0u) return;
+        std::sort(samples.begin(), samples.end());
+        inout_snap->dt_p50_ms   = static_cast<double>(samples[nearest_rank_index(n, 50ull, 100ull)]) / 1e6;
+        inout_snap->dt_p95_ms   = static_cast<double>(samples[nearest_rank_index(n, 95ull, 100ull)]) / 1e6;
+        inout_snap->dt_p99_ms   = static_cast<double>(samples[nearest_rank_index(n, 99ull, 100ull)]) / 1e6;
+        inout_snap->dt_p99_9_ms = static_cast<double>(samples[nearest_rank_index(n, 999ull, 1000ull)]) / 1e6;
+        inout_snap->dt_max_ms   = static_cast<double>(samples[n - 1u]) / 1e6;
+    }
+
+    void fill_snapshot_exact_sorted(gta4_vk_display_timing_snapshot_t *out) const {
+        if (!out) return;
+        std::vector<uint64_t> copy;
+        copy_active_samples_locked(&copy, out);
+        finalize_exact_sorted_snapshot(copy, out);
+    }
+
+    uint32_t hist_bin_count(uint32_t bin_idx) const {
+        return (bin_idx < kDtHistBins) ? hist_0p1ms_[bin_idx] : 0u;
+    }
+
+private:
+    static uint32_t hist_bin_of(uint64_t delta_ns) {
+        const uint64_t b = delta_ns / kDtHistBinNs;
+        return (b < static_cast<uint64_t>(kDtHistBins)) ? static_cast<uint32_t>(b) : (kDtHistBins - 1u);
+    }
+
+    void fill_common_metadata(gta4_vk_display_timing_snapshot_t *out) const {
+        const uint64_t n = active_sample_count();
+        out->sample_count                = n;
+        out->total_samples_seen          = write_seq_;
+        out->skipped_zero_count          = skipped_zero_count_;
+        out->skipped_non_monotonic_count = skipped_non_monotonic_count_;
+        out->drain_batches_total         = drain_batches_total_;
+        out->drain_capped_events         = drain_capped_events_;
+        out->window_duration_ns          = window_sum_ns_;
+        out->last_actual_present_ns      = last_actual_present_ns_;
+        out->last_refresh_duration_ns    = last_refresh_duration_ns_;
+        out->dt_jank_25ms_count          = window_jank_25ms_;
+        out->dt_jank_18ms_count          = window_jank_18ms_;
+        out->dt_total_missed_vsyncs      = total_missed_vsyncs_;
+        out->dt_max_missed_vsync_streak  = max_missed_vsync_streak_;
+        out->dt_consecutive_missed_vsyncs = consecutive_missed_vsyncs_;
+        out->display_target_fps          = display_target_fps_;
+        if (n > 0ull) {
+            out->dt_mean_ms = (static_cast<double>(window_sum_ns_) / static_cast<double>(n)) / 1e6;
+        }
+        if (window_sum_ns_ > 0ull) {
+            const double elapsed_min = static_cast<double>(window_sum_ns_) / 60e9;
+            if (elapsed_min > 0.0) {
+                out->dt_jank_25ms_per_min = static_cast<double>(window_jank_25ms_) / elapsed_min;
+                out->dt_jank_18ms_per_min = static_cast<double>(window_jank_18ms_) / elapsed_min;
+            }
+        }
+    }
+
+    std::vector<uint64_t> ring_ns_;
+    std::vector<uint64_t> max_dq_val_;
+    std::vector<uint64_t> max_dq_seq_;
+    uint32_t              max_dq_head_                 = 0u;
+    uint32_t              max_dq_size_                 = 0u;
+    uint32_t              hist_0p1ms_[kDtHistBins]{};
+    uint64_t              write_seq_                   = 0ull;
+    uint64_t              window_sum_ns_               = 0ull;
+    uint64_t              window_jank_25ms_            = 0ull;
+    uint64_t              window_jank_18ms_            = 0ull;
+    uint64_t              skipped_zero_count_          = 0ull;
+    uint64_t              skipped_non_monotonic_count_ = 0ull;
+    uint64_t              drain_batches_total_         = 0ull;
+    uint64_t              drain_capped_events_         = 0ull;
+    uint64_t              last_actual_present_ns_      = 0ull;
+    uint64_t              last_refresh_duration_ns_    = 0ull;
+    uint64_t              prev_expected_cadence_ns_    = 0ull;
+    uint64_t              cur_missed_streak_           = 0ull;
+    uint64_t              max_missed_vsync_streak_     = 0ull;
+    uint64_t              total_missed_vsyncs_         = 0ull;
+    uint64_t              consecutive_missed_vsyncs_   = 0ull;
+    uint32_t              display_target_fps_          = 60u;
+};
+
+} /* namespace gta4::display_timing */
 
 namespace gta4::vk_cache_guard {
 
