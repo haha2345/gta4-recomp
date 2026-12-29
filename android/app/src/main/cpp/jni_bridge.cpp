@@ -2072,8 +2072,10 @@ void StartTelemetryThread() {
             const float batt_c =
                 static_cast<float>(g_bm_temp_deci_c.load(std::memory_order_relaxed)) / 10.0f;
             uint32_t live_drs_pct = 0u;
+            bool is_load_pre = false;
 #ifdef GTA4_LINK_RUNTIME
             live_drs_pct = gta4_d3d9_get_drs_pct();
+            is_load_pre = (gta4_fixes_is_loading_active() != 0);
 #endif
             gta4::power::ThermalGovernorInput gov_in{};
             gov_in.power_mode = power_mode;
@@ -2083,7 +2085,7 @@ void StartTelemetryThread() {
             gov_in.skin_c = skin_c;
             gov_in.batt_c = batt_c;
             gov_in.thermal_headroom = last_headroom;
-            gov_in.drs_pct = (live_drs_pct > 0u) ? live_drs_pct : 100u;
+            gov_in.drs_pct = (!is_load_pre && live_drs_pct > 0u) ? live_drs_pct : 100u;
             gov_in.sample_monotonic_ns = MonotonicNowNs();
 
             const gta4::power::ThermalGovernorOutput gov_out = thermal_governor.Update(gov_in);

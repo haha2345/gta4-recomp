@@ -8283,32 +8283,48 @@ static void update_drs_viewport_extent() {
     cfg_fps = gta4::display_timing::compute_display_target_fps(cfg_fps, drs_is_load, drs_is_cutscene);
     const double budget_ns = gta4::display_timing::compute_drs_budget_ns(cfg_fps); /* 1e9 / std::max(30u, cfg_fps) */
 
+    if (drs_is_load || paused_ui) {
+        /* Never shrink DRS or publish <50% during loading/pause screens (avoids false low-DRS 60Hz latch) */
+        g_drs_frame_ema_ns = 0.0;
+        g_drs_gpu_ema_ns = 0.0;
+        const uint32_t nominal_pct = (tier == 0) ? 50u : 56u;
+        if (g_drs_pct < nominal_pct) g_drs_pct = nominal_pct;
+        g_vk_pub_drs_pct.store(nominal_pct, std::memory_order_relaxed);
+        const uint32_t nw = static_cast<uint32_t>((static_cast<uint64_t>(g_native_w) * nominal_pct / 100u + 1u) & ~1u);
+        const uint32_t nh = static_cast<uint32_t>((static_cast<uint64_t>(g_native_h) * nominal_pct / 100u + 1u) & ~1u);
+        g_guest_w = std::min(g_alloc_w, nw);
+        g_guest_h = std::min(g_alloc_h, nh);
+        return;
+    }
+
     if (tier == 2) {
-        /* Tier 2 (Bypass Turbo 90Hz): 90Hz-budget DRS (46%..64%, init 56% = 1702x1066)
-         * Keeps Adreno 840 GPU frame time cleanly within 11.111ms @ 90Hz while allowing
-         * DRS < 50% for 3s to feed ThermalGovernor's 90Hz -> 60Hz auto-stepdown. */
-        const uint32_t min_pct = 46u;
+        /* Tier 2 (Bypass Turbo 90Hz): 90Hz-budget DRS (46%..64%, init 56% = 1702x1066).
+         * Only dip below 50% when actively running at >=90Hz so 60Hz GPU DCVS never traps
+         * g_drs_pct < 50% and deadlocks ThermalGovernor's low_drs_stepdown. */
+        const uint32_t min_pct = (cfg_fps >= 90u) ? 46u : 50u;
         const uint32_t max_pct = (therm >= 2) ? 54u : (therm == 1 ? 58u : 64u);
         if (g_drs_pct < min_pct || g_drs_pct > max_pct) g_drs_pct = std::min(56u, max_pct);
-        if (!paused_ui && (g_drs_gpu_ema_ns > 0.0 || g_drs_frame_ema_ns > 0.0)) {
-            const bool gpu_hot = (g_drs_gpu_ema_ns > budget_ns * 0.80);
-            const bool gpu_very_hot = (g_drs_gpu_ema_ns > budget_ns * 0.92);
-            const bool frame_hot = (g_drs_frame_ema_ns > budget_ns * 1.03);
-            const bool frame_very_hot = (g_drs_frame_ema_ns > budget_ns * 1.10);
-            const bool can_grow = (g_drs_gpu_ema_ns > 0.0 && g_drs_gpu_ema_ns < budget_ns * 0.65) &&
-                                  (g_drs_frame_ema_ns <= 0.0 || g_drs_frame_ema_ns < budget_ns * 0.96);
+        if (cfg_fps <= 60u && g_drs_pct < 56u && therm < 2) {
+            g_drs_pct = std::min(56u, max_pct);
+        } else if (g_drs_gpu_ema_ns > 0.0 || g_drs_frame_ema_ns > 0.0) {
+            const bool gpu_hot = (g_drs_gpu_ema_ns > budget_ns * 0.90);
+            const bool gpu_very_hot = (g_drs_gpu_ema_ns > budget_ns * 1.02);
+            const bool frame_hot = (g_drs_frame_ema_ns > budget_ns * 1.08);
+            const bool frame_very_hot = (g_drs_frame_ema_ns > budget_ns * 1.18);
+            const bool can_grow = (g_drs_gpu_ema_ns > 0.0 && g_drs_gpu_ema_ns < budget_ns * 0.72) &&
+                                  (g_drs_frame_ema_ns <= 0.0 || g_drs_frame_ema_ns < budget_ns * 0.98);
             if (g_drs_cooldown_frames > 0u) {
                 --g_drs_cooldown_frames;
             } else if ((frame_very_hot || gpu_very_hot || frame_hot || gpu_hot) && g_drs_pct > min_pct) {
                 const uint32_t step = (frame_very_hot || gpu_very_hot) ? 3u : 2u;
                 g_drs_pct = (g_drs_pct > min_pct + step) ? (g_drs_pct - step) : min_pct;
-                g_drs_cooldown_frames = (frame_very_hot || gpu_very_hot) ? 2u : 4u;
+                g_drs_cooldown_frames = (frame_very_hot || gpu_very_hot) ? 2u : 6u;
             } else if (can_grow && g_drs_pct < max_pct) {
                 ++g_drs_pct;
-                g_drs_cooldown_frames = 30u;
+                g_drs_cooldown_frames = 20u;
             }
         }
-        const uint32_t eff_pct = paused_ui ? 46u : g_drs_pct;
+        const uint32_t eff_pct = g_drs_pct;
         g_vk_pub_drs_pct.store(eff_pct, std::memory_order_relaxed);
         const uint32_t nw = static_cast<uint32_t>((static_cast<uint64_t>(g_native_w) * eff_pct / 100u + 1u) & ~1u);
         const uint32_t nh = static_cast<uint32_t>((static_cast<uint64_t>(g_native_h) * eff_pct / 100u + 1u) & ~1u);
