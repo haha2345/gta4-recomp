@@ -11,13 +11,22 @@ android {
     ndkVersion = "28.2.13676358"
 
     val prebuiltJniLibsDir = providers.gradleProperty("gta4PrebuiltJniLibs").orNull
+    val cpuIcSizeProp = providers.gradleProperty("gta4CpuIcSize").orNull
+        ?: System.getenv("GTA4_CPU_IC_SIZE")?.takeIf { it.isNotBlank() }
+    val pgoModeProp = providers.gradleProperty("gta4PgoMode").orNull
+        ?: System.getenv("GTA4_PGO_MODE")?.takeIf { it.isNotBlank() }
+        ?: System.getenv("PGO_MODE")?.takeIf { it.isNotBlank() }
+    val pgoProfdataProp = providers.gradleProperty("gta4PgoProfdata").orNull
+        ?: System.getenv("GTA4_PGO_PROFDATA")?.takeIf { it.isNotBlank() }
+    val enableBoltProp = providers.gradleProperty("gta4EnableBolt").orNull
+        ?: System.getenv("GTA4_ENABLE_BOLT")?.takeIf { it.isNotBlank() }
 
     defaultConfig {
         applicationId = "com.gta4recomp"
         minSdk = 29
         targetSdk = 36
-        versionCode = 5
-        versionName = "2.1-phaseD-ux-audio-ops"
+        versionCode = 6
+        versionName = "2.1-phaseE-pgo-bolt-90hz-sop"
 
         // Lenovo Legion Y700 Gen5 (SM8850P / Adreno 840) is strictly arm64-v8a.
         ndk {
@@ -28,10 +37,11 @@ android {
             externalNativeBuild {
                 cmake {
                     abiFilters("arm64-v8a")
-                    arguments(
+                    val cmakeArgs = mutableListOf(
                         "-DANDROID_STL=c++_shared",
                         "-DANDROID_PLATFORM=android-35",
                         "-DGTA4_ARM64_ISA_FLAGS=-march=armv9.2-a+crypto+fp16+dotprod+rcpc3+i8mm+bf16+nosve -mtune=cortex-x4",
+                        "-DGTA4_CPU_IC_SIZE=${cpuIcSizeProp ?: "16384"}",
                         "-DGTA4_ENABLE_DXVK_NATIVE=ON",
                         "-DGTA4_ENABLE_OPENAL=ON",
                         "-DGTA4_ENABLE_SDL2=ON",
@@ -41,8 +51,19 @@ android {
                         "-DGTA4_LINK_LIFTED_ARCHIVE=ON",
                         "-DGTA4_LINK_RUNTIME=ON"
                     )
-                    cFlags("-O3", "-march=armv9.2-a+crypto+fp16+dotprod+rcpc3+i8mm+bf16+nosve", "-mtune=cortex-x4")
-                    cppFlags("-O3", "-std=c++20", "-march=armv9.2-a+crypto+fp16+dotprod+rcpc3+i8mm+bf16+nosve", "-mtune=cortex-x4")
+                    if (pgoModeProp != null) {
+                        cmakeArgs.add("-DGTA4_PGO_MODE=$pgoModeProp")
+                    }
+                    if (pgoProfdataProp != null) {
+                        cmakeArgs.add("-DGTA4_PGO_PROFDATA=$pgoProfdataProp")
+                    }
+                    if (enableBoltProp != null) {
+                        val boltFlag = if (enableBoltProp == "0" || enableBoltProp.equals("OFF", ignoreCase = true)) "OFF" else "ON"
+                        cmakeArgs.add("-DGTA4_ENABLE_BOLT=$boltFlag")
+                    }
+                    arguments(*cmakeArgs.toTypedArray())
+                    cFlags("-O3", "-ffixed-x28", "-march=armv9.2-a+crypto+fp16+dotprod+rcpc3+i8mm+bf16+nosve", "-mtune=cortex-x4")
+                    cppFlags("-O3", "-std=c++20", "-ffixed-x28", "-march=armv9.2-a+crypto+fp16+dotprod+rcpc3+i8mm+bf16+nosve", "-mtune=cortex-x4")
                 }
             }
         }

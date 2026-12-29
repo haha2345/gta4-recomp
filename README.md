@@ -5,7 +5,7 @@
 > **《侠盗猎车手 IV：完整版》(v1.2.0.59)** 的 **x86-32 静态重编译（AOT）** 工程 —— 面向 **Android ARM64（联想拯救者 Y700 五代 / Adreno 840 Vulkan 1.4）**、**macOS Apple Silicon（M1–M4 / Direct Metal + MetalFX）** 与 **Linux x86_64** 的原生高性能移植仓库。
 
 ![Platform](https://img.shields.io/badge/Platform-Android%20ARM64%20%7C%20macOS%20Apple%20Silicon%20%7C%20Linux%20x86__64-0288D1)
-![Target](https://img.shields.io/badge/Target-Y700%20Gen5%20(3040x1904%2060Hz)%20%7C%20Apple%20M4%20(2560x1664%2060Hz)-2E7D32)
+![Target](https://img.shields.io/badge/Target-Y700%20Gen5%20(3040x1904%2060%2F90Hz)%20%7C%20Apple%20M4%20(2560x1664%2060Hz)-2E7D32)
 ![Graphics](https://img.shields.io/badge/Graphics-Stock%20Adreno%20Vulkan%201.4%20%7C%20Direct%20Metal%20%2B%20MetalFX-EF6C00)
 ![Policy](https://img.shields.io/badge/Policy-Strict%20BYOG%20Clean--Room-546E7A)
 
@@ -54,6 +54,10 @@
      - 暗色横屏启动器（`GTA IV Recomp (Y700)`）内置三步 BYOG 引导与着色器预热进度条、独立 `:switch` 进程三部曲一键秒切（彻底清零 4 GiB `.bss`/堆）、双 C 口旁路供电多信号校验、`alsoft_y700.conf` 与 `PC ↔ Mac ↔ Y700` 外部保险箱存档互通（`_y700_userdata/saves/`，5 份滚动 `.bak.1..5` 原子快照 + `GTA4RP6C` v1/v2 向后兼容）。
      - Android 16 音频与生命周期合规：4 位原子暂停掩码（`LIFECYCLE/SURFACE/FOCUS/NOISY`）、`AudioFocusRequest`（`-12 dB` 压低）、`ACTION_AUDIO_BECOMING_NOISY` 断耳 `<100 ms` 静音与 `isSink` 路由热切、`-1.0 dBTP` $C^1$ 软限幅防削波；`ANativeWindow` 引用计数与退役队列防超时死锁，端到端热恢复 `< 20 ms`。
      - 上下文感知触控（`r=22px` 圆角安全内缩 `>=28px` + `PointerIcon.TYPE_NULL` 零鼠标指针）：直按 `3×4` 手机拨号盘、长按呼出 9 类武器轮盘与 23 台官方电台轮盘、三部曲 6 大真实 `.sco` 小游戏（保龄球/台球/飞镖/高尔夫/掰手腕/夜店热舞）专属触控面板、陀螺仪精细瞄准、双路线性马达震动（`CombinedVibration` / `VibrationEffect.startComposition`）与蓝牙/USB 手柄零延迟热切换；全 5 份三部曲 WTD 按键哈希扫描（`GTA4_BTN_HASH_CAP=512`）与独立 `crashes/` 异步安全崩溃采集 + `onTrimMemory()` 内存回收。
+   - **PGO+BOLT 两阶段流水线、90 Hz 高刷解耦与三档能效 SOP（Phase E，`vc=6`）**：
+     - 全链路 `-ffixed-x28`（`gta4_runtime` + `gta4recomp` + 256 个重编译分片，`L_*` 函数内 `x28`/`w28` 写指令 `== 0`）与链接期 IC 槽位哨兵（`gta4_abi_ic_slots_{8192,16384}`）。
+     - **Stage-1 三包物理隔离构建**（`build_phaseE_stage1.sh`）：独立构建 `ic256k`（`16384` 槽 `256 KiB`）、`ic128k`（`8192` 槽 `128 KiB`，真机 `simpleperf` L1D 缓存 A/B 裁决）与 `pgo-gen`（强锚定 3 项 `__llvm_profile_*` 符号，采集全三部曲 3D `.profraw`）；**Stage-2 强制 BOLT**（`GTA4_REQUIRE_BOLT=1`，`gen_bolt_fdata_from_pgo.py` → NDK `28.2` `llvm-bolt` 产出 `y700Prod` 与 `y700VvlAudit`，并通过 `audit_android_arm64_elf.sh --phase E --require-pgo-bolt` 校验 `.note.bolt_info`、post-BOLT `L_*` `x28_writes == 0` 与 `RWE == 0`）。
+     - **90 Hz 物理/过场解耦与三档运行模式 SOP**：`8` 项 `override_phaseE_*` 高帧率物理/死亡动画钩子 + EFLC `.sco` QTE 谓词（`60 vs 90 Hz` 漂移 `< 3.0%`）、`vkGetPastPresentationTimingGOOGLE` 4 批排空与 `131072` 环监控；`Eco`（50% `1520×952` + SGSR v1，拔线双库仑计 SOP `< 6.5 W`）、`Balanced`（56% `1702×1066` + SGSR v2，`<= 7.0 W`）与 `Turbo`（双 C 口 `BYPASS_ACTIVE` `|I| < 50 mA` 解锁 `90 Hz` + SGSR v2 + 热/DRS 闭环退档 `60 Hz`）。
 
 2. **macOS Apple Silicon（M1–M4 ARM64）— Direct `D3D9 → Native Metal + MetalFX`**
    - 内置 DXBC SM3.0 → DualBank FP16 MSL 转译器（`2,354/2,354` 游戏内着色器离线零错误预编译）、4 档 MetalFX 动态分辨率缩放 + Retina HUD 分离合成。
@@ -108,7 +112,7 @@ flowchart LR
 | `tools/font_baker/` | `bake_misans.py`、`verify_misans_coverage.py` |
 | `tools/asset_check/` | `verify_gta4_assets.py` |
 | `tools/audit/` | `cleanroom_repo_audit.py`（Tier 0 洁净室检查） |
-| `tools/android/` | 依赖构建、`build_android_arm64.sh`、`build_apk.sh`（PGO+BOLT+SVE 校验）、`gen_bolt_fdata_from_pgo.py`、`deploy_y700.sh`、`run_y700_multiscene.sh` |
+| `tools/android/` | 依赖构建、`build_android_arm64.sh`、`build_apk.sh`（`vc=6` + PGO + `GTA4_REQUIRE_BOLT` + ISA 校验）、`build_phaseE_stage1.sh`、`gen_bolt_fdata_from_pgo.py`、`deploy_y700.sh`、`run_y700_multiscene.sh` |
 | `tools/macos/` | `setup_macos_deps.sh`、`build_macos_deps.sh`、`build_macos.sh`、`pgo_train.sh`、`precompile_metal_shaders.mm`、`package_macos_release.py` |
 | `tools/qa/` | `run_all_local_gates.sh`、`ui_ergonomics_audit.py`、`run_trilogy_regression.py` |
 | `runtime/core/` | 4 GiB 客户机内存窗口、PE 加载器、TLS/SafeSEH、16384-slot 间接跳转内联缓存分派 |
@@ -149,11 +153,16 @@ bash tools/android/build_openal_soft.sh
 bash tools/android/build_ffmpeg.sh
 bash tools/android/build_sdl2_dxvk.sh
 
-# 构建 Release APK（支持 PGO + llvm-bolt + SVE_TOTAL==0 与 DT_NEEDED==0 自动校验）
+# Phase E Stage-1：隔离构建 ic256k / ic128k / pgo-gen 三包并执行 x28 + ISA ELF 审计
+bash tools/android/build_phaseE_stage1.sh --json docs/phases/evidence/phaseE/e32.json
+
+# Stage-2：基于真机合并 profdata 构建强制 BOLT Release APK（vc=6）并执行 Post-BOLT 审计
 GTA4_PGO_MODE=use \
 GTA4_PGO_PROFDATA="$PWD/build/pgo/gta4_y700_full.profdata" \
 GTA4_ENABLE_BOLT=1 \
+GTA4_REQUIRE_BOLT=1 \
 bash tools/android/build_apk.sh
+bash tools/qa/audit_android_arm64_elf.sh --phase E --require-pgo-bolt build/android_arm64/gta4-recomp-y700.apk
 # 产物：build/android_arm64/gta4-recomp-y700.apk
 
 # 部署到 Y700 并执行多场景验证（支持 --fps 60|90|120、--power 0|1|2）
@@ -245,6 +254,10 @@ Three native targets are supported:
      - Landscape launcher (`GTA IV Recomp (Y700)`) with 3-step BYOG onboarding & shader prewarm progress bar, isolated `:switch` process one-tap trilogy switcher (clean 4 GiB `.bss`/heap reset), multi-signal USB bypass verification, `alsoft_y700.conf`, and `PC ↔ Mac ↔ Y700` external userdata vault (`_y700_userdata/saves/`, rolling 5x `.bak.1..5` atomic snapshots + backward-compatible `GTA4RP6C` v1/v2).
      - Android 16 audio & lifecycle compliance: 4-bit atomic pause mask (`LIFECYCLE/SURFACE/FOCUS/NOISY`), `AudioFocusRequest` (`-12 dB` ducking), `ACTION_AUDIO_BECOMING_NOISY` `<100 ms` mute + `isSink`-filtered `AudioDeviceCallback`, `-1.0 dBTP` C1 soft-knee limiter, and ref-counted `ANativeWindow` retired-window queue (`< 20 ms` e2e hot-resume).
      - Context-aware 3K touch UX (`>=28px` rounded-corner inset for `r=22px`, `PointerIcon.TYPE_NULL` cursor hiding): direct `3×4` phone keypad, hold-to-open 9-category weapon wheel & 23-station radio wheel, 6 real trilogy `.sco` minigame touch profiles (bowling/pool/darts/golf/arm-wrestling/club-dance), SSOT gyro aiming, dual-path linear haptics (`CombinedVibration` / `VibrationEffect.startComposition`), instant physical gamepad hot-swap, 5-WTD button hash registry (`GTA4_BTN_HASH_CAP=512`), async-signal-safe `crashes/` recorder, and `onTrimMemory()` trimming.
+   - **2-Stage PGO+BOLT Pipeline, 90 Hz Physics & 3-Tier Power SOP (Phase E, `vc=6`)**:
+     - Full-stack `-ffixed-x28` across runtime, JNI, and 256 lifted chunks (`x28_writes_in_lifted == 0` verified across all `L_*` functions) plus link-time IC slot ABI sentinels (`gta4_abi_ic_slots_{8192,16384}`).
+     - **Stage-1 isolated APKs** (`build_phaseE_stage1.sh`): builds `ic256k` (`16384` slots / `256 KiB`), `ic128k` (`8192` slots / `128 KiB` for on-device `simpleperf` L1D A/B), and `pgo-gen` (anchoring `__llvm_profile_{set_filename,write_file,reset_counters}` for trilogy 3D `.profraw` harvest) in disjoint work/CMake trees; **Stage-2 mandatory BOLT** (`GTA4_REQUIRE_BOLT=1`, `gen_bolt_fdata_from_pgo.py` → NDK `28.2` `llvm-bolt` producing `y700Prod` + `y700VvlAudit`, audited by `audit_android_arm64_elf.sh --phase E --require-pgo-bolt` for `.note.bolt_info`, post-BOLT `x28_writes == 0`, and `RWE == 0`).
+     - **90 Hz decoupling & 3-tier operating modes SOP**: `8` `override_phaseE_*` high-FPS physics/ragdoll hooks + EFLC `.sco` QTE predicate (`< 3.0%` 60 vs 90 Hz drift), 4-batch `vkGetPastPresentationTimingGOOGLE` telemetry (`131072`-entry ring), and 3 power tiers: unplugged dual-coulomb `Eco` (50% `1520×952`, SGSR v1, `< 6.5 W`) & `Balanced` (56% `1702×1066`, SGSR v2, `<= 7.0 W`), plus USB-C `BYPASS_ACTIVE` `Turbo` (`|I| < 50 mA` unlocking `90 Hz` + SGSR v2 with automatic 60 Hz thermal/DRS step-down).
 
 2. **macOS Apple Silicon (M1–M4 ARM64) — Direct `D3D9 → Native Metal + MetalFX`**
    - Built-in DXBC SM3.0 → DualBank FP16 MSL translator (`2,354/2,354` shaders compiled cleanly offline), 4-tier MetalFX DRS + Retina HUD split, `16 MiB` lock-free SPSC `GTA4_MtlEnc`, async PSO worker, `G4PR` recipe prewarming, Top-20 ARM64 NEON overrides (`max_ulp = 0`), ThinLTO + LLVM IR PGO, and signed standalone `.app` packaging.
@@ -298,7 +311,7 @@ flowchart LR
 | `tools/font_baker/` | `bake_misans.py`, `verify_misans_coverage.py` |
 | `tools/asset_check/` | `verify_gta4_assets.py` |
 | `tools/audit/` | `cleanroom_repo_audit.py` (Tier 0 compliance gate) |
-| `tools/android/` | Dependency builders, `build_android_arm64.sh`, `build_apk.sh` (PGO+BOLT+SVE gate), `gen_bolt_fdata_from_pgo.py`, `deploy_y700.sh`, `run_y700_multiscene.sh` |
+| `tools/android/` | Dependency builders, `build_android_arm64.sh`, `build_apk.sh` (`vc=6`, PGO + `GTA4_REQUIRE_BOLT` + ISA gate), `build_phaseE_stage1.sh`, `gen_bolt_fdata_from_pgo.py`, `deploy_y700.sh`, `run_y700_multiscene.sh` |
 | `tools/macos/` | `setup_macos_deps.sh`, `build_macos_deps.sh`, `build_macos.sh`, `pgo_train.sh`, `precompile_metal_shaders.mm`, `package_macos_release.py` |
 | `tools/qa/` | `run_all_local_gates.sh`, `ui_ergonomics_audit.py`, `run_trilogy_regression.py` |
 | `runtime/core/` | 4 GiB guest window, PE loader, TLS/SafeSEH, 16384-slot indirect-call inline-cache dispatch |
@@ -339,11 +352,16 @@ bash tools/android/build_openal_soft.sh
 bash tools/android/build_ffmpeg.sh
 bash tools/android/build_sdl2_dxvk.sh
 
-# Build signed Release APK (with PGO + llvm-bolt + automatic SVE_TOTAL==0 & DT_NEEDED==0 gates)
+# Phase E Stage-1: build isolated ic256k / ic128k / pgo-gen APKs + run x28 & ISA ELF audits
+bash tools/android/build_phaseE_stage1.sh --json docs/phases/evidence/phaseE/e32.json
+
+# Stage-2: build mandatory-BOLT Release APK (vc=6) from merged profdata + post-BOLT ELF audit
 GTA4_PGO_MODE=use \
 GTA4_PGO_PROFDATA="$PWD/build/pgo/gta4_y700_full.profdata" \
 GTA4_ENABLE_BOLT=1 \
+GTA4_REQUIRE_BOLT=1 \
 bash tools/android/build_apk.sh
+bash tools/qa/audit_android_arm64_elf.sh --phase E --require-pgo-bolt build/android_arm64/gta4-recomp-y700.apk
 # Output: build/android_arm64/gta4-recomp-y700.apk
 
 # Deploy to Y700 and run multi-scene verification (--fps 60|90|120, --power 0|1|2)

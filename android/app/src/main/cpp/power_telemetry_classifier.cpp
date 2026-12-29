@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -586,6 +587,447 @@ ThermalGovernorOutput ThermalGovernor::Update(const ThermalGovernorInput &in) {
 
     out.thermal_yield = (therm_stage_ >= 1) || headroom_stepdown;
     return out;
+}
+
+bool IsValidChargeCounterUah(int64_t charge_uah) {
+    return (charge_uah > 0) && (charge_uah != kChargeCounterInvalidSentinel);
+}
+
+bool ReadSysfsChargeCounterUah(int64_t *out_charge_uah, const char *sysfs_path_override) {
+    if (out_charge_uah) {
+        *out_charge_uah = kChargeCounterInvalidSentinel;
+    }
+    const char *target = (sysfs_path_override != nullptr)
+        ? sysfs_path_override
+        : "/sys/class/power_supply/battery/charge_counter";
+    if (!target || target[0] == '\0') {
+        return false;
+    }
+    char buf[64]{};
+    if (!ReadSysfsTextSilent(std::string(target), buf, sizeof(buf))) {
+        return false;
+    }
+    const char *p = buf;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+        ++p;
+    }
+    if (*p == '\0') {
+        return false;
+    }
+    errno = 0;
+    char *endp = nullptr;
+    const long long val = std::strtoll(p, &endp, 10);
+    if (endp == p || errno == ERANGE) {
+        return false;
+    }
+    while (*endp == ' ' || *endp == '\t' || *endp == '\r' || *endp == '\n') {
+        ++endp;
+    }
+    if (*endp != '\0') {
+        return false;
+    }
+    const int64_t parsed = static_cast<int64_t>(val);
+    if (!IsValidChargeCounterUah(parsed)) {
+        if (out_charge_uah) {
+            *out_charge_uah = (parsed == kChargeCounterInvalidSentinel)
+                ? kChargeCounterInvalidSentinel
+                : parsed;
+        }
+        return false;
+    }
+    if (out_charge_uah) {
+        *out_charge_uah = parsed;
+    }
+    return true;
+}
+
+CoulombComparisonResult EvaluateCoulombDischargeWindow(int64_t start_charge_uah,
+                                                       int64_t end_charge_uah,
+                                                       double mean_voltage_v,
+                                                       double integrated_vi_joules) {
+    CoulombComparisonResult res{};
+    res.start_charge_uah = start_charge_uah;
+    res.end_charge_uah = end_charge_uah;
+    if (!IsValidChargeCounterUah(start_charge_uah) ||
+        !IsValidChargeCounterUah(end_charge_uah)) {
+        res.valid = false;
+        res.gate_pass = false;
+        return res;
+    }
+    if (!std::isfinite(mean_voltage_v) || mean_voltage_v <= 0.5 ||
+        !std::isfinite(integrated_vi_joules) || integrated_vi_joules <= 0.0) {
+        res.valid = false;
+        res.gate_pass = false;
+        return res;
+    }
+    const int64_t delta_uah = start_charge_uah - end_charge_uah;
+    res.delta_charge_uah = delta_uah;
+    if (delta_uah <= 0) {
+        res.valid = false;
+        res.gate_pass = false;
+        return res;
+    }
+    // 1 uAh = 1e-6 A * 3600 s = 0.0036 Coulombs (A*s); E_J = Q_C * V_mean
+    res.coulomb_energy_j = static_cast<double>(delta_uah) * 0.0036 * mean_voltage_v;
+    res.fuel_gauge_energy_j = integrated_vi_joules;
+    res.coulomb_delta_pct =
+        (std::abs(res.coulomb_energy_j - integrated_vi_joules) / integrated_vi_joules) * 100.0;
+    res.valid = std::isfinite(res.coulomb_delta_pct);
+    res.gate_pass = res.valid && (res.delta_charge_uah > 0) &&
+                    (res.coulomb_delta_pct < kCoulombDeltaPctMax);
+    return res;
+}
+
+SkinThermalCeiling GetSkinThermalCeiling(OperatingMode mode) {
+    float skin_max_c = 38.0f;
+    switch (mode) {
+        case OperatingMode::ECO_BATTERY:
+            skin_max_c = 38.0f;
+            break;
+        case OperatingMode::BALANCED:
+            skin_max_c = 40.0f;
+            break;
+        case OperatingMode::BYPASS_TURBO:
+            skin_max_c = 41.0f;
+            break;
+    }
+    SkinThermalCeiling out{};
+    out.skin_max_c = skin_max_c;
+    out.throttle_engage_c = skin_max_c - 1.5f;
+    out.throttle_release_c = skin_max_c - 2.5f;
+    out.severe_stepdown_c = skin_max_c - 0.6f;
+    out.severe_release_c = skin_max_c - 1.6f;
+    return out;
+}
+
+void SkinCeilingGuardState::Update(OperatingMode effective_mode, float skin_c) {
+    if (!std::isfinite(skin_c) || skin_c <= 0.0f) {
+        over_ceiling = false;
+        return;
+    }
+    const SkinThermalCeiling th = GetSkinThermalCeiling(effective_mode);
+    over_ceiling = (skin_c >= th.skin_max_c);
+
+    if (skin_c >= th.severe_stepdown_c) {
+        severe_stepdown = true;
+        throttle_engaged = true;
+    } else if (severe_stepdown && skin_c <= th.severe_release_c) {
+        severe_stepdown = false;
+    }
+
+    if (skin_c >= th.throttle_engage_c) {
+        throttle_engaged = true;
+    } else if (!severe_stepdown && throttle_engaged && skin_c <= th.throttle_release_c) {
+        throttle_engaged = false;
+    }
+}
+
+TierOperatingSpec GetTierOperatingSpec(int tier_index) {
+    const int clamped = std::clamp(tier_index, 0, 2);
+    TierOperatingSpec spec{};
+    if (clamped == 0) {
+        spec.mode = OperatingMode::ECO_BATTERY;
+        spec.mode_name = "eco_battery";
+        spec.scale_pct = 50u;
+        spec.render_w = 1520u;
+        spec.render_h = 952u;
+        spec.scale_preset_idx = 0;
+        spec.upscaler_env = "sgsr";
+        spec.tbdr_policy = "Heap[2]+FDM";
+        spec.max_anisotropy = 8u;
+        spec.shadow_quality = 1u;
+        spec.shadow_map_res = 1024u;
+        spec.target_refresh_hz = 60u;
+        spec.requires_bypass_active = false;
+    } else if (clamped == 1) {
+        spec.mode = OperatingMode::BALANCED;
+        spec.mode_name = "balanced";
+        spec.scale_pct = 56u;
+        spec.render_w = 1702u;
+        spec.render_h = 1066u;
+        spec.scale_preset_idx = 1;
+        spec.upscaler_env = "sgsr2";
+        spec.tbdr_policy = "Type[9]+FDM";
+        spec.max_anisotropy = 16u;
+        spec.shadow_quality = 2u;
+        spec.shadow_map_res = 1024u;
+        spec.target_refresh_hz = 60u;
+        spec.requires_bypass_active = false;
+    } else {
+        spec.mode = OperatingMode::BYPASS_TURBO;
+        spec.mode_name = "bypass_turbo";
+        spec.scale_pct = 75u;
+        spec.render_w = 2280u;
+        spec.render_h = 1428u;
+        spec.scale_preset_idx = 2;
+        spec.upscaler_env = "sgsr2";
+        spec.tbdr_policy = "Type[9]+FDM";
+        spec.max_anisotropy = 16u;
+        spec.shadow_quality = 3u;
+        spec.shadow_map_res = 2048u;
+        spec.target_refresh_hz = 90u;
+        spec.requires_bypass_active = true;
+    }
+    spec.stepdown_drs_below_pct = 50u;
+    spec.stepdown_drs_duration_s = 3.0;
+    spec.stepdown_headroom_max = 0.85f;
+    return spec;
+}
+
+int ClampWatchdogMaxRunSecs(int requested_secs,
+                            bool benchmark_mode,
+                            bool formal_l3_sop_env,
+                            bool power_sop_armed) {
+    const bool allow_formal_l3 = (formal_l3_sop_env && power_sop_armed);
+    const int upper_cap = allow_formal_l3
+        ? kWatchdogFormalL3MaxRunSecs
+        : kWatchdogRoutineMaxRunSecs;
+    if (requested_secs > 0) {
+        return std::clamp(requested_secs, kWatchdogMinRunSecs, upper_cap);
+    }
+    if (allow_formal_l3) {
+        return kWatchdogFormalL3MaxRunSecs;
+    }
+    if (benchmark_mode) {
+        return kWatchdogBenchmarkDefaultSecs;
+    }
+    return 0;
+}
+
+const char *SopPhaseName(SopPhase phase) {
+    switch (phase) {
+        case SopPhase::ARMED_WAITING_UNPLUG: return "ARMED_WAITING_UNPLUG";
+        case SopPhase::ARMED_PLUGGED_BYPASS: return "ARMED_PLUGGED_BYPASS";
+        case SopPhase::WARMUP:               return "WARMUP";
+        case SopPhase::CAPTURE:              return "CAPTURE";
+        case SopPhase::DONE:                 return "DONE";
+        case SopPhase::IDLE:
+        default:                             return "IDLE";
+    }
+}
+
+void PowerSopStateMachine::Reset() {
+    phase_ = SopPhase::IDLE;
+    expect_plugged_bypass_ = false;
+    warmup_s_ = 900;
+    capture_s_ = 900;
+    unplug_steady_active_ = false;
+    unplug_steady_start_ns_ = 0;
+    phase_start_ns_ = 0;
+    unplugged_during_bypass_ = 0u;
+    bypass_lost_during_capture_ = 0u;
+    deviations_.clear();
+}
+
+void PowerSopStateMachine::Arm(int warmup_s, int capture_s, bool expect_plugged_bypass) {
+    Reset();
+    warmup_s_ = (warmup_s >= 0) ? warmup_s : 900;
+    capture_s_ = (capture_s > 0) ? capture_s : 900;
+    expect_plugged_bypass_ = expect_plugged_bypass;
+    phase_ = expect_plugged_bypass
+        ? SopPhase::ARMED_PLUGGED_BYPASS
+        : SopPhase::ARMED_WAITING_UNPLUG;
+}
+
+void PowerSopStateMachine::UpgradeArmedToPluggedBypass() {
+    if (phase_ == SopPhase::ARMED_WAITING_UNPLUG) {
+        expect_plugged_bypass_ = true;
+        unplug_steady_active_ = false;
+        unplug_steady_start_ns_ = 0;
+        phase_ = SopPhase::ARMED_PLUGGED_BYPASS;
+    }
+}
+
+void PowerSopStateMachine::AddDeviation(const char *tag) {
+    if (!tag || !tag[0]) return;
+    for (const auto &d : deviations_) {
+        if (d == tag) return;
+    }
+    deviations_.emplace_back(tag);
+}
+
+PowerSopTickStep PowerSopStateMachine::Step(int64_t now_ns,
+                                            int plugged,
+                                            PowerClass power_class,
+                                            bool gate_valid) {
+    PowerSopTickStep step{};
+    if (phase_ == SopPhase::IDLE || phase_ == SopPhase::DONE) {
+        step.phase = phase_;
+        step.should_emit_record = false;
+        step.unplugged_during_bypass = unplugged_during_bypass_;
+        step.bypass_lost_during_capture = bypass_lost_during_capture_;
+        return step;
+    }
+
+    if (phase_ == SopPhase::ARMED_WAITING_UNPLUG) {
+        if (plugged == 0) {
+            if (!unplug_steady_active_) {
+                unplug_steady_active_ = true;
+                unplug_steady_start_ns_ = now_ns;
+            } else if (now_ns - unplug_steady_start_ns_ >= kPowerSopUnplugSteadyNs) {
+                phase_start_ns_ = now_ns;
+                if (warmup_s_ > 0) {
+                    phase_ = SopPhase::WARMUP;
+                    step.entered_warmup = true;
+                } else {
+                    phase_ = SopPhase::CAPTURE;
+                    step.entered_capture = true;
+                }
+            }
+        } else {
+            unplug_steady_active_ = false;
+            unplug_steady_start_ns_ = 0;
+        }
+    } else if (phase_ == SopPhase::ARMED_PLUGGED_BYPASS) {
+        // Requires plugged != 0 && BYPASS_ACTIVE (sustained 60s |I|<50mA && <0.25W)
+        if (plugged != 0 && power_class == PowerClass::BYPASS_ACTIVE) {
+            phase_start_ns_ = now_ns;
+            if (warmup_s_ > 0) {
+                phase_ = SopPhase::WARMUP;
+                step.entered_warmup = true;
+            } else {
+                phase_ = SopPhase::CAPTURE;
+                step.entered_capture = true;
+            }
+        }
+    } else if (phase_ == SopPhase::WARMUP) {
+        if (!expect_plugged_bypass_) {
+            if (plugged != 0) {
+                AddDeviation("plugged_during_warmup");
+            }
+        } else {
+            if (plugged == 0) {
+                ++unplugged_during_bypass_;
+                AddDeviation("unplugged_during_bypass");
+            } else if (power_class != PowerClass::BYPASS_ACTIVE) {
+                AddDeviation("bypass_lost_during_warmup");
+            }
+        }
+        if (now_ns - phase_start_ns_ >= static_cast<int64_t>(warmup_s_) * 1000000000LL) {
+            phase_ = SopPhase::CAPTURE;
+            phase_start_ns_ = now_ns;
+            step.entered_capture = true;
+        }
+    } else if (phase_ == SopPhase::CAPTURE) {
+        if (!expect_plugged_bypass_) {
+            if (plugged != 0) {
+                AddDeviation("plugged_during_capture");
+            }
+        } else {
+            if (plugged == 0) {
+                ++unplugged_during_bypass_;
+                AddDeviation("unplugged_during_bypass");
+            }
+            if (power_class != PowerClass::BYPASS_ACTIVE) {
+                ++bypass_lost_during_capture_;
+                AddDeviation("bypass_lost_during_capture");
+            }
+        }
+        if (now_ns - phase_start_ns_ >= static_cast<int64_t>(capture_s_) * 1000000000LL) {
+            phase_ = SopPhase::DONE;
+            step.entered_done = true;
+        }
+    }
+
+    step.phase = phase_;
+    step.unplugged_during_bypass = unplugged_during_bypass_;
+    step.bypass_lost_during_capture = bypass_lost_during_capture_;
+    // During ARMED_* pre-trigger waiting, skip emitting any early startup tick where
+    // BatteryManager has not yet delivered its first valid V+I sample; during WARMUP,
+    // CAPTURE, and DONE, emit EVERY tick unconditionally so any sensor dropout fails validation.
+    if (phase_ == SopPhase::ARMED_WAITING_UNPLUG || phase_ == SopPhase::ARMED_PLUGGED_BYPASS) {
+        step.should_emit_record = gate_valid;
+    } else {
+        step.should_emit_record = true;
+    }
+    return step;
+}
+
+int FormatPowerSopJsonlLine(const PowerSopRecordFields &rec,
+                            char *out_buf,
+                            size_t out_cap) {
+    if (!out_buf || out_cap == 0u) {
+        return -1;
+    }
+    out_buf[0] = '\0';
+
+    std::string dev_json = "[";
+    if (rec.deviations) {
+        for (size_t i = 0u; i < rec.deviations->size(); ++i) {
+            if (i > 0u) dev_json += ",";
+            dev_json += "\"";
+            for (char ch : (*rec.deviations)[i]) {
+                if (ch == '"' || ch == '\\') {
+                    dev_json.push_back('_');
+                } else if (static_cast<unsigned char>(ch) >= 0x20u) {
+                    dev_json.push_back(ch);
+                }
+            }
+            dev_json += "\"";
+        }
+    }
+    dev_json += "]";
+
+    const char *utc_str = (rec.ts_utc && rec.ts_utc[0]) ? rec.ts_utc : "1970-01-01T00:00:00Z";
+    const char *ws_str = (rec.watts_source && rec.watts_source[0]) ? rec.watts_source : "UNAVAILABLE";
+
+    const int n = std::snprintf(
+        out_buf, out_cap,
+        "{\"ts_utc\":\"%s\",\"ts_mono_ns\":%lld,\"frame\":%u,\"fps\":%.2f,\"p99_ms\":%.2f,"
+        "\"sop_phase\":\"%s\",\"sop_deviations\":%s,\"plugged\":%d,\"batt_status\":%d,"
+        "\"charge_uah\":%lld,\"raw_current_ua\":%lld,\"current_ma\":%.3f,\"voltage_v\":%.4f,"
+        "\"voltage_age_ms\":%lld,\"voltage_stale_warn\":%s,\"real_batt_w\":%.4f,"
+        "\"watts_source\":\"%s\",\"current_source\":\"%s\",\"power_class\":\"%s\","
+        "\"gate_valid\":%s,\"board_w_is_synthetic_est\":%s,\"wattage_gate_valid\":%s,"
+        "\"soc_c\":%.1f,\"skin_c\":%.1f,\"batt_c\":%.1f,\"kgsl_mhz\":%d,\"kgsl_busy\":%d,"
+        "\"dt_p99_ms\":%.3f,\"dt_p99_9_ms\":%.3f,\"dt_max_ms\":%.3f,"
+        "\"dt_jank_25ms_per_min\":%.3f,\"dt_jank_18ms_per_min\":%.3f,"
+        "\"dt_consecutive_missed_vsyncs\":%llu,\"dt_samples\":%llu,\"dt_exact_sorted\":%d,"
+        "\"display_target_fps\":%u,\"unplugged_during_bypass\":%u,\"bypass_lost_during_capture\":%u}\n",
+        utc_str,
+        static_cast<long long>(rec.ts_mono_ns),
+        rec.frame,
+        rec.fps,
+        rec.p99_ms,
+        SopPhaseName(rec.sop_phase),
+        dev_json.c_str(),
+        rec.plugged,
+        rec.batt_status,
+        static_cast<long long>(rec.charge_uah),
+        static_cast<long long>(rec.raw_current_ua),
+        rec.current_ma,
+        rec.voltage_v,
+        static_cast<long long>(rec.voltage_age_ms),
+        rec.voltage_stale_warn ? "true" : "false",
+        rec.real_batt_w,
+        ws_str,
+        CurrentSourceName(rec.current_source),
+        PowerClassName(rec.power_class),
+        rec.gate_valid ? "true" : "false",
+        rec.board_w_is_synthetic_est ? "true" : "false",
+        rec.wattage_gate_valid ? "true" : "false",
+        rec.soc_c,
+        rec.skin_c,
+        rec.batt_c,
+        rec.kgsl_mhz,
+        rec.kgsl_busy,
+        rec.dt_p99_ms,
+        rec.dt_p99_9_ms,
+        rec.dt_max_ms,
+        rec.dt_jank_25ms_per_min,
+        rec.dt_jank_18ms_per_min,
+        static_cast<unsigned long long>(rec.dt_consecutive_missed_vsyncs),
+        static_cast<unsigned long long>(rec.dt_samples),
+        rec.dt_exact_sorted,
+        rec.display_target_fps,
+        rec.unplugged_during_bypass,
+        rec.bypass_lost_during_capture);
+
+    if (!(n > 0 && static_cast<size_t>(n) < out_cap)) {
+        out_buf[0] = '\0';
+        return -1;
+    }
+    return n;
 }
 
 }  // namespace gta4::power

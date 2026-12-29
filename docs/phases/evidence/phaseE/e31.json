@@ -1,0 +1,318 @@
+{
+  "schema_version": "2.1.0",
+  "milestone": "ME.3.1",
+  "decisions": [
+    "D-E2",
+    "D-E4",
+    "D-E5"
+  ],
+  "pass": true,
+  "gates": [
+    "ln2k",
+    "ma65",
+    "coul2",
+    "arm2",
+    "nowifi",
+    "skn",
+    "wdg",
+    "sch"
+  ],
+  "required_gates_count": 8,
+  "passed_gates_count": 8,
+  "host_unit_test": {
+    "ok": true,
+    "compiler": "clang++ -std=c++17",
+    "stdout": "[PASS] 1. ln2k: worst-case JSONL len=1054 B (>768 B, <2048 B, 768 B overflow rejected)\n[PASS] 2. ma65: kMaHeuristicMax == 6500 boundary & ultra-quiet uA latch verified\n[PASS] 3. coul2: dual coulomb math (<10%, delta<=0 rejected, Int.MIN_VALUE rejected)\n[PASS] 4. arm2: ARMED_WAITING_UNPLUG & ARMED_PLUGGED_BYPASS state machines verified\n[PASS] 5. skn & BUG-E3: 38/40/41C skin ceilings, §8.2 tiers & cutscene 60Hz overlay verified\n[PASS] 6. wdg: 600s routine clamp vs 2220s formal L3 armed + DONE auto-exit verified\nALL POWER SOP UNIT TESTS PASSED",
+    "metrics": {
+      "unit_test_pass": true,
+      "failures": 0,
+      "worst_case_jsonl_bytes": 1054,
+      "rejected_768b_overflow": true,
+      "ln2k_ok": true,
+      "ma65_ok": true,
+      "coul2_ok": true,
+      "arm2_ok": true,
+      "skn_ok": true,
+      "wdg_ok": true
+    },
+    "error": ""
+  },
+  "dynamic_validator_checks": {
+    "ok": true,
+    "validate_y700_power_sop_selftest": {
+      "pass": true,
+      "total_cases": 15,
+      "cases": [
+        {
+          "name": "pos_eco_under_6p5w",
+          "expect_ok": true,
+          "actual_ok": true,
+          "caught_or_passed": true
+        },
+        {
+          "name": "pos_eco_6p8w_with_root_cause",
+          "expect_ok": true,
+          "actual_ok": true,
+          "caught_or_passed": true
+        },
+        {
+          "name": "pos_balanced_6p75w",
+          "expect_ok": true,
+          "actual_ok": true,
+          "caught_or_passed": true
+        },
+        {
+          "name": "pos_bypass_turbo_90hz",
+          "expect_ok": true,
+          "actual_ok": true,
+          "caught_or_passed": true
+        },
+        {
+          "name": "neg_eco_6p8w_without_root_cause",
+          "expect_ok": false,
+          "actual_ok": false,
+          "caught_or_passed": true
+        },
+        {
+          "name": "neg_delta_charge_uah_le_0",
+          "expect_ok": false,
+          "actual_ok": false,
+          "caught_or_passed": true
+        },
+        {
+          "name": "neg_charge_uah_int_min_value",
+          "expect_ok": false,
+          "actual_ok": false,
+          "caught_or_passed": true
+        },
+        {
+          "name": "neg_coulomb_error_ge_10pct",
+          "expect_ok": false,
+          "actual_ok": false,
+          "caught_or_passed": true
+        },
+        {
+          "name": "neg_synthetic_est_watts",
+          "expect_ok": false,
+          "actual_ok": false,
+          "caught_or_passed": true
+        },
+        {
+          "name": "neg_current_average_fallback",
+          "expect_ok": false,
+          "actual_ok": false,
+          "caught_or_passed": true
+        },
+        {
+          "name": "neg_wireless_eco_transport",
+          "expect_ok": false,
+          "actual_ok": false,
+          "caught_or_passed": true
+        },
+        {
+          "name": "neg_768b_truncated_jsonl",
+          "expect_ok": false,
+          "actual_ok": false,
+          "caught_or_passed": true
+        },
+        {
+          "name": "neg_unplugged_during_bypass",
+          "expect_ok": false,
+          "actual_ok": false,
+          "caught_or_passed": true
+        },
+        {
+          "name": "neg_bypass_lost_during_capture",
+          "expect_ok": false,
+          "actual_ok": false,
+          "caught_or_passed": true
+        },
+        {
+          "name": "neg_eco_skin_ge_38c",
+          "expect_ok": false,
+          "actual_ok": false,
+          "caught_or_passed": true
+        }
+      ]
+    },
+    "validate_telemetry_schema_selftest_ok": true,
+    "schema_bypass_turbo_ok": true,
+    "schema_armed_plugged_bypass_ok": true,
+    "capture_dry_run_ma6500_ok": true,
+    "capture_wireless_mode_eco_rejected": true,
+    "capture_wireless_adb_serial_rejected": true
+  },
+  "static_negative_selftests": {
+    "pass": true,
+    "total": 8,
+    "cases": [
+      {
+        "gate": "ln2k",
+        "fault": "revert_line_max_768u",
+        "caught": true
+      },
+      {
+        "gate": "ma65",
+        "fault": "capture_sh_ma_heuristic_25000",
+        "caught": true
+      },
+      {
+        "gate": "coul2",
+        "fault": "missing_contingency_root_cause_gate",
+        "caught": true
+      },
+      {
+        "gate": "arm2",
+        "fault": "armed_plugged_without_bypass_active",
+        "caught": true
+      },
+      {
+        "gate": "nowifi",
+        "fault": "bare_adb_dumpsys_battery_unplug",
+        "caught": true
+      },
+      {
+        "gate": "skn",
+        "fault": "reintroduce_hardcoded_45_2c",
+        "caught": true
+      },
+      {
+        "gate": "wdg",
+        "fault": "allow_2220s_without_both_l3_and_armed",
+        "caught": true
+      },
+      {
+        "gate": "sch",
+        "fault": "missing_armed_plugged_bypass_schema",
+        "caught": true
+      }
+    ]
+  },
+  "regressions_and_ndk_isa": {
+    "ok": true,
+    "md31_surface_power_pass": true,
+    "md31_gates": [
+      "win_leaks_0",
+      "no_timeout_wait_idle",
+      "est_watts_blocked",
+      "bypass_eacces_ok",
+      "therm_ssot",
+      "wtd5_order",
+      "adreno840_driver"
+    ],
+    "ndk_arm64_compile_isa": {
+      "ran": true,
+      "ok": true,
+      "compiler": "aarch64-linux-android35-clang++",
+      "isa_check_output": "[PASS] jni_bridge.o: SVE=0 MOPS=0 CSSC=0 (insns=25188)\n[PASS] adreno_driver.o: SVE=0 MOPS=0 CSSC=0 (insns=6477)\n[PASS] power_telemetry_classifier.o: SVE=0 MOPS=0 CSSC=0 (insns=3707)",
+      "error": ""
+    },
+    "me12_display_timing_leaf_lock_pass": true,
+    "me12_gates": [
+      "drs11",
+      "m90",
+      "cut_post",
+      "drn4",
+      "leaf_lk",
+      "h131k",
+      "miss"
+    ],
+    "l0_ci_phase_e_pass": true,
+    "l0_ci_output": "[L0-Mac] phase=E gates_valid=True secrets=0 bash4=0 linuxism=0 hardcoded_pass=0 notices=True ffmpeg_gpl_flags=0 env_adb=True forbidden=0",
+    "md31_errors": []
+  },
+  "gate_details": {
+    "ln2k": {
+      "static_ok": true,
+      "dynamic_ok": true,
+      "details": {
+        "cap_4096_8mib": true,
+        "line_max_2048": true,
+        "no_legacy_768_line_max": true,
+        "strict_snprintf_overflow_guard": true,
+        "has_jni_and_sysfs_charge_counter_with_sentinel": true,
+        "has_display_timing_fields_exact_sort_and_reset": true
+      },
+      "pass": true
+    },
+    "ma65": {
+      "static_ok": true,
+      "dynamic_ok": true,
+      "details": {
+        "classifier_h_6500": true,
+        "classifier_cpp_uses_kMaHeuristicMax": true,
+        "jni_uses_kMaHeuristicMax_no_25000": true,
+        "capture_sh_6500_no_25000": true,
+        "zero_current_average": true
+      },
+      "pass": true
+    },
+    "coul2": {
+      "static_ok": true,
+      "dynamic_ok": true,
+      "details": {
+        "cpp_coulomb_helper_and_jni_wired": true,
+        "capture_sh_samples_before_unplug_and_after_replug": true,
+        "validator_enforces_dual_coulomb_and_contingency": true
+      },
+      "pass": true
+    },
+    "arm2": {
+      "static_ok": true,
+      "dynamic_ok": true,
+      "details": {
+        "has_arm_expect_plugged_bypass_param": true,
+        "has_armed_plugged_bypass_state": true,
+        "tracks_unplugged_and_bypass_lost": true,
+        "preserves_nativeConfigurePowerSop_jni_signature": true,
+        "supports_env_and_mode_arming": true
+      },
+      "pass": true
+    },
+    "nowifi": {
+      "static_ok": true,
+      "dynamic_ok": true,
+      "details": {
+        "legacy_wifi_eco_loop_removed": true,
+        "rejects_mode_eco_cli": true,
+        "rejects_wireless_adb_serial": true,
+        "uses_env_adb_and_no_dumpsys_unplug": true
+      },
+      "pass": true
+    },
+    "skn": {
+      "static_ok": true,
+      "dynamic_ok": true,
+      "details": {
+        "retired_hardcoded_45_2c": true,
+        "per_tier_38_40_41_minus_1p5_0p6_wired": true,
+        "post_governor_cutscene_overlay_no_latch": true,
+        "allowlisted_operating_mode_and_max_af": true,
+        "tier_8_2_binding_50_1520_56_1702_no_stale_1920": true
+      },
+      "pass": true
+    },
+    "wdg": {
+      "static_ok": true,
+      "dynamic_ok": true,
+      "details": {
+        "constants_15_600_2220": true,
+        "requires_both_formal_l3_and_sop_armed": true,
+        "wired_in_nativeStartGame": true,
+        "auto_exits_cleanly_on_done": true
+      },
+      "pass": true
+    },
+    "sch": {
+      "static_ok": true,
+      "dynamic_ok": true,
+      "details": {
+        "accepts_armed_plugged_bypass": true,
+        "validates_all_phase_e_fields": true,
+        "rejects_int_min_charge_uah": true
+      },
+      "pass": true
+    }
+  },
+  "errors": []
+}

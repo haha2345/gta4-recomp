@@ -27,8 +27,8 @@ flowchart LR
 - [x] `ME.1.2` [MAC-HOST] `D-E2` 呈现/DRS: `python3 tools/qa/audit_display_timing.py --json docs/phases/evidence/phaseE/e12.json`
 - [x] `ME.2.1` [MAC-HOST] `D-E1` IC/哨兵: `python3 tools/qa/audit_pgo_bolt_ic.py --json docs/phases/evidence/phaseE/e21.json`
 - [x] `ME.2.2` [MAC-HOST] `D-E4` QA/三档UI: `python3 tools/qa/audit_mode_bypass_ui.py --json docs/phases/evidence/phaseE/e22.json`
-- [ ] `ME.3.1` [MAC-HOST] `D-E2,4,5` 库仑/温控: `python3 tools/qa/audit_power_sop.py --json docs/phases/evidence/phaseE/e31.json`
-- [ ] `ME.3.2` [MAC-HOST] `D-E1,6` Stage-1/`x28`: `bash tools/android/build_phaseE_stage1.sh --json docs/phases/evidence/phaseE/e32.json`
+- [x] `ME.3.1` [MAC-HOST] `D-E2,4,5` 库仑/温控: `python3 tools/qa/audit_power_sop.py --json docs/phases/evidence/phaseE/e31.json`
+- [x] `ME.3.2` [MAC-HOST] `D-E1,6` Stage-1/`x28`: `bash tools/android/build_phaseE_stage1.sh --json docs/phases/evidence/phaseE/e32.json`
 - [ ] `ME.4.1` [Y700-DEVICE] `D-E1` IC裁决: `bash tools/android/y700_phaseE_profile.sh --step ic-ab --json docs/phases/evidence/phaseE/e41.json`
 - [ ] `ME.4.2` [Y700-DEVICE] `D-E1` 采`.profraw`: `bash tools/android/y700_phaseE_profile.sh --step harvest-pgo --json docs/phases/evidence/phaseE/e42.json`
 - [ ] `ME.5.1` [MAC-HOST] `D-E1,6` BOLT双包: `bash tools/android/build_phaseE_bolt.sh --json docs/phases/evidence/phaseE/e51.json`

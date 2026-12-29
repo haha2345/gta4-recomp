@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <string>
 #include <vector>
 
 namespace gta4::power {
@@ -206,6 +207,221 @@ private:
     double low_drs_elapsed_s_ = 0.0;
     int64_t low_drs_start_ns_ = 0;
 };
+
+// ---------------------------------------------------------------------------
+// Phase E (ME.3.1 / D-E2, D-E4, D-E5): Per-Tier Skin Ceilings, §8.2 Tier
+// Specs, Dual Coulomb Counter Verification, Watchdog Policy & 2048B SOP Ring
+// ---------------------------------------------------------------------------
+
+// Android BatteryManager.getIntProperty() sentinel for unsupported/invalid readings
+inline constexpr int64_t kChargeCounterInvalidSentinel = -2147483648LL; // Int.MIN_VALUE
+inline constexpr double kCoulombDeltaPctMax = 10.0;
+
+bool IsValidChargeCounterUah(int64_t charge_uah);
+
+// Read-only sysfs fallback for /sys/class/power_supply/battery/charge_counter.
+// Returns false and writes kChargeCounterInvalidSentinel on EACCES/ENOENT/<=0/Int.MIN_VALUE.
+bool ReadSysfsChargeCounterUah(int64_t *out_charge_uah,
+                               const char *sysfs_path_override = nullptr);
+
+struct CoulombComparisonResult {
+    bool valid = false;
+    int64_t start_charge_uah = 0;
+    int64_t end_charge_uah = 0;
+    int64_t delta_charge_uah = 0;      // start_charge_uah - end_charge_uah (must be > 0)
+    double coulomb_energy_j = 0.0;     // delta_charge_uah * 0.0036 * mean_voltage_v
+    double fuel_gauge_energy_j = 0.0;  // integrated V * |I| * dt Joules
+    double coulomb_delta_pct = 100.0;  // |E_coulomb - E_vi| / E_vi * 100.0
+    bool gate_pass = false;            // valid && delta_charge_uah > 0 && coulomb_delta_pct < 10.0
+};
+
+CoulombComparisonResult EvaluateCoulombDischargeWindow(int64_t start_charge_uah,
+                                                       int64_t end_charge_uah,
+                                                       double mean_voltage_v,
+                                                       double integrated_vi_joules);
+
+// Retires legacy hardcoded 45.2C ceiling: derives proactive skin guardrails
+// directly from operating_modes.{eco_battery,balanced,bypass_turbo}.skin_c_max
+// (38.0C / 40.0C / 41.0C) via skin_max - 1.5C (throttle) and skin_max - 0.6C (severe).
+struct SkinThermalCeiling {
+    float skin_max_c = 38.0f;
+    float throttle_engage_c = 36.5f;   // skin_max_c - 1.5f
+    float throttle_release_c = 35.5f;  // skin_max_c - 2.5f
+    float severe_stepdown_c = 37.4f;   // skin_max_c - 0.6f
+    float severe_release_c = 36.4f;    // skin_max_c - 1.6f
+};
+
+SkinThermalCeiling GetSkinThermalCeiling(OperatingMode mode);
+
+struct SkinCeilingGuardState {
+    bool throttle_engaged = false;
+    bool severe_stepdown = false;
+    bool over_ceiling = false;
+
+    void Reset() {
+        throttle_engaged = false;
+        severe_stepdown = false;
+        over_ceiling = false;
+    }
+
+    void Update(OperatingMode effective_mode, float skin_c);
+};
+
+// §8.2 & docs/y700_gates_v2.json 3-tier operating mode hardware/render contract
+struct TierOperatingSpec {
+    OperatingMode mode = OperatingMode::ECO_BATTERY;
+    const char *mode_name = "eco_battery";
+    uint32_t scale_pct = 50u;
+    uint32_t render_w = 1520u;
+    uint32_t render_h = 952u;
+    int scale_preset_idx = 0;
+    const char *upscaler_env = "sgsr";
+    const char *tbdr_policy = "Heap[2]+FDM";
+    uint32_t max_anisotropy = 8u;
+    uint32_t shadow_quality = 1u;
+    uint32_t shadow_map_res = 1024u;
+    uint32_t target_refresh_hz = 60u;
+    bool requires_bypass_active = false;
+    uint32_t stepdown_drs_below_pct = 50u;
+    double stepdown_drs_duration_s = 3.0;
+    float stepdown_headroom_max = 0.85f;
+};
+
+TierOperatingSpec GetTierOperatingSpec(int tier_index);
+
+// Watchdog run-duration policy (D-E5 / wdg):
+//   - Routine runs clamp requested GTA4_MAX_RUN_SECS to [15, 600] (540s default in benchmark mode).
+//   - ONLY when formal_l3_sop_env (GTA4_FORMAL_L3_SOP=1) AND power_sop_armed are BOTH true,
+//     allow up to 2220s (37 min) AND auto-exit immediately on PowerSopRingRecorder DONE.
+inline constexpr int kWatchdogMinRunSecs = 15;
+inline constexpr int kWatchdogRoutineMaxRunSecs = 600;
+inline constexpr int kWatchdogFormalL3MaxRunSecs = 2220;
+inline constexpr int kWatchdogBenchmarkDefaultSecs = 540;
+
+int ClampWatchdogMaxRunSecs(int requested_secs,
+                            bool benchmark_mode,
+                            bool formal_l3_sop_env,
+                            bool power_sop_armed);
+
+inline bool ShouldTriggerFormalL3AutoExitOnDone(bool formal_l3_sop_env,
+                                                bool sop_transitioned_to_done) {
+    return formal_l3_sop_env && sop_transitioned_to_done;
+}
+
+// 1 Hz Power SOP Ring Recorder sizing & dual-arming state machine (ln2k, arm2)
+inline constexpr size_t kPowerSopRingCap = 4096u;  // 4096 * 2048 = 8 MiB (>68 min @ 1 Hz)
+inline constexpr size_t kPowerSopLineMax = 2048u;  // Upgraded from 768u -> 2048u (zero truncation)
+inline constexpr int64_t kPowerSopUnplugSteadyNs = 3000000000LL;
+
+enum class SopPhase : int {
+    IDLE = 0,
+    ARMED_WAITING_UNPLUG = 1,
+    ARMED_PLUGGED_BYPASS = 2,
+    WARMUP = 3,
+    CAPTURE = 4,
+    DONE = 5,
+};
+
+const char *SopPhaseName(SopPhase phase);
+
+struct PowerSopTickStep {
+    SopPhase phase = SopPhase::IDLE;
+    bool should_emit_record = false;
+    bool entered_warmup = false;
+    bool entered_capture = false;
+    bool entered_done = false;
+    uint32_t unplugged_during_bypass = 0u;
+    uint32_t bypass_lost_during_capture = 0u;
+};
+
+class PowerSopStateMachine {
+public:
+    void Arm(int warmup_s, int capture_s, bool expect_plugged_bypass = false);
+    void UpgradeArmedToPluggedBypass();
+    void Reset();
+
+    SopPhase CurrentPhase() const { return phase_; }
+    bool IsArmedOrActive() const {
+        return phase_ != SopPhase::IDLE && phase_ != SopPhase::DONE;
+    }
+    bool IsWaitingForTrigger() const {
+        return phase_ == SopPhase::ARMED_WAITING_UNPLUG ||
+               phase_ == SopPhase::ARMED_PLUGGED_BYPASS;
+    }
+    bool ExpectPluggedBypass() const { return expect_plugged_bypass_; }
+    int WarmupSeconds() const { return warmup_s_; }
+    int CaptureSeconds() const { return capture_s_; }
+    uint32_t UnpluggedDuringBypassCount() const { return unplugged_during_bypass_; }
+    uint32_t BypassLostDuringCaptureCount() const { return bypass_lost_during_capture_; }
+    const std::vector<std::string> &Deviations() const { return deviations_; }
+
+    PowerSopTickStep Step(int64_t now_ns,
+                          int plugged,
+                          PowerClass power_class,
+                          bool gate_valid);
+
+private:
+    void AddDeviation(const char *tag);
+
+    SopPhase phase_ = SopPhase::IDLE;
+    bool expect_plugged_bypass_ = false;
+    int warmup_s_ = 900;
+    int capture_s_ = 900;
+    bool unplug_steady_active_ = false;
+    int64_t unplug_steady_start_ns_ = 0;
+    int64_t phase_start_ns_ = 0;
+    uint32_t unplugged_during_bypass_ = 0u;
+    uint32_t bypass_lost_during_capture_ = 0u;
+    std::vector<std::string> deviations_;
+};
+
+struct PowerSopRecordFields {
+    const char *ts_utc = "1970-01-01T00:00:00Z";
+    int64_t ts_mono_ns = 0;
+    uint32_t frame = 0u;
+    float fps = 0.0f;
+    float p99_ms = 0.0f;
+    SopPhase sop_phase = SopPhase::IDLE;
+    const std::vector<std::string> *deviations = nullptr;
+    int plugged = 0;
+    int batt_status = 0;
+    int64_t charge_uah = kChargeCounterInvalidSentinel;
+    int64_t raw_current_ua = 0;
+    double current_ma = 0.0;
+    double voltage_v = 0.0;
+    int64_t voltage_age_ms = 0;
+    bool voltage_stale_warn = false;
+    float real_batt_w = 0.0f;
+    const char *watts_source = "UNAVAILABLE";
+    CurrentSource current_source = CurrentSource::UNAVAILABLE;
+    PowerClass power_class = PowerClass::UNKNOWN_NO_CURRENT;
+    bool gate_valid = false;
+    bool board_w_is_synthetic_est = false;
+    bool wattage_gate_valid = false;
+    float soc_c = 0.0f;
+    float skin_c = 0.0f;
+    float batt_c = 0.0f;
+    int kgsl_mhz = 0;
+    int kgsl_busy = 0;
+    double dt_p99_ms = 0.0;
+    double dt_p99_9_ms = 0.0;
+    double dt_max_ms = 0.0;
+    double dt_jank_25ms_per_min = 0.0;
+    double dt_jank_18ms_per_min = 0.0;
+    uint64_t dt_consecutive_missed_vsyncs = 0ull;
+    uint64_t dt_samples = 0ull;
+    int dt_exact_sorted = 0;
+    uint32_t display_target_fps = 60u;
+    uint32_t unplugged_during_bypass = 0u;
+    uint32_t bypass_lost_during_capture = 0u;
+};
+
+// Formats a single newline-terminated JSONL SOP record into out_buf[0..out_cap-1].
+// Strictly validates `n > 0 && static_cast<size_t>(n) < out_cap`; returns formatted byte
+// length on success, or -1 (clearing out_buf[0] = '\0') on overflow/truncation/error.
+int FormatPowerSopJsonlLine(const PowerSopRecordFields &rec,
+                            char *out_buf,
+                            size_t out_cap);
 
 // Canonical 5-WTD trilogy button hash scan order (D-D4)
 inline constexpr size_t kTrilogyButtonWtdCount = 5u;
