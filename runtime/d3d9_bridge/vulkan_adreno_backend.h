@@ -288,6 +288,7 @@ struct VkAdrenoDispatch {
     PFN_vkGetPhysicalDeviceFeatures2     GetPhysicalDeviceFeatures2 = nullptr;
     PFN_vkGetPhysicalDeviceMemoryProperties GetPhysicalDeviceMemoryProperties = nullptr;
     PFN_vkGetPhysicalDeviceFormatProperties GetPhysicalDeviceFormatProperties = nullptr;
+    PFN_vkGetPhysicalDeviceFormatProperties2 GetPhysicalDeviceFormatProperties2 = nullptr;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties GetPhysicalDeviceQueueFamilyProperties = nullptr;
     PFN_vkEnumerateDeviceExtensionProperties EnumerateDeviceExtensionProperties = nullptr;
     PFN_vkCreateDevice                   CreateDevice = nullptr;
@@ -673,6 +674,14 @@ struct VkAdrenoCaps {
     bool     has_tile_shading        = false;
     uint32_t tile_shading_gran_w     = 0u;
     uint32_t tile_shading_gran_h     = 0u;
+    /* E07 QCOM hardware image processing / windowed block matching */
+    bool     has_qcom_image_processing  = false;
+    bool     has_qcom_image_processing2 = false;
+    bool     qcom_bm_r8_supported       = false;
+    uint32_t qcom_bm_max_region_w       = 0u;
+    uint32_t qcom_bm_max_region_h       = 0u;
+    uint32_t qcom_bm_max_window_w       = 0u;
+    uint32_t qcom_bm_max_window_h       = 0u;
     bool     has_rotated_copy        = false;
     bool     has_fdm                 = false;
     bool     has_fdm_offset          = false;

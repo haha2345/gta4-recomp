@@ -370,7 +370,7 @@ start_filtered_logcat() {
     : > "$log_out"
     "$ADB" logcat -v monotonic -s \
         GTA4JNI:I GTA4Native:I GTA4Adreno:I GTA4Sched:I GTA4VkAdreno:I GTA4VkOps:I \
-        GTA4E05FSR4:I WinlatorFSR4NPU:I WinlatorFSR412Lite:I WinlatorFSR411Full:I \
+        GTA4E05FSR4:I GTA4E06FG:I GTA4E07SW:I WinlatorFSR4NPU:I WinlatorFSR412Lite:I WinlatorFSR411Full:I \
         vulkan:W Validation:E AndroidRuntime:E DEBUG:F ActivityManager:W > "$log_out" 2>/dev/null &
     ACTIVE_LOGCAT_PID=$!
 }

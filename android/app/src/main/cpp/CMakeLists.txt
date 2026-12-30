@@ -256,6 +256,7 @@ if(GTA4_LINK_RUNTIME)
             "${GTA4_RUNTIME_DIR}/d3d9_bridge/upscalers/fsr4npu/fsr412_lite.c"
             "${GTA4_RUNTIME_DIR}/d3d9_bridge/upscalers/fsr4npu/fsr411_full_gpu.c"
             "${GTA4_RUNTIME_DIR}/d3d9_bridge/fg/e06_fg_engine.cpp"
+            "${GTA4_RUNTIME_DIR}/d3d9_bridge/fg/qcom_spacewarp/e07_spacewarp.cpp"
             "${GTA4_RUNTIME_DIR}/d3d9_bridge/fg/wfg/src/vk_dispatch.c"
             "${GTA4_RUNTIME_DIR}/d3d9_bridge/fg/wfg/src/vkr_dis.c"
         )

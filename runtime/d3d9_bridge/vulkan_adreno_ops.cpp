@@ -7708,20 +7708,31 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
         gta4::vk::E06FgDispatchInput fgi{};
         if (fg_post) {
             fgi.source_img    = g_e04_out3d_img.image;
+            fgi.source_view   = g_e04_out3d_img.srv_view;
             fgi.source_fmt    = g_e04_out3d_img.format;
             fgi.source_layout = g_e04_out3d_img.layout;
             fgi.full_w        = g_e04_out3d_img.w;
             fgi.full_h        = g_e04_out3d_img.h;
             fgi.content_w     = g_e04_out3d_img.w;
             fgi.content_h     = g_e04_out3d_img.h;
+            fgi.cur_uv_sx     = 1.0f;
+            fgi.cur_uv_sy     = 1.0f;
         } else {
             fgi.source_img    = b3->own_image;
+            fgi.source_view   = b3->srv_view;
             fgi.source_fmt    = b3->fi.vk_fmt;
             fgi.source_layout = b3->own_layout;
             fgi.full_w        = alloc_w;
             fgi.full_h        = alloc_h;
             fgi.content_w     = b3_src_w;
             fgi.content_h     = b3_src_h;
+            fgi.cur_uv_sx     = drs_sx;
+            fgi.cur_uv_sy     = drs_sy;
+        }
+        if (g_sgsr2_mv_img.srv_view && g_sgsr2_mv_img.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            fgi.cam_mv_view = g_sgsr2_mv_img.srv_view;
+            fgi.mv_sx       = static_cast<float>(b3_src_w) / static_cast<float>(std::max(1u, g_sgsr2_mv_img.w));
+            fgi.mv_sy       = static_cast<float>(b3_src_h) / static_cast<float>(std::max(1u, g_sgsr2_mv_img.h));
         }
         fgi.bb_3d_drawn   = g_bb_3d_drawn;
         fgi.bb_3d_touched = g_bb_3d_touched;
@@ -7729,7 +7740,7 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
         fgi.is_loading    = (gta4_fixes_is_loading_active && gta4_fixes_is_loading_active() != 0);
 #endif
         fgi.is_pause_menu = is_pause_menu_overlay_active();
-        fgi.is_camera_cut = g_cur_cam.cut;
+        fgi.is_camera_cut = is_temporal_upscaler_mode(g_upscaler_mode) ? g_cur_cam.cut : false;
         fgi.is_cutscene   = query_is_cutscene_active();
 
         if (can_ts_up) {

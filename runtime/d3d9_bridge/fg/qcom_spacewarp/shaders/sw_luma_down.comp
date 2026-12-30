@@ -1,0 +1,34 @@
+#version 460
+/*
+ * E07 QCOM SpaceWarp Pass 1: 1/4-resolution luminance downsample into R8_UNORM
+ * (created with VK_IMAGE_USAGE_SAMPLE_BLOCK_MATCH_BIT_QCOM for Adreno TMU block matching).
+ */
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D sCurColor;
+layout(set = 0, binding = 1, r8) writeonly uniform image2D outLuma;
+
+layout(push_constant) uniform Push {
+    uint  q_w;
+    uint  q_h;
+    float cur_uv_sx;
+    float cur_uv_sy;
+} pc;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.q_w || gid.y >= pc.q_h) return;
+
+    vec2 inv_q = vec2(1.0 / float(pc.q_w), 1.0 / float(pc.q_h));
+    vec2 uv_c  = (vec2(gid) + 0.5) * inv_q;
+    vec2 off   = inv_q * 0.25;
+
+    /* 4-tap rotated box average inside the 4x4 full-res footprint for alias-free block matching */
+    vec3 c0 = textureLod(sCurColor, clamp(uv_c + vec2(-off.x, -off.y), 0.0, 1.0) * vec2(pc.cur_uv_sx, pc.cur_uv_sy), 0.0).rgb;
+    vec3 c1 = textureLod(sCurColor, clamp(uv_c + vec2( off.x, -off.y), 0.0, 1.0) * vec2(pc.cur_uv_sx, pc.cur_uv_sy), 0.0).rgb;
+    vec3 c2 = textureLod(sCurColor, clamp(uv_c + vec2(-off.x,  off.y), 0.0, 1.0) * vec2(pc.cur_uv_sx, pc.cur_uv_sy), 0.0).rgb;
+    vec3 c3 = textureLod(sCurColor, clamp(uv_c + vec2( off.x,  off.y), 0.0, 1.0) * vec2(pc.cur_uv_sx, pc.cur_uv_sy), 0.0).rgb;
+    vec3 avg = 0.25 * (c0 + c1 + c2 + c3);
+    float y = clamp(dot(avg, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    imageStore(outLuma, ivec2(gid), vec4(y, 0.0, 0.0, 1.0));
+}

@@ -1,0 +1,104 @@
+#version 460
+/*
+ * E07 QCOM SpaceWarp Pass 3: Single-pass bidirectional t=0.5 3D frame synthesizer.
+ * Runs for both `spacewarp_only` (use_bm=0, pure depth + FP64 camera MV reprojection, <0.5ms)
+ * and `spacewarp_qcom_bm` (use_bm=1, camera MV + Adreno TMU hardware block-match residual MV).
+ *
+ * Strictly executes on 3D color buffer BEFORE native 3K HUD overlay -> 0% HUD distortion.
+ */
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D sCurColor;
+layout(set = 0, binding = 1) uniform sampler2D sPrevColor;
+layout(set = 0, binding = 2) uniform sampler2D sCamMv;
+layout(set = 0, binding = 3) uniform sampler2D sResMv;
+layout(set = 0, binding = 4, rgba8) writeonly uniform image2D outInterp;
+
+layout(push_constant) uniform Push {
+    uint  out_w;
+    uint  out_h;
+    uint  use_bm;
+    uint  has_cam_mv;
+    float cur_uv_sx;
+    float cur_uv_sy;
+    float mv_sx;
+    float mv_sy;
+} pc;
+
+float luma709(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.out_w || gid.y >= pc.out_h) return;
+
+    vec2 inv_out = vec2(1.0 / float(pc.out_w), 1.0 / float(pc.out_h));
+    vec2 uv = (vec2(gid) + 0.5) * inv_out;
+    vec2 cur_scale = vec2(pc.cur_uv_sx, pc.cur_uv_sy);
+    vec2 mv_scale  = vec2(pc.mv_sx, pc.mv_sy);
+
+    vec2 mv = vec2(0.0);
+    float conf = 1.0;
+
+    if (pc.has_cam_mv != 0u) {
+        /* 3-tap closest-depth (foreground-priority) camera MV dilation along motion trajectory */
+        vec4 c0 = textureLod(sCamMv, uv * mv_scale, 0.0);
+        vec4 best = c0;
+        vec2 m0 = clamp(c0.xy, vec2(-0.25), vec2(0.25));
+        if (dot(m0, m0) > 1e-7) {
+            vec2 uv_f = clamp(uv - 0.5 * m0, 0.0, 1.0);
+            vec2 uv_b = clamp(uv + 0.5 * m0, 0.0, 1.0);
+            vec4 cf = textureLod(sCamMv, uv_f * mv_scale, 0.0);
+            vec4 cb = textureLod(sCamMv, uv_b * mv_scale, 0.0);
+            if (cf.w > 0.5 && cf.z < best.z) best = cf;
+            if (cb.w > 0.5 && cb.z < best.z) best = cb;
+        }
+        mv = best.xy;
+        conf = best.w;
+    }
+
+    if (pc.use_bm != 0u) {
+        /* Bilinearly filtered hardware block-match residual MV for dynamic vehicles/peds */
+        vec4 rm = textureLod(sResMv, uv, 0.0);
+        mv += rm.xy;
+        conf = max(conf, rm.z);
+    }
+
+    /* Clamp total motion to sane viewport displacement */
+    mv = clamp(mv, vec2(-0.25), vec2(0.25));
+
+    /* Symmetric bidirectional t=0.5 lookup:
+     * mv = PrevUV - CurUV => at t=0.5:
+     *   Cur(t=1.0) is at uv - 0.5 * mv
+     *   Prev(t=0.0) is at uv + 0.5 * mv */
+    vec2 uv_cur  = uv - 0.5 * mv;
+    vec2 uv_prev = uv + 0.5 * mv;
+
+    bool in_cur  = all(greaterThanEqual(uv_cur,  vec2(0.0))) && all(lessThanEqual(uv_cur,  vec2(1.0)));
+    bool in_prev = all(greaterThanEqual(uv_prev, vec2(0.0))) && all(lessThanEqual(uv_prev, vec2(1.0)));
+
+    vec2 uv_cur_clamped  = clamp(uv_cur,  vec2(0.0), vec2(1.0));
+    vec2 uv_prev_clamped = clamp(uv_prev, vec2(0.0), vec2(1.0));
+
+    vec3 c_cur  = textureLod(sCurColor,  uv_cur_clamped * cur_scale, 0.0).rgb;
+    vec3 c_prev = textureLod(sPrevColor, uv_prev_clamped,            0.0).rgb;
+
+    vec3 rgb;
+    if (in_cur && in_prev && conf > 0.25) {
+        /* Photometric consistency check prevents double-vision ghosting on disocclusions */
+        vec3 ad = abs(c_cur - c_prev);
+        float diff = max(max(ad.r, ad.g), ad.b) * 0.65 + abs(luma709(c_cur) - luma709(c_prev)) * 0.35;
+        float disocc = smoothstep(0.10, 0.32, diff);
+        float w_cur = mix(0.50, 0.92, disocc);
+        rgb = mix(c_prev, c_cur, w_cur);
+    } else if (in_cur) {
+        rgb = c_cur;
+    } else if (in_prev) {
+        rgb = c_prev;
+    } else {
+        rgb = textureLod(sCurColor, uv * cur_scale, 0.0).rgb;
+    }
+
+    imageStore(outInterp, ivec2(gid), vec4(clamp(rgb, 0.0, 1.0), 1.0));
+}

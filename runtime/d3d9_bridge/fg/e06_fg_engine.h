@@ -270,12 +270,18 @@ static inline E06FgPresentPlan plan_e06_dual_present_times(
 
 struct E06FgDispatchInput {
     VkImage       source_img     = VK_NULL_HANDLE;
+    VkImageView   source_view    = VK_NULL_HANDLE;
     VkFormat      source_fmt     = VK_FORMAT_UNDEFINED;
     VkImageLayout source_layout  = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     uint32_t      full_w         = 0u;
     uint32_t      full_h         = 0u;
     uint32_t      content_w      = 0u;
     uint32_t      content_h      = 0u;
+    float         cur_uv_sx      = 1.0f;
+    float         cur_uv_sy      = 1.0f;
+    VkImageView   cam_mv_view    = VK_NULL_HANDLE;
+    float         mv_sx          = 1.0f;
+    float         mv_sy          = 1.0f;
     bool          bb_3d_drawn    = false;
     bool          bb_3d_touched  = false;
     bool          is_loading     = false;
@@ -327,6 +333,7 @@ private:
     bool             init_failed_ = false;
 
     void            *wfg_dis_ = nullptr; /* VkrDis* */
+    void            *e07_sw_  = nullptr; /* E07SpaceWarpEngine* */
     VkImage          interp_img_ = VK_NULL_HANDLE;
     VkSubAlloc       interp_sub_{};
     VkImageView      interp_view_ = VK_NULL_HANDLE; /* used for both STORAGE and SAMPLED */

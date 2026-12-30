@@ -8,6 +8,7 @@
 
 #include "e06_fg_engine.h"
 #include "wfg/include/vkr_dis.h"
+#include "qcom_spacewarp/e07_spacewarp.h"
 
 #include <cstdio>
 #include <mutex>
@@ -30,12 +31,32 @@ void E06FgEngine::refresh_config() {
 
 bool E06FgEngine::init(VkAdrenoContext *ctx) {
     if (!cfg_loaded_) refresh_config();
-    if (!cfg_.enabled || cfg_.engine != E06FgEngineMode::Wfg) return false;
-    if (initialized_) return (wfg_dis_ != nullptr);
+    if (!cfg_.enabled) return false;
+    if (initialized_) return (wfg_dis_ != nullptr || e07_sw_ != nullptr);
     if (init_failed_ || !ctx || !ctx->device || !ctx->phys_dev || !ctx->instance || !ctx->vk.gipa) {
         return false;
     }
     ctx_ = ctx;
+    if (cfg_.engine == E06FgEngineMode::SpaceWarpOnly ||
+        cfg_.engine == E06FgEngineMode::SpaceWarpQcomBm) {
+        auto *sw = new E07SpaceWarpEngine();
+        const bool req_bm = (cfg_.engine == E06FgEngineMode::SpaceWarpQcomBm);
+        if (!sw->init(ctx_, req_bm)) {
+            delete sw;
+            FG_LOGW("[E07_SW] E07SpaceWarpEngine::init failed");
+            init_failed_ = true;
+            return false;
+        }
+        e07_sw_ = sw;
+        initialized_ = true;
+        primed_frames_ = 0u;
+        FG_LOGI("[E07_SW] Initialized via E06 base: eng=%s mode=%u->%uHz stage=%s hw_bm=%d win=%ux%u (Heap[2]=0B)",
+                e06_fg_engine_name(cfg_.engine), cfg_.native_fps, cfg_.output_fps,
+                e06_fg_stage_name(cfg_.stage), sw->is_hw_bm_active() ? 1 : 0,
+                sw->bm_win_w(), sw->bm_win_h());
+        return true;
+    }
+    if (cfg_.engine != E06FgEngineMode::Wfg) return false;
     if (!vkr_dis_bind_dispatch(ctx_->vk.gipa, ctx_->instance)) {
         FG_LOGW("[E06_WFG] vkr_dis_bind_dispatch failed");
         init_failed_ = true;
@@ -83,13 +104,19 @@ void E06FgEngine::destroy_interp_target() {
 }
 
 void E06FgEngine::shutdown() {
-    if (ctx_ && ctx_->device && (wfg_dis_ || interp_img_)) {
+    if (ctx_ && ctx_->device && (wfg_dis_ || e07_sw_ || interp_img_)) {
         std::lock_guard<std::mutex> qlk(ctx_->gfx_queue_mtx);
         ctx_->vk.DeviceWaitIdle(ctx_->device);
     }
     if (wfg_dis_) {
         vkr_dis_destroy(static_cast<VkrDis *>(wfg_dis_));
         wfg_dis_ = nullptr;
+    }
+    if (e07_sw_) {
+        auto *sw = static_cast<E07SpaceWarpEngine *>(e07_sw_);
+        sw->shutdown();
+        delete sw;
+        e07_sw_ = nullptr;
     }
     destroy_interp_target();
     initialized_ = false;
@@ -101,6 +128,9 @@ void E06FgEngine::shutdown() {
 void E06FgEngine::reset_history() {
     if (wfg_dis_) {
         vkr_dis_reset(static_cast<VkrDis *>(wfg_dis_));
+    }
+    if (e07_sw_) {
+        static_cast<E07SpaceWarpEngine *>(e07_sw_)->reset_history();
     }
     primed_frames_ = 0u;
 }
@@ -187,7 +217,7 @@ void E06FgEngine::barrier_image(VkCommandBuffer cmd, VkImage img,
 
 E06FgDispatchResult E06FgEngine::dispatch(VkCommandBuffer cmd, const E06FgDispatchInput &in) {
     E06FgDispatchResult out{};
-    if (!initialized_ || !wfg_dis_ || !ctx_) {
+    if (!initialized_ || (!wfg_dis_ && !e07_sw_) || !ctx_) {
         out.reason = "uninitialized";
         return out;
     }
@@ -208,6 +238,56 @@ E06FgDispatchResult E06FgEngine::dispatch(VkCommandBuffer cmd, const E06FgDispat
         in.content_w < 64u || in.content_h < 64u || in.source_fmt == VK_FORMAT_UNDEFINED) {
         ++stat_bypass_frames_;
         out.reason = "bad_source";
+        return out;
+    }
+
+    if (e07_sw_) {
+        auto *sw = static_cast<E07SpaceWarpEngine *>(e07_sw_);
+        if (dec.should_reset_history) {
+            sw->reset_history();
+            primed_frames_ = 0u;
+            if (in.is_camera_cut) ++stat_cut_resets_;
+        }
+        if (!dec.should_feed_history) {
+            ++stat_bypass_frames_;
+            return out;
+        }
+        if (!ensure_interp_target(in.content_w, in.content_h)) {
+            ++stat_bypass_frames_;
+            out.reason = "target_alloc_failed";
+            return out;
+        }
+        E07SpaceWarpInput swi{};
+        swi.source_img    = in.source_img;
+        swi.source_view   = in.source_view;
+        swi.source_layout = in.source_layout;
+        swi.full_w        = in.full_w;
+        swi.full_h        = in.full_h;
+        swi.content_w     = in.content_w;
+        swi.content_h     = in.content_h;
+        swi.cur_uv_sx     = in.cur_uv_sx;
+        swi.cur_uv_sy     = in.cur_uv_sy;
+        swi.cam_mv_view   = in.cam_mv_view;
+        swi.mv_sx         = in.mv_sx;
+        swi.mv_sy         = in.mv_sy;
+        swi.interp_img    = interp_img_;
+        swi.interp_view   = interp_view_;
+        swi.use_qcom_bm   = (cfg_.engine == E06FgEngineMode::SpaceWarpQcomBm);
+        swi.seed_only     = !dec.should_generate;
+
+        const bool ok = sw->dispatch(cmd, swi);
+        if (!ok || swi.seed_only) {
+            primed_frames_ = 1u;
+            ++stat_bypass_frames_;
+            if (!ok && !swi.seed_only) out.reason = "sw_dispatch_failed";
+            return out;
+        }
+        ++primed_frames_;
+        ++stat_gen_frames_;
+        out.has_interp  = true;
+        out.interp_view = interp_view_;
+        out.interp_w    = in.content_w;
+        out.interp_h    = in.content_h;
         return out;
     }
 

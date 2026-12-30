@@ -599,6 +599,7 @@ bool VkAdrenoContext::create_instance() {
     LOAD_I(GetPhysicalDeviceFeatures2);
     LOAD_I(GetPhysicalDeviceMemoryProperties);
     LOAD_I(GetPhysicalDeviceFormatProperties);
+    LOAD_I(GetPhysicalDeviceFormatProperties2);
     LOAD_I(GetPhysicalDeviceQueueFamilyProperties);
     LOAD_I(EnumerateDeviceExtensionProperties);
     LOAD_I(CreateDevice);
@@ -712,6 +713,16 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
     const bool avail_mut     = has_ext(avail_exts, "VK_EXT_mutable_descriptor_type");
     const bool avail_deriv_k = has_ext(avail_exts, "VK_KHR_compute_shader_derivatives");
     const bool avail_deriv_n = !avail_deriv_k && has_ext(avail_exts, "VK_NV_compute_shader_derivatives");
+#ifdef VK_QCOM_image_processing
+    const bool avail_qcom_ip1 = has_ext(avail_exts, VK_QCOM_IMAGE_PROCESSING_EXTENSION_NAME);
+#else
+    const bool avail_qcom_ip1 = false;
+#endif
+#ifdef VK_QCOM_image_processing2
+    const bool avail_qcom_ip2 = avail_qcom_ip1 && has_ext(avail_exts, VK_QCOM_IMAGE_PROCESSING_2_EXTENSION_NAME);
+#else
+    const bool avail_qcom_ip2 = false;
+#endif
 #ifdef __ANDROID__
     const bool avail_ahb     = has_ext(avail_exts, "VK_ANDROID_external_memory_android_hardware_buffer");
     const bool avail_qff     = has_ext(avail_exts, "VK_EXT_queue_family_foreign");
@@ -764,6 +775,14 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
         VkBool32        computeDerivativeGroupLinear;
     } fderiv{};
     fderiv.sType = static_cast<VkStructureType>(1000201000); /* KHR/NV compute_shader_derivatives */
+#ifdef VK_QCOM_image_processing
+    VkPhysicalDeviceImageProcessingFeaturesQCOM fip1{};
+    fip1.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_PROCESSING_FEATURES_QCOM;
+#endif
+#ifdef VK_QCOM_image_processing2
+    VkPhysicalDeviceImageProcessing2FeaturesQCOM fip2{};
+    fip2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_PROCESSING_2_FEATURES_QCOM;
+#endif
 
     VkPhysicalDeviceFeatures2 f2{};
     f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
@@ -788,6 +807,12 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
     if (avail_db) { *tail = &fdb; tail = &fdb.pNext; }
     if (avail_mut) { *tail = &fmut; tail = &fmut.pNext; }
     if (avail_deriv_k || avail_deriv_n) { *tail = &fderiv; tail = &fderiv.pNext; }
+#ifdef VK_QCOM_image_processing
+    if (avail_qcom_ip1) { *tail = &fip1; tail = &fip1.pNext; }
+#endif
+#ifdef VK_QCOM_image_processing2
+    if (avail_qcom_ip2) { *tail = &fip2; tail = &fip2.pNext; }
+#endif
 
     vk.GetPhysicalDeviceFeatures2(phys_dev, &f2);
     *qcom_ts_tail = nullptr;
@@ -797,6 +822,12 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
     fdb.pNext = nullptr;
     fmut.pNext = nullptr;
     fderiv.pNext = nullptr;
+#ifdef VK_QCOM_image_processing
+    fip1.pNext = nullptr;
+#endif
+#ifdef VK_QCOM_image_processing2
+    fip2.pNext = nullptr;
+#endif
 
     caps.has_local_read       = ext_lr  && flr.dynamicRenderingLocalRead;
     caps.has_tile_memory_heap = ext_tmh && ftmh.tileMemoryHeap;
@@ -899,6 +930,64 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
         *qcom_ts_tail = &fderiv;
         qcom_ts_tail = &fderiv.pNext;
     }
+#ifdef VK_QCOM_image_processing
+    caps.has_qcom_image_processing = avail_qcom_ip1 && (fip1.textureBlockMatch != VK_FALSE);
+    if (caps.has_qcom_image_processing) {
+        en_exts.push_back(VK_QCOM_IMAGE_PROCESSING_EXTENSION_NAME);
+        VkPhysicalDeviceImageProcessingFeaturesQCOM fip1_clean{};
+        fip1_clean.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_PROCESSING_FEATURES_QCOM;
+        fip1_clean.textureBlockMatch = VK_TRUE;
+        fip1 = fip1_clean;
+        *qcom_ts_tail = &fip1;
+        qcom_ts_tail = &fip1.pNext;
+    }
+#endif
+#ifdef VK_QCOM_image_processing2
+    caps.has_qcom_image_processing2 = caps.has_qcom_image_processing && avail_qcom_ip2 &&
+                                      (fip2.textureBlockMatch2 != VK_FALSE);
+    if (caps.has_qcom_image_processing2) {
+        en_exts.push_back(VK_QCOM_IMAGE_PROCESSING_2_EXTENSION_NAME);
+        VkPhysicalDeviceImageProcessing2FeaturesQCOM fip2_clean{};
+        fip2_clean.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_PROCESSING_2_FEATURES_QCOM;
+        fip2_clean.textureBlockMatch2 = VK_TRUE;
+        fip2 = fip2_clean;
+        *qcom_ts_tail = &fip2;
+        qcom_ts_tail = &fip2.pNext;
+    }
+    if (caps.has_qcom_image_processing && vk.GetPhysicalDeviceProperties2) {
+        VkPhysicalDeviceImageProcessingPropertiesQCOM ipp1{};
+        ipp1.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_PROCESSING_PROPERTIES_QCOM;
+        VkPhysicalDeviceImageProcessing2PropertiesQCOM ipp2{};
+        ipp2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_PROCESSING_2_PROPERTIES_QCOM;
+        if (caps.has_qcom_image_processing2) ipp1.pNext = &ipp2;
+        VkPhysicalDeviceProperties2 p2_ip{};
+        p2_ip.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        p2_ip.pNext = &ipp1;
+        vk.GetPhysicalDeviceProperties2(phys_dev, &p2_ip);
+        caps.qcom_bm_max_region_w = ipp1.maxBlockMatchRegion.width;
+        caps.qcom_bm_max_region_h = ipp1.maxBlockMatchRegion.height;
+        if (caps.has_qcom_image_processing2) {
+            caps.qcom_bm_max_window_w = ipp2.maxBlockMatchWindow.width;
+            caps.qcom_bm_max_window_h = ipp2.maxBlockMatchWindow.height;
+        }
+    }
+    if (caps.has_qcom_image_processing && vk.GetPhysicalDeviceFormatProperties2) {
+        VkFormatProperties3 fp3{};
+        fp3.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3;
+        VkFormatProperties2 fp2{};
+        fp2.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
+        fp2.pNext = &fp3;
+        vk.GetPhysicalDeviceFormatProperties2(phys_dev, VK_FORMAT_R8_UNORM, &fp2);
+        caps.qcom_bm_r8_supported =
+            ((fp3.optimalTilingFeatures & VK_FORMAT_FEATURE_2_BLOCK_MATCHING_BIT_QCOM) != 0ull);
+    }
+    VK_LOGI("[E07_QCOM_IP] ip1=%d ip2=%d r8_bm=%d max_region=%ux%u max_win=%ux%u",
+            caps.has_qcom_image_processing ? 1 : 0,
+            caps.has_qcom_image_processing2 ? 1 : 0,
+            caps.qcom_bm_r8_supported ? 1 : 0,
+            caps.qcom_bm_max_region_w, caps.qcom_bm_max_region_h,
+            caps.qcom_bm_max_window_w, caps.qcom_bm_max_window_h);
+#endif
     if (is_vk13_core && vk.GetPhysicalDeviceProperties2) {
         VkPhysicalDeviceVulkan13Properties p13{};
         p13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES;
