@@ -256,7 +256,7 @@ typedef struct VkValidationFeaturesEXT {
 namespace gta4::vk {
 
 static constexpr uint32_t kFrameSlots          = 3u;
-static constexpr uint32_t kAcquireSemSlots     = 8u;
+static constexpr uint32_t kAcquireSemSlots     = 12u;
 static constexpr uint32_t kVvlSeenIdSlots      = 64u;
 static constexpr uint32_t kOccQueryPoolCap     = 4096u;
 static constexpr VkDeviceSize kFrameRingSz     = 64ull * 1024ull * 1024ull;
@@ -504,11 +504,14 @@ struct VkAdrenoFrameSlice {
     VkCommandPool    cmd_pool        = VK_NULL_HANDLE;
     VkCommandBuffer  cmd_buf         = VK_NULL_HANDLE;
     VkCommandBuffer  pre_cmd         = VK_NULL_HANDLE;
+    VkCommandBuffer  fg_cmd_buf      = VK_NULL_HANDLE;
     bool             pre_cmd_active  = false;
     uint64_t         wait_dma_val    = 0ull;
     VkFence          fence           = VK_NULL_HANDLE;
+    VkFence          fg_sub1_fence   = VK_NULL_HANDLE;
     VkSemaphore      image_acq_sem   = VK_NULL_HANDLE;
     VkSemaphore      render_done_sem = VK_NULL_HANDLE;
+    VkSemaphore      fg_chain_sem    = VK_NULL_HANDLE;
     VkDescriptorPool desc_pool       = VK_NULL_HANDLE;
     VkQueryPool      ts_pool         = VK_NULL_HANDLE;
     VkQueryPool      occ_pool        = VK_NULL_HANDLE;
@@ -522,6 +525,7 @@ struct VkAdrenoFrameSlice {
     bool             ts_gbuf_valid   = false;
     bool             ts_upscale_valid = false;
     bool             ts_fg_valid     = false;
+    bool             ts_fg2_valid    = false;
     bool             ts_npu_valid    = false;
 };
 

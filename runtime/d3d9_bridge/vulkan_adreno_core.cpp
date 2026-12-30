@@ -2062,14 +2062,17 @@ bool VkAdrenoContext::init_frame_slices() {
         cbai.commandBufferCount = 1u;
         if (vk.AllocateCommandBuffers(device, &cbai, &f.cmd_buf) != VK_SUCCESS) return false;
         if (vk.AllocateCommandBuffers(device, &cbai, &f.pre_cmd) != VK_SUCCESS) return false;
+        if (vk.AllocateCommandBuffers(device, &cbai, &f.fg_cmd_buf) != VK_SUCCESS) return false;
         f.pre_cmd_active = false;
         f.wait_dma_val = 0ull;
 
         VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, VK_FENCE_CREATE_SIGNALED_BIT};
         VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, nullptr, 0};
         if (vk.CreateFence(device, &fci, nullptr, &f.fence) != VK_SUCCESS ||
+            vk.CreateFence(device, &fci, nullptr, &f.fg_sub1_fence) != VK_SUCCESS ||
             vk.CreateSemaphore(device, &sci, nullptr, &f.image_acq_sem) != VK_SUCCESS ||
-            vk.CreateSemaphore(device, &sci, nullptr, &f.render_done_sem) != VK_SUCCESS) return false;
+            vk.CreateSemaphore(device, &sci, nullptr, &f.render_done_sem) != VK_SUCCESS ||
+            vk.CreateSemaphore(device, &sci, nullptr, &f.fg_chain_sem) != VK_SUCCESS) return false;
 
         VkDescriptorPoolSize pszs[3] = {
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 16384u},
@@ -3759,7 +3762,14 @@ bool VkAdrenoContext::create_or_recreate_swapchain(ANativeWindow *native_win, ui
         }
     }
 
-    uint32_t img_cnt = std::max(scaps.minImageCount, 4u);
+    const char *fg_eng_env = std::getenv("GTA4_EXP_FG_ENGINE");
+    const bool fg_double_present = (fg_eng_env && fg_eng_env[0] &&
+                                    std::strcmp(fg_eng_env, "off") != 0 &&
+                                    std::strcmp(fg_eng_env, "0") != 0 &&
+                                    std::strcmp(fg_eng_env, "none") != 0);
+    uint32_t img_cnt = fg_double_present
+        ? std::max(scaps.minImageCount + 3u, 8u)
+        : std::max(scaps.minImageCount, 4u);
     if (scaps.maxImageCount > 0u) img_cnt = std::min(img_cnt, scaps.maxImageCount);
     VkExtent2D ext = scaps.currentExtent;
     if (ext.width == UINT32_MAX || ext.height == UINT32_MAX) {
@@ -3982,7 +3992,14 @@ bool VkAdrenoContext::create_or_recreate_swapchain(ANativeWindow *native_win, ui
         }
     }
 
-    uint32_t img_cnt = std::max(scaps.minImageCount, 4u);
+    const char *fg_eng_env = std::getenv("GTA4_EXP_FG_ENGINE");
+    const bool fg_double_present = (fg_eng_env && fg_eng_env[0] &&
+                                    std::strcmp(fg_eng_env, "off") != 0 &&
+                                    std::strcmp(fg_eng_env, "0") != 0 &&
+                                    std::strcmp(fg_eng_env, "none") != 0);
+    uint32_t img_cnt = fg_double_present
+        ? std::max(scaps.minImageCount + 3u, 8u)
+        : std::max(scaps.minImageCount, 4u);
     if (scaps.maxImageCount > 0u) img_cnt = std::min(img_cnt, scaps.maxImageCount);
     VkExtent2D ext = scaps.currentExtent;
     if (ext.width == UINT32_MAX || ext.height == UINT32_MAX) {
@@ -4266,7 +4283,9 @@ void VkAdrenoContext::shutdown() {
             if (f.desc_pool) vk.DestroyDescriptorPool(device, f.desc_pool, nullptr);
             if (f.image_acq_sem) vk.DestroySemaphore(device, f.image_acq_sem, nullptr);
             if (f.render_done_sem) vk.DestroySemaphore(device, f.render_done_sem, nullptr);
+            if (f.fg_chain_sem) vk.DestroySemaphore(device, f.fg_chain_sem, nullptr);
             if (f.fence) vk.DestroyFence(device, f.fence, nullptr);
+            if (f.fg_sub1_fence) vk.DestroyFence(device, f.fg_sub1_fence, nullptr);
             if (f.cmd_pool) vk.DestroyCommandPool(device, f.cmd_pool, nullptr);
             f = VkAdrenoFrameSlice{};
         }

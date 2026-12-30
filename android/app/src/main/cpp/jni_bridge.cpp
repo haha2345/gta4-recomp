@@ -408,7 +408,7 @@ void ApplyNativeWindowFrameRate(ANativeWindow *win) {
                                     (g_present_tick_counter.load(std::memory_order_relaxed) > 0u);
     const int8_t strategy = api36_arr_seamless
         ? 0
-        : ((hz > 0.0f && (eco_60 || hz_override == 60)) ? 1 : 0);
+        : ((hz > 0.0f && (eco_60 || hz_override == 60 || hz > 60.5f)) ? 1 : 0);
     if (g_adpf.set_frame_rate_with_strategy) {
         (void)g_adpf.set_frame_rate_with_strategy(win, hz, compat, strategy);
     } else if (g_adpf.set_frame_rate) {
@@ -681,6 +681,8 @@ uint32_t       gta4_android_get_surface_generation(void);
 int            gta4_android_wait_for_surface(uint32_t timeout_ms);
 int            gta4_android_begin_present(void);
 void           gta4_android_end_present(void);
+int            gta4_android_try_begin_present_aux(uint32_t expected_gen);
+void           gta4_android_end_present_aux(void);
 }
 
 void WireAndroidPlatformHooks() {
@@ -2355,6 +2357,18 @@ void TelemetryThreadMain() {
             g_thermal_stage.store(therm_stage, std::memory_order_release);
 
             int eff_cap = gov_out.effective_fps_cap;
+            {
+                /* Allow E06/E07 FG modes (45->90 / 60->120) to keep their requested 90/120 Hz
+                 * display refresh ceiling unless skin hits severe stepdown, even on 5V USB-C. */
+                const char *fg_eng = std::getenv("GTA4_EXP_FG_ENGINE");
+                const bool fg_req = (fg_eng && fg_eng[0] &&
+                                     std::strcmp(fg_eng, "off") != 0 &&
+                                     std::strcmp(fg_eng, "0") != 0);
+                const int user_cap = g_target_fps.load(std::memory_order_acquire);
+                if (fg_req && user_cap > 60 && !skin_ceiling_guard.severe_stepdown) {
+                    if (eff_cap > 0 && eff_cap < user_cap) eff_cap = user_cap;
+                }
+            }
             if (skin_ceiling_guard.throttle_engaged && (eff_cap <= 0 || eff_cap > 60)) {
                 eff_cap = 60;
             }
@@ -2922,7 +2936,25 @@ int gta4_android_begin_present(void) {
 }
 
 __attribute__((visibility("default")))
-void gta4_android_end_present(void) {
+int gta4_android_try_begin_present_aux(uint32_t expected_gen) {
+    std::lock_guard<std::mutex> lk(g_surface_mutex);
+    if (!g_surface_ready ||
+        g_app_paused.load(std::memory_order_acquire) ||
+        g_surface_loss_pending.load(std::memory_order_acquire) ||
+        g_stop_requested ||
+        !g_game_running.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    if (expected_gen != 0u &&
+        g_surface_generation.load(std::memory_order_acquire) != expected_gen) {
+        return 0;
+    }
+    g_active_presents.fetch_add(1u, std::memory_order_seq_cst);
+    return 1;
+}
+
+__attribute__((visibility("default")))
+void gta4_android_end_present_aux(void) {
     if (g_active_presents.fetch_sub(1u, std::memory_order_seq_cst) == 1u) {
         bool drained_any = false;
         for (;;) {
@@ -2953,7 +2985,6 @@ void gta4_android_end_present(void) {
                     break;
                 }
             }
-            // BOTH g_surface_mutex and g_state_mutex are unlocked before wait_idle + ANativeWindow_release!
             if (do_drain) {
 #ifdef GTA4_LINK_RUNTIME
                 gta4_d3d9_wait_idle_for_surface_loss();
@@ -2963,12 +2994,17 @@ void gta4_android_end_present(void) {
                         ANativeWindow_release(retired_win);
                     }
                 }
-                GTA4_JNI_LOGI("gta4_android_end_present: drained %zu retired ANativeWindow(s)",
+                GTA4_JNI_LOGI("gta4_android_end_present_aux: drained %zu retired ANativeWindow(s)",
                               to_release.size());
                 drained_any = true;
             }
         }
     }
+}
+
+__attribute__((visibility("default")))
+void gta4_android_end_present(void) {
+    gta4_android_end_present_aux();
 #ifdef GTA4_LINK_RUNTIME
     gta4_fr_on_present();
 #endif
