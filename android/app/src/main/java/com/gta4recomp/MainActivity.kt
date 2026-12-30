@@ -167,6 +167,34 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         private const val MODE_BALANCED = 1
         private const val MODE_BYPASS_TURBO = 2
 
+        // Sealed Y700 efficiency-ablation player presets (docs/experiments/Y700_效率消融最终结论报告.md)
+        private const val EFF_PRESET_NATIVE_60 = 0
+        private const val EFF_PRESET_ECO_FG = 1
+        private const val EFF_PRESET_BYPASS_TURBO = 2
+
+        private val EFF_PRESET_TITLES = arrayOf(
+            "① 低温原生 60Hz",
+            "② 极致能效插帧",
+            "③ 旁路旗舰高刷"
+        )
+        private val EFF_PRESET_SUBS = arrayOf(
+            "50%→70% · SGSR2 · 零延迟\n60 FPS 冰凉跟手【推荐】",
+            "50%→70% · SpaceWarp+BM\n30→60 零升温 / 45→90",
+            "56%→70% · 高阴影 · API36\n需旁路 · 45→90 / 60→120"
+        )
+        private val FRAME_GEN_LABELS = arrayOf(
+            "关闭（原生零延迟渲染）",
+            "30→60 FPS 节能插帧（SpaceWarp + QCOM 硬件块匹配）",
+            "45→90 FPS 丝滑高刷（SpaceWarp + QCOM 硬件块匹配）",
+            "60→120 FPS 超滑插帧（SpaceWarp + QCOM 硬件块匹配 · 旁路）"
+        )
+        private val OUT_3D_SCALE_LABELS = arrayOf(
+            "63% 省电档（1920×1200 3D + 原生 3K HUD）",
+            "70% 视网膜推荐（2128×1332 3D + 原生 3K HUD）【默认】",
+            "100% 满血 3K（3040×1904 3D + 原生 3K HUD）"
+        )
+        private val OUT_3D_SCALE_VALUES = intArrayOf(63, 70, 100)
+
         // Production release UI policy: hide QA/testing controls and default diagnostic overlays off.
         private const val RELEASE_HIDE_TEST_UI = true
 
@@ -397,6 +425,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         sampleMonotonicNs: Long,
         voltageAgeMs: Long
     )
+    private external fun nativeIsExpApi36HeadroomEnabled(): Boolean
+    private external fun nativeUpdateApi36Headroom(
+        cpuHeadroom: Float,
+        gpuHeadroom: Float,
+        supportedMask: Int,
+        cpuMinIntervalMs: Long,
+        gpuMinIntervalMs: Long
+    )
     private external fun nativeConfigurePowerSop(
         tag: String,
         warmupS: Int,
@@ -468,6 +504,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
     private lateinit var noisyUnmutePillView: TextView
 
     private val episodeCards = arrayOfNulls<LinearLayout>(3)
+    private val effPresetCards = arrayOfNulls<LinearLayout>(3)
+    private lateinit var effPresetSummaryText: TextView
+    private var selectedEfficiencyPreset = EFF_PRESET_NATIVE_60
     private lateinit var pauseQuickTierCard: LinearLayout
     private val tierQuickButtons = arrayOfNulls<Button>(3)
     private val pauseEpisodeSwitchButtons = arrayOfNulls<Button>(3)
@@ -479,6 +518,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
     private lateinit var targetFpsSpinner: Spinner
     private lateinit var scalePresetSpinner: Spinner
     private lateinit var upscalerSpinner: Spinner
+    private lateinit var frameGenSpinner: Spinner
+    private lateinit var out3dScaleSpinner: Spinner
     private lateinit var customPresetBox: LinearLayout
     private lateinit var aaSpinner: Spinner
     private lateinit var shadowSpinner: Spinner
@@ -569,6 +610,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
     private var turboStepdownTo60Active = false
     private var lastThermalHeadroomPollMs = 0L
     private var lastThermalHeadroom = Float.NaN
+    private var lastApi36CpuHeadroomPollMs = 0L
+    private var lastApi36GpuHeadroomPollMs = 0L
+    private var api36CpuHeadroomMinMs = 1000L
+    private var api36GpuHeadroomMinMs = 1000L
+    private var lastApi36CpuHeadroom = Float.NaN
+    private var lastApi36GpuHeadroom = Float.NaN
+    private var api36HeadroomProbeLogged = false
     private var launchPowerSopTag = ""
     private var launchPowerSopWarmupS = -1
     private var launchPowerSopCaptureS = -1
@@ -2217,6 +2265,91 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         return lastThermalHeadroom
     }
 
+    private fun pollApi36HeadroomIfDue(nowMs: Long) {
+        if (Build.VERSION.SDK_INT < 36) return
+        if (!nativeIsExpApi36HeadroomEnabled()) return
+        val shm = getSystemService(Context.SYSTEM_HEALTH_SERVICE) as? android.os.health.SystemHealthManager
+        if (shm == null) {
+            if (!api36HeadroomProbeLogged) {
+                api36HeadroomProbeLogged = true
+                Log.i("GTA4JNI", "[E03_HEADROOM_PROBE] api=${Build.VERSION.SDK_INT} shm=0 cpu_hr=-1 gpu_hr=-1 mask=0")
+            }
+            return
+        }
+        var cpuErr = "ok"
+        var gpuErr = "ok"
+        var updated = false
+        if (!api36HeadroomProbeLogged) {
+            api36CpuHeadroomMinMs = runCatching { shm.cpuHeadroomMinIntervalMillis }.getOrDefault(1000L).coerceAtLeast(1000L)
+            api36GpuHeadroomMinMs = runCatching { shm.gpuHeadroomMinIntervalMillis }.getOrDefault(1000L).coerceAtLeast(1000L)
+        }
+        if (nowMs - lastApi36CpuHeadroomPollMs >= api36CpuHeadroomMinMs) {
+            lastApi36CpuHeadroomPollMs = nowMs
+            updated = true
+            try {
+                val params = android.os.CpuHeadroomParams.Builder()
+                    .setCalculationType(android.os.CpuHeadroomParams.CPU_HEADROOM_CALCULATION_TYPE_MIN)
+                    .setCalculationWindowMillis(1000)
+                    .build()
+                val v = shm.getCpuHeadroom(params)
+                if (!v.isNaN() && v in 0.0f..100.0f) {
+                    lastApi36CpuHeadroom = v
+                } else {
+                    cpuErr = "nan_or_oob($v)"
+                }
+            } catch (t: Throwable) {
+                cpuErr = "${t.javaClass.simpleName}:${t.message}"
+            }
+        }
+        if (nowMs - lastApi36GpuHeadroomPollMs >= api36GpuHeadroomMinMs) {
+            lastApi36GpuHeadroomPollMs = nowMs
+            updated = true
+            try {
+                val params = android.os.GpuHeadroomParams.Builder()
+                    .setCalculationType(android.os.GpuHeadroomParams.GPU_HEADROOM_CALCULATION_TYPE_MIN)
+                    .setCalculationWindowMillis(1000)
+                    .build()
+                val v = shm.getGpuHeadroom(params)
+                if (!v.isNaN() && v in 0.0f..100.0f) {
+                    lastApi36GpuHeadroom = v
+                } else {
+                    gpuErr = "nan_or_oob($v)"
+                }
+            } catch (t: Throwable) {
+                gpuErr = "${t.javaClass.simpleName}:${t.message}"
+            }
+        }
+        if (updated || !api36HeadroomProbeLogged) {
+            val mask = (if (!lastApi36CpuHeadroom.isNaN()) 1 else 0) or
+                (if (!lastApi36GpuHeadroom.isNaN()) 2 else 0)
+            if (!api36HeadroomProbeLogged) {
+                api36HeadroomProbeLogged = true
+                Log.i(
+                    "GTA4JNI",
+                    String.format(
+                        Locale.US,
+                        "[E03_HEADROOM_PROBE] api=%d shm=1 cpu_hr=%.2f gpu_hr=%.2f mask=%d cpu_min_ms=%d gpu_min_ms=%d cpu_err=%s gpu_err=%s",
+                        Build.VERSION.SDK_INT,
+                        if (lastApi36CpuHeadroom.isNaN()) -1f else lastApi36CpuHeadroom,
+                        if (lastApi36GpuHeadroom.isNaN()) -1f else lastApi36GpuHeadroom,
+                        mask,
+                        api36CpuHeadroomMinMs,
+                        api36GpuHeadroomMinMs,
+                        cpuErr,
+                        gpuErr
+                    )
+                )
+            }
+            nativeUpdateApi36Headroom(
+                if (lastApi36CpuHeadroom.isNaN()) -1f else lastApi36CpuHeadroom,
+                if (lastApi36GpuHeadroom.isNaN()) -1f else lastApi36GpuHeadroom,
+                mask,
+                api36CpuHeadroomMinMs,
+                api36GpuHeadroomMinMs
+            )
+        }
+    }
+
     // §8.2 Turbo auto-stepdown to 60Hz when drs < 50% for 3.0s or thermal_headroom >= 0.85
     private fun evaluateTurboStepdownTo60Hz(
         drsPct: Int,
@@ -2266,6 +2399,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                     nativeSetActualDisplayHz(currentActiveDisplayRefreshHz())
                     val effCap = nativeGetEffectiveTargetFps()
                     val hr = pollThermalHeadroomIfDue(nowMs)
+                    pollApi36HeadroomIfDue(nowMs)
                     val hostStepdown = currentOperatingMode() == MODE_BYPASS_TURBO &&
                         evaluateTurboStepdownTo60Hz(0, hr, SystemClock.elapsedRealtimeNanos())
                     val governedCap = when {
@@ -2892,6 +3026,53 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             }
         )
 
+        // Card 0.5: Y700 实证性能预设（三大一键档位 · 7 项核心优化默认开启）
+        val effPresetCard = makeSettingsCard("Y700 实证性能预设（一键配置 · 全项核心优化已默认开启）")
+        val effRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(2), 0, dp(6))
+        }
+        for (pIdx in 0..2) {
+            val pCard = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                isFocusable = true
+                isClickable = true
+                setPadding(dp(10), dp(9), dp(10), dp(9))
+                setOnClickListener {
+                    selectEfficiencyPreset(pIdx, fromUser = true)
+                }
+                addView(TextView(this@MainActivity).apply {
+                    text = EFF_PRESET_TITLES[pIdx]
+                    setTextColor(Color.WHITE)
+                    textSize = 12f
+                    typeface = Typeface.DEFAULT_BOLD
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                addView(TextView(this@MainActivity).apply {
+                    text = EFF_PRESET_SUBS[pIdx]
+                    setTextColor(Color.parseColor("#B0BEC5"))
+                    textSize = 10f
+                    setPadding(0, dp(3), 0, 0)
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+            }
+            effPresetCards[pIdx] = pCard
+            effRow.addView(pCard, LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            ).apply { if (pIdx < 2) marginEnd = dp(6) })
+        }
+        effPresetCard.addView(effRow)
+        effPresetSummaryText = TextView(this).apply {
+            text = "当前预设：低温零延迟原生 60Hz · 6 项底座优化已启用 (PreTransform / 交错阴影 / 70% SGSR2 / TileShading / DirtyUBO / E10 AOT)"
+            setTextColor(Color.parseColor("#81D4FA"))
+            textSize = 10.5f
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        effPresetCard.addView(effPresetSummaryText)
+
         // Card 1: 显示与画质
         val gfxCard = makeSettingsCard("显示与画质")
         presetSpinner = makeSpinner(PRESET_LABELS).apply {
@@ -2912,8 +3093,26 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
                     if (suppressUiControlCallbacks) return
+                    val selFps = TARGET_FPS_VALUES[pos.coerceIn(0, TARGET_FPS_VALUES.lastIndex)]
+                    if (::frameGenSpinner.isInitialized && frameGenSpinner.selectedItemPosition > 0) {
+                        val mappedFg = when (selFps) {
+                            120 -> 3
+                            90 -> 2
+                            else -> 1
+                        }
+                        if (frameGenSpinner.selectedItemPosition != mappedFg) {
+                            val prev = suppressUiControlCallbacks
+                            suppressUiControlCallbacks = true
+                            try {
+                                frameGenSpinner.setSelection(mappedFg)
+                            } finally {
+                                suppressUiControlCallbacks = prev
+                            }
+                        }
+                    }
+                    refreshEfficiencyPresetUi()
                     pushDisplayAndUpscalerConfig()
-                    if (gameRunning) persistPrefs()
+                    persistPrefs()
                 }
                 override fun onNothingSelected(p: AdapterView<*>?) {}
             }
@@ -2922,8 +3121,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
                     if (suppressUiControlCallbacks) return
+                    refreshEfficiencyPresetUi()
                     pushDisplayAndUpscalerConfig()
-                    if (gameRunning) persistPrefs()
+                    persistPrefs()
                 }
                 override fun onNothingSelected(p: AdapterView<*>?) {}
             }
@@ -2932,8 +3132,57 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
                     if (suppressUiControlCallbacks) return
+                    refreshEfficiencyPresetUi()
                     pushDisplayAndUpscalerConfig()
-                    if (gameRunning) persistPrefs()
+                    persistPrefs()
+                }
+                override fun onNothingSelected(p: AdapterView<*>?) {}
+            }
+        }
+        frameGenSpinner = makeSpinner(FRAME_GEN_LABELS).apply {
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                    if (suppressUiControlCallbacks) return
+                    val fgIdx = pos.coerceIn(0, FRAME_GEN_LABELS.lastIndex)
+                    val wantHz = when (fgIdx) {
+                        1 -> 60
+                        2 -> if (shouldGateTurbo90Hz()) 60 else 90
+                        3 -> if (shouldGateTurbo90Hz()) 60 else 120
+                        else -> -1
+                    }
+                    if (wantHz > 0 && ::targetFpsSpinner.isInitialized) {
+                        val fpsIdx = TARGET_FPS_VALUES.indexOf(wantHz).takeIf { it >= 0 } ?: 0
+                        if (targetFpsSpinner.selectedItemPosition != fpsIdx) {
+                            val prev = suppressUiControlCallbacks
+                            suppressUiControlCallbacks = true
+                            try {
+                                targetFpsSpinner.setSelection(fpsIdx)
+                            } finally {
+                                suppressUiControlCallbacks = prev
+                            }
+                        }
+                    }
+                    if (fgIdx == 0 && selectedEfficiencyPreset == EFF_PRESET_ECO_FG) {
+                        selectedEfficiencyPreset = EFF_PRESET_NATIVE_60
+                    } else if (fgIdx in 1..2 && currentOperatingMode() != MODE_BYPASS_TURBO) {
+                        selectedEfficiencyPreset = EFF_PRESET_ECO_FG
+                    }
+                    refreshEfficiencyPresetUi()
+                    pushDisplayAndUpscalerConfig()
+                    persistPrefs()
+                    if (gameRunning && ::statusText.isInitialized) {
+                        statusText.text = "插帧模式已保存，重新开始游戏后生效"
+                    }
+                }
+                override fun onNothingSelected(p: AdapterView<*>?) {}
+            }
+        }
+        out3dScaleSpinner = makeSpinner(OUT_3D_SCALE_LABELS).apply {
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                    if (suppressUiControlCallbacks) return
+                    refreshEfficiencyPresetUi()
+                    persistPrefs()
                 }
                 override fun onNothingSelected(p: AdapterView<*>?) {}
             }
@@ -2942,10 +3191,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         gfxCard.addView(makeLabeledRow("目标帧率", targetFpsSpinner))
         gfxCard.addView(makeLabeledRow("渲染清晰度", scalePresetSpinner))
         gfxCard.addView(makeLabeledRow("超分算法", upscalerSpinner))
+        gfxCard.addView(makeLabeledRow("帧生成 / 插帧", frameGenSpinner))
+        gfxCard.addView(makeLabeledRow("3D 输出分辨率", out3dScaleSpinner))
         customPresetBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.VISIBLE
-            setPadding(dp(8), dp(4), dp(8), dp(2))
+            setPadding(0, dp(2), 0, dp(2))
         }
         aaSpinner = makeSpinner(AA_LABELS).apply {
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
@@ -3619,7 +3870,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                 nativeModes.maxByOrNull { it.refreshRate }
             }
 
-            if (bestMode != null) {
+            val useApi36SeamlessArr = gameRunning && Build.VERSION.SDK_INT >= 36 && nativeIsExpApi36HeadroomEnabled()
+            if (bestMode != null && !useApi36SeamlessArr) {
                 val lp = window.attributes
                 if (lp.preferredDisplayModeId != bestMode.modeId) {
                     lp.preferredDisplayModeId = bestMode.modeId
@@ -3632,17 +3884,218 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             val surf = surfaceView.holder.surface
             if (surf != null && surf.isValid) {
                 val rateHz = if (effectiveFps > 0) effectiveFps.toFloat() else 0f
+                val useApi36SeamlessArr = gameRunning && Build.VERSION.SDK_INT >= 36 && nativeIsExpApi36HeadroomEnabled()
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val strategy = if (useApi36SeamlessArr) {
+                        Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS
+                    } else {
+                        Surface.CHANGE_FRAME_RATE_ALWAYS
+                    }
                     surf.setFrameRate(
                         rateHz,
                         Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
-                        Surface.CHANGE_FRAME_RATE_ALWAYS
+                        strategy
                     )
+                    if (useApi36SeamlessArr) {
+                        Log.i("GTA4JNI", "[E03_ARR] setFrameRate hz=$rateHz strategy=ONLY_IF_SEAMLESS")
+                    }
                 } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     surf.setFrameRate(rateHz, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
                 }
             }
         }
+    }
+
+    private fun refreshEfficiencyPresetUi() {
+        for (i in 0..2) {
+            val card = effPresetCards[i] ?: continue
+            val selected = (i == selectedEfficiencyPreset)
+            card.background = GradientDrawable().apply {
+                setColor(Color.parseColor(if (selected) "#132B45" else "#161E2C"))
+                cornerRadius = dp(10).toFloat()
+                setStroke(
+                    dp(if (selected) 2 else 1),
+                    Color.parseColor(if (selected) "#4FC3F7" else "#263244")
+                )
+            }
+        }
+        if (!::effPresetSummaryText.isInitialized) return
+        val fgIdx = if (::frameGenSpinner.isInitialized) frameGenSpinner.selectedItemPosition.coerceIn(0, 3) else 0
+        val outPct = if (::out3dScaleSpinner.isInitialized) {
+            OUT_3D_SCALE_VALUES[out3dScaleSpinner.selectedItemPosition.coerceIn(0, OUT_3D_SCALE_VALUES.lastIndex)]
+        } else 70
+        val effHz = resolveEffectiveTargetFps()
+        val bypassOk = isBypassActiveForTurbo()
+        effPresetSummaryText.text = when (selectedEfficiencyPreset) {
+            EFF_PRESET_ECO_FG -> {
+                val fgTag = if (fgIdx == 2) "45→90 FPS" else "30→60 FPS"
+                "当前：极致能效插帧 ($fgTag · 50%→$outPct% SGSR2 · SpaceWarp+QCOM BM fg 0.34ms) · 机身几乎零升温 · 原生 3K HUD"
+            }
+            EFF_PRESET_BYPASS_TURBO -> {
+                if (bypassOk) {
+                    val modeTag = if (fgIdx == 3 || effHz >= 120) "60→120 FPS (45%→$outPct%)" else "45→90 FPS (56%→$outPct% · 2048² 阴影)"
+                    "当前：旁路旗舰高刷 ($modeTag · SpaceWarp+BM + API36 动态调频) · BYPASS_ACTIVE 已解锁"
+                } else {
+                    "当前：旁路旗舰高刷 (等待 BYPASS_ACTIVE 旁路直供解锁 90/120Hz，当前已安全门控 60Hz)"
+                }
+            }
+            else -> {
+                "当前：低温原生 60Hz 零延迟 (50%→$outPct% SGSR2 · 6 项底座全开 · GPU -34% · Δ机身 +1.0°C) · 原生 3K HUD"
+            }
+        }
+    }
+
+    private fun selectEfficiencyPreset(presetIdx: Int, fromUser: Boolean) {
+        val clamped = presetIdx.coerceIn(EFF_PRESET_NATIVE_60, EFF_PRESET_BYPASS_TURBO)
+        selectedEfficiencyPreset = clamped
+        val targetTier = when (clamped) {
+            EFF_PRESET_BYPASS_TURBO -> MODE_BYPASS_TURBO
+            else -> MODE_ECO_BATTERY
+        }
+        suppressTierCascadeSync = true
+        suppressUiControlCallbacks = true
+        lastSelectedPresetTier = targetTier
+        try {
+            if (::presetSpinner.isInitialized) presetSpinner.setSelection(targetTier)
+            if (::gpuPowerSpinner.isInitialized) gpuPowerSpinner.setSelection(targetTier)
+            if (::out3dScaleSpinner.isInitialized) out3dScaleSpinner.setSelection(1) // 70% 视网膜推荐
+            when (clamped) {
+                EFF_PRESET_NATIVE_60 -> {
+                    if (::scalePresetSpinner.isInitialized) scalePresetSpinner.setSelection(0) // 50% (1520x952)
+                    if (::upscalerSpinner.isInitialized) upscalerSpinner.setSelection(3) // SGSR v2
+                    if (::shadowSpinner.isInitialized) shadowSpinner.setSelection(1)
+                    if (::targetFpsSpinner.isInitialized) targetFpsSpinner.setSelection(0) // 60 FPS
+                    if (::frameGenSpinner.isInitialized) frameGenSpinner.setSelection(0) // OFF
+                }
+                EFF_PRESET_ECO_FG -> {
+                    if (::scalePresetSpinner.isInitialized) scalePresetSpinner.setSelection(0) // 50% (1520x952)
+                    if (::upscalerSpinner.isInitialized) upscalerSpinner.setSelection(3) // SGSR v2
+                    if (::shadowSpinner.isInitialized) shadowSpinner.setSelection(1)
+                    if (::targetFpsSpinner.isInitialized) targetFpsSpinner.setSelection(0) // 60 FPS (用户可切 90 FPS 升 45->90)
+                    if (::frameGenSpinner.isInitialized) frameGenSpinner.setSelection(1) // 30->60 SpaceWarp+BM
+                }
+                EFF_PRESET_BYPASS_TURBO -> {
+                    if (::scalePresetSpinner.isInitialized) scalePresetSpinner.setSelection(1) // 56% (1702x1066)
+                    if (::upscalerSpinner.isInitialized) upscalerSpinner.setSelection(3) // SGSR v2
+                    if (::shadowSpinner.isInitialized) shadowSpinner.setSelection(2) // 16-tap PCF / 2048^2
+                    if (isBypassActiveForTurbo()) {
+                        if (::targetFpsSpinner.isInitialized) targetFpsSpinner.setSelection(1) // 90 FPS
+                        if (::frameGenSpinner.isInitialized) frameGenSpinner.setSelection(2) // 45->90 SpaceWarp+BM
+                    } else {
+                        if (::targetFpsSpinner.isInitialized) targetFpsSpinner.setSelection(0) // Gated 60 FPS
+                        if (::frameGenSpinner.isInitialized) frameGenSpinner.setSelection(1) // 30->60 fallback
+                    }
+                }
+            }
+        } finally {
+            suppressUiControlCallbacks = false
+            suppressTierCascadeSync = false
+        }
+        refreshTierQuickButtons(targetTier)
+        refreshEfficiencyPresetUi()
+        nativeSetQualityTier(targetTier)
+        nativeSetGpuPowerMode(targetTier)
+        pushLiveUiConfig()
+        if (fromUser) {
+            persistPrefs()
+            if (::statusText.isInitialized) {
+                statusText.text = when {
+                    clamped == EFF_PRESET_BYPASS_TURBO && !isBypassActiveForTurbo() ->
+                        "旁路旗舰 90/120Hz 需开启 ZUI 旁路供电 (BYPASS_ACTIVE)，当前已安全门控 60Hz"
+                    gameRunning ->
+                        "已切换至 ${EFF_PRESET_TITLES[clamped]}（画质参数已实时应用，插帧切换将在重开游戏后生效）"
+                    else ->
+                        "已选择 ${EFF_PRESET_TITLES[clamped]}，点击「开始游戏」立即体验"
+                }
+            }
+        }
+    }
+
+    // Build the verified 7-factor Y700 efficiency-ablation env overrides for the active Launcher preset,
+    // strictly yielding to any explicit dxvk_env key supplied by automated QA / ablation harnesses.
+    private fun buildEfficiencyPresetEnvParts(activeTier: Int): List<String> {
+        // When an ablation/QA harness passes an explicit GTA4_EXP_ID (e.g. B0 baseline), never inject defaults.
+        if (hasEnvKey(launchDxvkEnvOverride, "GTA4_EXP_ID")) {
+            return emptyList()
+        }
+        val out = mutableListOf<String>()
+        val fgRaw = if (::frameGenSpinner.isInitialized) frameGenSpinner.selectedItemPosition.coerceIn(0, 3) else 0
+        val fgEff = if (shouldGateTurbo90Hz() && fgRaw >= 2) 1 else fgRaw
+        val outPct = if (::out3dScaleSpinner.isInitialized) {
+            OUT_3D_SCALE_VALUES[out3dScaleSpinner.selectedItemPosition.coerceIn(0, OUT_3D_SCALE_VALUES.lastIndex)]
+        } else 70
+        val effHz = resolveEffectiveTargetFps()
+        val isTurboHighHz = (activeTier == MODE_BYPASS_TURBO) && (effHz >= 90 || fgEff >= 2) && !shouldGateTurbo90Hz()
+
+        val expId = when {
+            isTurboHighHz && (fgEff == 3 || effHz >= 120) -> "MAIN_P3_TURBO_120"
+            isTurboHighHz -> "MAIN_P3_TURBO_90"
+            fgEff == 2 -> "MAIN_P2_ECO_FG_90"
+            fgEff == 1 -> "MAIN_P2_ECO_FG_60"
+            else -> "MAIN_P1_NATIVE60"
+        }
+        out.add("GTA4_EXP_ID=$expId")
+
+        // Core 6 non-redundant winning factors (E01/E02/E04/E08/E09 + compiled-in E10)
+        if (!hasEnvKey(launchDxvkEnvOverride, "GTA4_EXP_PRETRANSFORM")) {
+            out.add("GTA4_EXP_PRETRANSFORM=1")
+        }
+        if (!hasEnvKey(launchDxvkEnvOverride, "GTA4_EXP_STAGGER_MASK")) {
+            out.add("GTA4_EXP_STAGGER_MASK=7")
+        }
+        if (!hasEnvKey(launchDxvkEnvOverride, "GTA4_EXP_TILE_SHADING")) {
+            out.add("GTA4_EXP_TILE_SHADING=1")
+        }
+        if (!hasEnvKey(launchDxvkEnvOverride, "GTA4_EXP_DIRTY_UBO")) {
+            out.add("GTA4_EXP_DIRTY_UBO=1")
+        }
+        if (!hasEnvKey(launchDxvkEnvOverride, "GTA4_EXP_3D_OUT_SCALE")) {
+            out.add("GTA4_EXP_3D_OUT_SCALE=$outPct")
+        }
+        // E03 API36 headroom + seamless ARR: pruned at 60Hz (ABL.1/ABL.2), enabled ONLY for Turbo 90/120Hz
+        if (!hasEnvKey(launchDxvkEnvOverride, "GTA4_EXP_API36_HEADROOM")) {
+            out.add("GTA4_EXP_API36_HEADROOM=${if (isTurboHighHz) "1" else "0"}")
+        }
+        // Respect user's selected upscaler spinner (Preset ①/②/③ default to SGSR v2 temporal 50%->70%)
+        if (launchUpscalerOverride < 0 && ::upscalerSpinner.isInitialized &&
+            !hasEnvKey(launchDxvkEnvOverride, "GTA4_UPSCALER")
+        ) {
+            val upStr = when (upscalerSpinner.selectedItemPosition) {
+                0 -> "off"
+                1 -> "sgsr"
+                2 -> "fsr1"
+                else -> "sgsr2"
+            }
+            out.add("GTA4_UPSCALER=$upStr")
+        }
+        // Preset ③ 90Hz (56%->70%) / 120Hz (45%->70%) optimal input scale lock
+        if (isTurboHighHz && launchScalePresetOverride < 0 &&
+            !hasEnvKey(launchDxvkEnvOverride, "GTA4_3D_SCALE") &&
+            !hasEnvKey(launchDxvkEnvOverride, "GTA4_EXP_3D_IN_SCALE")
+        ) {
+            if (fgEff == 3 || effHz >= 120) {
+                out.add("GTA4_3D_SCALE=45")
+            } else if (::scalePresetSpinner.isInitialized && scalePresetSpinner.selectedItemPosition == 1) {
+                out.add("GTA4_3D_SCALE=56")
+            }
+        }
+        // E07 Adreno SpaceWarp + VK_QCOM_image_processing2 hardware block matching FG
+        if (!hasEnvKey(launchDxvkEnvOverride, "GTA4_EXP_FG_ENGINE")) {
+            out.add("GTA4_EXP_FG_ENGINE=${if (fgEff > 0) "spacewarp_qcom_bm" else "off"}")
+        }
+        if (!hasEnvKey(launchDxvkEnvOverride, "GTA4_EXP_FG_MODE")) {
+            val modeStr = when (fgEff) {
+                1 -> "30to60"
+                2 -> "45to90"
+                3 -> "60to120"
+                else -> "off"
+            }
+            out.add("GTA4_EXP_FG_MODE=$modeStr")
+        }
+        if (fgEff > 0 && !hasEnvKey(launchDxvkEnvOverride, "GTA4_EXP_FG_STAGE")) {
+            out.add("GTA4_EXP_FG_STAGE=pre_upscale")
+        }
+        return out
     }
 
     private fun refreshTierQuickButtons(activeTier: Int) {
@@ -4154,6 +4607,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         }
         val activeTier = currentOperatingMode()
         effectiveEnvParts.addAll(buildTierNativeEnvParts(activeTier))
+        effectiveEnvParts.addAll(buildEfficiencyPresetEnvParts(activeTier))
         if (!launchDxvkEnvOverride.contains("GTA4_BACKEND=", ignoreCase = true)) {
             effectiveEnvParts.add("GTA4_BACKEND=${if (useDxvk) "dxvk" else "vulkan"}")
         }
@@ -4875,6 +5329,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         launchPowerSopWarmupS = launchIntent.getIntExtra("power_sop_warmup_s", -1)
         launchPowerSopCaptureS = launchIntent.getIntExtra("power_sop_capture_s", -1)
 
+        if (launchIntent.hasExtra("eff_preset")) {
+            selectEfficiencyPreset(launchIntent.getIntExtra("eff_preset", EFF_PRESET_NATIVE_60), fromUser = false)
+        }
         val hasPresetExtra = launchIntent.hasExtra("preset")
         val hasPowerModeExtra = launchIntent.hasExtra("gpu_power_mode") || launchIntent.hasExtra("gpuPowerMode")
         if (hasPresetExtra) {
@@ -5062,6 +5519,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                 putInt("targetFpsIdx", targetFpsSpinner.selectedItemPosition)
                 putInt("scalePreset", scalePresetSpinner.selectedItemPosition)
                 putInt("upscaler", upscalerSpinner.selectedItemPosition)
+                putInt("efficiencyPreset", selectedEfficiencyPreset)
+                if (::frameGenSpinner.isInitialized) putInt("frameGenMode", frameGenSpinner.selectedItemPosition)
+                if (::out3dScaleSpinner.isInitialized) putInt("out3dScaleIdx", out3dScaleSpinner.selectedItemPosition)
                 putInt("aaMode", aaSpinner.selectedItemPosition)
                 putInt("shadowFilter", shadowSpinner.selectedItemPosition)
                 putInt("uiScale", uiScaleSpinner.selectedItemPosition)
@@ -5215,6 +5675,44 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
                         .commit()
                 }
             }
+            if (!p.getBoolean("migrated_y700_eff_presets_v1", false)) {
+                selectedEfficiencyPreset = EFF_PRESET_NATIVE_60
+                presetSpinner.setSelection(MODE_ECO_BATTERY)
+                gpuPowerSpinner.setSelection(MODE_ECO_BATTERY)
+                scalePresetSpinner.setSelection(0)
+                upscalerSpinner.setSelection(3) // SGSR v2 50%->70% winner
+                targetFpsSpinner.setSelection(0) // 60 Hz
+                if (::shadowSpinner.isInitialized) shadowSpinner.setSelection(1) // 标准 PCF（推荐）
+                if (::frameGenSpinner.isInitialized) frameGenSpinner.setSelection(0)
+                if (::out3dScaleSpinner.isInitialized) out3dScaleSpinner.setSelection(1) // 70%
+                lastSelectedPresetTier = MODE_ECO_BATTERY
+                refreshTierQuickButtons(MODE_ECO_BATTERY)
+                if (userdataProfile == UserDataVault.PROFILE_PLAYER) {
+                    p.edit()
+                        .putInt("efficiencyPreset", EFF_PRESET_NATIVE_60)
+                        .putInt("preset", MODE_ECO_BATTERY)
+                        .putInt("gpuPowerMode", MODE_ECO_BATTERY)
+                        .putInt("scalePreset", 0)
+                        .putInt("upscaler", 3)
+                        .putInt("targetFpsIdx", 0)
+                        .putInt("shadowFilter", 1)
+                        .putInt("frameGenMode", 0)
+                        .putInt("out3dScaleIdx", 1)
+                        .putBoolean("migrated_y700_eff_presets_v1", true)
+                        .commit()
+                }
+            } else {
+                selectedEfficiencyPreset = p.getInt("efficiencyPreset", EFF_PRESET_NATIVE_60).coerceIn(0, 2)
+                if (::frameGenSpinner.isInitialized) {
+                    val savedFg = p.getInt("frameGenMode", 0).coerceIn(0, FRAME_GEN_LABELS.lastIndex)
+                    val gatedFg = if (shouldGateTurbo90Hz() && savedFg >= 2) 1 else savedFg
+                    frameGenSpinner.setSelection(gatedFg)
+                }
+                if (::out3dScaleSpinner.isInitialized) {
+                    out3dScaleSpinner.setSelection(p.getInt("out3dScaleIdx", 1).coerceIn(0, OUT_3D_SCALE_LABELS.lastIndex))
+                }
+            }
+            refreshEfficiencyPresetUi()
         } finally {
             suppressTierCascadeSync = false
             suppressUiControlCallbacks = false
