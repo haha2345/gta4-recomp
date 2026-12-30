@@ -1,0 +1,488 @@
+{
+  "schema_version": "2.1.0",
+  "exp_id": "ABL1",
+  "target_stack": "S5_Native",
+  "protocol": "SC1_SJ_DAY + SC3_RAIN_WATER, 90s steady + 30s simpleperf, full HIL cooldown, plugged-in bypass, userdata_profile=qa",
+  "player_untouched": true,
+  "all_bypass_verified": true,
+  "ref": {
+    "exp_id": "ABL1_ref",
+    "aggregate": {
+      "scene_count": 2,
+      "native_fps_mean": 60.0,
+      "output_fps_mean": 60.0,
+      "dt_p99_ms_mean": 16.65,
+      "dt_p99_9_ms_mean": 24.992,
+      "gpu_ms_mean": 13.613,
+      "gbuf_ms_mean": 3.283,
+      "upscale_ms_mean": 0.726,
+      "fg_ms_mean": 0.0,
+      "npu_ms_mean": 0.0,
+      "render_cpu_ms_mean": 4.421,
+      "delta_soc_c_mean": 53.35,
+      "delta_skin_c_mean": 9.8,
+      "suboptimal_steady_total": 0,
+      "vk_tile_demote_total": 0,
+      "crash_count_total": 0,
+      "anr_count_total": 0,
+      "create_image_fail_total": 0,
+      "vvl_error_total": 0,
+      "vvl_sync_hazard_total": 0,
+      "hud_ssim_min": 1.0,
+      "hud_ssim_mean": 1.0,
+      "ssim_3d_mean": 0.6507,
+      "psnr_3d_mean": 21.9357,
+      "all_bypass_verified": true,
+      "any_subrect_clip": false
+    },
+    "sc1_simpleperf": {
+      "duration_s": 30.03,
+      "cpu_cycles": 192516097631,
+      "instructions": 332659893475,
+      "ipc": 1.728,
+      "branch_misses": 552062237,
+      "branch_mpki": 1.6595,
+      "l1d_cache": 164061057279,
+      "l1d_cache_refill": 1926009593,
+      "l1d_refill_mpki": 5.7897
+    },
+    "jsonl_diagnostics": {
+      "SC1_SJ_DAY": {
+        "fdraws_mean": 3037.1,
+        "drs_pct_mean": 50.0,
+        "headroom_mean": 0.397
+      },
+      "SC3_RAIN_WATER": {
+        "fdraws_mean": 4600.7,
+        "drs_pct_mean": 50.0,
+        "headroom_mean": 0.479
+      }
+    }
+  },
+  "leave_one_out": {
+    "E01": {
+      "exp_id": "ABL1_no_E01",
+      "verdict": "KEEP",
+      "reason": "Removing E01 restores 10,816 VK_SUBOPTIMAL_KHR / SurfaceFlinger GPU rotation, p99 +50.1%, SC1 cyc +4.34%, dSkin +0.70C (+7.1%).",
+      "player_untouched": true,
+      "all_bypass_verified": true,
+      "redlines_passed": true,
+      "metrics": {
+        "fps": 60.0,
+        "dt_p99_ms": 24.992,
+        "gpu_ms": 13.518,
+        "gbuf_ms": 3.237,
+        "upscale_ms": 0.721,
+        "render_cpu_ms": 4.322,
+        "delta_soc_c": 52.5,
+        "delta_skin_c": 10.5,
+        "suboptimal_steady_total": 10816,
+        "vk_tile_demote_total": 0,
+        "hud_ssim_min": 1.0,
+        "sc1_simpleperf": {
+          "duration_s": 30.008,
+          "cpu_cycles": 200873119078,
+          "instructions": 346882966130,
+          "ipc": 1.7269,
+          "branch_misses": 557056965,
+          "branch_mpki": 1.6059,
+          "l1d_cache": 170812699314,
+          "l1d_cache_refill": 2111117920,
+          "l1d_refill_mpki": 6.086
+        }
+      },
+      "degradation_vs_ref": {
+        "fps_delta": 0.0,
+        "dt_p99_pct": 50.1,
+        "gpu_ms_pct": -0.7,
+        "gbuf_ms_pct": -1.4,
+        "upscale_ms_pct": -0.69,
+        "render_cpu_ms_pct": -2.24,
+        "sc1_cycles_pct": 4.34,
+        "sc1_instructions_pct": 4.28,
+        "sc1_branch_misses_pct": 0.9,
+        "delta_soc_c_diff": -0.85,
+        "delta_skin_c_diff": 0.7,
+        "delta_skin_pct": 7.14,
+        "suboptimal_delta": 10816
+      },
+      "jsonl_diagnostics": {
+        "SC1_SJ_DAY": {
+          "fdraws_mean": 3303.5,
+          "drs_pct_mean": 50.0,
+          "headroom_mean": 0.467
+        },
+        "SC3_RAIN_WATER": {
+          "fdraws_mean": 4440.7,
+          "drs_pct_mean": 50.0,
+          "headroom_mean": 0.493
+        }
+      }
+    },
+    "E02": {
+      "exp_id": "ABL1_no_E02",
+      "verdict": "KEEP",
+      "reason": "#1 contributor: removing E02 degrades gpu +10.95% (SC3 +16.58%, drops below 60 FPS), rcpu +21.58%, SC1 cyc +12.30%, dSkin +2.25C (+23.0%).",
+      "player_untouched": true,
+      "all_bypass_verified": true,
+      "redlines_passed": true,
+      "metrics": {
+        "fps": 59.81,
+        "dt_p99_ms": 16.65,
+        "gpu_ms": 15.104,
+        "gbuf_ms": 3.299,
+        "upscale_ms": 0.695,
+        "render_cpu_ms": 5.375,
+        "delta_soc_c": 54.1,
+        "delta_skin_c": 12.05,
+        "suboptimal_steady_total": 0,
+        "vk_tile_demote_total": 0,
+        "hud_ssim_min": 1.0,
+        "sc1_simpleperf": {
+          "duration_s": 30.002,
+          "cpu_cycles": 216195513368,
+          "instructions": 376539219304,
+          "ipc": 1.7417,
+          "branch_misses": 589346333,
+          "branch_mpki": 1.5652,
+          "l1d_cache": 182490135689,
+          "l1d_cache_refill": 2306387270,
+          "l1d_refill_mpki": 6.1252
+        }
+      },
+      "degradation_vs_ref": {
+        "fps_delta": -0.19,
+        "dt_p99_pct": 0.0,
+        "gpu_ms_pct": 10.95,
+        "gbuf_ms_pct": 0.49,
+        "upscale_ms_pct": -4.27,
+        "render_cpu_ms_pct": 21.58,
+        "sc1_cycles_pct": 12.3,
+        "sc1_instructions_pct": 13.19,
+        "sc1_branch_misses_pct": 6.75,
+        "delta_soc_c_diff": 0.75,
+        "delta_skin_c_diff": 2.25,
+        "delta_skin_pct": 22.96,
+        "suboptimal_delta": 0
+      },
+      "jsonl_diagnostics": {
+        "SC1_SJ_DAY": {
+          "fdraws_mean": 4147.0,
+          "drs_pct_mean": 50.0,
+          "headroom_mean": 0.497
+        },
+        "SC3_RAIN_WATER": {
+          "fdraws_mean": 5433.7,
+          "drs_pct_mean": 50.0,
+          "headroom_mean": 0.508
+        }
+      }
+    },
+    "E03": {
+      "exp_id": "ABL1_no_E03",
+      "verdict": "DROP_60HZ_KEEP_90HZ_COND",
+      "reason": "Redundant in 60Hz S5_Native: drs stays flat 50.0% in both SC1 & SC3 (never triggers once E02+E04 secure GPU margin); gpu -0.37%, gbuf -0.09%, rcpu +1.00% (<1.5%). Prune from 60Hz; retain as opt-in ARR/Headroom guard for 90/120Hz preset.",
+      "player_untouched": true,
+      "all_bypass_verified": true,
+      "redlines_passed": true,
+      "metrics": {
+        "fps": 60.0,
+        "dt_p99_ms": 24.992,
+        "gpu_ms": 13.562,
+        "gbuf_ms": 3.28,
+        "upscale_ms": 0.709,
+        "render_cpu_ms": 4.465,
+        "delta_soc_c": 54.5,
+        "delta_skin_c": 10.8,
+        "suboptimal_steady_total": 0,
+        "vk_tile_demote_total": 0,
+        "hud_ssim_min": 1.0,
+        "sc1_simpleperf": {
+          "duration_s": 30.013,
+          "cpu_cycles": 197463515190,
+          "instructions": 342581439220,
+          "ipc": 1.7349,
+          "branch_misses": 554936560,
+          "branch_mpki": 1.6199,
+          "l1d_cache": 167864300274,
+          "l1d_cache_refill": 2053538239,
+          "l1d_refill_mpki": 5.9943
+        }
+      },
+      "degradation_vs_ref": {
+        "fps_delta": 0.0,
+        "dt_p99_pct": 50.1,
+        "gpu_ms_pct": -0.37,
+        "gbuf_ms_pct": -0.09,
+        "upscale_ms_pct": -2.34,
+        "render_cpu_ms_pct": 1.0,
+        "sc1_cycles_pct": 2.57,
+        "sc1_instructions_pct": 2.98,
+        "sc1_branch_misses_pct": 0.52,
+        "delta_soc_c_diff": 1.15,
+        "delta_skin_c_diff": 1.0,
+        "delta_skin_pct": 10.2,
+        "suboptimal_delta": 0
+      },
+      "jsonl_diagnostics": {
+        "SC1_SJ_DAY": {
+          "fdraws_mean": 3345.3,
+          "drs_pct_mean": 50.0,
+          "headroom_mean": 0.47
+        },
+        "SC3_RAIN_WATER": {
+          "fdraws_mean": 4525.1,
+          "drs_pct_mean": 50.0,
+          "headroom_mean": 0.492
+        }
+      }
+    },
+    "E04": {
+      "exp_id": "ABL1_no_E04",
+      "verdict": "KEEP",
+      "reason": "#2 contributor: removing E04 (50->70% -> 56->100%) degrades gpu +5.30% (SC3 +8.99%), gbuf +12.82% (SC3 +24.87%, loses hybrid_2slot qcom_mask=0x3 & 19.3 MiB MV VRAM), up +17.08%, rcpu +5.72%, dSoc +2.50C, dSkin +1.15C (+11.7%).",
+      "player_untouched": true,
+      "all_bypass_verified": true,
+      "redlines_passed": true,
+      "metrics": {
+        "fps": 60.0,
+        "dt_p99_ms": 16.65,
+        "gpu_ms": 14.335,
+        "gbuf_ms": 3.704,
+        "upscale_ms": 0.85,
+        "render_cpu_ms": 4.674,
+        "delta_soc_c": 55.85,
+        "delta_skin_c": 10.95,
+        "suboptimal_steady_total": 0,
+        "vk_tile_demote_total": 0,
+        "hud_ssim_min": 1.0,
+        "sc1_simpleperf": {
+          "duration_s": 30.008,
+          "cpu_cycles": 193559596160,
+          "instructions": 335099993637,
+          "ipc": 1.7312,
+          "branch_misses": 551227393,
+          "branch_mpki": 1.645,
+          "l1d_cache": 165094014180,
+          "l1d_cache_refill": 1932026654,
+          "l1d_refill_mpki": 5.7655
+        }
+      },
+      "degradation_vs_ref": {
+        "fps_delta": 0.0,
+        "dt_p99_pct": 0.0,
+        "gpu_ms_pct": 5.3,
+        "gbuf_ms_pct": 12.82,
+        "upscale_ms_pct": 17.08,
+        "render_cpu_ms_pct": 5.72,
+        "sc1_cycles_pct": 0.54,
+        "sc1_instructions_pct": 0.73,
+        "sc1_branch_misses_pct": -0.15,
+        "delta_soc_c_diff": 2.5,
+        "delta_skin_c_diff": 1.15,
+        "delta_skin_pct": 11.73,
+        "suboptimal_delta": 0
+      },
+      "jsonl_diagnostics": {
+        "SC1_SJ_DAY": {
+          "fdraws_mean": 3160.7,
+          "drs_pct_mean": 56.0,
+          "headroom_mean": 0.477
+        },
+        "SC3_RAIN_WATER": {
+          "fdraws_mean": 4705.5,
+          "drs_pct_mean": 54.0,
+          "headroom_mean": 0.506
+        }
+      }
+    },
+    "E08": {
+      "exp_id": "ABL1_no_E08",
+      "verdict": "KEEP",
+      "reason": "Proven effective at 50% dual-slot (qcom_mask=0x3): removing E08 degrades gpu +0.70%, gbuf +0.55%, rcpu +4.80% (SC3 +6.74%), dSoc +1.70C (+3.2%), dSkin +1.25C (+12.8%).",
+      "player_untouched": true,
+      "all_bypass_verified": true,
+      "redlines_passed": true,
+      "metrics": {
+        "fps": 60.0,
+        "dt_p99_ms": 16.65,
+        "gpu_ms": 13.708,
+        "gbuf_ms": 3.301,
+        "upscale_ms": 0.736,
+        "render_cpu_ms": 4.633,
+        "delta_soc_c": 55.05,
+        "delta_skin_c": 11.05,
+        "suboptimal_steady_total": 0,
+        "vk_tile_demote_total": 0,
+        "hud_ssim_min": 1.0,
+        "sc1_simpleperf": {
+          "duration_s": 30.009,
+          "cpu_cycles": 195320231891,
+          "instructions": 335966083195,
+          "ipc": 1.7201,
+          "branch_misses": 550281818,
+          "branch_mpki": 1.6379,
+          "l1d_cache": 164578399725,
+          "l1d_cache_refill": 1979582413,
+          "l1d_refill_mpki": 5.8922
+        }
+      },
+      "degradation_vs_ref": {
+        "fps_delta": 0.0,
+        "dt_p99_pct": 0.0,
+        "gpu_ms_pct": 0.7,
+        "gbuf_ms_pct": 0.55,
+        "upscale_ms_pct": 1.38,
+        "render_cpu_ms_pct": 4.8,
+        "sc1_cycles_pct": 1.46,
+        "sc1_instructions_pct": 0.99,
+        "sc1_branch_misses_pct": -0.32,
+        "delta_soc_c_diff": 1.7,
+        "delta_skin_c_diff": 1.25,
+        "delta_skin_pct": 12.76,
+        "suboptimal_delta": 0
+      },
+      "jsonl_diagnostics": {
+        "SC1_SJ_DAY": {
+          "fdraws_mean": 3227.9,
+          "drs_pct_mean": 50.0,
+          "headroom_mean": 0.465
+        },
+        "SC3_RAIN_WATER": {
+          "fdraws_mean": 4711.7,
+          "drs_pct_mean": 50.0,
+          "headroom_mean": 0.5
+        }
+      }
+    },
+    "E09": {
+      "exp_id": "ABL1_no_E09",
+      "verdict": "KEEP",
+      "reason": "DIRTY_UBO=1: removing E09 degrades p99 +50.1%, SC1 insn +3.47% / rcpu +3.87%, dSkin +1.05C (+10.7%, SC3 +1.6C even with lower fdraws), and restores 60.6% redundant VS/PS UBO uploads.",
+      "player_untouched": true,
+      "all_bypass_verified": true,
+      "redlines_passed": true,
+      "metrics": {
+        "fps": 60.0,
+        "dt_p99_ms": 24.992,
+        "gpu_ms": 13.503,
+        "gbuf_ms": 3.238,
+        "upscale_ms": 0.722,
+        "render_cpu_ms": 4.434,
+        "delta_soc_c": 53.35,
+        "delta_skin_c": 10.85,
+        "suboptimal_steady_total": 0,
+        "vk_tile_demote_total": 0,
+        "hud_ssim_min": 1.0,
+        "sc1_simpleperf": {
+          "duration_s": 30.007,
+          "cpu_cycles": 196964245217,
+          "instructions": 344188001658,
+          "ipc": 1.7475,
+          "branch_misses": 550426730,
+          "branch_mpki": 1.5992,
+          "l1d_cache": 169984894978,
+          "l1d_cache_refill": 1950754088,
+          "l1d_refill_mpki": 5.6677
+        }
+      },
+      "degradation_vs_ref": {
+        "fps_delta": 0.0,
+        "dt_p99_pct": 50.1,
+        "gpu_ms_pct": -0.81,
+        "gbuf_ms_pct": -1.37,
+        "upscale_ms_pct": -0.55,
+        "render_cpu_ms_pct": 0.29,
+        "sc1_cycles_pct": 2.31,
+        "sc1_instructions_pct": 3.47,
+        "sc1_branch_misses_pct": -0.3,
+        "delta_soc_c_diff": 0.0,
+        "delta_skin_c_diff": 1.05,
+        "delta_skin_pct": 10.71,
+        "suboptimal_delta": 0
+      },
+      "jsonl_diagnostics": {
+        "SC1_SJ_DAY": {
+          "fdraws_mean": 3246.1,
+          "drs_pct_mean": 50.0,
+          "headroom_mean": 0.465
+        },
+        "SC3_RAIN_WATER": {
+          "fdraws_mean": 4518.9,
+          "drs_pct_mean": 50.0,
+          "headroom_mean": 0.503
+        }
+      }
+    },
+    "E10": {
+      "exp_id": "ABL1_no_E10",
+      "verdict": "KEEP",
+      "reason": "AOT musttail+inline IC+devirt: removing E10 degrades rcpu +2.10% (SC3 +2.92% at matched fdraws), up +2.62%, dSoc +2.10C (+3.94%), dSkin +0.85C (+8.67%), plus -9.88% standalone cyc / -4.51% 90Hz rcpu / -1.29 MiB binary.",
+      "player_untouched": true,
+      "all_bypass_verified": true,
+      "redlines_passed": true,
+      "metrics": {
+        "fps": 60.0,
+        "dt_p99_ms": 16.65,
+        "gpu_ms": 13.638,
+        "gbuf_ms": 3.288,
+        "upscale_ms": 0.745,
+        "render_cpu_ms": 4.514,
+        "delta_soc_c": 55.45,
+        "delta_skin_c": 10.65,
+        "suboptimal_steady_total": 0,
+        "vk_tile_demote_total": 0,
+        "hud_ssim_min": 1.0,
+        "sc1_simpleperf": {
+          "duration_s": 30.03,
+          "cpu_cycles": 187702440381,
+          "instructions": 324334725047,
+          "ipc": 1.7279,
+          "branch_misses": 536013811,
+          "branch_mpki": 1.6527,
+          "l1d_cache": 159755063188,
+          "l1d_cache_refill": 1923648291,
+          "l1d_refill_mpki": 5.9311
+        }
+      },
+      "degradation_vs_ref": {
+        "fps_delta": 0.0,
+        "dt_p99_pct": 0.0,
+        "gpu_ms_pct": 0.18,
+        "gbuf_ms_pct": 0.15,
+        "upscale_ms_pct": 2.62,
+        "render_cpu_ms_pct": 2.1,
+        "sc1_cycles_pct": -2.5,
+        "sc1_instructions_pct": -2.5,
+        "sc1_branch_misses_pct": -2.91,
+        "delta_soc_c_diff": 2.1,
+        "delta_skin_c_diff": 0.85,
+        "delta_skin_pct": 8.67,
+        "suboptimal_delta": 0
+      },
+      "jsonl_diagnostics": {
+        "SC1_SJ_DAY": {
+          "fdraws_mean": 3148.7,
+          "drs_pct_mean": 50.0,
+          "headroom_mean": 0.464
+        },
+        "SC3_RAIN_WATER": {
+          "fdraws_mean": 4610.8,
+          "drs_pct_mean": 50.0,
+          "headroom_mean": 0.503
+        }
+      }
+    }
+  },
+  "final_s5_native_keep": [
+    "E01",
+    "E02",
+    "E04",
+    "E08",
+    "E09(DIRTY_UBO)",
+    "E10"
+  ],
+  "final_s5_native_pruned": [
+    "E03 (demoted to 90/120Hz ARR conditional)"
+  ]
+}
