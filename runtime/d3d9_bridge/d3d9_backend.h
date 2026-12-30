@@ -28,7 +28,7 @@ typedef enum {
     GTA4_UPSCALER_SGSR    = 1,
     GTA4_UPSCALER_RCAS    = 2,
     GTA4_UPSCALER_FSR1    = 2,
-    GTA4_UPSCALER_SGSR2   = 3
+    GTA4_UPSCALER_SGSR2   = 3  /* sgsr2 / sgsr2_custom (2-pass frag temporal + 70% decoupled 3D) */
 } gta4_d3d9_upscaler_mode_t;
 
 typedef enum {
@@ -291,6 +291,8 @@ void                      gta4_d3d9_set_drs_tier(int tier);
 int                       gta4_d3d9_get_drs_tier(void);
 void                      gta4_d3d9_set_thermal_stage(int stage);
 int                       gta4_d3d9_get_thermal_stage(void);
+void                      gta4_d3d9_set_headroom_drs_bias(int bias_pct);
+int                       gta4_d3d9_get_headroom_drs_bias(void);
 uint32_t                  gta4_d3d9_get_drs_pct(void);
 void                      gta4_d3d9_set_render_phase(int phase);
 void                      gta4_d3d9_set_guest_camera(const float view16[16],

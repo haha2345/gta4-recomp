@@ -19,7 +19,7 @@ NM_BIN="${GTA4_ANDROID_NM:-$NDK_TOOLCHAIN_BIN/llvm-nm}"
 READELF_BIN="${GTA4_ANDROID_READELF:-$NDK_TOOLCHAIN_BIN/llvm-readelf}"
 OBJDUMP_BIN="${GTA4_ANDROID_OBJDUMP:-$NDK_TOOLCHAIN_BIN/llvm-objdump}"
 
-CHUNKS_DIR="$REPO_ROOT/generated/chunks"
+CHUNKS_DIR="${GTA4_CHUNKS_DIR:-$REPO_ROOT/generated/chunks}"
 BUILD_DIR="$REPO_ROOT/build/android_arm64"
 WORK_ROOT="${GTA4_ANDROID_WORK:-/tmp/gta4_lifted_arm64_objs}"
 OBJ_DIR="$WORK_ROOT/obj"
@@ -37,7 +37,44 @@ case "$IC_SLOTS" in
         exit 1
         ;;
 esac
-IC_FLAGS="-DGTA4_CPU_IC_SIZE=${IC_SLOTS}u -DGTA4_REQUIRE_IC_ABI_SENTINEL=1"
+AOT_MUSTTAIL="${GTA4_EXP_AOT_MUSTTAIL:-1}"
+AOT_DEVIRT_TOPK="${GTA4_EXP_AOT_DEVIRT_TOPK:-1}"
+IC_FLAGS="-DGTA4_CPU_IC_SIZE=${IC_SLOTS}u -DGTA4_REQUIRE_IC_ABI_SENTINEL=1 -DGTA4_EXP_AOT_MUSTTAIL=${AOT_MUSTTAIL} -DGTA4_EXP_AOT_DEVIRT_TOPK=${AOT_DEVIRT_TOPK}"
+
+# When E10 AOT musttail + Top-K devirt is enabled and caller did not supply a custom GTA4_CHUNKS_DIR,
+# stage an isolated copy of generated/chunks with optimize_chunks_p0.py --e10-aot-hints applied
+# (preserving pristine generated/chunks/ while delivering full E10 AOT codegen on every mainline build).
+E10_HINTS_JSON="${GTA4_E10_HINTS_JSON:-$REPO_ROOT/docs/experiments/evidence/e10_pgo_topk_hints.json}"
+if [[ -z "${GTA4_CHUNKS_DIR:-}" && "$AOT_MUSTTAIL" != "0" && -f "$E10_HINTS_JSON" && -d "$REPO_ROOT/generated/chunks" ]]; then
+    E10_STAGE_DIR="${GTA4_E10_CHUNKS_STAGE:-$WORK_ROOT/e10_chunks}"
+    E10_STAGE_STAMP="$E10_STAGE_DIR/.e10_stage.stamp"
+    E10_HINTS_SHA="$(shasum -a 256 "$E10_HINTS_JSON" | awk '{print $1}')"
+    E10_OPT_SHA="$(shasum -a 256 "$REPO_ROOT/tools/lift/optimize_chunks_p0.py" | awk '{print $1}')"
+    E10_WANT_STAMP="HINTS=${E10_HINTS_SHA}|OPT=${E10_OPT_SHA}"
+    E10_NEED_STAGE=0
+    if [[ ! -f "$E10_STAGE_STAMP" || "$(cat "$E10_STAGE_STAMP")" != "$E10_WANT_STAMP" ]]; then
+        E10_NEED_STAGE=1
+    elif [[ ! -f "$E10_STAGE_DIR/gta4_chunk_000.c" || ! -f "$E10_STAGE_DIR/gta4_lifted_table.c" ]]; then
+        E10_NEED_STAGE=1
+    elif [[ -n "$(find "$REPO_ROOT/generated/chunks" -maxdepth 1 \( -name 'gta4_*.c' -o -name '*.h' \) -newer "$E10_STAGE_STAMP" -print -quit 2>/dev/null)" ]]; then
+        E10_NEED_STAGE=1
+    fi
+    if [[ "$E10_NEED_STAGE" -eq 1 ]]; then
+        echo "[INFO] Staging E10 AOT chunks (musttail + PGO Top-50 devirt) into $E10_STAGE_DIR..."
+        rm -rf "$E10_STAGE_DIR"
+        mkdir -p "$E10_STAGE_DIR"
+        cp -f "$REPO_ROOT/generated/chunks"/gta4_*.c "$E10_STAGE_DIR/"
+        if ls "$REPO_ROOT/generated/chunks"/*.h >/dev/null 2>&1; then
+            cp -f "$REPO_ROOT/generated/chunks"/*.h "$E10_STAGE_DIR/"
+        fi
+        python3 "$REPO_ROOT/tools/lift/optimize_chunks_p0.py" \
+            --apply --verify \
+            --chunks-dir "$E10_STAGE_DIR" \
+            --e10-aot-hints "$E10_HINTS_JSON"
+        printf '%s\n' "$E10_WANT_STAMP" > "$E10_STAGE_STAMP"
+    fi
+    CHUNKS_DIR="$E10_STAGE_DIR"
+fi
 
 if [[ -n "${GTA4_ARCH_FLAGS:-}" ]]; then
     ARCH_FLAGS="$GTA4_ARCH_FLAGS"
@@ -95,7 +132,11 @@ case "$PGO_MODE" in
             echo "[ERR] GTA4_PGO_MODE=use requires valid GTA4_PGO_PROFDATA (got: '$PGO_PROFDATA')" >&2
             exit 1
         fi
-        PGO_FLAGS="-fprofile-use=$PGO_PROFDATA -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled -mllvm -enable-ext-tsp-block-placement=1 -mllvm -hot-cold-split=true -mllvm -icp-max-prom=4"
+        PGO_HCS_FLAG=""
+        if [[ "$AOT_MUSTTAIL" == "0" ]]; then
+            PGO_HCS_FLAG=" -mllvm -hot-cold-split=true"
+        fi
+        PGO_FLAGS="-fprofile-use=$PGO_PROFDATA -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled -mllvm -enable-ext-tsp-block-placement=1${PGO_HCS_FLAG} -mllvm -icp-max-prom=4"
         ;;
     *)
         echo "[ERR] Invalid GTA4_PGO_MODE='$PGO_MODE_RAW' (expected off, gen, or use)" >&2

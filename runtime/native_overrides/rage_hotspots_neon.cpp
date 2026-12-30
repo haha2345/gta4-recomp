@@ -41,6 +41,9 @@
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
 
 #pragma STDC FP_CONTRACT OFF
 
@@ -144,6 +147,50 @@ extern "C" void L_01706C10_orig(CPU *c);
 #pragma weak L_01707130_orig
 extern "C" void L_01707130_orig(CPU *c);
 
+/* Lifted callees for E02 staggered Cascade Shadow Build (L_012B8AC0) */
+#pragma weak L_00DC0790
+extern "C" void L_00DC0790(CPU *c);
+#pragma weak L_00DC09D0
+extern "C" void L_00DC09D0(CPU *c);
+#pragma weak L_00DC0BD0
+extern "C" void L_00DC0BD0(CPU *c);
+#pragma weak L_00DC17E0
+extern "C" void L_00DC17E0(CPU *c);
+#pragma weak L_00DC19B0
+extern "C" void L_00DC19B0(CPU *c);
+#pragma weak L_00E29E30
+extern "C" void L_00E29E30(CPU *c);
+#pragma weak L_00F7ECB0
+extern "C" void L_00F7ECB0(CPU *c);
+#pragma weak L_0126BBD0
+extern "C" void L_0126BBD0(CPU *c);
+#pragma weak L_0126BE70
+extern "C" void L_0126BE70(CPU *c);
+#pragma weak L_0126BEC0
+extern "C" void L_0126BEC0(CPU *c);
+#pragma weak L_0126BF20
+extern "C" void L_0126BF20(CPU *c);
+#pragma weak L_0126C0D0
+extern "C" void L_0126C0D0(CPU *c);
+#pragma weak L_0126C2C0
+extern "C" void L_0126C2C0(CPU *c);
+#pragma weak L_0126C3A0
+extern "C" void L_0126C3A0(CPU *c);
+#pragma weak L_012B81A0
+extern "C" void L_012B81A0(CPU *c);
+#pragma weak L_012B8240
+extern "C" void L_012B8240(CPU *c);
+#pragma weak L_012B82F0
+extern "C" void L_012B82F0(CPU *c);
+#pragma weak L_012B84D0
+extern "C" void L_012B84D0(CPU *c);
+#pragma weak L_012B8A90
+extern "C" void L_012B8A90(CPU *c);
+#pragma weak L_012BCE10
+extern "C" void L_012BCE10(CPU *c);
+#pragma weak L_014AE480
+extern "C" void L_014AE480(CPU *c);
+
 /* Milestone 2 PC Cursor Suppression hooks */
 #pragma weak L_00F3DB20_orig
 extern "C" void L_00F3DB20_orig(CPU *c);
@@ -200,6 +247,7 @@ namespace {
 /* Bit 0: GTA4_NO_NEON_CULL, Bit 1: GTA4_NO_NEON_ALL */
 static std::atomic<int> g_neon_env_state{-1};
 static std::atomic<int> g_clip_capture_env{-1};
+static std::atomic<int> g_exp_stagger_mask{-1};
 
 static int neon_env_truthy(const char *name) {
     const char *v = std::getenv(name);
@@ -215,6 +263,23 @@ extern "C" void gta4_rage_hotspots_neon_refresh_env(void) {
     if (neon_env_truthy("GTA4_NO_NEON_ALL"))  state |= 2;
     g_neon_env_state.store(state, std::memory_order_relaxed);
     g_clip_capture_env.store(-1, std::memory_order_release);
+    int smask = 0;
+    if (const char *sv = std::getenv("GTA4_EXP_STAGGER_MASK")) {
+        if (sv[0]) {
+            int parsed = std::atoi(sv);
+            if (parsed > 0) smask = parsed & 7;
+        }
+    }
+    g_exp_stagger_mask.store(smask, std::memory_order_release);
+}
+
+extern "C" int gta4_exp_get_stagger_mask(void) {
+    int m = g_exp_stagger_mask.load(std::memory_order_acquire);
+    if (__builtin_expect(m < 0, 0)) {
+        gta4_rage_hotspots_neon_refresh_env();
+        m = g_exp_stagger_mask.load(std::memory_order_acquire);
+    }
+    return (m > 0) ? (m & 7) : 0;
 }
 
 namespace {
@@ -3037,6 +3102,535 @@ namespace {
 
 static std::atomic<int> g_m1_render_phase{0};
 
+/* ---- E02 RAGE Staggered Rendering State (Update/Build thread) ---- */
+static bool     g_e02_cam_valid = false;
+static uint32_t g_e02_cam_last_fc = 0u;
+static float    g_e02_cam_pos[3] = {0.0f, 0.0f, 0.0f};
+static float    g_e02_cam_view[16] = {};
+static float    g_e02_cam_fov = 0.0f;
+static std::atomic<uint32_t> g_e02_cut_until_fc{0u};
+static std::atomic<uint32_t> g_e02_fast_turn_fc{0xFFFFFFFFu};
+
+static uint32_t g_e02_refl_runs = 0u;
+static uint32_t g_e02_refl_skips = 0u;
+static uint32_t g_e02_water_runs = 0u;
+static uint32_t g_e02_water_skips = 0u;
+static uint32_t g_e02_csm_full_runs = 0u;
+static uint32_t g_e02_csm_skip2 = 0u;
+static uint32_t g_e02_csm_skip3 = 0u;
+static uint32_t g_e02_csm_fallbacks = 0u;
+static uint32_t g_e02_csm_warmup = 0u;
+static uint32_t g_e02_last_log_fc = 0u;
+static gta4_exp_csm_prev_cascade_t g_e02_csm_prev[4]{};
+
+static inline uint32_t e02_read_frame_counter(void) {
+    uint32_t fc = 0u;
+    if (gta4_safe_rd32(0x01B03604u, &fc) && fc != 0u) {
+        return fc;
+    }
+    static std::atomic<uint32_t> s_fallback_fc{1u};
+    return s_fallback_fc.load(std::memory_order_relaxed);
+}
+
+static inline void e02_refresh_main_camera_from_vp(uint32_t fc) {
+    if (g_e02_cam_valid && fc == g_e02_cam_last_fc) {
+        return;
+    }
+    constexpr uint32_t kMainSceneVpVa = 0x01B32500u;
+    if (!g_gta4_mem_base || !gta4_va_readable(kMainSceneVpVa, 0x2F4u)) {
+        return;
+    }
+    float cam_pos3[3], view16[16], fov_raw = 0.0f;
+    std::memcpy(cam_pos3, GTA4_PTR(kMainSceneVpVa + GTA4_GRC_VP_OFF_CAM_POS), sizeof(cam_pos3));
+    std::memcpy(view16,   GTA4_PTR(kMainSceneVpVa + GTA4_GRC_VP_OFF_VIEW_MAT), sizeof(view16));
+    std::memcpy(&fov_raw, GTA4_PTR(kMainSceneVpVa + GTA4_GRC_VP_OFF_FOV), sizeof(fov_raw));
+    if (!std::isfinite(fov_raw) || fov_raw <= 0.01f) {
+        return;
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (!std::isfinite(cam_pos3[i])) return;
+    }
+    for (int i = 0; i < 16; ++i) {
+        if (!std::isfinite(view16[i])) return;
+    }
+    const float r0_sq = view16[0] * view16[0] + view16[1] * view16[1] + view16[2] * view16[2];
+    const float r1_sq = view16[4] * view16[4] + view16[5] * view16[5] + view16[6] * view16[6];
+    const float r2_sq = view16[8] * view16[8] + view16[9] * view16[9] + view16[10] * view16[10];
+    if (r0_sq < 0.25f || r0_sq > 4.0f || r1_sq < 0.25f || r1_sq > 4.0f || r2_sq < 0.25f || r2_sq > 4.0f) {
+        return;
+    }
+    const float fov_rad = (fov_raw > 3.2f) ? (fov_raw * 0.017453292519943295f) : fov_raw;
+    bool is_cut = !g_e02_cam_valid;
+    bool fast_turn = false;
+    if (!is_cut) {
+        if (fc < g_e02_cam_last_fc || (fc - g_e02_cam_last_fc) > 4u) {
+            is_cut = true;
+        } else {
+            const float dx = cam_pos3[0] - g_e02_cam_pos[0];
+            const float dy = cam_pos3[1] - g_e02_cam_pos[1];
+            const float dz = cam_pos3[2] - g_e02_cam_pos[2];
+            const float d2 = dx * dx + dy * dy + dz * dz;
+            float max_rot = 0.0f;
+            for (int r = 0; r < 3; ++r) {
+                for (int col = 0; col < 3; ++col) {
+                    const float diff = std::fabs(view16[r * 4 + col] - g_e02_cam_view[r * 4 + col]);
+                    if (diff > max_rot) max_rot = diff;
+                }
+            }
+            if (d2 > 100.0f || std::fabs(fov_rad - g_e02_cam_fov) > 0.087f || max_rot > 0.25f) {
+                is_cut = true;
+            } else if (max_rot > 0.055f) {
+                fast_turn = true;
+            }
+        }
+    }
+    std::memcpy(g_e02_cam_pos, cam_pos3, sizeof(g_e02_cam_pos));
+    std::memcpy(g_e02_cam_view, view16, sizeof(g_e02_cam_view));
+    g_e02_cam_fov = fov_rad;
+    g_e02_cam_last_fc = fc;
+    g_e02_cam_valid = true;
+    if (is_cut) {
+        g_e02_cut_until_fc.store(fc + 2u, std::memory_order_release);
+    }
+    if (fast_turn) {
+        g_e02_fast_turn_fc.store(fc, std::memory_order_release);
+    }
+}
+
+static inline bool e02_is_cut_active(uint32_t fc) {
+    return fc <= g_e02_cut_until_fc.load(std::memory_order_acquire);
+}
+
+static inline void e02_maybe_log_stats(uint32_t fc, int mask) {
+    if (mask == 0 || (fc - g_e02_last_log_fc) < 300u) return;
+    g_e02_last_log_fc = fc;
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "GTA4Native",
+                        "[E02_STAGGER] mask=%d fc=%u refl=%u/%u water=%u/%u csm_full=%u skip2=%u skip3=%u fb=%u",
+                        mask, fc, g_e02_refl_runs, g_e02_refl_skips,
+                        g_e02_water_runs, g_e02_water_skips,
+                        g_e02_csm_full_runs, g_e02_csm_skip2, g_e02_csm_skip3, g_e02_csm_fallbacks);
+#endif
+    std::fprintf(stderr,
+                 "[E02_STAGGER] mask=%d fc=%u refl=%u/%u water=%u/%u csm_full=%u skip2=%u skip3=%u fb=%u\n",
+                 mask, fc, g_e02_refl_runs, g_e02_refl_skips,
+                 g_e02_water_runs, g_e02_water_skips,
+                 g_e02_csm_full_runs, g_e02_csm_skip2, g_e02_csm_skip3, g_e02_csm_fallbacks);
+    std::fflush(stderr);
+}
+
+static inline bool e02_csm_lifted_symbols_ready(void) {
+    return L_00DC0790 && L_00DC09D0 && L_00DC0BD0 && L_00DC17E0 && L_00DC19B0 &&
+           L_00E29E30 && L_00F7ECB0 && L_0126BBD0 && L_0126BE70 && L_0126BEC0 &&
+           L_0126BF20 && L_0126C0D0 && L_0126C2C0 && L_0126C3A0 && L_012B81A0 &&
+           L_012B8240 && L_012B82F0 && L_012B84D0 && L_012B8A90 && L_012BCE10 &&
+           L_014AE480;
+}
+
+static inline void e02_csm_decode_cumdiff(const float enc[4], float raw[4]) {
+    raw[0] = enc[0];
+    raw[1] = raw[0] + enc[1];
+    raw[2] = raw[1] + enc[2];
+    raw[3] = raw[2] + enc[3];
+}
+
+static inline void e02_csm_encode_cumdiff(const float raw[4], float enc[4]) {
+    enc[0] = raw[0];
+    enc[1] = raw[1] - raw[0];
+    enc[2] = raw[2] - raw[1];
+    enc[3] = raw[3] - raw[2];
+}
+
+static inline void e02_csm_save_prev(int k, const float raw_sx[4], const float raw_sy[4],
+                                     const float raw_ox[4], const float raw_oy[4],
+                                     const float m_cur[16], const float sun_cur[3]) {
+    gta4_exp_csm_prev_cascade_t &p = g_e02_csm_prev[k];
+    p.sx = raw_sx[k];
+    p.sy = raw_sy[k];
+    p.ox = raw_ox[k];
+    p.oy = raw_oy[k];
+    std::memcpy(p.sun, sun_cur, sizeof(p.sun));
+    std::memcpy(p.m_light, m_cur, sizeof(p.m_light));
+    p.valid = (std::isfinite(p.sx) && std::isfinite(p.sy) &&
+               std::isfinite(p.ox) && std::isfinite(p.oy) &&
+               p.sx > 1e-6f && p.sy > 1e-6f) ? 1 : 0;
+}
+
+static inline void e02_csm_invalidate_history(void) {
+    g_e02_csm_prev[2].valid = 0;
+    g_e02_csm_prev[3].valid = 0;
+    g_e02_csm_warmup = 0u;
+}
+
+static void e02_rp_cascade_build_staggered(CPU *c, uint32_t fc, int wanted_skip) {
+    const uint32_t saved_esp = c->esp;
+    const uint32_t saved_ebp = c->ebp;
+    const uint32_t saved_ebx = c->ebx;
+    const uint32_t saved_esi = c->esi;
+    const uint32_t saved_edi = c->edi;
+
+    const uint32_t this_va = c->ecx;
+    if (rd32(this_va + 0x938u) == 0xFFFFFFFFu || rd8_tso(GVA(0x019C6AD0u)) == 0u) {
+        e02_csm_invalidate_history();
+        c->esp = saved_esp + 4u;
+        return;
+    }
+
+    const uint32_t tls_idx = rd32(GVA(0x0213BA14u));
+    const uint32_t tls_arr = FS_RD32(c, 0x2Cu);
+    const uint32_t tls_obj = rd32(tls_arr + tls_idx * 4u);
+    const uint32_t tls_flg = rd32(tls_obj + 0x8D0u);
+    uint32_t str_slot = 0u;
+    if (((tls_flg >> 1u) & 1u) != 0u || ((tls_flg >> 3u) & 1u) != 0u) {
+        str_slot = rd32(GVA(0x01B04790u));
+    } else {
+        str_slot = rd32(GVA(0x01B04794u));
+    }
+    const float shadow_str = rd_f32((str_slot << 7u) + GVA(0x01EDCC00u));
+    const float zero_cmp   = rd_f32(GVA(0x01978628u));
+    if (shadow_str == zero_cmp) {
+        e02_csm_invalidate_history();
+        c->esp = saved_esp + 4u;
+        return;
+    }
+
+    /* Allocate exact 16-byte-aligned 0x6E0-byte guest scratch frame matching L_012B8AC0_orig layout:
+     *   F + 0x010 : uint32_t cascade_idx
+     *   F + 0x014 : 0x20-byte unlock/clear struct
+     *   F + 0x030 : Matrix34 light view copy (0x40 bytes)
+     *   F + 0x070 : 0x270-byte CascadeState copy (F+0x0D0 = light view, F+0x110 = 4x64B cascade projs)
+     *   F + 0x2E0 : 0x400-byte grcViewport
+     */
+    const uint32_t F = ((saved_esp - 4u) & 0xFFFFFFF0u) - 0x6E0u;
+    c->esp = F;
+    c->edi = this_va;
+
+    /* BeginDrawList command */
+    wr32_tso(GVA(0x01C8B1B8u), this_va);
+    push32(c, 1u);
+    push32(c, 0x10u);
+    push32(c, 0x012B8B52u);
+    gta4_call_lifted_x28(L_0126C3A0, c);
+    c->esp = F;
+    uint32_t cmd = c->eax;
+    if (cmd != 0u) {
+        const uint32_t vtbl = rd32(this_va);
+        const uint32_t target_va = rd32(vtbl + 0x24u);
+        c->ecx = this_va;
+        push32(c, 0x012B8B64u);
+        gta4_lifted_fn vfn = gta4_dispatch_lookup(target_va);
+        if (vfn) gta4_call_lifted_x28(vfn, c);
+        else c->esp = F;
+        push32(c, c->eax);
+        c->ecx = cmd;
+        push32(c, 0x012B8B6Cu);
+        gta4_call_lifted_x28(L_0126BEC0, c);
+        c->esp = F;
+        cmd = c->eax;
+    }
+    push32(c, cmd);
+    push32(c, 0x012B8B76u);
+    gta4_call_lifted_x28(L_00E29E30, c);
+    c->esp = F;
+
+    /* Compute cascade bounds & matrices into 0x01B31C50 + upd_slot * 0x270 */
+    push32(c, 0x012B8B7Eu);
+    gta4_hook_shadow_cascade_bounds(c);
+    c->esp = F;
+
+    const uint32_t upd_slot = rd32(GVA(0x01B04790u));
+    const uint32_t state_va = GVA(0x01B31C50u) + upd_slot * 0x270u;
+
+    /* Patch skipped cascade 2 or 3 UV transform for zero-swimming world-locked reuse */
+    int actual_skip = -1;
+    if (gta4_va_readable(state_va, 0x270u)) {
+        float enc_sx[4], enc_sy[4], enc_ox[4], enc_oy[4];
+        float raw_sx[4], raw_sy[4], raw_ox[4], raw_oy[4];
+        float m_cur[16], sun_cur[3];
+        std::memcpy(enc_sx,  GTA4_PTR(state_va + 0x00u), 16u);
+        std::memcpy(enc_sy,  GTA4_PTR(state_va + 0x10u), 16u);
+        std::memcpy(enc_ox,  GTA4_PTR(state_va + 0x20u), 16u);
+        std::memcpy(enc_oy,  GTA4_PTR(state_va + 0x30u), 16u);
+        std::memcpy(m_cur,   GTA4_PTR(state_va + 0x60u), 64u);
+        std::memcpy(sun_cur, GTA4_PTR(state_va + 0x250u), 12u);
+        e02_csm_decode_cumdiff(enc_sx, raw_sx);
+        e02_csm_decode_cumdiff(enc_sy, raw_sy);
+        e02_csm_decode_cumdiff(enc_ox, raw_ox);
+        e02_csm_decode_cumdiff(enc_oy, raw_oy);
+
+        const bool can_try = (wanted_skip == 2 || wanted_skip == 3) &&
+                             g_e02_csm_warmup >= 4u &&
+                             !e02_is_cut_active(fc) &&
+                             g_e02_csm_prev[wanted_skip].valid != 0;
+        if (can_try &&
+            gta4_exp_csm_patch_skipped_cascade(enc_sx, enc_sy, enc_ox, enc_oy,
+                                               m_cur, sun_cur, wanted_skip,
+                                               &g_e02_csm_prev[wanted_skip]) != 0) {
+            std::memcpy(GTA4_PTR(state_va + 0x00u), enc_sx, 16u);
+            std::memcpy(GTA4_PTR(state_va + 0x10u), enc_sy, 16u);
+            std::memcpy(GTA4_PTR(state_va + 0x20u), enc_ox, 16u);
+            std::memcpy(GTA4_PTR(state_va + 0x30u), enc_oy, 16u);
+            actual_skip = wanted_skip;
+            const int rendered_far = 5 - wanted_skip; /* 2 -> 3, 3 -> 2 */
+            e02_csm_save_prev(rendered_far, raw_sx, raw_sy, raw_ox, raw_oy, m_cur, sun_cur);
+            if (actual_skip == 2) ++g_e02_csm_skip2;
+            else                  ++g_e02_csm_skip3;
+        } else {
+            e02_csm_save_prev(2, raw_sx, raw_sy, raw_ox, raw_oy, m_cur, sun_cur);
+            e02_csm_save_prev(3, raw_sx, raw_sy, raw_ox, raw_oy, m_cur, sun_cur);
+            if (g_e02_csm_warmup < 100u) ++g_e02_csm_warmup;
+            ++g_e02_csm_full_runs;
+            if ((wanted_skip == 2 || wanted_skip == 3) && g_e02_csm_warmup >= 4u) {
+                ++g_e02_csm_fallbacks;
+            }
+        }
+    }
+
+    /* Copy CascadeState -> F + 0x70, light view -> F + 0x30, setup light globals */
+    push32(c, state_va);
+    c->ecx = F + 0x70u;
+    push32(c, 0x012B8B98u);
+    gta4_call_lifted_x28(L_012B84D0, c);
+    c->esp = F;
+
+    push32(c, F + 0xD0u);
+    push32(c, F + 0x30u);
+    push32(c, 0x012B8BAAu);
+    gta4_call_lifted_x28(L_00DC0790, c);
+    c->esp = F;
+
+    push32(c, 0x012B8BB2u);
+    gta4_call_lifted_x28(L_012B8A90, c);
+    c->esp = F;
+
+    /* Emit commands for cascades 0..3, skipping actual_skip (2 or 3) so its atlas slice stays intact */
+    for (uint32_t ci = 0u; ci < 4u; ++ci) {
+        if (static_cast<int>(ci) == actual_skip) {
+            continue;
+        }
+        wr32(F + 0x10u, ci);
+
+        push32(c, F + 0x10u);
+        push32(c, GVA(0x00D916A0u));
+        push32(c, 0x012B8BCFu);
+        gta4_call_lifted_x28(L_012B81A0, c);
+        c->esp = F;
+
+        push32(c, GVA(0x01B31B94u));
+        push32(c, GVA(0x00FBBF30u));
+        push32(c, 0x012B8BDEu);
+        gta4_call_lifted_x28(L_012B82F0, c);
+        c->esp = F;
+
+        wr32(GVA(0x01B31BD0u), 1u << ci);
+
+        push32(c, ci * 4u + GVA(0x019C6A1Cu));
+        push32(c, F + 0xD0u);
+        push32(c, F + 0x10u);
+        push32(c, GVA(0x012BDD70u));
+        push32(c, 0x012B8C0Bu);
+        gta4_call_lifted_x28(L_012B8240, c);
+        c->esp = F;
+
+        c->ecx = F + 0x2E0u;
+        push32(c, 0x012B8C1Au);
+        gta4_call_lifted_x28(L_00DC09D0, c);
+        c->esp = F;
+
+        push32(c, F + 0x30u);
+        c->ecx = F + 0x2E0u;
+        push32(c, 0x012B8C2Bu);
+        gta4_call_lifted_x28(L_00DC19B0, c);
+        c->esp = F;
+
+        push32(c, F + 0x110u + (ci << 6u));
+        c->ecx = F + 0x2E0u;
+        push32(c, 0x012B8C46u);
+        gta4_call_lifted_x28(L_00DC17E0, c);
+        c->esp = F;
+
+        push32(c, 0u);
+        push32(c, 0x410u);
+        push32(c, 0x012B8C52u);
+        gta4_call_lifted_x28(L_0126C3A0, c);
+        c->esp = F;
+        uint32_t vp_cmd = c->eax;
+        if (vp_cmd != 0u) {
+            push32(c, F + 0x2E0u);
+            c->ecx = vp_cmd;
+            push32(c, 0x012B8C68u);
+            gta4_call_lifted_x28(L_0126C0D0, c);
+            c->esp = F;
+            vp_cmd = c->eax;
+        }
+        push32(c, vp_cmd);
+        push32(c, 0x012B8C72u);
+        gta4_call_lifted_x28(L_00E29E30, c);
+        c->esp = F;
+
+        push32(c, 0u);
+        push32(c, 0x18u);
+        push32(c, 0x012B8C7Bu);
+        gta4_call_lifted_x28(L_0126C3A0, c);
+        c->esp = F;
+        uint32_t lock_cmd = c->eax;
+        if (lock_cmd != 0u) {
+            push32(c, 0u);
+            push32(c, rd32(GVA(0x01B31B88u)));
+            push32(c, rd32_tso(GVA(0x01B31B8Cu)));
+            push32(c, 0u);
+            c->ecx = lock_cmd;
+            push32(c, 0x012B8C99u);
+            gta4_call_lifted_x28(L_0126BE70, c);
+            c->esp = F;
+            lock_cmd = c->eax;
+        }
+        push32(c, lock_cmd);
+        push32(c, 0x012B8CA3u);
+        gta4_call_lifted_x28(L_00E29E30, c);
+        c->esp = F;
+
+        push32(c, GVA(0x012BC740u));
+        push32(c, 0x012B8CADu);
+        gta4_call_lifted_x28(L_00F7ECB0, c);
+        c->esp = F;
+
+        push32(c, 0u);
+        push32(c, 0xFFFFFFFFu);
+        push32(c, rd32(this_va + 0x938u));
+        push32(c, 0x012B8CBCu);
+        gta4_call_lifted_x28(L_014AE480, c);
+        c->esp = F;
+
+        wr32(F + 0x14u, 0x3F800000u);
+        wr32(F + 0x18u, 0x3F800000u);
+        wr32(F + 0x1Cu, 0xFF000000u);
+        wr32(F + 0x20u, 0u);
+        wr32(F + 0x24u, 0u);
+        wr32(F + 0x28u, 0u);
+        wr8(F + 0x2Cu, 1u);
+        push32(c, 0u);
+        push32(c, 0x2Cu);
+        push32(c, 0x012B8CFAu);
+        gta4_call_lifted_x28(L_0126C3A0, c);
+        c->esp = F;
+        uint32_t unlock_cmd = c->eax;
+        if (unlock_cmd != 0u) {
+            push32(c, F + 0x14u);
+            push32(c, 0u);
+            c->ecx = unlock_cmd;
+            push32(c, 0x012B8D0Fu);
+            gta4_call_lifted_x28(L_0126C2C0, c);
+            c->esp = F;
+            unlock_cmd = c->eax;
+        }
+        push32(c, unlock_cmd);
+        push32(c, 0x012B8D19u);
+        gta4_call_lifted_x28(L_00E29E30, c);
+        c->esp = F;
+
+        auto emit_rs = [&](uint32_t rs_id, uint32_t rs_val) {
+            push32(c, 0u);
+            push32(c, 0x10u);
+            push32(c, 0x012B8D22u);
+            gta4_call_lifted_x28(L_0126C3A0, c);
+            c->esp = F;
+            uint32_t rc = c->eax;
+            if (rc != 0u) {
+                push32(c, rs_val);
+                push32(c, rs_id);
+                c->ecx = rc;
+                push32(c, 0x012B8D34u);
+                gta4_call_lifted_x28(L_0126BF20, c);
+                c->esp = F;
+                rc = c->eax;
+            }
+            push32(c, rc);
+            push32(c, 0x012B8D3Eu);
+            gta4_call_lifted_x28(L_00E29E30, c);
+            c->esp = F;
+        };
+
+        emit_rs(0xAu, 0u);
+        emit_rs(0x6u, 0u);
+
+        /* Pack cascade ci from 1024x1024 scratch RT into 4096x1024 atlas slice ci */
+        push32(c, F + 0x10u);
+        push32(c, GVA(0x012BCB30u));
+        push32(c, 0x012B8D72u);
+        gta4_call_lifted_x28(L_012B81A0, c);
+        c->esp = F;
+
+        emit_rs(0xAu, 1u);
+        emit_rs(0x6u, 1u);
+
+        push32(c, GVA(0x00D916A0u));
+        push32(c, 0x012B8DC6u);
+        gta4_call_lifted_x28(L_00F7ECB0, c);
+        c->esp = F;
+
+        c->ecx = F + 0x2E0u;
+        push32(c, 0x012B8DD5u);
+        gta4_call_lifted_x28(L_00DC0BD0, c);
+        c->esp = F;
+    }
+
+    /* Epilogue identical to L_012B8AC0_orig */
+    wr32(F + 0x10u, 0u);
+    push32(c, F + 0x10u);
+    push32(c, GVA(0x00FBBF30u));
+    push32(c, 0x012B8DFAu);
+    gta4_call_lifted_x28(L_012B82F0, c);
+    c->esp = F;
+
+    push32(c, 0x012B8DFFu);
+    gta4_call_lifted_x28(L_012BCE10, c);
+    c->esp = F;
+
+    push32(c, 0u);
+    push32(c, 8u);
+    push32(c, 0x012B8E08u);
+    gta4_call_lifted_x28(L_0126C3A0, c);
+    c->esp = F;
+    uint32_t end_mark = c->eax;
+    if (end_mark != 0u) {
+        uint32_t seq = rd32_tso(GVA(0x019C27A0u));
+        uint32_t f4  = rd32(end_mark + 4u);
+        wr32(end_mark, GVA(0x0180E048u));
+        uint32_t diff = (f4 ^ seq) & 0x3FFFu;
+        wr32(end_mark + 4u, f4 ^ diff);
+        wr32(GVA(0x019C27A0u), seq + 1u);
+        wr32(end_mark, GVA(0x0181668Cu));
+    }
+    push32(c, end_mark);
+    push32(c, 0x012B8E3Du);
+    gta4_call_lifted_x28(L_00E29E30, c);
+    c->esp = F;
+
+    push32(c, 0u);
+    push32(c, 8u);
+    push32(c, 0x012B8E46u);
+    gta4_call_lifted_x28(L_0126C3A0, c);
+    c->esp = F;
+    uint32_t end_dl = c->eax;
+    if (end_dl != 0u) {
+        c->ecx = end_dl;
+        push32(c, 0x012B8E54u);
+        gta4_call_lifted_x28(L_0126BBD0, c);
+        c->esp = F;
+        end_dl = c->eax;
+    }
+    push32(c, end_dl);
+    push32(c, 0x012B8E5Eu);
+    gta4_call_lifted_x28(L_00E29E30, c);
+
+    c->ebp = saved_ebp;
+    c->ebx = saved_ebx;
+    c->esi = saved_esi;
+    c->edi = saved_edi;
+    c->esp = saved_esp + 4u;
+}
+
 static inline int m1_active_tier(void) {
 #if !defined(_WIN32)
     if (gta4_d3d9_get_drs_tier) {
@@ -3161,6 +3755,63 @@ extern "C" void gta4_hook_grc_viewport_set_current(CPU *c) {
 #endif
 }
 
+extern "C" int gta4_exp_csm_patch_skipped_cascade(float enc_sx4[4], float enc_sy4[4],
+                                                  float enc_ox4[4], float enc_oy4[4],
+                                                  const float m_cur16[16], const float sun_cur3[3],
+                                                  int skip_k, const gta4_exp_csm_prev_cascade_t *prev) {
+    if (!enc_sx4 || !enc_sy4 || !enc_ox4 || !enc_oy4 || !m_cur16 || !sun_cur3 || !prev) return 0;
+    if ((skip_k != 2 && skip_k != 3) || prev->valid == 0) return 0;
+    if (!std::isfinite(prev->sx) || !std::isfinite(prev->sy) ||
+        !std::isfinite(prev->ox) || !std::isfinite(prev->oy) ||
+        prev->sx <= 1e-6f || prev->sy <= 1e-6f) {
+        return 0;
+    }
+    for (int i = 0; i < 16; ++i) {
+        if (!std::isfinite(m_cur16[i]) || !std::isfinite(prev->m_light[i])) return 0;
+    }
+    /* Sun direction stability check (catches time-of-day jumps) */
+    const float sun_dot = sun_cur3[0] * prev->sun[0] +
+                          sun_cur3[1] * prev->sun[1] +
+                          sun_cur3[2] * prev->sun[2];
+    const float sun_len2_a = sun_cur3[0] * sun_cur3[0] + sun_cur3[1] * sun_cur3[1] + sun_cur3[2] * sun_cur3[2];
+    const float sun_len2_b = prev->sun[0] * prev->sun[0] + prev->sun[1] * prev->sun[1] + prev->sun[2] * prev->sun[2];
+    if (sun_len2_a > 1e-6f && sun_len2_b > 1e-6f) {
+        const float cos_ang = sun_dot / std::sqrt(sun_len2_a * sun_len2_b);
+        if (!std::isfinite(cos_ang) || cos_ang < 0.9999f) return 0;
+    }
+    /* Light-space 3x3 rotation basis stability check (forces full render on fast camera turns) */
+    for (int r = 0; r < 3; ++r) {
+        for (int col = 0; col < 3; ++col) {
+            if (std::fabs(m_cur16[r * 4 + col] - prev->m_light[r * 4 + col]) > 0.015f) {
+                return 0;
+            }
+        }
+    }
+    /* Translation delta in light space */
+    const float dtx = m_cur16[12] - prev->m_light[12];
+    const float dty = m_cur16[13] - prev->m_light[13];
+    const float dtz = m_cur16[14] - prev->m_light[14];
+    if (std::fabs(dtx * prev->sx) > 0.015f ||
+        std::fabs(dty * prev->sy) > 0.025f ||
+        std::fabs(dtz) > 0.45f) {
+        return 0;
+    }
+    float raw_sx[4], raw_sy[4], raw_ox[4], raw_oy[4];
+    e02_csm_decode_cumdiff(enc_sx4, raw_sx);
+    e02_csm_decode_cumdiff(enc_sy4, raw_sy);
+    e02_csm_decode_cumdiff(enc_ox4, raw_ox);
+    e02_csm_decode_cumdiff(enc_oy4, raw_oy);
+    raw_sx[skip_k] = prev->sx;
+    raw_sy[skip_k] = prev->sy;
+    raw_ox[skip_k] = prev->ox - dtx * prev->sx;
+    raw_oy[skip_k] = prev->oy - dty * prev->sy;
+    e02_csm_encode_cumdiff(raw_sx, enc_sx4);
+    e02_csm_encode_cumdiff(raw_sy, enc_sy4);
+    e02_csm_encode_cumdiff(raw_ox, enc_ox4);
+    e02_csm_encode_cumdiff(raw_oy, enc_oy4);
+    return 1;
+}
+
 /* 0x012B8AC0: CRenderPhaseCascadeShadows Build (cdecl, ret) */
 extern "C" void gta4_hook_rp_cascade_build(CPU *c) {
     if (__builtin_expect(!gta4_override_allowed_by_bisect(GTA4_VA_RP_CASCADE_SHADOWS_BUILD), 0)) {
@@ -3168,9 +3819,20 @@ extern "C" void gta4_hook_rp_cascade_build(CPU *c) {
         else c->esp += 4u;
         return;
     }
+    const int smask = gta4_exp_get_stagger_mask();
     const int prev = m1_push_render_phase(1);
-    if (L_012B8AC0_orig) gta4_call_lifted_x28(L_012B8AC0_orig, c);
-    else c->esp += 4u;
+    if ((smask & 4) != 0 && e02_csm_lifted_symbols_ready()) {
+        const uint32_t fc = e02_read_frame_counter();
+        e02_refresh_main_camera_from_vp(fc);
+        /* Even frames: draw C0,C1,C2 (skip C3); Odd frames: draw C0,C1,C3 (skip C2) */
+        const int wanted_skip = ((fc & 1u) == 0u) ? 3 : 2;
+        e02_rp_cascade_build_staggered(c, fc, wanted_skip);
+        e02_maybe_log_stats(fc, smask);
+    } else if (L_012B8AC0_orig) {
+        gta4_call_lifted_x28(L_012B8AC0_orig, c);
+    } else {
+        c->esp += 4u;
+    }
     m1_pop_render_phase(prev);
 }
 
@@ -3194,11 +3856,26 @@ extern "C" void gta4_hook_rp_reflection(CPU *c) {
         else c->esp += 4u;
         return;
     }
-    static std::atomic<uint32_t> s_refl_frame{0u};
-    const uint32_t frame_idx = s_refl_frame.fetch_add(1u, std::memory_order_relaxed);
-    if (m1_active_tier() == 0 && frame_idx >= 4u && (frame_idx & 1u) != 0u) {
-        c->esp += 4u;
-        return;
+    const int smask = gta4_exp_get_stagger_mask();
+    if ((smask & 1) != 0) {
+        const uint32_t fc = e02_read_frame_counter();
+        e02_refresh_main_camera_from_vp(fc);
+        /* E02 bit0: all-tier half-rate reflection on EVEN frames (force on warmup / cam_cut) */
+        if (g_e02_refl_runs >= 4u && !e02_is_cut_active(fc) && (fc & 1u) != 0u) {
+            ++g_e02_refl_skips;
+            e02_maybe_log_stats(fc, smask);
+            c->esp += 4u;
+            return;
+        }
+        ++g_e02_refl_runs;
+        e02_maybe_log_stats(fc, smask);
+    } else {
+        static std::atomic<uint32_t> s_refl_frame{0u};
+        const uint32_t frame_idx = s_refl_frame.fetch_add(1u, std::memory_order_relaxed);
+        if (m1_active_tier() == 0 && frame_idx >= 4u && (frame_idx & 1u) != 0u) {
+            c->esp += 4u;
+            return;
+        }
     }
     const int prev = m1_push_render_phase(2);
     if (L_016E18D0_orig) gta4_call_lifted_x28(L_016E18D0_orig, c);
@@ -3212,6 +3889,27 @@ extern "C" void gta4_hook_rp_water_refl(CPU *c) {
         if (L_01706C10_orig) gta4_call_lifted_x28(L_01706C10_orig, c);
         else c->esp += 4u;
         return;
+    }
+    const int smask = gta4_exp_get_stagger_mask();
+    if ((smask & 2) != 0) {
+        uint8_t water_off = 0u;
+        uint32_t dl_id = 0xFFFFFFFFu;
+        (void)gta4_safe_rd8(0x01FFDA20u, &water_off);
+        (void)gta4_safe_rd32(c->ecx + 0x938u, &dl_id);
+        if (water_off != 1u && dl_id != 0xFFFFFFFFu) {
+            const uint32_t fc = e02_read_frame_counter();
+            e02_refresh_main_camera_from_vp(fc);
+            const bool fast_turn = (g_e02_fast_turn_fc.load(std::memory_order_acquire) == fc);
+            /* E02 bit1: staggered half-rate water reflection on ODD frames (opposite bit0 reflection) */
+            if (g_e02_water_runs >= 4u && !e02_is_cut_active(fc) && !fast_turn && (fc & 1u) == 0u) {
+                ++g_e02_water_skips;
+                e02_maybe_log_stats(fc, smask);
+                c->esp += 4u;
+                return;
+            }
+            ++g_e02_water_runs;
+            e02_maybe_log_stats(fc, smask);
+        }
     }
     const int prev = m1_push_render_phase(3);
     if (L_01706C10_orig) gta4_call_lifted_x28(L_01706C10_orig, c);

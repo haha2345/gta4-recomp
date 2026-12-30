@@ -177,6 +177,9 @@ struct ThermalGovernorInput {
     uint32_t drs_pct = 100u;                // active 3D DRS scale percentage
     double dt_seconds = 1.0;                // elapsed tick duration when sample_monotonic_ns == 0
     int64_t sample_monotonic_ns = 0;        // optional monotonic timestamp
+    bool api36_headroom_enabled = false;    // E03: enable API 36 CPU/GPU headroom feedforward DRS & ARR
+    float api36_cpu_headroom = -1.0f;       // [0..100] (100=idle, 0=saturated), <0 or NaN when unavailable
+    float api36_gpu_headroom = -1.0f;       // [0..100] (100=idle, 0=saturated), <0 or NaN when unavailable
 };
 
 struct ThermalGovernorOutput {
@@ -188,6 +191,8 @@ struct ThermalGovernorOutput {
     int effective_fps_cap = 60;
     bool thermal_yield = false;             // true when therm_stage>=1 || thermal_headroom>=0.85f
     double low_drs_sustained_s = 0.0;
+    int drs_headroom_bias_pct = 0;          // E03 feedforward DRS micro-trim in [-4, 0]
+    bool proactive_arr_stepdown = false;    // E03 proactive ARR stepdown hint on sustained tight headroom
 };
 
 class ThermalGovernor {
@@ -196,6 +201,16 @@ public:
     static constexpr float kHeadroomRelease = 0.78f;
     static constexpr float kHeadroomStage2 = 0.95f;
     static constexpr float kHeadroomStage2Exit = 0.88f;
+    // E03: Pure API 36 SystemHealthManager GPU/thermal headroom feedforward hysteresis thresholds
+    // Decoupled from legacy SoC die-peak therm_stage so non-GPU-bound scenes stay at full DRS.
+    static constexpr float kApi36GpuHrTrim1Engage = 28.0f;
+    static constexpr float kApi36GpuHrTrim2Engage = 23.0f;
+    static constexpr float kApi36GpuHrTrim2Exit   = 30.0f;
+    static constexpr float kApi36GpuHrTrimRelease = 36.0f;
+    static constexpr float kApi36ThermHrTrim1Engage = 0.72f;
+    static constexpr float kApi36ThermHrTrim2Engage = 0.80f;
+    static constexpr float kApi36ThermHrTrim2Exit   = 0.74f;
+    static constexpr float kApi36ThermHrTrimRelease = 0.65f;
 
     void Reset();
     int CurrentStage() const { return therm_stage_; }
@@ -203,6 +218,7 @@ public:
 
 private:
     int therm_stage_ = 0;
+    int drs_headroom_bias_stage_ = 0;       // 0 -> 0%, 1 -> -2%, 2 -> -4%
     bool low_drs_active_ = false;
     double low_drs_elapsed_s_ = 0.0;
     int64_t low_drs_start_ns_ = 0;
@@ -414,6 +430,18 @@ struct PowerSopRecordFields {
     uint32_t display_target_fps = 60u;
     uint32_t unplugged_during_bypass = 0u;
     uint32_t bypass_lost_during_capture = 0u;
+    // E00.1 efficiency ablation telemetry extensions (all default 0, strictly backward-compatible)
+    float gpu_ms = 0.0f;
+    float gbuf_ms = 0.0f;
+    float upscale_ms = 0.0f;
+    float fg_ms = 0.0f;
+    float npu_ms = 0.0f;
+    double render_cpu_ms = 0.0;
+    uint64_t suboptimal_count = 0ull;
+    uint64_t vk_tile_demote = 0ull;
+    uint32_t drs_pct = 0u;
+    float native_fps = 0.0f;
+    float output_fps = 0.0f;
 };
 
 // Formats a single newline-terminated JSONL SOP record into out_buf[0..out_cap-1].

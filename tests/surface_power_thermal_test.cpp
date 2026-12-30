@@ -30,6 +30,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <sys/stat.h>
@@ -722,7 +723,88 @@ bool RunThermalGovernorSsotTests() {
               "headroom <=0.78 cool release must restore 90Hz and clear thermal_yield");
     }
 
-    std::printf("[PASS] 4. SSOT 3-tier thermal hysteresis governor (eco/balanced/bypass_turbo + 60Hz stepdown)\n");
+    // 4e. E03 Android 16 SystemHealthManager CPU/GPU Headroom Feedforward DRS + ARR Hysteresis
+    {
+        ThermalGovernor gov;
+        auto step_hr = [&](bool enabled, int mode, PowerClass pcls, int target_fps,
+                           float cpu_hr, float gpu_hr, float therm_hr) {
+            ThermalGovernorInput in{};
+            in.power_mode = mode;
+            in.power_class = pcls;
+            in.user_target_fps = target_fps;
+            in.soc_c = 68.0f;
+            in.skin_c = 34.0f;
+            in.batt_c = 31.0f;
+            in.drs_pct = 56u;
+            in.thermal_headroom = therm_hr;
+            in.api36_headroom_enabled = enabled;
+            in.api36_cpu_headroom = cpu_hr;
+            in.api36_gpu_headroom = gpu_hr;
+            return gov.Update(in);
+        };
+
+        // Disabled (B0 invariance): even with saturated GPU headroom=5% and therm=0.82, bias MUST be 0
+        auto o0 = step_hr(false, 1, PowerClass::BYPASS_ACTIVE, 60, 10.0f, 5.0f, 0.82f);
+        CHECK(o0.drs_headroom_bias_pct == 0 && !o0.proactive_arr_stepdown,
+              "E03 disabled (B0) must always produce drs_headroom_bias_pct==0");
+
+        // Positive: GPU headroom hysteresis engage -2% (<28) -> -4% (<23) -> hold -> release (>=36)
+        gov.Reset();
+        auto o1 = step_hr(true, 1, PowerClass::BYPASS_ACTIVE, 60, 60.0f, 38.0f, 0.50f);
+        CHECK(o1.drs_headroom_bias_pct == 0, "E03 plentiful GPU headroom 38% must keep bias 0");
+        o1 = step_hr(true, 1, PowerClass::BYPASS_ACTIVE, 60, 60.0f, 26.0f, 0.50f);
+        CHECK(o1.drs_headroom_bias_pct == -2, "E03 GPU headroom 26% (<28) must engage -2% bias");
+        o1 = step_hr(true, 1, PowerClass::BYPASS_ACTIVE, 60, 60.0f, 33.0f, 0.50f);
+        CHECK(o1.drs_headroom_bias_pct == -2, "E03 GPU headroom 33% (<36) must hold -2% hysteresis");
+        o1 = step_hr(true, 1, PowerClass::BYPASS_ACTIVE, 60, 60.0f, 20.0f, 0.50f);
+        CHECK(o1.drs_headroom_bias_pct == -4, "E03 GPU headroom 20% (<23) must engage -4% bias");
+        o1 = step_hr(true, 1, PowerClass::BYPASS_ACTIVE, 60, 60.0f, 26.0f, 0.50f);
+        CHECK(o1.drs_headroom_bias_pct == -4, "E03 GPU headroom 26% (<30) must hold -4% hysteresis");
+        o1 = step_hr(true, 1, PowerClass::BYPASS_ACTIVE, 60, 60.0f, 31.0f, 0.50f);
+        CHECK(o1.drs_headroom_bias_pct == -2, "E03 GPU headroom 31% (>=30,<36) must step back to -2%");
+        o1 = step_hr(true, 1, PowerClass::BYPASS_ACTIVE, 60, 60.0f, 37.0f, 0.50f);
+        CHECK(o1.drs_headroom_bias_pct == 0, "E03 GPU headroom 37% (>=36) must release to 0%");
+
+        // Decoupling: even when legacy SoC peak sensor hits 94C (therm_stage=2), if API36 GPU headroom=38% & th_hr=0.45 -> bias MUST stay 0
+        gov.Reset();
+        {
+            ThermalGovernorInput in{};
+            in.power_mode = 1;
+            in.power_class = PowerClass::BYPASS_ACTIVE;
+            in.user_target_fps = 60;
+            in.soc_c = 94.0f;
+            in.skin_c = 38.0f;
+            in.batt_c = 31.0f;
+            in.drs_pct = 56u;
+            in.thermal_headroom = 0.45f;
+            in.api36_headroom_enabled = true;
+            in.api36_cpu_headroom = 75.0f;
+            in.api36_gpu_headroom = 38.0f;
+            auto od = gov.Update(in);
+            CHECK(od.therm_stage == 2 && od.drs_headroom_bias_pct == 0,
+                  "E03 pure API36 headroom must not blindly trim on legacy SoC die peak when GPU headroom is plentiful");
+        }
+
+        // Fault injection: NaN / negative / >100 GPU headroom falls back cleanly to thermal_headroom only
+        gov.Reset();
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        auto of = step_hr(true, 1, PowerClass::BYPASS_ACTIVE, 60, qnan, qnan, 0.50f);
+        CHECK(of.drs_headroom_bias_pct == 0, "E03 NaN CPU/GPU headroom with cool thermal must keep bias 0");
+        of = step_hr(true, 1, PowerClass::BYPASS_ACTIVE, 60, -5.0f, 150.0f, 0.75f);
+        CHECK(of.drs_headroom_bias_pct == -2, "E03 OOB GPU headroom + thermal 0.75 (>=0.72) must engage -2%");
+        of = step_hr(true, 1, PowerClass::BYPASS_ACTIVE, 60, qnan, qnan, 0.81f);
+        CHECK(of.drs_headroom_bias_pct == -4, "E03 thermal headroom 0.81 (>=0.80) must engage -4%");
+        of = step_hr(true, 1, PowerClass::BYPASS_ACTIVE, 60, qnan, qnan, 0.64f);
+        CHECK(of.drs_headroom_bias_pct == 0, "E03 thermal headroom 0.64 (<=0.65) must release to 0%");
+
+        // Proactive ARR stepdown on Bypass Turbo 90Hz when headroom tight + thermal/CPU saturated
+        gov.Reset();
+        auto oa = step_hr(true, 2, PowerClass::BYPASS_ACTIVE, 90, 15.0f, 10.0f, 0.75f);
+        CHECK(oa.drs_headroom_bias_pct == -4 && oa.proactive_arr_stepdown && oa.effective_fps_cap == 60,
+              "E03 Bypass Turbo tight GPU+CPU headroom must trigger proactive ARR 60Hz cap");
+    }
+
+    std::printf("[PASS] 4. SSOT 3-tier thermal hysteresis governor (eco/balanced/bypass_turbo + 60Hz stepdown + E03 API36 headroom)\n");
     return true;
 }
 

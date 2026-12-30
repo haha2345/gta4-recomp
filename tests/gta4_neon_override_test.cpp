@@ -6565,6 +6565,146 @@ static void test_fault_handler(int sig, siginfo_t *info, void *uctx) {
     _exit(128 + sig);
 }
 
+static bool test_64_exp_e02_stagger_csm_math(TestEnv &, uint32_t &worst_ulp) {
+    worst_ulp = 0u;
+    auto enc_cum = [](const float raw[4], float enc[4]) {
+        enc[0] = raw[0];
+        enc[1] = raw[1] - raw[0];
+        enc[2] = raw[2] - raw[1];
+        enc[3] = raw[3] - raw[2];
+    };
+    auto eval_uv = [](const float enc_sx[4], const float enc_sy[4],
+                      const float enc_ox[4], const float enc_oy[4],
+                      const float m[16], int k, const float p[3],
+                      float &u, float &v) {
+        const float lx = p[0] * m[0] + p[1] * m[4] + p[2] * m[8]  + m[12];
+        const float ly = p[0] * m[1] + p[1] * m[5] + p[2] * m[9]  + m[13];
+        float sx = 0.0f, sy = 0.0f, ox = 0.0f, oy = 0.0f;
+        for (int i = 0; i <= k; ++i) {
+            sx += enc_sx[i];
+            sy += enc_sy[i];
+            ox += enc_ox[i];
+            oy += enc_oy[i];
+        }
+        u = lx * sx + ox;
+        v = ly * sy + oy;
+    };
+
+    const float sun[3] = { 0.408248f, -0.408248f, -0.816497f };
+    const float m_prev[16] = {
+        0.707107f,  0.577350f, -0.408248f, 0.0f,
+       -0.707107f,  0.577350f, -0.408248f, 0.0f,
+        0.0f,       0.577350f,  0.816497f, 0.0f,
+      -42.0f,      18.5f,     -12.0f,      1.0f
+    };
+    float m_cur[16];
+    std::memcpy(m_cur, m_prev, sizeof(m_cur));
+    m_cur[12] += 0.48f;
+    m_cur[13] -= 0.35f;
+    m_cur[14] += 0.20f;
+
+    const float prev_raw_sx[4] = { 0.020f, 0.008f, 0.0025f, 0.0012f };
+    const float prev_raw_sy[4] = { 0.080f, 0.032f, 0.0100f, 0.0048f };
+    const float prev_raw_ox[4] = { 0.125f, 0.375f, 0.6250f, 0.8750f };
+    const float prev_raw_oy[4] = { 0.500f, 0.500f, 0.5000f, 0.5000f };
+    const float cur_raw_sx[4]  = { 0.021f, 0.0082f, 0.0026f, 0.00125f };
+    const float cur_raw_sy[4]  = { 0.084f, 0.0330f, 0.0104f, 0.00500f };
+    const float cur_raw_ox[4]  = { 0.121f, 0.3710f, 0.6210f, 0.87100f };
+    const float cur_raw_oy[4]  = { 0.503f, 0.5020f, 0.4980f, 0.49700f };
+
+    float prev_enc_sx[4], prev_enc_sy[4], prev_enc_ox[4], prev_enc_oy[4];
+    enc_cum(prev_raw_sx, prev_enc_sx);
+    enc_cum(prev_raw_sy, prev_enc_sy);
+    enc_cum(prev_raw_ox, prev_enc_ox);
+    enc_cum(prev_raw_oy, prev_enc_oy);
+
+    const float world_pts[3][3] = {
+        { 120.5f, -45.2f, 14.0f },
+        { -30.0f,  88.4f,  2.5f },
+        {   0.0f,   0.0f,  0.0f }
+    };
+
+    for (int skip_k = 2; skip_k <= 3; ++skip_k) {
+        gta4_exp_csm_prev_cascade_t prev{};
+        prev.valid = 1;
+        prev.sx = prev_raw_sx[skip_k];
+        prev.sy = prev_raw_sy[skip_k];
+        prev.ox = prev_raw_ox[skip_k];
+        prev.oy = prev_raw_oy[skip_k];
+        std::memcpy(prev.sun, sun, sizeof(sun));
+        std::memcpy(prev.m_light, m_prev, sizeof(m_prev));
+
+        float enc_sx[4], enc_sy[4], enc_ox[4], enc_oy[4];
+        enc_cum(cur_raw_sx, enc_sx);
+        enc_cum(cur_raw_sy, enc_sy);
+        enc_cum(cur_raw_ox, enc_ox);
+        enc_cum(cur_raw_oy, enc_oy);
+        float orig_sx[4], orig_sy[4], orig_ox[4], orig_oy[4];
+        std::memcpy(orig_sx, enc_sx, sizeof(orig_sx));
+        std::memcpy(orig_sy, enc_sy, sizeof(orig_sy));
+        std::memcpy(orig_ox, enc_ox, sizeof(orig_ox));
+        std::memcpy(orig_oy, enc_oy, sizeof(orig_oy));
+
+        if (gta4_exp_csm_patch_skipped_cascade(enc_sx, enc_sy, enc_ox, enc_oy, m_cur, sun, skip_k, &prev) != 1) {
+            std::fprintf(stderr, "[E02_CSM] positive control skip_k=%d unexpectedly rejected\n", skip_k);
+            return false;
+        }
+        for (int pi = 0; pi < 3; ++pi) {
+            for (int c_i = 0; c_i < 4; ++c_i) {
+                float u_got = 0.0f, v_got = 0.0f, u_exp = 0.0f, v_exp = 0.0f;
+                eval_uv(enc_sx, enc_sy, enc_ox, enc_oy, m_cur, c_i, world_pts[pi], u_got, v_got);
+                if (c_i == skip_k) {
+                    eval_uv(prev_enc_sx, prev_enc_sy, prev_enc_ox, prev_enc_oy, m_prev, c_i, world_pts[pi], u_exp, v_exp);
+                } else {
+                    eval_uv(orig_sx, orig_sy, orig_ox, orig_oy, m_cur, c_i, world_pts[pi], u_exp, v_exp);
+                }
+                if (std::fabs(u_got - u_exp) > 1e-5f || std::fabs(v_got - v_exp) > 1e-5f) {
+                    std::fprintf(stderr, "[E02_CSM] UV mismatch skip=%d c=%d pt=%d got=(%.6f,%.6f) exp=(%.6f,%.6f)\n",
+                                 skip_k, c_i, pi, u_got, v_got, u_exp, v_exp);
+                    return false;
+                }
+            }
+        }
+    }
+
+    gta4_exp_csm_prev_cascade_t prev2{};
+    prev2.valid = 1;
+    prev2.sx = prev_raw_sx[2]; prev2.sy = prev_raw_sy[2];
+    prev2.ox = prev_raw_ox[2]; prev2.oy = prev_raw_oy[2];
+    std::memcpy(prev2.sun, sun, sizeof(sun));
+    std::memcpy(prev2.m_light, m_prev, sizeof(m_prev));
+
+    auto expect_reject = [&](const char *label, const float m_bad[16], const float sun_bad[3]) -> bool {
+        float esx[4], esy[4], eox[4], eoy[4], bsx[4], bsy[4], box[4], boy[4];
+        enc_cum(cur_raw_sx, esx); enc_cum(cur_raw_sy, esy);
+        enc_cum(cur_raw_ox, eox); enc_cum(cur_raw_oy, eoy);
+        std::memcpy(bsx, esx, 16u); std::memcpy(bsy, esy, 16u);
+        std::memcpy(box, eox, 16u); std::memcpy(boy, eoy, 16u);
+        if (gta4_exp_csm_patch_skipped_cascade(esx, esy, eox, eoy, m_bad, sun_bad, 2, &prev2) != 0) {
+            std::fprintf(stderr, "[E02_CSM] fault '%s' should have rejected\n", label);
+            return false;
+        }
+        if (std::memcmp(esx, bsx, 16u) != 0 || std::memcmp(esy, bsy, 16u) != 0 ||
+            std::memcmp(eox, box, 16u) != 0 || std::memcmp(eoy, boy, 16u) != 0) {
+            std::fprintf(stderr, "[E02_CSM] fault '%s' mutated state on reject\n", label);
+            return false;
+        }
+        return true;
+    };
+
+    float m_rot[16]; std::memcpy(m_rot, m_prev, sizeof(m_rot)); m_rot[0] += 0.04f;
+    float m_dtz[16]; std::memcpy(m_dtz, m_prev, sizeof(m_dtz)); m_dtz[14] += 0.80f;
+    float m_uv[16];  std::memcpy(m_uv,  m_prev, sizeof(m_uv));  m_uv[12] += 12.0f;
+    const float sun_bad[3] = { 0.50f, -0.40f, -0.768115f };
+    if (!expect_reject("fast_rot", m_rot, sun) ||
+        !expect_reject("large_dtz", m_dtz, sun) ||
+        !expect_reject("large_uv_drift", m_uv, sun) ||
+        !expect_reject("sun_jump", m_prev, sun_bad)) {
+        return false;
+    }
+    return true;
+}
+
 int main(int argc, char **argv) {
     struct sigaction sa{};
     sa.sa_sigaction = test_fault_handler;
@@ -6663,6 +6803,7 @@ int main(int argc, char **argv) {
         { "61_win32_cs_cross_thread_batch",   test_win32_cs_cross_thread_batch_leave },
         { "62_touch_helper_prompts_thermal",  test_62_touch_helper_prompts_and_thermal_drs },
         { "63_pause_map_res_and_touch_ctrl",  test_63_pause_map_res_and_touch_controls },
+        { "64_exp_e02_stagger_csm_math",      test_64_exp_e02_stagger_csm_math },
     };
 
     bool all_ok = true;
@@ -6679,6 +6820,6 @@ int main(int argc, char **argv) {
     if (!all_ok) {
         return 1;
     }
-    std::printf("ALL 63 TEST SUITES PASSED (NEON + M0 snapshot replay + CReplay + GTA4_OVERRIDE_MAX_VA + 25 M3 overrides + 6 Win32 sync stress tests + touch prompt & thermal DRS + Pause Map res/touch)\n");
+    std::printf("ALL 64 TEST SUITES PASSED (NEON + M0 snapshot replay + CReplay + GTA4_OVERRIDE_MAX_VA + 25 M3 overrides + 6 Win32 sync stress tests + touch prompt & thermal DRS + Pause Map res/touch + E02 stagger CSM)\n");
     return 0;
 }

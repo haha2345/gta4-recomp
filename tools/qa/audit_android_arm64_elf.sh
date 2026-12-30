@@ -421,10 +421,10 @@ if [[ "$SYMBOLS_EXISTS" -eq 1 ]]; then
 fi
 
 X28_JSON_FILE="$TMP_DIR/x28_audit.json"
-python3 - "$OBJDUMP_BIN" "$DISASM_TARGET" "$X28_JSON_FILE" <<'PYX28'
+python3 - "$OBJDUMP_BIN" "$NM_BIN" "$DISASM_TARGET" "$X28_JSON_FILE" <<'PYX28'
 import json, pathlib, re, subprocess, sys
 
-objdump_exe, elf_target, out_json = sys.argv[1:4]
+objdump_exe, nm_exe, elf_target, out_json = sys.argv[1:5]
 
 READONLY_OP1_EXACT = {
     "str", "strb", "strh", "stur", "sturb", "sturh",
@@ -451,9 +451,34 @@ OP2_WRITE_EXACT = {
 reg28_re = re.compile(r"(?<![0-9A-Za-z_$.])[xw]28(?![0-9A-Za-z_])")
 wb_pre_re = re.compile(r"\[\s*x28\b[^\]]*\]\s*!")
 wb_post_re = re.compile(r"\[\s*x28\s*\]\s*,")
-fn_re = re.compile(r"^[0-9a-fA-F]+\s+<([^>]+)>:$")
+fn_re = re.compile(r"^([0-9a-fA-F]+)\s+<([^>]+)>:$")
 l_fn_re = re.compile(r"^_?L_[0-9A-Fa-f]+(?:_orig)?(?:\.[A-Za-z0-9_.$]+)?$")
-insn_re = re.compile(r"^\s*[0-9a-fA-F]+:\s+([A-Za-z][A-Za-z0-9.]*)\s*(.*)$")
+insn_re = re.compile(r"^\s*([0-9a-fA-F]+):\s+([A-Za-z][A-Za-z0-9.]*)\s*(.*)$")
+
+# Map (sym_addr, sym_name) -> sym_size from llvm-nm -S so BOLT's .bolt.org.text
+# dead/relocated C++ bytes sitting beyond an L_* symbol's exact st_size are never
+# misattributed to the preceding L_* function, while size==0 assembly symbols
+# (e.g. PE_F02 fault-injection .s) remain audited until the next label.
+l_sym_bounds = {}
+nm_proc = subprocess.run(
+    [nm_exe, "-S", "--defined-only", elf_target],
+    capture_output=True,
+    text=True,
+    errors="replace",
+)
+if nm_proc.returncode == 0:
+    for raw in nm_proc.stdout.splitlines():
+        parts = raw.split()
+        if len(parts) >= 4 and len(parts[2]) == 1 and l_fn_re.match(parts[3]):
+            try:
+                s_addr = int(parts[0], 16)
+                s_size = int(parts[1], 16)
+                if s_size > 0:
+                    prev = l_sym_bounds.get((s_addr, parts[3]), 0)
+                    if s_size > prev:
+                        l_sym_bounds[(s_addr, parts[3])] = s_size
+            except ValueError:
+                pass
 
 def is_x28_write(raw_line: str) -> bool:
     code = raw_line.split("//", 1)[0].split(";", 1)[0]
@@ -467,8 +492,8 @@ def is_x28_write(raw_line: str) -> bool:
     m = insn_re.match(code)
     if not m:
         return False
-    mnem = m.group(1).lower()
-    ops_str = m.group(2).strip()
+    mnem = m.group(2).lower()
+    ops_str = m.group(3).strip()
     if not ops_str:
         return False
     ops = []
@@ -516,6 +541,7 @@ writes_count = 0
 samples = []
 in_l = False
 cur_fn = ""
+cur_end_addr = 0
 assert proc.stdout is not None
 for ln in proc.stdout:
     c0 = ln[0] if ln else ""
@@ -523,16 +549,32 @@ for ln in proc.stdout:
         if c0 in "0123456789abcdefABCDEF":
             m = fn_re.match(ln)
             if m:
-                cur_fn = m.group(1)
+                fn_addr = int(m.group(1), 16)
+                cur_fn = m.group(2)
                 in_l = bool(l_fn_re.match(cur_fn))
                 if in_l:
                     l_fns_audited += 1
+                    sz = l_sym_bounds.get((fn_addr, cur_fn), 0)
+                    cur_end_addr = (fn_addr + sz) if sz > 0 else 0
+                else:
+                    cur_end_addr = 0
             else:
                 in_l = False
+                cur_end_addr = 0
         elif ln.startswith("Disassembly of section"):
             in_l = False
+            cur_end_addr = 0
         continue
     if in_l and "28" in ln:
+        if cur_end_addr > 0:
+            im = insn_re.match(ln)
+            if im:
+                try:
+                    if int(im.group(1), 16) >= cur_end_addr:
+                        in_l = False
+                        continue
+                except ValueError:
+                    pass
         if is_x28_write(ln):
             writes_count += 1
             if len(samples) < 20:

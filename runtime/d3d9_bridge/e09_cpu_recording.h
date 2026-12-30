@@ -1,0 +1,214 @@
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
+namespace gta4::vk {
+
+/* ============================================================================
+ * E09 Part A: Exact Per-Register Dirty Bitmask + Value-Change Dedup + WB UBO
+ * Dedup Cache (zero WC memory readback!)
+ * ============================================================================ */
+
+static inline bool e09_vec4_eq16(const void *a, const void *b) {
+#if defined(__aarch64__)
+    uint32x4_t va = vld1q_u32(static_cast<const uint32_t *>(a));
+    uint32x4_t vb = vld1q_u32(static_cast<const uint32_t *>(b));
+    return vminvq_u32(vceqq_u32(va, vb)) == 0xFFFFFFFFu;
+#else
+    return std::memcmp(a, b, 16u) == 0;
+#endif
+}
+
+struct E09DirtyConstBank {
+    uint64_t dirty[4]{};
+    bool     i_dirty        = true;
+    bool     clip_dirty     = true;
+    uint32_t last_ubo_off   = 0u;
+    uint32_t last_ubo_count = 0u;
+    bool     last_clip_en   = false;
+    bool     last_i_used    = false;
+
+    void reset_frame() {
+        dirty[0] = dirty[1] = dirty[2] = dirty[3] = ~0ull;
+        i_dirty = true;
+        clip_dirty = true;
+        last_ubo_off = 0u;
+        last_ubo_count = 0u;
+        last_clip_en = false;
+        last_i_used = false;
+    }
+
+    void mark_all_dirty() {
+        dirty[0] = dirty[1] = dirty[2] = dirty[3] = ~0ull;
+        i_dirty = true;
+        clip_dirty = true;
+    }
+
+    inline void mark_reg(uint32_t r) {
+        if (r < 256u) dirty[r >> 6] |= (1ull << (r & 63u));
+    }
+
+    inline bool write_reg_if_changed(float dst[][4], uint32_t r, const float src[4], uint32_t *hi_inout) {
+        if (e09_vec4_eq16(dst[r], src)) return false;
+        std::memcpy(dst[r], src, 16u);
+        if (hi_inout && r + 1u > *hi_inout) *hi_inout = r + 1u;
+        dirty[r >> 6] |= (1ull << (r & 63u));
+        return true;
+    }
+
+    inline bool write_range_if_changed(float dst[][4], uint32_t start, const float *src,
+                                       uint32_t cnt, uint32_t cap, uint32_t *hi_inout) {
+        if (start >= cap || cnt == 0u) return false;
+        const uint32_t n = std::min(cnt, cap - start);
+        bool any = false;
+        for (uint32_t i = 0u; i < n; ++i) {
+            const uint32_t r = start + i;
+            const float *s = src + i * 4u;
+            if (!e09_vec4_eq16(dst[r], s)) {
+                std::memcpy(dst[r], s, 16u);
+                if (hi_inout && r + 1u > *hi_inout) *hi_inout = r + 1u;
+                dirty[r >> 6] |= (1ull << (r & 63u));
+                any = true;
+            }
+        }
+        return any;
+    }
+
+    /* True iff ANY bit in [0, want_n) is set in dirty[0..3]. */
+    inline bool any_dirty_below(uint32_t want_n) const {
+        if (want_n == 0u) return false;
+        if (want_n >= 256u) {
+            return (dirty[0] | dirty[1] | dirty[2] | dirty[3]) != 0ull;
+        }
+        const uint32_t full_words = want_n >> 6;
+        const uint32_t rem_bits   = want_n & 63u;
+        uint64_t acc = 0ull;
+        for (uint32_t w = 0u; w < full_words; ++w) acc |= dirty[w];
+        if (rem_bits > 0u) {
+            acc |= dirty[full_words] & ((1ull << rem_bits) - 1ull);
+        }
+        return acc != 0ull;
+    }
+
+    inline bool need_upload(uint32_t want_n, bool clip_en, bool i_used) const {
+        if (want_n > last_ubo_count) return true;
+        if (any_dirty_below(want_n)) return true;
+        if (clip_en && (!last_clip_en || clip_dirty)) return true;
+        if (i_used && (!last_i_used || i_dirty)) return true;
+        return false;
+    }
+
+    /* Clear ONLY bits [0, want_n); preserve dirty bits >= want_n for larger shaders! */
+    inline void record_uploaded(uint32_t want_n, uint32_t ubo_off, bool clip_en, bool i_used) {
+        if (want_n >= 256u) {
+            dirty[0] = dirty[1] = dirty[2] = dirty[3] = 0ull;
+        } else {
+            const uint32_t full_words = want_n >> 6;
+            const uint32_t rem_bits   = want_n & 63u;
+            for (uint32_t w = 0u; w < full_words; ++w) dirty[w] = 0ull;
+            if (rem_bits > 0u) {
+                dirty[full_words] &= ~((1ull << rem_bits) - 1ull);
+            }
+        }
+        if (clip_en) clip_dirty = false;
+        if (i_used)  i_dirty = false;
+        last_ubo_off   = ubo_off;
+        last_ubo_count = want_n;
+        last_clip_en   = clip_en;
+        last_i_used    = i_used;
+    }
+};
+
+/* Per-frame open-addressed WB-RAM UBO content-dedup cache (<= 1024 B blocks).
+ * NEVER reads Write-Combined const_ring memory: verifies exact byte equality
+ * against normal L2-cached WB shadow bytes. */
+struct E09UboDedupCache {
+    static constexpr uint32_t kSlots      = 256u;
+    static constexpr uint32_t kSlotMask   = kSlots - 1u;
+    static constexpr uint32_t kMaxBytes   = 1024u;
+    static constexpr uint32_t kMaxProbes  = 4u;
+
+    struct Slot {
+        uint64_t hash       = 0ull;
+        uint32_t epoch      = 0u;
+        uint32_t ubo_off    = 0u;
+        uint16_t want_n     = 0u;
+        uint16_t copy_bytes = 0u;
+    };
+
+    Slot     slots[kSlots]{};
+    uint8_t  wb_data[kSlots][kMaxBytes]{};
+    uint32_t cur_epoch = 1u;
+
+    void reset_frame() {
+        ++cur_epoch;
+        if (cur_epoch == 0u) {
+            std::memset(slots, 0, sizeof(slots));
+            cur_epoch = 1u;
+        }
+    }
+
+    static inline uint64_t hash_block(const void *src, uint32_t copy_bytes, uint32_t want_n) {
+        uint64_t h = 0x9e3779b97f4a7c15ull ^ (static_cast<uint64_t>(want_n) << 32) ^ copy_bytes;
+        const uint64_t *p = static_cast<const uint64_t *>(src);
+        const uint32_t qwords = copy_bytes >> 3;
+        for (uint32_t i = 0u; i < qwords; ++i) {
+            uint64_t v;
+            std::memcpy(&v, p + i, sizeof(v));
+            h ^= v;
+            h *= 0xbf58476d1ce4e5b9ull;
+            h ^= (h >> 31);
+        }
+        return h ? h : 1ull;
+    }
+
+    inline bool lookup(const void *src, uint32_t copy_bytes, uint32_t want_n,
+                       uint64_t *out_hash, uint32_t *out_hit_off, uint32_t *out_ins_slot) const {
+        const uint64_t h = hash_block(src, copy_bytes, want_n);
+        if (out_hash) *out_hash = h;
+        const uint32_t base = static_cast<uint32_t>(h ^ (h >> 32)) & kSlotMask;
+        uint32_t ins = base;
+        bool found_empty = false;
+        for (uint32_t p = 0u; p < kMaxProbes; ++p) {
+            const uint32_t idx = (base + p) & kSlotMask;
+            const Slot &s = slots[idx];
+            if (s.epoch != cur_epoch) {
+                if (!found_empty) {
+                    ins = idx;
+                    found_empty = true;
+                }
+                break;
+            }
+            if (s.hash == h && s.want_n == want_n && s.copy_bytes == copy_bytes &&
+                (copy_bytes == 0u || std::memcmp(wb_data[idx], src, copy_bytes) == 0)) {
+                if (out_hit_off) *out_hit_off = s.ubo_off;
+                return true;
+            }
+        }
+        if (out_ins_slot) *out_ins_slot = ins;
+        return false;
+    }
+
+    inline void insert(uint32_t slot_idx, uint64_t hash, uint32_t want_n,
+                       const void *src, uint32_t copy_bytes, uint32_t ubo_off) {
+        if (slot_idx >= kSlots || copy_bytes > kMaxBytes) return;
+        Slot &s = slots[slot_idx];
+        s.hash       = hash;
+        s.epoch      = cur_epoch;
+        s.ubo_off    = ubo_off;
+        s.want_n     = static_cast<uint16_t>(want_n);
+        s.copy_bytes = static_cast<uint16_t>(copy_bytes);
+        if (copy_bytes > 0u) {
+            std::memcpy(wb_data[slot_idx], src, copy_bytes);
+        }
+    }
+};
+
+} /* namespace gta4::vk */

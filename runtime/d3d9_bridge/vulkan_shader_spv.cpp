@@ -2615,6 +2615,19 @@ private:
         uint32_t pw = mod_.extract(mod_.t_f32_, pos, 3);
         uint32_t px = mod_.binop(SpvOpFAdd, mod_.t_f32_, mod_.extract(mod_.t_f32_, pos, 0), mod_.binop(SpvOpFMul, mod_.t_f32_, ox, pw));
         uint32_t py = mod_.binop(SpvOpFAdd, mod_.t_f32_, mod_.extract(mod_.t_f32_, pos, 1), mod_.binop(SpvOpFMul, mod_.t_f32_, oy, pw));
+        /* Manual swapchain preTransform (det=+1 preserves winding with negative-height viewport) */
+        if (opts_.vs_pre_rot == 1u) {        /* ROTATE_90:  (x', y') = ( y, -x) */
+            uint32_t rx = py;
+            uint32_t ry = mod_.unop(SpvOpFNegate, mod_.t_f32_, px);
+            px = rx; py = ry;
+        } else if (opts_.vs_pre_rot == 2u) { /* ROTATE_180: (x', y') = (-x, -y) */
+            px = mod_.unop(SpvOpFNegate, mod_.t_f32_, px);
+            py = mod_.unop(SpvOpFNegate, mod_.t_f32_, py);
+        } else if (opts_.vs_pre_rot == 3u) { /* ROTATE_270: (x', y') = (-y,  x) */
+            uint32_t rx = mod_.unop(SpvOpFNegate, mod_.t_f32_, py);
+            uint32_t ry = px;
+            px = rx; py = ry;
+        }
         pos = mod_.make_v4(px, py, mod_.extract(mod_.t_f32_, pos, 2), pw);
         mod_.store_var(vs_out_pos_, pos);
     }
@@ -2678,7 +2691,7 @@ private:
 /* ============================================================================
  * Built-in Helper SPIR-V Shaders
  * ============================================================================ */
-static void build_vs_passthru_rhw(std::vector<uint32_t> &out) {
+static void build_vs_passthru_rhw(std::vector<uint32_t> &out, uint32_t pre_rot = 0u) {
     SpvModule m(true);
     uint32_t in_pos = m.add_global_var(SC_Input, m.t_v4f32_); m.decorate(in_pos, DecLocation, 0u);
     uint32_t in_c0  = m.add_global_var(SC_Input, m.t_v4f32_); m.decorate(in_c0, DecLocation, 1u);
@@ -2698,6 +2711,18 @@ static void build_vs_passthru_rhw(std::vector<uint32_t> &out) {
     uint32_t f05 = m.const_f32(0.5f), f1 = m.const_f32(1.0f), f2 = m.const_f32(2.0f);
     uint32_t nx = m.binop(SpvOpFSub, m.t_f32_, m.binop(SpvOpFMul, m.t_f32_, m.binop(SpvOpFMul, m.t_f32_, m.binop(SpvOpFAdd, m.t_f32_, m.extract(m.t_f32_, p, 0), f05), f2), m.extract(m.t_f32_, inv_vp, 0)), f1);
     uint32_t ny = m.binop(SpvOpFSub, m.t_f32_, f1, m.binop(SpvOpFMul, m.t_f32_, m.binop(SpvOpFMul, m.t_f32_, m.binop(SpvOpFAdd, m.t_f32_, m.extract(m.t_f32_, p, 1), f05), f2), m.extract(m.t_f32_, inv_vp, 1)));
+    if (pre_rot == 1u) {
+        uint32_t rx = ny;
+        uint32_t ry = m.unop(SpvOpFNegate, m.t_f32_, nx);
+        nx = rx; ny = ry;
+    } else if (pre_rot == 2u) {
+        nx = m.unop(SpvOpFNegate, m.t_f32_, nx);
+        ny = m.unop(SpvOpFNegate, m.t_f32_, ny);
+    } else if (pre_rot == 3u) {
+        uint32_t rx = m.unop(SpvOpFNegate, m.t_f32_, ny);
+        uint32_t ry = nx;
+        nx = rx; ny = ry;
+    }
     uint32_t rhw = m.extract(m.t_f32_, p, 3);
     uint32_t gt = m.binop(SpvOpFOrdGreaterThan, m.t_bool_, m.ext(GLSL_FAbs, m.t_f32_, {rhw}), m.const_f32(1e-6f));
     uint32_t safe_r = m.select_val(m.t_f32_, gt, rhw, f1);
@@ -2710,7 +2735,7 @@ static void build_vs_passthru_rhw(std::vector<uint32_t> &out) {
     m.finalize(EM_Vertex, out);
 }
 
-static void build_vs_fullscreen_or_stretch(std::vector<uint32_t> &out, bool stretch) {
+static void build_vs_fullscreen_or_stretch(std::vector<uint32_t> &out, bool stretch, uint32_t pre_rot = 0u) {
     SpvModule m(true);
     uint32_t vid = m.add_global_var(SC_Input, m.t_u32_); m.decorate(vid, DecBuiltIn, BuiltInVertexIndex);
     uint32_t o_pos = m.add_global_var(SC_Output, m.t_v4f32_); m.decorate(o_pos, DecBuiltIn, BuiltInPosition);
@@ -2725,6 +2750,18 @@ static void build_vs_fullscreen_or_stretch(std::vector<uint32_t> &out, bool stre
     uint32_t f1 = m.const_f32(1.0f), f2 = m.const_f32(2.0f);
     uint32_t ndcx = m.binop(SpvOpFSub, m.t_f32_, m.binop(SpvOpFMul, m.t_f32_, qx, f2), f1);
     uint32_t ndcy = m.binop(SpvOpFSub, m.t_f32_, f1, m.binop(SpvOpFMul, m.t_f32_, qy, f2));
+    if (pre_rot == 1u) {
+        uint32_t rx = ndcy;
+        uint32_t ry = m.unop(SpvOpFNegate, m.t_f32_, ndcx);
+        ndcx = rx; ndcy = ry;
+    } else if (pre_rot == 2u) {
+        ndcx = m.unop(SpvOpFNegate, m.t_f32_, ndcx);
+        ndcy = m.unop(SpvOpFNegate, m.t_f32_, ndcy);
+    } else if (pre_rot == 3u) {
+        uint32_t rx = m.unop(SpvOpFNegate, m.t_f32_, ndcy);
+        uint32_t ry = ndcx;
+        ndcx = rx; ndcy = ry;
+    }
     m.store_var(o_pos, m.make_v4(ndcx, ndcy, m.const_f32(0.0f), f1));
 
     if (stretch) {
@@ -3130,7 +3167,7 @@ static void build_fs_sgsr2_convert(std::vector<uint32_t> &out) {
 }
 
 /* Qualcomm SGSR v2 Pass 2 (Upscale): 2-MRT (RT0=sharpened sc_image, RT1=unsharpened hist_img[write]) */
-static void build_fs_sgsr2_upscale(std::vector<uint32_t> &out) {
+static void build_fs_sgsr2_upscale(std::vector<uint32_t> &out, uint32_t pre_rot = 0u) {
     SpvModule m(true);
     uint32_t in_uv  = m.add_global_var(SC_Input, m.t_v4f32_);  m.decorate(in_uv, DecLocation, 2u);
     uint32_t o_shp  = m.add_global_var(SC_Output, m.t_v4f32_); m.decorate(o_shp, DecLocation, 0u); m.relaxed(o_shp, true);
@@ -3205,7 +3242,20 @@ static void build_fs_sgsr2_upscale(std::vector<uint32_t> &out) {
     uint32_t mv  = m.shuffle(m.t_v2f32_, mvd, mvd, {0u, 1u});
     uint32_t conf = m.extract(m.t_f32_, mvd, 3);
     uint32_t prev_uv = m.binop(SpvOpFAdd, m.t_v2f32_, uv, mv);
-    uint32_t hs4 = sample_2d_lod0(m, ihs, m.ext(GLSL_NClamp, m.t_v2f32_, {prev_uv, m.const_v2f32(0.0f, 0.0f), m.const_v2f32(1.0f, 1.0f)}), true);
+    uint32_t puv_c = m.ext(GLSL_NClamp, m.t_v2f32_, {prev_uv, m.const_v2f32(0.0f, 0.0f), m.const_v2f32(1.0f, 1.0f)});
+    uint32_t hs_uv = puv_c;
+    if (pre_rot == 1u) {        /* ROTATE_90:  phys (u',v') = (1-v, u) */
+        uint32_t pu = m.extract(m.t_f32_, puv_c, 0);
+        uint32_t pv = m.extract(m.t_f32_, puv_c, 1);
+        hs_uv = m.make_v2(m.binop(SpvOpFSub, m.t_f32_, m.const_f32(1.0f), pv), pu);
+    } else if (pre_rot == 2u) { /* ROTATE_180: phys (u',v') = (1-u, 1-v) */
+        hs_uv = m.binop(SpvOpFSub, m.t_v2f32_, m.const_v2f32(1.0f, 1.0f), puv_c);
+    } else if (pre_rot == 3u) { /* ROTATE_270: phys (u',v') = (v, 1-u) */
+        uint32_t pu = m.extract(m.t_f32_, puv_c, 0);
+        uint32_t pv = m.extract(m.t_f32_, puv_c, 1);
+        hs_uv = m.make_v2(pv, m.binop(SpvOpFSub, m.t_f32_, m.const_f32(1.0f), pu));
+    }
+    uint32_t hs4 = sample_2d_lod0(m, ihs, hs_uv, true);
     uint32_t hs3 = m.shuffle(m.t_v3f32_, hs4, hs4, {0u, 1u, 2u}, true);
     uint32_t hs_ycc = rgb_to_ycocg(m, hs3, true);
     uint32_t clipped_rgb = ycocg_to_rgb(m, m.ext(GLSL_NClamp, m.t_v3f32_, {hs_ycc, bmin, bmax}, true), true);
@@ -3323,8 +3373,17 @@ extern "C" int gta4_vk_build_builtin_spv(gta4_vk_builtin_spv_kind_t kind,
         case GTA4_VK_BUILTIN_FS_LOCAL_COPY:      build_fs_local_copy(words); break;
         case GTA4_VK_BUILTIN_FS_FSR1_EASU:       build_fs_fsr1_easu(words); break;
         case GTA4_VK_BUILTIN_FS_FSR1_RCAS:       build_fs_fsr1_rcas(words); break;
-        case GTA4_VK_BUILTIN_FS_SGSR2_CONVERT:   build_fs_sgsr2_convert(words); break;
-        case GTA4_VK_BUILTIN_FS_SGSR2_UPSCALE:   build_fs_sgsr2_upscale(words); break;
+        case GTA4_VK_BUILTIN_FS_SGSR2_CONVERT:      build_fs_sgsr2_convert(words); break;
+        case GTA4_VK_BUILTIN_FS_SGSR2_UPSCALE:      build_fs_sgsr2_upscale(words, 0u); break;
+        case GTA4_VK_BUILTIN_VS_FULLSCREEN_QUAD_R90:  build_vs_fullscreen_or_stretch(words, false, 1u); break;
+        case GTA4_VK_BUILTIN_VS_FULLSCREEN_QUAD_R180: build_vs_fullscreen_or_stretch(words, false, 2u); break;
+        case GTA4_VK_BUILTIN_VS_FULLSCREEN_QUAD_R270: build_vs_fullscreen_or_stretch(words, false, 3u); break;
+        case GTA4_VK_BUILTIN_VS_PASSTHRU_RHW_R90:     build_vs_passthru_rhw(words, 1u); break;
+        case GTA4_VK_BUILTIN_VS_PASSTHRU_RHW_R180:    build_vs_passthru_rhw(words, 2u); break;
+        case GTA4_VK_BUILTIN_VS_PASSTHRU_RHW_R270:    build_vs_passthru_rhw(words, 3u); break;
+        case GTA4_VK_BUILTIN_FS_SGSR2_UPSCALE_R90:    build_fs_sgsr2_upscale(words, 1u); break;
+        case GTA4_VK_BUILTIN_FS_SGSR2_UPSCALE_R180:   build_fs_sgsr2_upscale(words, 2u); break;
+        case GTA4_VK_BUILTIN_FS_SGSR2_UPSCALE_R270:   build_fs_sgsr2_upscale(words, 3u); break;
         default: return -2;
     }
     uint32_t *heap = static_cast<uint32_t *>(std::malloc(words.size() * sizeof(uint32_t)));

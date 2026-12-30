@@ -370,7 +370,9 @@ PGO_DATA_SHA="none"
 if [[ -n "$PGO_PROFDATA" && -f "$PGO_PROFDATA" ]]; then
     PGO_DATA_SHA="$(shasum -a 256 "$PGO_PROFDATA" | awk '{print $1}')"
 fi
-WANT_STAMP="PGO_MODE=${PGO_MODE_CUR}|PROFDATA_SHA=${PGO_DATA_SHA}|THINLTO=${GTA4_ENABLE_THINLTO:-1}|ARCH=${GTA4_ARCH_FLAGS:-default}|IC_SLOTS=${IC_SLOTS}"
+AOT_MUSTTAIL="${GTA4_EXP_AOT_MUSTTAIL:-1}"
+AOT_DEVIRT_TOPK="${GTA4_EXP_AOT_DEVIRT_TOPK:-1}"
+WANT_STAMP="PGO_MODE=${PGO_MODE_CUR}|PROFDATA_SHA=${PGO_DATA_SHA}|THINLTO=${GTA4_ENABLE_THINLTO:-1}|ARCH=${GTA4_ARCH_FLAGS:-default}|IC_SLOTS=${IC_SLOTS}|AOT_MT=${AOT_MUSTTAIL}|AOT_DV=${AOT_DEVIRT_TOPK}"
 CUR_STAMP=""
 if [[ -f "$LIFTED_STAMP" ]]; then
     CUR_STAMP="$(cat "$LIFTED_STAMP")"
@@ -408,6 +410,9 @@ if [[ "$SKIP_NATIVE" -eq 0 ]]; then
         echo "[INFO] Rebuilding $LIFTED_ARCHIVE (stamp='${CUR_STAMP:-none}' -> '$WANT_STAMP', stale=$LIFTED_STALE)..."
         mkdir -p "$LIFTED_WORK_DIR" "$(dirname "$LIFTED_ARCHIVE")"
         GTA4_CPU_IC_SIZE="$IC_SLOTS" \
+        GTA4_EXP_AOT_MUSTTAIL="$AOT_MUSTTAIL" \
+        GTA4_EXP_AOT_DEVIRT_TOPK="$AOT_DEVIRT_TOPK" \
+        GTA4_CHUNKS_DIR="${GTA4_CHUNKS_DIR:-}" \
         GTA4_PGO_MODE="$PGO_MODE_CUR" \
         GTA4_PGO_PROFDATA="$PGO_PROFDATA" \
         GTA4_ENABLE_BOLT="${GTA4_ENABLE_BOLT:-1}" \
@@ -461,6 +466,10 @@ else
         elif ! grep -q "^GTA4_CPU_IC_SIZE:.*=${IC_SLOTS}$" "$CMAKE_DIR/CMakeCache.txt"; then
             echo "    [CMake] Refreshing CMake cache in $CMAKE_DIR for GTA4_CPU_IC_SIZE=${IC_SLOTS}..."
             rm -rf "$CMAKE_DIR"
+        elif ! grep -q "^GTA4_EXP_AOT_MUSTTAIL:.*=${AOT_MUSTTAIL}$" "$CMAKE_DIR/CMakeCache.txt" \
+          || ! grep -q "^GTA4_EXP_AOT_DEVIRT_TOPK:.*=${AOT_DEVIRT_TOPK}$" "$CMAKE_DIR/CMakeCache.txt"; then
+            echo "    [CMake] Refreshing CMake cache in $CMAKE_DIR for E10 AOT flags (MT=${AOT_MUSTTAIL}, DV=${AOT_DEVIRT_TOPK})..."
+            rm -rf "$CMAKE_DIR"
         fi
     fi
 
@@ -479,6 +488,8 @@ else
         -DANDROID_PLATFORM=android-35
         -DANDROID_STL=c++_shared
         -DGTA4_CPU_IC_SIZE="$IC_SLOTS"
+        -DGTA4_EXP_AOT_MUSTTAIL="$AOT_MUSTTAIL"
+        -DGTA4_EXP_AOT_DEVIRT_TOPK="$AOT_DEVIRT_TOPK"
         -DGTA4_LIFTED_ARCHIVE="$LIFTED_ARCHIVE"
         -DGTA4_LINK_RUNTIME=ON
         -DGTA4_LINK_LIFTED_ARCHIVE=ON

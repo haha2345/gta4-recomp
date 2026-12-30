@@ -1,0 +1,142 @@
+#version 460
+#extension GL_QCOM_image_processing2 : require
+/*
+ * E07 QCOM SpaceWarp Pass 2: Sparse dynamic-object residual motion estimation using
+ * Adreno 840 hardware TMU OpImageBlockMatchWindowSADQCOM (VK_QCOM_image_processing2).
+ *
+ * Static background (~85% of screen) already matches via FP64 camera reprojection MV and
+ * exits early without invoking hardware block matching; only high-residual blocks (moving
+ * vehicles, pedestrians, disocclusions) execute the hardware 2D windowed SAD search centered
+ * on the camera-predicted coordinate.
+ */
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+/* Block-match samplers (dedicated; never used in non-block-match texture calls per GLSL_QCOM_image_processing2) */
+layout(set = 0, binding = 0) uniform sampler2D sPrevLumaBm;
+layout(set = 0, binding = 1) uniform sampler2D sCurLumaBm;
+/* Regular normalized samplers for camera MV + fast sparse residual gate */
+layout(set = 0, binding = 2) uniform sampler2D sCamMv;
+layout(set = 0, binding = 3) uniform sampler2D sCurLumaNorm;
+layout(set = 0, binding = 4) uniform sampler2D sPrevLumaNorm;
+layout(set = 0, binding = 5, rgba16f) writeonly uniform image2D outResMv;
+
+layout(push_constant) uniform Push {
+    uint  b_w;
+    uint  b_h;
+    uint  q_w;
+    uint  q_h;
+    uint  win_w;
+    uint  win_h;
+    float mv_sx;
+    float mv_sy;
+    float err_thresh;
+    float accept_ratio;
+    float max_res_uv;
+    float pad0;
+} pc;
+
+void main() {
+    uvec2 bid = gl_GlobalInvocationID.xy;
+    if (bid.x >= pc.b_w || bid.y >= pc.b_h) return;
+
+    const uvec2 kBlock = uvec2(4u, 4u);
+    vec2 q_size = vec2(float(pc.q_w), float(pc.q_h));
+    vec2 inv_q  = 1.0 / q_size;
+
+    /* Clamp 4x4 block origin strictly inside quarter-res luma bounds */
+    uvec2 ref_coord = uvec2(
+        min(bid.x * 4u, (pc.q_w > 4u) ? (pc.q_w - 4u) : 0u),
+        min(bid.y * 4u, (pc.q_h > 4u) ? (pc.q_h - 4u) : 0u)
+    );
+    vec2 center_uv = (vec2(ref_coord) + 2.0) * inv_q;
+
+    /* Sample FP64 camera reprojection MV (PrevUV - CurUV) and validity confidence */
+    vec4 cam = textureLod(sCamMv, clamp(center_uv, 0.0, 1.0) * vec2(pc.mv_sx, pc.mv_sy), 0.0);
+    vec2 cam_mv = cam.xy;
+    float cam_conf = cam.w;
+
+    /* 4-tap fast camera-reprojection luma residual gate across the 4x4 block */
+    float cam_err = 0.0;
+    float cur_min = 1.0;
+    float cur_max = 0.0;
+    const vec2 offs[4] = vec2[4](
+        vec2(0.5, 0.5), vec2(3.5, 0.5), vec2(0.5, 3.5), vec2(3.5, 3.5)
+    );
+    for (int i = 0; i < 4; ++i) {
+        vec2 u_cur = (vec2(ref_coord) + offs[i]) * inv_q;
+        vec2 u_prv = clamp(u_cur + cam_mv, 0.0, 1.0);
+        float lc = textureLod(sCurLumaNorm, u_cur, 0.0).r;
+        float lp = textureLod(sPrevLumaNorm, u_prv, 0.0).r;
+        cam_err += abs(lc - lp);
+        cur_min = min(cur_min, lc);
+        cur_max = max(cur_max, lc);
+    }
+    cam_err *= 0.25;
+    float local_contrast = cur_max - cur_min;
+
+    /* Skip static background (camera MV already accurate) or flat low-contrast sky/road */
+    if ((cam_conf > 0.5 && cam_err < pc.err_thresh) || local_contrast < 0.025) {
+        imageStore(outResMv, ivec2(bid), vec4(0.0, 0.0, 0.0, cam_err));
+        return;
+    }
+
+    /* Center the hardware 2D block-match search window around camera-predicted Prev coordinate.
+     * Keep a strict interior margin so target_base..target_base+win+block stays inside [0, q_size)
+     * and pred_prev always lies strictly inside the search window (prevents right/bottom edge seam). */
+    ivec2 half_win = ivec2(int(pc.win_w >> 1u), int(pc.win_h >> 1u));
+    ivec2 pred_prev = ivec2(round(vec2(ref_coord) + cam_mv * q_size));
+    ivec2 max_base = ivec2(int(pc.q_w) - int(kBlock.x) - int(pc.win_w),
+                           int(pc.q_h) - int(kBlock.y) - int(pc.win_h));
+    ivec2 target_base = pred_prev - half_win;
+    if (max_base.x < 0 || max_base.y < 0 ||
+        target_base.x < 0 || target_base.y < 0 ||
+        target_base.x > max_base.x || target_base.y > max_base.y) {
+        imageStore(outResMv, ivec2(bid), vec4(0.0, 0.0, 0.0, cam_err));
+        return;
+    }
+
+    /* Exact 4x4 (16-texel) camera-predicted SAD for apples-to-apples comparison with HW SAD */
+    float cam_sad_16 = 0.0;
+    for (int dy = 0; dy < 4; ++dy) {
+        for (int dx = 0; dx < 4; ++dx) {
+            vec2 p_cur = (vec2(ref_coord) + vec2(float(dx) + 0.5, float(dy) + 0.5)) * inv_q;
+            vec2 p_prv = (vec2(pred_prev) + vec2(float(dx) + 0.5, float(dy) + 0.5)) * inv_q;
+            float lc = textureLod(sCurLumaNorm, p_cur, 0.0).r;
+            float lp = textureLod(sPrevLumaNorm, p_prv, 0.0).r;
+            cam_sad_16 += abs(lc - lp);
+        }
+    }
+    float cam_err_16 = cam_sad_16 * (1.0 / 16.0);
+    if (cam_conf > 0.5 && cam_err_16 < pc.err_thresh) {
+        imageStore(outResMv, ivec2(bid), vec4(0.0, 0.0, 0.0, cam_err_16));
+        return;
+    }
+
+    /* Single Adreno 840 hardware TMU windowed block-match instruction:
+     * returns vec4(minSAD, minCoord.x, minCoord.y, 0.0). */
+    vec4 bm = textureBlockMatchWindowSADQCOM(
+        sPrevLumaBm, uvec2(target_base),
+        sCurLumaBm,  ref_coord,
+        kBlock
+    );
+
+    float best_err = bm.x * (1.0 / 16.0);
+    vec2 matched_prev = vec2(target_base) + bm.yz;
+    vec2 total_mv_uv = (matched_prev - vec2(ref_coord)) * inv_q;
+    vec2 res_mv_uv = total_mv_uv - cam_mv;
+
+    /* Strict anti-noise gate: accept residual object MV only if it clearly beats camera MV */
+    float res_len = length(res_mv_uv);
+    bool accept = (best_err < cam_err_16 * pc.accept_ratio) &&
+                  (best_err < 0.14) &&
+                  (res_len > 0.0005) &&
+                  (res_len <= pc.max_res_uv);
+
+    if (!accept) {
+        imageStore(outResMv, ivec2(bid), vec4(0.0, 0.0, 0.0, cam_err_16));
+        return;
+    }
+
+    float conf = clamp((cam_err_16 - best_err) / max(cam_err_16, 0.04), 0.0, 1.0);
+    imageStore(outResMv, ivec2(bid), vec4(res_mv_uv * conf, conf, best_err));
+}

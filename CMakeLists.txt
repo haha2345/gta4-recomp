@@ -187,6 +187,8 @@ if(NOT APPLE AND NOT ANDROID AND GTA4_ENABLE_VK_ADRENO_HOST)
         runtime/d3d9_bridge/vulkan_shader_spv.cpp
         runtime/d3d9_bridge/vulkan_adreno_core.cpp
         runtime/d3d9_bridge/vulkan_adreno_ops.cpp
+        runtime/d3d9_bridge/fg/e06_fg_engine.cpp
+        runtime/d3d9_bridge/fg/qcom_spacewarp/e07_spacewarp.cpp
     )
     set(_GTA4_VK_ADRENO_HOST_ACTIVE TRUE)
     if(EXISTS "${_GTA4_Y700_SIM_KIT_DIR}/src/y700_sim.c")
@@ -505,6 +507,27 @@ if(GTA4_BUILD_HOST_PC)
             "-Wl,-U,_L_0126DE00"
             "-Wl,-U,_L_01268F70_orig"
             "-Wl,-U,_L_01491AB0_orig"
+            "-Wl,-U,_L_00DC0790"
+            "-Wl,-U,_L_00DC09D0"
+            "-Wl,-U,_L_00DC0BD0"
+            "-Wl,-U,_L_00DC17E0"
+            "-Wl,-U,_L_00DC19B0"
+            "-Wl,-U,_L_00E29E30"
+            "-Wl,-U,_L_00F7ECB0"
+            "-Wl,-U,_L_0126BBD0"
+            "-Wl,-U,_L_0126BE70"
+            "-Wl,-U,_L_0126BEC0"
+            "-Wl,-U,_L_0126BF20"
+            "-Wl,-U,_L_0126C0D0"
+            "-Wl,-U,_L_0126C2C0"
+            "-Wl,-U,_L_0126C3A0"
+            "-Wl,-U,_L_012B81A0"
+            "-Wl,-U,_L_012B8240"
+            "-Wl,-U,_L_012B82F0"
+            "-Wl,-U,_L_012B84D0"
+            "-Wl,-U,_L_012B8A90"
+            "-Wl,-U,_L_012BCE10"
+            "-Wl,-U,_L_014AE480"
             "-Wl,-U,_gta4_d3d9_begin_ui_phase"
         )
         target_link_options(smoke_test PRIVATE

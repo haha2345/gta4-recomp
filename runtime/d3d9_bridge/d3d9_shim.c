@@ -583,6 +583,7 @@ __attribute__((weak)) void gta4_vulkan_flush_caches_on_pause(void);
 __attribute__((weak)) void gta4_vulkan_set_drs_tier(int tier);
 __attribute__((weak)) int  gta4_vulkan_get_drs_tier(void);
 __attribute__((weak)) void gta4_vulkan_set_thermal_stage(int stage);
+__attribute__((weak)) void gta4_vulkan_set_headroom_drs_bias(int bias_pct);
 __attribute__((weak)) uint32_t gta4_vulkan_get_drs_pct(void);
 __attribute__((weak)) void gta4_vulkan_set_render_phase(int phase);
 __attribute__((weak)) void gta4_vulkan_set_guest_camera(const float view16[16], const float proj16[16], const float cam_pos3[3], float fov_rad);
@@ -938,6 +939,23 @@ void gta4_d3d9_set_thermal_stage(int stage) {
 
 int gta4_d3d9_get_thermal_stage(void) {
     return __atomic_load_n(&g_d3d9_thermal_stage, __ATOMIC_ACQUIRE);
+}
+
+static int g_d3d9_headroom_drs_bias = 0;
+
+void gta4_d3d9_set_headroom_drs_bias(int bias_pct) {
+    if (bias_pct < -8) bias_pct = -8;
+    if (bias_pct > 0) bias_pct = 0;
+    __atomic_store_n(&g_d3d9_headroom_drs_bias, bias_pct, __ATOMIC_RELEASE);
+#if !defined(__APPLE__) && defined(GTA4_ENABLE_VULKAN_BACKEND)
+    if (gta4_vulkan_set_headroom_drs_bias) {
+        gta4_vulkan_set_headroom_drs_bias(bias_pct);
+    }
+#endif
+}
+
+int gta4_d3d9_get_headroom_drs_bias(void) {
+    return __atomic_load_n(&g_d3d9_headroom_drs_bias, __ATOMIC_ACQUIRE);
 }
 
 uint32_t gta4_d3d9_get_drs_pct(void) {

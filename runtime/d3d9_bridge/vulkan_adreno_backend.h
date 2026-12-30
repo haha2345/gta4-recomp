@@ -22,6 +22,7 @@
 
 #include "d3d9_backend.h"
 #include "vulkan_shader_spv.h"
+#include "e09_cpu_recording.h"
 
 #ifndef VK_NO_PROTOTYPES
 #define VK_NO_PROTOTYPES 1
@@ -36,6 +37,9 @@ extern "C" __attribute__((weak)) ANativeWindow *gta4_android_acquire_native_wind
 struct ANativeWindow;
 #endif
 #include <vulkan/vulkan.h>
+#ifdef __ANDROID__
+#include <vulkan/vulkan_android.h>
+#endif
 
 #include <atomic>
 #include <condition_variable>
@@ -190,6 +194,39 @@ typedef struct VkPhysicalDeviceTileShadingPropertiesQCOM {
     VkExtent2D      maxTileShadingRate;
 } VkPhysicalDeviceTileShadingPropertiesQCOM;
 #endif
+#ifndef VK_STRUCTURE_TYPE_RENDER_PASS_TILE_SHADING_CREATE_INFO_QCOM
+#define VK_STRUCTURE_TYPE_RENDER_PASS_TILE_SHADING_CREATE_INFO_QCOM    (static_cast<VkStructureType>(1000309002))
+#define VK_STRUCTURE_TYPE_PER_TILE_BEGIN_INFO_QCOM                     (static_cast<VkStructureType>(1000309003))
+#define VK_STRUCTURE_TYPE_PER_TILE_END_INFO_QCOM                       (static_cast<VkStructureType>(1000309004))
+#define VK_STRUCTURE_TYPE_DISPATCH_TILE_INFO_QCOM                      (static_cast<VkStructureType>(1000309005))
+typedef VkFlags VkTileShadingRenderPassFlagsQCOM;
+static constexpr VkTileShadingRenderPassFlagsQCOM VK_TILE_SHADING_RENDER_PASS_ENABLE_BIT_QCOM = 0x00000001u;
+static constexpr VkTileShadingRenderPassFlagsQCOM VK_TILE_SHADING_RENDER_PASS_PER_TILE_EXECUTION_BIT_QCOM = 0x00000002u;
+typedef struct VkRenderPassTileShadingCreateInfoQCOM {
+    VkStructureType                  sType;
+    const void                      *pNext;
+    VkTileShadingRenderPassFlagsQCOM flags;
+    VkExtent2D                       tileApronSize;
+} VkRenderPassTileShadingCreateInfoQCOM;
+typedef struct VkPerTileBeginInfoQCOM {
+    VkStructureType sType;
+    const void     *pNext;
+} VkPerTileBeginInfoQCOM;
+typedef struct VkPerTileEndInfoQCOM {
+    VkStructureType sType;
+    const void     *pNext;
+} VkPerTileEndInfoQCOM;
+typedef struct VkDispatchTileInfoQCOM {
+    VkStructureType sType;
+    const void     *pNext;
+} VkDispatchTileInfoQCOM;
+typedef void (VKAPI_PTR *PFN_vkCmdBeginPerTileExecutionQCOM)(
+    VkCommandBuffer, const VkPerTileBeginInfoQCOM *);
+typedef void (VKAPI_PTR *PFN_vkCmdEndPerTileExecutionQCOM)(
+    VkCommandBuffer, const VkPerTileEndInfoQCOM *);
+typedef void (VKAPI_PTR *PFN_vkCmdDispatchTileQCOM)(
+    VkCommandBuffer, const VkDispatchTileInfoQCOM *);
+#endif
 
 #ifndef VK_KHR_maintenance5
 #define VK_KHR_maintenance5 1
@@ -200,6 +237,30 @@ typedef struct VkPhysicalDeviceMaintenance5FeaturesKHR {
     void           *pNext;
     VkBool32        maintenance5;
 } VkPhysicalDeviceMaintenance5FeaturesKHR;
+#endif
+
+/* E03: Android 16 low-latency FIFO_LATEST_READY present mode (KHR & EXT share enum/sType 1000361000) */
+#ifndef VK_KHR_present_mode_fifo_latest_ready
+#define VK_KHR_present_mode_fifo_latest_ready 1
+#define VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME "VK_KHR_present_mode_fifo_latest_ready"
+#define VK_PRESENT_MODE_FIFO_LATEST_READY_KHR (static_cast<VkPresentModeKHR>(1000361000))
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_MODE_FIFO_LATEST_READY_FEATURES_KHR (static_cast<VkStructureType>(1000361000))
+typedef struct VkPhysicalDevicePresentModeFifoLatestReadyFeaturesKHR {
+    VkStructureType sType;
+    void           *pNext;
+    VkBool32        presentModeFifoLatestReady;
+} VkPhysicalDevicePresentModeFifoLatestReadyFeaturesKHR;
+#endif
+#ifndef VK_EXT_present_mode_fifo_latest_ready
+#define VK_EXT_present_mode_fifo_latest_ready 1
+#define VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME "VK_EXT_present_mode_fifo_latest_ready"
+#define VK_PRESENT_MODE_FIFO_LATEST_READY_EXT (static_cast<VkPresentModeKHR>(1000361000))
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_MODE_FIFO_LATEST_READY_FEATURES_EXT (static_cast<VkStructureType>(1000361000))
+typedef struct VkPhysicalDevicePresentModeFifoLatestReadyFeaturesEXT {
+    VkStructureType sType;
+    void           *pNext;
+    VkBool32        presentModeFifoLatestReady;
+} VkPhysicalDevicePresentModeFifoLatestReadyFeaturesEXT;
 #endif
 
 #ifndef VK_EXT_validation_features
@@ -229,7 +290,7 @@ typedef struct VkValidationFeaturesEXT {
 namespace gta4::vk {
 
 static constexpr uint32_t kFrameSlots          = 3u;
-static constexpr uint32_t kAcquireSemSlots     = 8u;
+static constexpr uint32_t kAcquireSemSlots     = 12u;
 static constexpr uint32_t kVvlSeenIdSlots      = 64u;
 static constexpr uint32_t kOccQueryPoolCap     = 4096u;
 static constexpr VkDeviceSize kFrameRingSz     = 64ull * 1024ull * 1024ull;
@@ -261,6 +322,7 @@ struct VkAdrenoDispatch {
     PFN_vkGetPhysicalDeviceFeatures2     GetPhysicalDeviceFeatures2 = nullptr;
     PFN_vkGetPhysicalDeviceMemoryProperties GetPhysicalDeviceMemoryProperties = nullptr;
     PFN_vkGetPhysicalDeviceFormatProperties GetPhysicalDeviceFormatProperties = nullptr;
+    PFN_vkGetPhysicalDeviceFormatProperties2 GetPhysicalDeviceFormatProperties2 = nullptr;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties GetPhysicalDeviceQueueFamilyProperties = nullptr;
     PFN_vkEnumerateDeviceExtensionProperties EnumerateDeviceExtensionProperties = nullptr;
     PFN_vkCreateDevice                   CreateDevice = nullptr;
@@ -290,6 +352,7 @@ struct VkAdrenoDispatch {
     PFN_vkDestroyBuffer                  DestroyBuffer = nullptr;
     PFN_vkGetBufferMemoryRequirements    GetBufferMemoryRequirements = nullptr;
     PFN_vkBindBufferMemory               BindBufferMemory = nullptr;
+    PFN_vkGetBufferDeviceAddress         GetBufferDeviceAddress = nullptr;
     PFN_vkCreateImage                    CreateImage = nullptr;
     PFN_vkDestroyImage                   DestroyImage = nullptr;
     PFN_vkGetImageMemoryRequirements     GetImageMemoryRequirements = nullptr;
@@ -314,6 +377,7 @@ struct VkAdrenoDispatch {
     PFN_vkDestroyPipelineCache           DestroyPipelineCache = nullptr;
     PFN_vkGetPipelineCacheData           GetPipelineCacheData = nullptr;
     PFN_vkCreateGraphicsPipelines        CreateGraphicsPipelines = nullptr;
+    PFN_vkCreateComputePipelines         CreateComputePipelines = nullptr;
     PFN_vkDestroyPipeline                DestroyPipeline = nullptr;
     PFN_vkCreateCommandPool              CreateCommandPool = nullptr;
     PFN_vkDestroyCommandPool             DestroyCommandPool = nullptr;
@@ -329,6 +393,11 @@ struct VkAdrenoDispatch {
     PFN_vkDestroySemaphore               DestroySemaphore = nullptr;
     PFN_vkWaitSemaphores                 WaitSemaphores = nullptr;
     PFN_vkGetSemaphoreCounterValue       GetSemaphoreCounterValue = nullptr;
+    PFN_vkCreateEvent                    CreateEvent = nullptr;
+    PFN_vkDestroyEvent                   DestroyEvent = nullptr;
+    PFN_vkSetEvent                       SetEvent = nullptr;
+    PFN_vkResetEvent                     ResetEvent = nullptr;
+    PFN_vkGetEventStatus                 GetEventStatus = nullptr;
     PFN_vkCreateQueryPool                CreateQueryPool = nullptr;
     PFN_vkDestroyQueryPool               DestroyQueryPool = nullptr;
     PFN_vkResetQueryPool                 ResetQueryPool = nullptr;
@@ -341,10 +410,12 @@ struct VkAdrenoDispatch {
     /* Commands */
     PFN_vkCmdBeginRendering              CmdBeginRendering = nullptr;
     PFN_vkCmdEndRendering                CmdEndRendering = nullptr;
+    PFN_vkCmdPipelineBarrier             CmdPipelineBarrier = nullptr;
     PFN_vkCmdPipelineBarrier2            CmdPipelineBarrier2 = nullptr;
     PFN_vkCmdBindPipeline                CmdBindPipeline = nullptr;
     PFN_vkCmdBindDescriptorSets          CmdBindDescriptorSets = nullptr;
     PFN_vkCmdPushConstants               CmdPushConstants = nullptr;
+    PFN_vkCmdDispatch                    CmdDispatch = nullptr;
     PFN_vkCmdSetViewport                 CmdSetViewport = nullptr;
     PFN_vkCmdSetScissor                  CmdSetScissor = nullptr;
     PFN_vkCmdSetCullMode                 CmdSetCullMode = nullptr;
@@ -364,24 +435,42 @@ struct VkAdrenoDispatch {
     PFN_vkCmdDraw                        CmdDraw = nullptr;
     PFN_vkCmdDrawIndexed                 CmdDrawIndexed = nullptr;
     PFN_vkCmdCopyBuffer                  CmdCopyBuffer = nullptr;
+    PFN_vkCmdFillBuffer                  CmdFillBuffer = nullptr;
     PFN_vkCmdCopyImage                   CmdCopyImage = nullptr;
     PFN_vkCmdCopyBufferToImage           CmdCopyBufferToImage = nullptr;
     PFN_vkCmdCopyImageToBuffer           CmdCopyImageToBuffer = nullptr;
     PFN_vkCmdBlitImage                   CmdBlitImage = nullptr;
+    PFN_vkCmdBlitImage2                  CmdBlitImage2 = nullptr;
     PFN_vkCmdClearColorImage             CmdClearColorImage = nullptr;
     PFN_vkCmdClearDepthStencilImage      CmdClearDepthStencilImage = nullptr;
     PFN_vkCmdClearAttachments            CmdClearAttachments = nullptr;
     PFN_vkCmdBeginQuery                  CmdBeginQuery = nullptr;
     PFN_vkCmdEndQuery                    CmdEndQuery = nullptr;
     PFN_vkCmdResetQueryPool              CmdResetQueryPool = nullptr;
+    PFN_vkCmdWriteTimestamp              CmdWriteTimestamp = nullptr;
     PFN_vkCmdWriteTimestamp2             CmdWriteTimestamp2 = nullptr;
+    PFN_vkCmdSetEvent                    CmdSetEvent = nullptr;
+    PFN_vkCmdResetEvent                  CmdResetEvent = nullptr;
+    PFN_vkCmdWaitEvents                  CmdWaitEvents = nullptr;
 
-    /* Optional Vulkan 1.4 / QCOM / GOOGLE extensions */
+    /* Optional Vulkan 1.4 / QCOM / GOOGLE / E05 FSR4 extensions */
     PFN_vkCmdSetRenderingAttachmentLocationsKHR    CmdSetRenderingAttachmentLocations = nullptr;
     PFN_vkCmdSetRenderingInputAttachmentIndicesKHR CmdSetRenderingInputAttachmentIndices = nullptr;
     PFN_vkCmdBindTileMemoryQCOM                    CmdBindTileMemoryQCOM = nullptr;
+    PFN_vkCmdBeginPerTileExecutionQCOM             CmdBeginPerTileExecutionQCOM = nullptr;
+    PFN_vkCmdEndPerTileExecutionQCOM               CmdEndPerTileExecutionQCOM = nullptr;
+    PFN_vkCmdDispatchTileQCOM                      CmdDispatchTileQCOM = nullptr;
     PFN_vkGetRefreshCycleDurationGOOGLE            GetRefreshCycleDurationGOOGLE = nullptr;
     PFN_vkGetPastPresentationTimingGOOGLE          GetPastPresentationTimingGOOGLE = nullptr;
+    PFN_vkGetDescriptorSetLayoutSizeEXT            GetDescriptorSetLayoutSizeEXT = nullptr;
+    PFN_vkGetDescriptorSetLayoutBindingOffsetEXT   GetDescriptorSetLayoutBindingOffsetEXT = nullptr;
+    PFN_vkGetDescriptorEXT                         GetDescriptorEXT = nullptr;
+    PFN_vkCmdBindDescriptorBuffersEXT              CmdBindDescriptorBuffersEXT = nullptr;
+    PFN_vkCmdSetDescriptorBufferOffsetsEXT         CmdSetDescriptorBufferOffsetsEXT = nullptr;
+    PFN_vkCmdBindDescriptorBufferEmbeddedSamplersEXT CmdBindDescriptorBufferEmbeddedSamplersEXT = nullptr;
+#ifdef __ANDROID__
+    PFN_vkGetAndroidHardwareBufferPropertiesANDROID GetAndroidHardwareBufferPropertiesANDROID = nullptr;
+#endif
 };
 
 struct VkFormatInfo {
@@ -434,11 +523,12 @@ struct VkMemSlab {
 };
 
 struct VkLinearRing {
-    VkBuffer       buffer = VK_NULL_HANDLE;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
-    uint8_t       *mapped = nullptr;
-    VkDeviceSize   size   = 0;
-    VkDeviceSize   head   = 0;
+    VkBuffer        buffer = VK_NULL_HANDLE;
+    VkDeviceMemory  memory = VK_NULL_HANDLE;
+    uint8_t        *mapped = nullptr;
+    VkDeviceSize    size   = 0;
+    VkDeviceSize    head   = 0;
+    VkDeviceAddress bda    = 0ull;
 
     void reset() { head = 0; }
     bool alloc(VkDeviceSize bytes, VkDeviceSize align, VkDeviceSize *out_off, uint8_t **out_ptr);
@@ -453,11 +543,14 @@ struct VkAdrenoFrameSlice {
     VkCommandPool    cmd_pool        = VK_NULL_HANDLE;
     VkCommandBuffer  cmd_buf         = VK_NULL_HANDLE;
     VkCommandBuffer  pre_cmd         = VK_NULL_HANDLE;
+    VkCommandBuffer  fg_cmd_buf      = VK_NULL_HANDLE;
     bool             pre_cmd_active  = false;
     uint64_t         wait_dma_val    = 0ull;
     VkFence          fence           = VK_NULL_HANDLE;
+    VkFence          fg_sub1_fence   = VK_NULL_HANDLE;
     VkSemaphore      image_acq_sem   = VK_NULL_HANDLE;
     VkSemaphore      render_done_sem = VK_NULL_HANDLE;
+    VkSemaphore      fg_chain_sem    = VK_NULL_HANDLE;
     VkDescriptorPool desc_pool       = VK_NULL_HANDLE;
     VkQueryPool      ts_pool         = VK_NULL_HANDLE;
     VkQueryPool      occ_pool        = VK_NULL_HANDLE;
@@ -469,6 +562,10 @@ struct VkAdrenoFrameSlice {
     bool             submitted       = false;
     bool             ts_valid        = false;
     bool             ts_gbuf_valid   = false;
+    bool             ts_upscale_valid = false;
+    bool             ts_fg_valid     = false;
+    bool             ts_fg2_valid    = false;
+    bool             ts_npu_valid    = false;
 };
 
 struct VkAdrenoShader {
@@ -586,17 +683,21 @@ struct G4VkRecipeEntry {
 };
 
 struct VkAdrenoSwapchain {
-    ANativeWindow            *bound_window     = nullptr;
-    uint32_t                  bound_gen        = 0u;
-    VkSurfaceKHR              surface          = VK_NULL_HANDLE;
-    VkSwapchainKHR            swapchain        = VK_NULL_HANDLE;
-    VkFormat                  format           = VK_FORMAT_R8G8B8A8_UNORM;
-    VkExtent2D                extent           = {0u, 0u};
-    std::vector<VkImage>      images;
-    std::vector<VkImageView>  views;
-    std::vector<VkSemaphore>  render_done_sems;
-    uint32_t                  surface_gen      = 0u;
-    std::atomic<bool>         recreate_pending{false};
+    ANativeWindow                *bound_window     = nullptr;
+    uint32_t                      bound_gen        = 0u;
+    VkSurfaceKHR                  surface          = VK_NULL_HANDLE;
+    VkSwapchainKHR                swapchain        = VK_NULL_HANDLE;
+    VkFormat                      format           = VK_FORMAT_R8G8B8A8_UNORM;
+    VkExtent2D                    extent           = {0u, 0u}; /* logical unrotated extent (3040x1904) */
+    VkExtent2D                    physical_extent  = {0u, 0u}; /* physical swapchain image extent (1904x3040 when 90/270) */
+    VkSurfaceTransformFlagBitsKHR pre_transform    = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    uint8_t                       pre_rot_mode     = 0u;       /* 0=id, 1=rot90, 2=rot180, 3=rot270 */
+    VkPresentModeKHR              present_mode     = VK_PRESENT_MODE_FIFO_KHR;
+    std::vector<VkImage>          images;
+    std::vector<VkImageView>      views;
+    std::vector<VkSemaphore>      render_done_sems;
+    uint32_t                      surface_gen      = 0u;
+    std::atomic<bool>             recreate_pending{false};
 };
 
 struct VkAdrenoCaps {
@@ -609,8 +710,21 @@ struct VkAdrenoCaps {
     bool     has_tile_memory_heap    = false;
     bool     has_tile_properties     = false;
     bool     has_tile_shading        = false;
+    bool     has_tile_shading_per_tile_draw     = false;
+    bool     has_tile_shading_per_tile_dispatch = false;
+    bool     has_tile_shading_dispatch_tile     = false;
+    bool     has_tile_shading_apron             = false;
     uint32_t tile_shading_gran_w     = 0u;
     uint32_t tile_shading_gran_h     = 0u;
+    /* E07 QCOM hardware image processing / windowed block matching */
+    bool     has_qcom_image_processing  = false;
+    bool     has_qcom_image_processing2 = false;
+    bool     qcom_bm_r8_supported       = false;
+    uint32_t qcom_bm_max_region_w       = 0u;
+    uint32_t qcom_bm_max_region_h       = 0u;
+    uint32_t qcom_bm_max_window_w       = 0u;
+    uint32_t qcom_bm_max_window_h       = 0u;
+    bool     has_rotated_copy        = false;
     bool     has_fdm                 = false;
     bool     has_fdm_offset          = false;
     bool     has_float16             = false;
@@ -623,6 +737,9 @@ struct VkAdrenoCaps {
     bool     has_clip_distance       = false;
     bool     has_large_points        = false;
     bool     has_display_timing      = false;
+    bool     has_fifo_latest_ready     = false;
+    bool     has_fifo_latest_ready_khr = false;
+    bool     has_fifo_latest_ready_ext = false;
     float    point_size_min          = 1.0f;
     float    point_size_max          = 64.0f;
     bool     disable_fp16_env        = false;
@@ -690,10 +807,10 @@ public:
     VkLinearRing      dma_ring;
 
     /* Shared pipeline & descriptor layouts */
-    VkDescriptorSetLayout dsl_ubo_set0     = VK_NULL_HANDLE;
-    VkDescriptorSetLayout dsl_samp_set1    = VK_NULL_HANDLE;
-    VkDescriptorSetLayout dsl_input_att_set2 = VK_NULL_HANDLE;
-    VkPipelineLayout      pipeline_layout  = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dsl_ubo_set0          = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dsl_samp_set1         = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dsl_input_att_set2    = VK_NULL_HANDLE;
+    VkPipelineLayout      pipeline_layout       = VK_NULL_HANDLE;
     VkPipelineCache       pipeline_cache   = VK_NULL_HANDLE;
     std::string           pso_cache_path;
     size_t                loaded_pso_cache_bytes = 0u;
@@ -712,6 +829,9 @@ public:
     VkShaderModule mod_fs_fsr1_rcas  = VK_NULL_HANDLE;
     VkShaderModule mod_fs_sgsr2_conv = VK_NULL_HANDLE;
     VkShaderModule mod_fs_sgsr2_up   = VK_NULL_HANDLE;
+    VkShaderModule mod_vs_quad_rot[4]{};
+    VkShaderModule mod_vs_rhw_rot[4]{};
+    VkShaderModule mod_fs_sgsr2_up_rot[4]{};
 
     /* 3-pool slab suballocator (prevents Adreno maxMemoryAllocationCount=4096 exhaustion) */
     std::mutex             slab_mtx;
@@ -772,7 +892,7 @@ public:
 
     bool alloc_memory(const VkMemoryRequirements &reqs, uint32_t preferred_type,
                       VkMemoryPropertyFlags fallback_flags, VkDeviceMemory *out_mem,
-                      uint32_t *out_type_idx = nullptr);
+                      uint32_t *out_type_idx = nullptr, bool need_bda = false);
     bool suballoc(uint32_t pool_id, const VkMemoryRequirements &reqs,
                   VkMemoryPropertyFlags fallback_flags, VkSubAlloc *out);
     bool suballoc_buffer(uint32_t pool_id, VkDeviceSize byte_size,
@@ -873,6 +993,7 @@ void gta4_vk_get_prewarm_progress(uint32_t *done_out, uint32_t *total_out);
 
 #endif /* GTA4_ENABLE_VULKAN_BACKEND */
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
