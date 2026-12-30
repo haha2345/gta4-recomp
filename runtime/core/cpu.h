@@ -526,7 +526,24 @@ static inline void gta4_fpcr_hle_leave(CPU *c, gta4_fpcr_hle_scope_t hs) {
 void dispatch(CPU *c, uint32_t target_va);
 void dispatch_jmp(CPU *c, uint32_t target_va);
 void gta4_dispatch_ic_slow(CPU *c, uint32_t target_va, gta4_ic_slot_t *slot);
+GTA4_COLD GTA4_NOINLINE gta4_lifted_fn gta4_dispatch_ic_resolve(CPU * __restrict c, uint32_t target_va, uint32_t ic_slot);
+GTA4_COLD GTA4_NOINLINE void gta4_dispatch_ic_miss(CPU * __restrict c, uint32_t target_va, uint32_t ic_slot);
+GTA4_COLD GTA4_NOINLINE void gta4_dispatch_jmp_tail(CPU * __restrict c);
 
+#if defined(GTA4_EXP_AOT_MUSTTAIL) && (GTA4_EXP_AOT_MUSTTAIL != 0)
+/* E10 fast path: 7-insn static inline IC hit (zero stack frame, zero stack canary,
+ * per-callsite IBTB entry on Oryon) + cold out-of-line miss/HLE handler in dispatch.c.
+ * Intentionally NOT always_inline so LLVM IR-PGO hashes lifted callers identically
+ * to baseline before normal PGO-guided inlining expands this 7-insn fast path. */
+static inline void dispatch_icall(CPU * __restrict c, uint32_t target_va, uint32_t ic_slot) {
+    gta4_ic_slot_t *slot = &c->ic[ic_slot & GTA4_CPU_IC_MASK];
+    if (GTA4_LIKELY(slot->va == target_va && (target_va - 1u) < 0x0DFFFFFFu)) {
+        slot->fn(c);
+        return;
+    }
+    gta4_dispatch_ic_miss(c, target_va, ic_slot);
+}
+#else
 static inline void dispatch_icall(CPU * __restrict c, uint32_t target_va, uint32_t ic_slot) {
     gta4_ic_slot_t *slot = &c->ic[ic_slot & GTA4_CPU_IC_MASK];
     if (GTA4_LIKELY(slot->va == target_va && target_va != 0u)) {
@@ -584,9 +601,89 @@ static inline void dispatch_icall(CPU * __restrict c, uint32_t target_va, uint32
     }
     gta4_dispatch_ic_slow(c, target_va, fill);
 }
+#endif
 
 #define GTA4_CALL_IC(c, site_id, target_va) \
     dispatch_icall((c), (uint32_t)(target_va), (uint32_t)(site_id))
+
+#if defined(GTA4_EXP_AOT_MUSTTAIL) && (GTA4_EXP_AOT_MUSTTAIL != 0)
+#define GTA4_TAIL_DIRECT(c, fn_sym) \
+    do { GTA4_MUSTTAIL return fn_sym((c)); } while (0)
+#define GTA4_TAIL_IC(c, site_id, target_va) do { \
+    uint32_t _e10_tva = (uint32_t)(target_va); \
+    gta4_ic_slot_t *_e10_sl = &(c)->ic[(uint32_t)(site_id) & GTA4_CPU_IC_MASK]; \
+    if (GTA4_LIKELY(_e10_sl->va == _e10_tva && (_e10_tva - 1u) < 0x0DFFFFFFu)) { \
+        GTA4_MUSTTAIL return _e10_sl->fn((c)); \
+    } \
+    gta4_lifted_fn _e10_fn = gta4_dispatch_ic_resolve((c), _e10_tva, (uint32_t)(site_id)); \
+    if (GTA4_LIKELY(_e10_fn != NULL)) { \
+        GTA4_MUSTTAIL return _e10_fn((c)); \
+    } \
+    return; \
+} while (0)
+#define GTA4_TAIL_JMP(c, target_va) do { \
+    (c)->eip = (uint32_t)(target_va); \
+    GTA4_MUSTTAIL return gta4_dispatch_jmp_tail((c)); \
+} while (0)
+#else
+#define GTA4_TAIL_DIRECT(c, fn_sym) \
+    do { fn_sym((c)); return; } while (0)
+#define GTA4_TAIL_IC(c, site_id, target_va) \
+    do { GTA4_CALL_IC((c), (site_id), (target_va)); return; } while (0)
+#define GTA4_TAIL_JMP(c, target_va) \
+    do { dispatch_jmp((c), (uint32_t)(target_va)); return; } while (0)
+#endif
+
+#if defined(GTA4_EXP_AOT_DEVIRT_TOPK) && (GTA4_EXP_AOT_DEVIRT_TOPK != 0)
+/* Static inline (not macro if/else, not always_inline) so lifted callers keep
+ * 100% identical IR-PGO CFG hashes before PGO-guided inlining & constant-prop. */
+static inline void gta4_e10_call_ic_mono1(
+    CPU * __restrict c, uint32_t ic_slot, uint32_t target_va,
+    uint32_t va1, gta4_lifted_fn fn1) {
+    if (GTA4_LIKELY(target_va == va1)) {
+        fn1(c);
+        return;
+    }
+    dispatch_icall(c, target_va, ic_slot);
+}
+static inline void gta4_e10_call_ic_mono2(
+    CPU * __restrict c, uint32_t ic_slot, uint32_t target_va,
+    uint32_t va1, gta4_lifted_fn fn1, uint32_t va2, gta4_lifted_fn fn2) {
+    if (GTA4_LIKELY(target_va == va1)) {
+        fn1(c);
+        return;
+    }
+    if (GTA4_LIKELY(target_va == va2)) {
+        fn2(c);
+        return;
+    }
+    dispatch_icall(c, target_va, ic_slot);
+}
+#define GTA4_CALL_IC_MONO1(c, site_id, target_va, va1, fn1) \
+    gta4_e10_call_ic_mono1((c), (uint32_t)(site_id), (uint32_t)(target_va), (uint32_t)(va1), (fn1))
+#define GTA4_CALL_IC_MONO2(c, site_id, target_va, va1, fn1, va2, fn2) \
+    gta4_e10_call_ic_mono2((c), (uint32_t)(site_id), (uint32_t)(target_va), (uint32_t)(va1), (fn1), (uint32_t)(va2), (fn2))
+#define GTA4_TAIL_IC_MONO1(c, site_id, target_va, va1, fn1) do { \
+    uint32_t _e10_v = (uint32_t)(target_va); \
+    if (GTA4_LIKELY(_e10_v == (uint32_t)(va1))) { GTA4_TAIL_DIRECT((c), fn1); } \
+    else { GTA4_TAIL_IC((c), (site_id), _e10_v); } \
+} while (0)
+#define GTA4_TAIL_IC_MONO2(c, site_id, target_va, va1, fn1, va2, fn2) do { \
+    uint32_t _e10_v = (uint32_t)(target_va); \
+    if (GTA4_LIKELY(_e10_v == (uint32_t)(va1))) { GTA4_TAIL_DIRECT((c), fn1); } \
+    else if (GTA4_LIKELY(_e10_v == (uint32_t)(va2))) { GTA4_TAIL_DIRECT((c), fn2); } \
+    else { GTA4_TAIL_IC((c), (site_id), _e10_v); } \
+} while (0)
+#else
+#define GTA4_CALL_IC_MONO1(c, site_id, target_va, va1, fn1) \
+    GTA4_CALL_IC((c), (site_id), (target_va))
+#define GTA4_CALL_IC_MONO2(c, site_id, target_va, va1, fn1, va2, fn2) \
+    GTA4_CALL_IC((c), (site_id), (target_va))
+#define GTA4_TAIL_IC_MONO1(c, site_id, target_va, va1, fn1) \
+    GTA4_TAIL_IC((c), (site_id), (target_va))
+#define GTA4_TAIL_IC_MONO2(c, site_id, target_va, va1, fn1, va2, fn2) \
+    GTA4_TAIL_IC((c), (site_id), (target_va))
+#endif
 
 /* Diagnostic handlers */
 GTA4_COLD void gta4_recomp_todo(uint32_t va, const char *text);

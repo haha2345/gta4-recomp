@@ -748,6 +748,79 @@ void dispatch(CPU *c, uint32_t target_va) {
     dispatch_slow(c, target_va, NULL);
 }
 
+GTA4_COLD GTA4_NOINLINE gta4_lifted_fn gta4_dispatch_ic_resolve(CPU * __restrict c, uint32_t target_va, uint32_t ic_slot) {
+    gta4_ic_slot_t *slot = &c->ic[ic_slot & GTA4_CPU_IC_MASK];
+    if (GTA4_LIKELY(slot->va == target_va && target_va != 0u)) {
+        if (target_va >= 0x0E000000u) {
+            gta4_call_hle_shim(slot->fn, c);
+            return NULL;
+        }
+        return slot->fn;
+    }
+    gta4_ic_slot_t *pslot = &c->ic[(ic_slot ^ ((target_va * 0x9E3779B1u) >> GTA4_CPU_IC_SHIFT)) & GTA4_CPU_IC_MASK];
+    if (GTA4_LIKELY(pslot->va == target_va && target_va != 0u)) {
+        gta4_ic_slot_t tmp = *slot;
+        *slot = *pslot;
+        *pslot = tmp;
+        if (target_va >= 0x0E000000u) {
+            gta4_call_hle_shim(slot->fn, c);
+            return NULL;
+        }
+        return slot->fn;
+    }
+    gta4_ic_slot_t *fill = (slot->va == 0u) ? slot : pslot;
+    if (GTA4_LIKELY(g_disp_hot.trace_imports == 0 &&
+                    target_va != 0u && target_va < 0x0E000000u && g_disp_hot.table != NULL)) {
+        const gta4_ic_slot_t *tbl = g_disp_hot.table;
+        uint32_t idx = (target_va * 0x9E3779B1u) >> g_disp_hot.shift;
+        uint32_t mask = g_disp_hot.mask;
+        if (GTA4_LIKELY(tbl[idx].va == target_va)) {
+            gta4_lifted_fn fn = tbl[idx].fn;
+            fill->fn = fn;
+            fill->va = target_va;
+            return fn;
+        }
+        while (tbl[idx].va != 0u) {
+            idx = (idx + 1u) & mask;
+            if (tbl[idx].va == target_va) {
+                gta4_lifted_fn fn = tbl[idx].fn;
+                fill->fn = fn;
+                fill->va = target_va;
+                return fn;
+            }
+        }
+    }
+    gta4_dispatch_ic_slow(c, target_va, fill);
+    return NULL;
+}
+
+GTA4_COLD GTA4_NOINLINE void gta4_dispatch_ic_miss(CPU * __restrict c, uint32_t target_va, uint32_t ic_slot) {
+    gta4_lifted_fn fn = gta4_dispatch_ic_resolve(c, target_va, ic_slot);
+    if (GTA4_LIKELY(fn != NULL)) {
+        fn(c);
+    }
+}
+
+GTA4_COLD GTA4_NOINLINE void gta4_dispatch_jmp_tail(CPU * __restrict c) {
+    uint32_t target_va = c->eip;
+    if (GTA4_LIKELY(g_disp_hot.trace_imports == 0 &&
+                    target_va != 0u && target_va < GTA4_IAT_THUNK_BASE && g_disp_hot.table != NULL)) {
+        const fn_slot_t *tbl = g_disp_hot.table;
+        uint32_t idx = (target_va * 0x9E3779B1u) >> g_disp_hot.shift;
+        if (GTA4_LIKELY(tbl[idx].va == target_va)) {
+            GTA4_MUSTTAIL return tbl[idx].fn(c);
+        }
+        uint32_t mask = g_disp_hot.mask;
+        while (tbl[idx].va != 0u) {
+            idx = (idx + 1u) & mask;
+            if (tbl[idx].va == target_va) {
+                GTA4_MUSTTAIL return tbl[idx].fn(c);
+            }
+        }
+    }
+    dispatch_jmp(c, target_va);
+}
+
 void dispatch_jmp(CPU *c, uint32_t target_va) {
     if (GTA4_UNLIKELY(g_disp_hot.trace_imports != 0)) {
         GTA4_MUSTTAIL return trace_jmp_and_dispatch(c, target_va);

@@ -71,6 +71,22 @@ class SimplePE:
 FN_HEADER_RE = re.compile(r"^void (L_[0-9A-Fa-f]{8}(?:_orig)?)\(CPU \* __restrict c\)$")
 CALL_RE = re.compile(r"\b(L_[0-9A-Fa-f]{8}(?:_orig)?)\(c\)")
 IC_RE = re.compile(r"GTA4_CALL_IC\(c, (0x[0-9A-Fa-f]+u),")
+IC_ANY_RE = re.compile(r"GTA4_(?:CALL|TAIL)_IC(?:_MONO[12])?\(c, (0x[0-9A-Fa-f]+u),")
+E10_TAIL_DIRECT_RE = re.compile(
+    r"^(\s*)((?:L_[0-9A-Fa-f]{8}(?:_orig)?|gta4_(?:native|crt_native)_[A-Za-z0-9_]+))\(c\);\s*return;(.*)$"
+)
+E10_TAIL_IC_RE = re.compile(
+    r"GTA4_CALL_IC\(c,\s*(0x[0-9A-Fa-f]+u),\s*(_ct)\);\s*return;"
+)
+E10_TAIL_JMP_RE = re.compile(
+    r"dispatch_jmp\(c,\s*([^)]+)\);\s*return;"
+)
+E10_CALL_IC_EXACT_RE = re.compile(
+    r"GTA4_CALL_IC\(c,\s*(0x[0-9A-Fa-f]+u),\s*(_ct)\)"
+)
+E10_TAIL_IC_EXACT_RE = re.compile(
+    r"GTA4_TAIL_IC\(c,\s*(0x[0-9A-Fa-f]+u),\s*(_ct)\)"
+)
 JT_HEAD_RE = re.compile(
     r"^(\s*)\{ uint32_t _jt = rd32\(\((.+?)\*4 \+ GVA\(0x([0-9A-Fa-f]+)\)\)\);(.*)$"
 )
@@ -374,7 +390,7 @@ def verify_chunks_on_disk(chunks_dir: Path) -> dict[str, object]:
         if raw_local_defs != guarded_defs:
             unprotected_local_mem_funcs += abs(raw_local_defs - guarded_defs)
 
-        for m_ic in IC_RE.finditer(text):
+        for m_ic in IC_ANY_RE.finditer(text):
             sid = int(m_ic.group(1)[:-1], 16)
             ic_ids.add(sid)
             total_ic_sites += 1
@@ -456,13 +472,74 @@ def verify_chunks_on_disk(chunks_dir: Path) -> dict[str, object]:
     }
 
 
-def apply_optimizations(chunks_dir: Path, pe_path: Path, force_repack: bool = False) -> int:
+def rewrite_e10_aot_in_func(
+    fn_name: str,
+    fn_src: str,
+    hot_fns: set[str],
+    chunk_targets: list[dict[str, object]],
+) -> tuple[str, dict[str, int]]:
+    """Apply E10 musttail (direct tail calls) & PGO Top-K monomorphic devirt macros idempotently.
+
+    Preserves 100% of lifted function CFG hashes for LLVM IR-PGO (`-fprofile-use`):
+      - Direct tail calls (`L_XXXX(c); return;`) -> `GTA4_TAIL_DIRECT(c, L_XXXX);` (0 CFG delta, hard musttail)
+      - Indirect tail calls (`GTA4_CALL_IC(...); return;`) remain single-call statements so LLVM
+        matches IR-PGO profiles first, then inlines the 7-insn `dispatch_icall` / `gta4_e10_call_ic_mono*`
+        and automatically emits ARM64 tail branches (`br`/`b`) before `return;`.
+      - Cold switch `default: dispatch_jmp(c, _jt); return;` stays on `dispatch_jmp` to avoid
+        NDK 28 ThinLTO `HotColdSplitting` + `musttail` verifier crashes.
+    """
+    stats = {"tail_direct": 0, "tail_ic": 0, "tail_jmp": 0, "devirt_call": 0, "devirt_tail": 0}
+    in_hot = fn_name in hot_fns and len(chunk_targets) > 0
+    out: list[str] = []
+    for line in fn_src.splitlines():
+        m_td = E10_TAIL_DIRECT_RE.match(line)
+        if m_td:
+            indent, sym, rest = m_td.groups()
+            line = f"{indent}GTA4_TAIL_DIRECT(c, {sym});{rest}"
+            stats["tail_direct"] += 1
+        elif in_hot and "GVA(0x0180" not in line and "_MONO" not in line and "GTA4_CALL_IC(" in line:
+            is_tail = "return;" in line
+            if len(chunk_targets) >= 2:
+                t1, t2 = chunk_targets[0], chunk_targets[1]
+                rep = (
+                    f"GTA4_CALL_IC_MONO2(c, \\1, \\2, {t1['va']}u, {t1['sym']}, "
+                    f"{t2['va']}u, {t2['sym']})"
+                )
+            else:
+                t1 = chunk_targets[0]
+                rep = f"GTA4_CALL_IC_MONO1(c, \\1, \\2, {t1['va']}u, {t1['sym']})"
+            new_line, n_dc = E10_CALL_IC_EXACT_RE.subn(rep, line)
+            if n_dc:
+                line = new_line
+                if is_tail:
+                    stats["devirt_tail"] += n_dc
+                else:
+                    stats["devirt_call"] += n_dc
+        out.append(line)
+    return "\n".join(out), stats
+
+
+def apply_optimizations(
+    chunks_dir: Path,
+    pe_path: Path,
+    force_repack: bool = False,
+    e10_hints_path: Path | None = None,
+) -> int:
     pe: SimplePE | None = None
     if pe_path.is_file():
         print(f"[opt-p0] Reading PE: {pe_path}")
         pe = SimplePE(pe_path)
     else:
         print(f"[opt-p0] Note: PE not found at {pe_path}; skipping new PE jump-table reads")
+
+    e10_chunks_map: dict[str, dict[str, object]] | None = None
+    if e10_hints_path is not None:
+        hints_data = json.loads(e10_hints_path.read_text(encoding="utf-8"))
+        e10_chunks_map = hints_data.get("chunks", {})
+        print(
+            f"[opt-p0] E10 AOT pass enabled: hints={e10_hints_path} "
+            f"(devirt_chunks={len(e10_chunks_map)}, entries={hints_data.get('selected_entries')})"
+        )
 
     print(f"[opt-p0] Parsing {NUM_CHUNKS} chunks from {chunks_dir}...")
     header_lines, funcs, orig_chunks = parse_chunks(chunks_dir)
@@ -520,7 +597,13 @@ def apply_optimizations(chunks_dir: Path, pe_path: Path, force_repack: bool = Fa
     ic_seq = 0
     total_todos = 0
     chunks_modified = 0
+    e10_totals = {"tail_direct": 0, "tail_ic": 0, "tail_jmp": 0, "devirt_call": 0, "devirt_tail": 0}
     for ci, fn_list in enumerate(target_chunks):
+        chunk_name = f"gta4_chunk_{ci:03d}.c"
+        e10_cinfo = e10_chunks_map.get(chunk_name, {}) if e10_chunks_map is not None else {}
+        hot_fns = set(e10_cinfo.get("hot_fns", [])) if e10_cinfo else set()  # type: ignore[arg-type]
+        chunk_targets = list(e10_cinfo.get("targets", [])) if e10_cinfo else []  # type: ignore[arg-type]
+
         chunk_parts: list[str] = list(header_lines)
         chunk_parts.append("")
         for fn in fn_list:
@@ -533,11 +616,15 @@ def apply_optimizations(chunks_dir: Path, pe_path: Path, force_repack: bool = Fa
                 return f"GTA4_CALL_IC(c, 0x{sid:04X}u,"
 
             src = IC_RE.sub(_repl_ic, src)
+            if e10_chunks_map is not None:
+                src, st = rewrite_e10_aot_in_func(fn, src, hot_fns, chunk_targets)
+                for k, v in st.items():
+                    e10_totals[k] += v
             if "RECOMP_TODO(" in src:
                 total_todos += src.count("RECOMP_TODO(")
             chunk_parts.append(src)
             chunk_parts.append("")
-        out_path = chunks_dir / f"gta4_chunk_{ci:03d}.c"
+        out_path = chunks_dir / chunk_name
         new_text = "\n".join(chunk_parts)
         old_text = out_path.read_text(encoding="utf-8") if out_path.is_file() else ""
         if new_text != old_text:
@@ -551,6 +638,12 @@ def apply_optimizations(chunks_dir: Path, pe_path: Path, force_repack: bool = Fa
         f"[opt-p0] Renumbered {ic_seq} GTA4_CALL_IC sites across {IC_SLOT_COUNT} slots "
         f"(modified {chunks_modified}/{NUM_CHUNKS} chunk files)."
     )
+    if e10_chunks_map is not None:
+        print(
+            f"[opt-p0] E10 AOT transforms: tail_direct={e10_totals['tail_direct']} "
+            f"tail_ic={e10_totals['tail_ic']} tail_jmp={e10_totals['tail_jmp']} "
+            f"devirt_call={e10_totals['devirt_call']} devirt_tail={e10_totals['devirt_tail']}"
+        )
     return chunks_modified
 
 
@@ -561,6 +654,7 @@ def main() -> int:
     ap.add_argument("--repack", action="store_true", help="Force re-clustering functions across 256 chunks")
     ap.add_argument("--chunks-dir", type=Path, default=DEFAULT_CHUNKS_DIR, help="Path to generated/chunks")
     ap.add_argument("--pe", type=Path, default=DEFAULT_PE_PATH, help="Path to GTAIV.exe")
+    ap.add_argument("--e10-aot-hints", type=Path, default=None, help="Apply E10 musttail + PGO Top-K devirt pass")
     ap.add_argument("--json", type=Path, default=None, help="Write JSON verification summary to path")
     args = ap.parse_args()
 
@@ -569,7 +663,9 @@ def main() -> int:
 
     chunks_modified = 0
     if do_apply:
-        chunks_modified = apply_optimizations(args.chunks_dir, args.pe, force_repack=args.repack)
+        chunks_modified = apply_optimizations(
+            args.chunks_dir, args.pe, force_repack=args.repack, e10_hints_path=args.e10_aot_hints
+        )
 
     report: dict[str, object] = {"chunks_modified": chunks_modified}
     if do_verify:

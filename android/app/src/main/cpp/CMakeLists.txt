@@ -50,6 +50,8 @@ set(GTA4_ARM64_ISA_FLAGS "-march=armv9.2-a+crypto+fp16+dotprod+rcpc3+i8mm+bf16+n
 separate_arguments(GTA4_ARM64_ISA_FLAGS_LIST NATIVE_COMMAND "${GTA4_ARM64_ISA_FLAGS}")
 
 set(GTA4_CPU_IC_SIZE "16384" CACHE STRING "Per-thread Inline Cache slot count: 8192 (128 KiB) or 16384 (256 KiB)")
+set(GTA4_EXP_AOT_MUSTTAIL "0" CACHE STRING "E10 AOT musttail + inline IC fast path (0|1)")
+set(GTA4_EXP_AOT_DEVIRT_TOPK "0" CACHE STRING "E10 AOT PGO Top-K monomorphic devirt guard (0|1)")
 string(REGEX REPLACE "[uU]$" "" _GTA4_CPU_IC_SIZE_NORM "${GTA4_CPU_IC_SIZE}")
 if(NOT "${_GTA4_CPU_IC_SIZE_NORM}" STREQUAL "8192" AND NOT "${_GTA4_CPU_IC_SIZE_NORM}" STREQUAL "16384")
     message(FATAL_ERROR "Invalid GTA4_CPU_IC_SIZE='${GTA4_CPU_IC_SIZE}' (expected 8192 or 16384)")
@@ -86,17 +88,23 @@ elseif(_GTA4_PGO_MODE_LOWER STREQUAL "use")
         "-Wno-profile-instr-out-of-date"
         "-Wno-profile-instr-unprofiled"
         "SHELL:-mllvm -enable-ext-tsp-block-placement=1"
-        "SHELL:-mllvm -hot-cold-split=true"
         "SHELL:-mllvm -icp-max-prom=4"
     )
     set(GTA4_PGO_LINK_FLAGS
         "-fprofile-use=${GTA4_PGO_PROFDATA}"
         "-Wl,--lto-O3"
         "-Wl,-mllvm,-enable-ext-tsp-block-placement=1"
-        "-Wl,-mllvm,-hot-cold-split=true"
         "-Wl,-mllvm,-icp-max-prom=4"
         "-Wl,--call-graph-profile-sort=cdsort"
     )
+    if("${GTA4_EXP_AOT_MUSTTAIL}" STREQUAL "0" OR "${GTA4_EXP_AOT_MUSTTAIL}" STREQUAL "")
+        list(APPEND GTA4_PGO_COMPILE_FLAGS "SHELL:-mllvm -hot-cold-split=true")
+        list(APPEND GTA4_PGO_LINK_FLAGS "-Wl,-mllvm,-hot-cold-split=true")
+    else()
+        # LLVM 19 HotColdSplitting CodeExtractor breaks IR verifier on musttail;
+        # BOLT --split-functions --split-all-cold handles hot/cold splitting post-link.
+        message(STATUS "  GTA4_EXP_AOT_MUSTTAIL    = ${GTA4_EXP_AOT_MUSTTAIL} (deferring hot-cold-split to BOLT)")
+    endif()
     if(GTA4_ENABLE_BOLT)
         list(APPEND GTA4_PGO_LINK_FLAGS "-Wl,--icf=none" "-Wl,--emit-relocs")
         message(STATUS "  GTA4_ENABLE_BOLT         = ON (-Wl,--icf=none -Wl,--emit-relocs)")
@@ -279,7 +287,11 @@ if(GTA4_LINK_RUNTIME)
     endif()
 
     add_library(gta4_runtime STATIC ${GTA4_RUNTIME_SOURCES})
-    target_compile_definitions(gta4_runtime PUBLIC "GTA4_CPU_IC_SIZE=${_GTA4_CPU_IC_SIZE_NORM}u")
+    target_compile_definitions(gta4_runtime PUBLIC
+        "GTA4_CPU_IC_SIZE=${_GTA4_CPU_IC_SIZE_NORM}u"
+        "GTA4_EXP_AOT_MUSTTAIL=${GTA4_EXP_AOT_MUSTTAIL}"
+        "GTA4_EXP_AOT_DEVIRT_TOPK=${GTA4_EXP_AOT_DEVIRT_TOPK}"
+    )
     if(EXISTS "${GTA4_RUNTIME_DIR}/qa/qa_autopilot.c")
         target_include_directories(gta4_runtime PUBLIC "${GTA4_RUNTIME_DIR}/qa")
     endif()
@@ -361,7 +373,11 @@ if(GTA4_ENABLE_ZLIB_NG)
     target_include_directories(gta4recomp BEFORE PRIVATE "${GTA4_ZLIB_NG_DIR}/include")
 endif()
 
-target_compile_definitions(gta4recomp PRIVATE "GTA4_CPU_IC_SIZE=${_GTA4_CPU_IC_SIZE_NORM}u")
+target_compile_definitions(gta4recomp PRIVATE
+    "GTA4_CPU_IC_SIZE=${_GTA4_CPU_IC_SIZE_NORM}u"
+    "GTA4_EXP_AOT_MUSTTAIL=${GTA4_EXP_AOT_MUSTTAIL}"
+    "GTA4_EXP_AOT_DEVIRT_TOPK=${GTA4_EXP_AOT_DEVIRT_TOPK}"
+)
 
 target_compile_options(gta4recomp PRIVATE
     -O3

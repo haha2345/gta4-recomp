@@ -19,7 +19,7 @@ NM_BIN="${GTA4_ANDROID_NM:-$NDK_TOOLCHAIN_BIN/llvm-nm}"
 READELF_BIN="${GTA4_ANDROID_READELF:-$NDK_TOOLCHAIN_BIN/llvm-readelf}"
 OBJDUMP_BIN="${GTA4_ANDROID_OBJDUMP:-$NDK_TOOLCHAIN_BIN/llvm-objdump}"
 
-CHUNKS_DIR="$REPO_ROOT/generated/chunks"
+CHUNKS_DIR="${GTA4_CHUNKS_DIR:-$REPO_ROOT/generated/chunks}"
 BUILD_DIR="$REPO_ROOT/build/android_arm64"
 WORK_ROOT="${GTA4_ANDROID_WORK:-/tmp/gta4_lifted_arm64_objs}"
 OBJ_DIR="$WORK_ROOT/obj"
@@ -37,7 +37,9 @@ case "$IC_SLOTS" in
         exit 1
         ;;
 esac
-IC_FLAGS="-DGTA4_CPU_IC_SIZE=${IC_SLOTS}u -DGTA4_REQUIRE_IC_ABI_SENTINEL=1"
+AOT_MUSTTAIL="${GTA4_EXP_AOT_MUSTTAIL:-0}"
+AOT_DEVIRT_TOPK="${GTA4_EXP_AOT_DEVIRT_TOPK:-0}"
+IC_FLAGS="-DGTA4_CPU_IC_SIZE=${IC_SLOTS}u -DGTA4_REQUIRE_IC_ABI_SENTINEL=1 -DGTA4_EXP_AOT_MUSTTAIL=${AOT_MUSTTAIL} -DGTA4_EXP_AOT_DEVIRT_TOPK=${AOT_DEVIRT_TOPK}"
 
 if [[ -n "${GTA4_ARCH_FLAGS:-}" ]]; then
     ARCH_FLAGS="$GTA4_ARCH_FLAGS"
@@ -95,7 +97,11 @@ case "$PGO_MODE" in
             echo "[ERR] GTA4_PGO_MODE=use requires valid GTA4_PGO_PROFDATA (got: '$PGO_PROFDATA')" >&2
             exit 1
         fi
-        PGO_FLAGS="-fprofile-use=$PGO_PROFDATA -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled -mllvm -enable-ext-tsp-block-placement=1 -mllvm -hot-cold-split=true -mllvm -icp-max-prom=4"
+        PGO_HCS_FLAG=""
+        if [[ "$AOT_MUSTTAIL" == "0" ]]; then
+            PGO_HCS_FLAG=" -mllvm -hot-cold-split=true"
+        fi
+        PGO_FLAGS="-fprofile-use=$PGO_PROFDATA -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled -mllvm -enable-ext-tsp-block-placement=1${PGO_HCS_FLAG} -mllvm -icp-max-prom=4"
         ;;
     *)
         echo "[ERR] Invalid GTA4_PGO_MODE='$PGO_MODE_RAW' (expected off, gen, or use)" >&2
