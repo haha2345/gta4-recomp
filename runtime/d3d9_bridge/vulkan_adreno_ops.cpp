@@ -987,6 +987,7 @@ static bool            g_fused_gbr1_copied           = false;
 static bool            g_fused_ds_dirty_since_barrier = false;
 static bool            g_fused_ia_read_since_barrier  = false;
 static VkDescriptorSet g_fused_set2                  = VK_NULL_HANDLE;
+static bool            g_fused_set2_ready            = false;
 static uint32_t        g_fused_gbr_tex_va[4]{};
 static uint32_t        g_fused_gbr_surf_va[4]{};
 static uint32_t        g_fused_hdr_cand_va           = 0u;
@@ -1014,6 +1015,7 @@ static uint32_t                                           g_tex_samp_dirty_mask 
 static bool                                               g_set1_force_rebind = true;
 static Set1Key                                            g_cached_set1_key{};
 static VkDescriptorSet                                    g_cached_set1_ds = VK_NULL_HANDLE;
+static VkDeviceSize                                       g_cached_set1_db_off = UINT64_MAX;
 static uint32_t                                           g_cached_set1_dref_mask = 0u;
 static uint32_t                                           g_cached_set1_proj_mask = 0u;
 static const VkAdrenoShader                              *g_cached_set1_ps_var = nullptr;
@@ -1060,6 +1062,7 @@ struct CmdStateShadow {
     bool            valid_st_en = false, valid_st_masks = false, valid_st_op = false;
     bool            valid_bias = false, valid_bcol = false;
     bool            valid_set0 = false, valid_set1 = false, valid_set2 = false, valid_pc = false, valid_ib = false;
+    bool            valid_db_bind = false, valid_fg_db_bind = false;
     VkPipeline      pipe = VK_NULL_HANDLE;
     VkViewport      vp{};
     VkRect2D        sc{};
@@ -1072,6 +1075,10 @@ struct CmdStateShadow {
     uint32_t        bias_bits = 0u, slope_bits = 0u, bias_ds_fmt = 0u, bcol = 0u;
     uint32_t        set0_off0 = 0u, set0_off1 = 0u;
     VkDescriptorSet set1 = VK_NULL_HANDLE;
+    VkDeviceSize    db_set0_abs_off = UINT64_MAX;
+    VkDeviceSize    db_set1_off = UINT64_MAX;
+    VkDeviceSize    db_res_win_base = 0ull;
+    VkDeviceSize    db_s1_win_base = 0ull;
     gta4_vk_push_constants_t pc{};
     VkBuffer        ib_buf = VK_NULL_HANDLE;
     VkDeviceSize    ib_off = 0u;
@@ -1080,6 +1087,11 @@ struct CmdStateShadow {
         valid_pipe = valid_vp = valid_sc = valid_cull = valid_ff = false;
         valid_zt = valid_zw = valid_zf = valid_st_en = valid_st_masks = valid_st_op = false;
         valid_bias = valid_bcol = valid_set0 = valid_set1 = valid_set2 = valid_pc = valid_ib = false;
+        valid_db_bind = valid_fg_db_bind = false;
+        db_set0_abs_off = UINT64_MAX;
+        db_set1_off = UINT64_MAX;
+        db_res_win_base = 0ull;
+        db_s1_win_base = 0ull;
         g_set1_force_rebind = true;
     }
 };
@@ -1666,6 +1678,7 @@ static inline bool alloc_const_ubo(VkLinearRing &ring, VkDeviceSize used_bytes,
 struct FlatSet1Slot {
     Set1Key         key{};
     VkDescriptorSet ds = VK_NULL_HANDLE;
+    VkDeviceSize    db_off = UINT64_MAX;
     size_t          hash = 0u;
     uint8_t         occupied = 0u;
 };
@@ -1677,6 +1690,317 @@ static FlatSet1Slot      g_flat_set1[kFrameSlots][kFlatSet1Cap]{};
 static uint32_t          g_set1_slot_count[kFrameSlots]{};
 static uint64_t          g_set1_slot_epoch[kFrameSlots]{};
 static std::atomic<uint64_t> g_view_destroy_epoch{1ull};
+
+/* E09 CPU Recording Optimization state & telemetry (GTA4_EXP_DIRTY_UBO / GTA4_EXP_DESC_BUF) */
+static inline bool is_e09_dirty_ubo_enabled() {
+    static int s_val = -1;
+    if (__builtin_expect(s_val < 0, 0)) {
+        const char *e = std::getenv("GTA4_EXP_DIRTY_UBO");
+        s_val = (e && e[0] == '1') ? 1 : 0;
+    }
+    return s_val != 0;
+}
+static E09DirtyConstBank g_e09_vs_bank;
+static E09DirtyConstBank g_e09_ps_bank;
+static E09UboDedupCache  g_e09_vs_dedup;
+static E09UboDedupCache  g_e09_ps_dedup;
+static uint64_t g_stat_e09_vs_uploads     = 0ull;
+static uint64_t g_stat_e09_vs_skipped     = 0ull;
+static uint64_t g_stat_e09_vs_dedup_hits  = 0ull;
+static uint64_t g_stat_e09_ps_uploads     = 0ull;
+static uint64_t g_stat_e09_ps_skipped     = 0ull;
+static uint64_t g_stat_e09_ps_dedup_hits  = 0ull;
+static uint64_t g_stat_e09_db_set0_writes = 0ull;
+static uint64_t g_stat_e09_db_set0_hits   = 0ull;
+static uint64_t g_stat_e09_db_set1_misses = 0ull;
+static uint64_t g_stat_e09_db_cis_hits    = 0ull;
+static uint64_t g_stat_e09_db_cis_misses  = 0ull;
+static uint64_t g_stat_e09_db_set0_fails  = 0ull;
+
+struct E09DbSet0CacheSlot {
+    uint32_t     epoch  = 0u;
+    uint32_t     vs_off = 0u;
+    uint32_t     ps_off = 0u;
+    VkDeviceSize db_off = 0ull;
+};
+static E09DbSet0CacheSlot g_db_set0_cache[kFrameSlots][256]{};
+static uint32_t           g_db_set0_epoch[kFrameSlots]{1u, 1u, 1u};
+
+struct E09DbCisCacheSlot {
+    uint64_t      epoch  = 0ull;
+    VkImageView   view   = VK_NULL_HANDLE;
+    VkSampler     samp   = VK_NULL_HANDLE;
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    uint8_t       bytes[256]{};
+};
+static E09DbCisCacheSlot g_db_cis_cache[1024]{};
+static uint8_t           g_db_set1_dummy_2d[8192]{};
+static uint8_t           g_db_dummy_2d_desc[256]{};
+static uint8_t           g_db_dummy_cube_desc[256]{};
+static uint8_t           g_db_dummy_3d_desc[256]{};
+static bool              g_db_templates_ready = false;
+
+static void e09_fetch_cis_desc(VkImageView view, VkSampler samp, VkImageLayout layout, uint8_t *dst) {
+    const uint64_t ep = g_view_destroy_epoch.load(std::memory_order_acquire);
+    const size_t sz = static_cast<size_t>(g_ctx.caps.db_comb_img_samp_size);
+    const uint64_t h = (reinterpret_cast<uintptr_t>(view) * 0x9e3779b97f4a7c15ull) ^
+                       (reinterpret_cast<uintptr_t>(samp) * 0xbf58476d1ce4e5b9ull) ^
+                       (static_cast<uint64_t>(layout) * 0x94d049bb133111ebull);
+    E09DbCisCacheSlot &slot = g_db_cis_cache[(h ^ (h >> 20)) & 1023u];
+    if (slot.epoch == ep && slot.view == view && slot.samp == samp && slot.layout == layout) {
+        std::memcpy(dst, slot.bytes, sz);
+        ++g_stat_e09_db_cis_hits;
+        return;
+    }
+    VkDescriptorImageInfo ii{};
+    ii.sampler     = samp;
+    ii.imageView   = view;
+    ii.imageLayout = layout;
+    VkDescriptorGetInfoEXT gi{};
+    gi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
+    gi.type  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    gi.data.pCombinedImageSampler = &ii;
+    g_ctx.vk.GetDescriptorEXT(g_ctx.device, &gi, sz, slot.bytes);
+    slot.epoch  = ep;
+    slot.view   = view;
+    slot.samp   = samp;
+    slot.layout = layout;
+    std::memcpy(dst, slot.bytes, sz);
+    ++g_stat_e09_db_cis_misses;
+}
+
+static void init_e09_desc_buf_templates() {
+    if (!g_ctx.caps.exp_desc_buf_env || !g_ctx.caps.db_plan.valid) return;
+    const size_t cis_sz = static_cast<size_t>(g_ctx.caps.db_comb_img_samp_size);
+    const size_t s1_sz  = static_cast<size_t>(g_ctx.caps.db_plan.set1_stride);
+    if (cis_sz == 0u || cis_sz > sizeof(g_db_dummy_2d_desc) || s1_sz == 0u || s1_sz > sizeof(g_db_set1_dummy_2d)) return;
+
+    auto fetch_one = [&](VkImageView v, uint8_t *out) {
+        VkDescriptorImageInfo ii{g_sgsr_samp, v ? v : g_dummy_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkDescriptorGetInfoEXT gi{};
+        gi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
+        gi.type  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        gi.data.pCombinedImageSampler = &ii;
+        g_ctx.vk.GetDescriptorEXT(g_ctx.device, &gi, cis_sz, out);
+    };
+    fetch_one(g_dummy_view, g_db_dummy_2d_desc);
+    fetch_one(g_dummy_view_cube ? g_dummy_view_cube : g_dummy_view, g_db_dummy_cube_desc);
+    fetch_one(g_dummy_view_3d   ? g_dummy_view_3d   : g_dummy_view, g_db_dummy_3d_desc);
+
+    std::memset(g_db_set1_dummy_2d, 0, s1_sz);
+    for (uint32_t b = 0u; b < 20u; ++b) {
+        const size_t off = static_cast<size_t>(g_ctx.caps.db_set1_off[b]);
+        if (off + cis_sz <= s1_sz) {
+            std::memcpy(g_db_set1_dummy_2d + off, g_db_dummy_2d_desc, cis_sz);
+        }
+    }
+    g_db_templates_ready = true;
+}
+
+static inline VkDeviceSize e09_compute_win_base(VkDeviceSize abs_off, VkDeviceSize stride,
+                                                VkDeviceSize max_range, VkDeviceSize align) {
+    if (max_range == 0ull || abs_off + stride <= max_range) return 0ull;
+    const VkDeviceSize usable = (max_range > stride) ? (max_range - stride) : 0ull;
+    const VkDeviceSize step = (stride > 0ull && usable >= stride)
+        ? ((usable / stride) * stride)
+        : (align > 1ull ? ((usable / align) * align) : usable);
+    if (step == 0ull) return align > 1ull ? ((abs_off / align) * align) : abs_off;
+    VkDeviceSize win = (abs_off / step) * step;
+    if (align > 1ull) win = (win / align) * align;
+    return win;
+}
+
+static inline void bind_db_buffers_at(VkCommandBuffer cmd, VkDeviceSize res_win, VkDeviceSize s1_win) {
+    const auto &f = g_ctx.frames[g_ctx.cur_frame_idx];
+    VkDescriptorBufferBindingInfoEXT bis[2]{};
+    uint32_t cnt = 1u;
+    bis[0].sType   = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT;
+    bis[0].address = f.desc_res_ring.bda + res_win;
+    bis[0].usage   = g_ctx.caps.db_plan.use_two_buffers
+        ? VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT
+        : (VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT | VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT);
+    if (g_ctx.caps.db_plan.use_two_buffers) {
+        bis[1].sType   = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT;
+        bis[1].address = f.desc_set1_ring.bda + s1_win;
+        bis[1].usage   = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+                         VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT;
+        cnt = 2u;
+    }
+    g_ctx.vk.CmdBindDescriptorBuffersEXT(cmd, cnt, bis);
+}
+
+static inline void ensure_db_window_shadow(VkCommandBuffer cmd, VkCommandBuffer fg_cmd,
+                                           VkDeviceSize req_res_off, VkDeviceSize req_s1_off) {
+    const auto &plan = g_ctx.caps.db_plan;
+    const VkDeviceSize align = plan.align ? plan.align : 256ull;
+    const VkDeviceSize res_max = g_ctx.caps.db_max_res_range ? g_ctx.caps.db_max_res_range : (4ull * 1024ull * 1024ull);
+    const VkDeviceSize s1_max  = g_ctx.caps.db_max_samp_range ? g_ctx.caps.db_max_samp_range : (128ull * 1024ull);
+    const bool need_res_shift = (req_res_off != UINT64_MAX) &&
+        (!g_cmd_shadow.valid_db_bind || req_res_off < g_cmd_shadow.db_res_win_base ||
+         (req_res_off - g_cmd_shadow.db_res_win_base) + plan.set0_stride > res_max);
+    const bool need_s1_shift  = (req_s1_off != UINT64_MAX) &&
+        (!g_cmd_shadow.valid_db_bind || req_s1_off < g_cmd_shadow.db_s1_win_base ||
+         (req_s1_off - g_cmd_shadow.db_s1_win_base) + plan.set1_stride > s1_max);
+    const bool need_fg_init = (fg_cmd != VK_NULL_HANDLE && !g_cmd_shadow.valid_fg_db_bind);
+    if (!g_cmd_shadow.valid_db_bind || need_res_shift || need_s1_shift || need_fg_init) {
+        VkDeviceSize new_res_win = need_res_shift
+            ? e09_compute_win_base(req_res_off, plan.set0_stride, res_max, align)
+            : g_cmd_shadow.db_res_win_base;
+        VkDeviceSize new_s1_win = need_s1_shift
+            ? e09_compute_win_base(req_s1_off, plan.set1_stride, s1_max, align)
+            : g_cmd_shadow.db_s1_win_base;
+        if (!plan.use_two_buffers) {
+            /* Single-buffer fallback: unify window to active request */
+            const VkDeviceSize req_u = (req_s1_off != UINT64_MAX) ? req_s1_off : (req_res_off != UINT64_MAX ? req_res_off : 0ull);
+            const VkDeviceSize min_r = std::min(res_max, s1_max);
+            new_res_win = e09_compute_win_base(req_u, std::max(plan.set0_stride, plan.set1_stride), min_r, align);
+            new_s1_win  = new_res_win;
+        }
+        const bool rebind_cmd = (!g_cmd_shadow.valid_db_bind || new_res_win != g_cmd_shadow.db_res_win_base || new_s1_win != g_cmd_shadow.db_s1_win_base);
+        const bool rebind_fg  = (fg_cmd != VK_NULL_HANDLE) && (rebind_cmd || !g_cmd_shadow.valid_fg_db_bind);
+        g_cmd_shadow.db_res_win_base = new_res_win;
+        g_cmd_shadow.db_s1_win_base  = new_s1_win;
+        if (rebind_cmd) {
+            bind_db_buffers_at(cmd, new_res_win, new_s1_win);
+            g_cmd_shadow.valid_db_bind = true;
+        }
+        if (rebind_fg) {
+            bind_db_buffers_at(fg_cmd, new_res_win, new_s1_win);
+            g_cmd_shadow.valid_fg_db_bind = true;
+        }
+        /* Calling vkCmdBindDescriptorBuffersEXT invalidates prior offsets: restore peer set if already bound! */
+        if ((rebind_cmd || rebind_fg) && req_res_off == UINT64_MAX && g_cmd_shadow.valid_set0 &&
+            g_cmd_shadow.db_set0_abs_off != UINT64_MAX &&
+            g_cmd_shadow.db_set0_abs_off >= new_res_win &&
+            (g_cmd_shadow.db_set0_abs_off - new_res_win) + plan.set0_stride <= res_max) {
+            const uint32_t bi0 = 0u;
+            const VkDeviceSize rel0 = g_cmd_shadow.db_set0_abs_off - new_res_win;
+            if (rebind_cmd) g_ctx.vk.CmdSetDescriptorBufferOffsetsEXT(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ctx.pipeline_layout, 0u, 1u, &bi0, &rel0);
+            if (rebind_fg)  g_ctx.vk.CmdSetDescriptorBufferOffsetsEXT(fg_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ctx.pipeline_layout, 0u, 1u, &bi0, &rel0);
+        }
+        if ((rebind_cmd || rebind_fg) && req_s1_off == UINT64_MAX && g_cmd_shadow.valid_set1 &&
+            g_cmd_shadow.db_set1_off != UINT64_MAX &&
+            g_cmd_shadow.db_set1_off >= new_s1_win &&
+            (g_cmd_shadow.db_set1_off - new_s1_win) + plan.set1_stride <= s1_max) {
+            const uint32_t bi1 = plan.use_two_buffers ? 1u : 0u;
+            const VkDeviceSize rel1 = g_cmd_shadow.db_set1_off - new_s1_win;
+            if (rebind_cmd) g_ctx.vk.CmdSetDescriptorBufferOffsetsEXT(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ctx.pipeline_layout, 1u, 1u, &bi1, &rel1);
+            if (rebind_fg)  g_ctx.vk.CmdSetDescriptorBufferOffsetsEXT(fg_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ctx.pipeline_layout, 1u, 1u, &bi1, &rel1);
+        }
+    }
+}
+
+static bool write_or_get_set0_db(uint32_t vs_off, uint32_t ps_off, VkDeviceSize *out_off) {
+    const uint32_t sidx = g_ctx.cur_frame_idx;
+    auto &f = g_ctx.frames[sidx];
+    const uint32_t ep = g_db_set0_epoch[sidx];
+    const uint32_t cidx = ((vs_off >> 8) ^ ((ps_off >> 8) * 2654435761u)) & 255u;
+    E09DbSet0CacheSlot &ce = g_db_set0_cache[sidx][cidx];
+    if (ce.epoch == ep && ce.vs_off == vs_off && ce.ps_off == ps_off) {
+        *out_off = ce.db_off;
+        ++g_stat_e09_db_set0_hits;
+        return true;
+    }
+    const VkDeviceSize stride = g_ctx.caps.db_plan.set0_stride;
+    if (f.desc_set0_head + stride > f.desc_res_ring.size) {
+        ++g_stat_e09_db_set0_fails;
+        if (g_stat_e09_db_set0_fails <= 8u) {
+            VKO_LOGW("[E09_DESC_BUF] Set0 ring full head=%llu size=%llu",
+                     static_cast<unsigned long long>(f.desc_set0_head),
+                     static_cast<unsigned long long>(f.desc_res_ring.size));
+        }
+        return false;
+    }
+    const VkDeviceSize off = f.desc_set0_head;
+    f.desc_set0_head += stride;
+
+    uint8_t tmp[1024];
+    const size_t ubo_sz = static_cast<size_t>(g_ctx.caps.db_ubo_size);
+    const uint32_t offs[2] = {vs_off, ps_off};
+    for (uint32_t b = 0u; b < 2u; ++b) {
+        VkDescriptorAddressInfoEXT addr{};
+        addr.sType   = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT;
+        addr.address = f.const_ring.bda + offs[b];
+        addr.range   = std::min<VkDeviceSize>(kUboSlotBytes, f.const_ring.size - offs[b]);
+        addr.format  = VK_FORMAT_UNDEFINED;
+        VkDescriptorGetInfoEXT gi{};
+        gi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
+        gi.type  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        gi.data.pUniformBuffer = &addr;
+        g_ctx.vk.GetDescriptorEXT(g_ctx.device, &gi, ubo_sz, tmp + g_ctx.caps.db_set0_off[b]);
+    }
+    std::memcpy(f.desc_res_ring.mapped + off, tmp, static_cast<size_t>(stride));
+    ce.epoch  = ep;
+    ce.vs_off = vs_off;
+    ce.ps_off = ps_off;
+    ce.db_off = off;
+    *out_off  = off;
+    ++g_stat_e09_db_set0_writes;
+    return true;
+}
+
+static inline void bind_set0_db_cmd(VkCommandBuffer cmd, VkCommandBuffer fg_cmd,
+                                    uint32_t vs_off, uint32_t ps_off) {
+    VkDeviceSize db_off = 0ull;
+    if (!write_or_get_set0_db(vs_off, ps_off, &db_off)) return;
+    ensure_db_window_shadow(cmd, fg_cmd, db_off, UINT64_MAX);
+    const uint32_t buf_idx = 0u;
+    const VkDeviceSize rel_off = db_off - g_cmd_shadow.db_res_win_base;
+    g_ctx.vk.CmdSetDescriptorBufferOffsetsEXT(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                              g_ctx.pipeline_layout, 0u, 1u, &buf_idx, &rel_off);
+    if (__builtin_expect(fg_cmd != VK_NULL_HANDLE, 0)) {
+        g_ctx.vk.CmdSetDescriptorBufferOffsetsEXT(fg_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                                  g_ctx.pipeline_layout, 0u, 1u, &buf_idx, &rel_off);
+    }
+    g_cmd_shadow.db_set0_abs_off = db_off;
+}
+
+static inline void bind_set1_db_cmd(VkCommandBuffer cmd, VkCommandBuffer fg_cmd,
+                                    VkDeviceSize db_off) {
+    ensure_db_window_shadow(cmd, fg_cmd, UINT64_MAX, db_off);
+    const uint32_t buf_idx = g_ctx.caps.db_plan.use_two_buffers ? 1u : 0u;
+    const VkDeviceSize rel_off = db_off - g_cmd_shadow.db_s1_win_base;
+    g_ctx.vk.CmdSetDescriptorBufferOffsetsEXT(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                              g_ctx.pipeline_layout, 1u, 1u, &buf_idx, &rel_off);
+    if (__builtin_expect(fg_cmd != VK_NULL_HANDLE, 0)) {
+        g_ctx.vk.CmdSetDescriptorBufferOffsetsEXT(fg_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                                  g_ctx.pipeline_layout, 1u, 1u, &buf_idx, &rel_off);
+    }
+}
+
+static inline void bind_fs_pass_db_raw(VkCommandBuffer tcmd, uint32_t vs_off, uint32_t ps_off,
+                                       VkDeviceSize s1_abs_off) {
+    VkDeviceSize s0_abs_off = UINT64_MAX;
+    const bool has_s0 = write_or_get_set0_db(vs_off, ps_off, &s0_abs_off);
+    const auto &plan = g_ctx.caps.db_plan;
+    const VkDeviceSize align   = plan.align ? plan.align : 256ull;
+    const VkDeviceSize res_max = g_ctx.caps.db_max_res_range ? g_ctx.caps.db_max_res_range : (4ull * 1024ull * 1024ull);
+    const VkDeviceSize s1_max  = g_ctx.caps.db_max_samp_range ? g_ctx.caps.db_max_samp_range : (128ull * 1024ull);
+    const VkDeviceSize res_win = has_s0 ? e09_compute_win_base(s0_abs_off, plan.set0_stride, res_max, align) : 0ull;
+    const VkDeviceSize s1_win  = (s1_abs_off != UINT64_MAX) ? e09_compute_win_base(s1_abs_off, plan.set1_stride, s1_max, align) : 0ull;
+    bind_db_buffers_at(tcmd, res_win, s1_win);
+    g_cmd_shadow.valid_db_bind = false;
+    g_cmd_shadow.valid_fg_db_bind = false;
+    if (has_s0) {
+        const uint32_t bi0 = 0u;
+        const VkDeviceSize rel0 = s0_abs_off - res_win;
+        g_ctx.vk.CmdSetDescriptorBufferOffsetsEXT(tcmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                                  g_ctx.pipeline_layout, 0u, 1u, &bi0, &rel0);
+    }
+    if (s1_abs_off != UINT64_MAX) {
+        const uint32_t bi1 = plan.use_two_buffers ? 1u : 0u;
+        const VkDeviceSize rel1 = s1_abs_off - s1_win;
+        g_ctx.vk.CmdSetDescriptorBufferOffsetsEXT(tcmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                                  g_ctx.pipeline_layout, 1u, 1u, &bi1, &rel1);
+    }
+}
+
+static inline void bind_fused_set2_cmd(VkCommandBuffer cmd, bool /*use_shadow*/) {
+    if (g_fused_set2) {
+        g_ctx.vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ctx.pipeline_layout_legacy,
+                                       2u, 1u, &g_fused_set2, 0u, nullptr);
+    }
+}
 static std::atomic<uint64_t> g_last_vk_enc_cpu_ns{0ull};
 static uint64_t              g_enc_frame_cpu_start_ns = 0ull;
 static bool                                               g_frame_recording = false;
@@ -3287,7 +3611,8 @@ static bool create_dummy_resources() {
     psci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
     if (g_ctx.vk.CreateSampler(g_ctx.device, &psci, nullptr, &g_point_clamp_samp) != VK_SUCCESS) return false;
 
-    /* Allocate static descriptor pool for persistent per-slice Set 0 (dynamic UBO) & Set 2 (fused IA) */
+    /* Always allocate static legacy Set 0 & Set 2 sets (used by B0, and by fused local_read passes
+     * under E09 DESC_BUF to keep Set 2 INPUT_ATTACHMENT immune to Adreno 0x8034A01F driver bug). */
     if (!g_static_desc_pool) {
         VkDescriptorPoolSize sps[2] = {
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, kFrameSlots * 4u},
@@ -3300,13 +3625,12 @@ static bool create_dummy_resources() {
         dpci.pPoolSizes = sps;
         if (g_ctx.vk.CreateDescriptorPool(g_ctx.device, &dpci, nullptr, &g_static_desc_pool) != VK_SUCCESS) return false;
     }
-    /* Pre-allocate 1 dynamic-UBO Set 0 and 1 input-attachment Set 2 descriptor set per frame slice */
     for (uint32_t i = 0; i < kFrameSlots; ++i) {
         VkDescriptorSetAllocateInfo ai{};
         ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
         ai.descriptorPool = g_static_desc_pool;
         ai.descriptorSetCount = 1u;
-        ai.pSetLayouts = &g_ctx.dsl_ubo_set0;
+        ai.pSetLayouts = &g_ctx.dsl_ubo_set0_legacy;
         if (g_ctx.vk.AllocateDescriptorSets(g_ctx.device, &ai, &g_frame_set0[i]) != VK_SUCCESS) return false;
         VkDescriptorBufferInfo bi[2] = {
             {g_ctx.frames[i].const_ring.buffer, 0u, kUboSlotBytes},
@@ -3437,6 +3761,9 @@ static bool create_dummy_resources() {
     if (g_ctx.vk.MapMemory(g_ctx.device, g_zero_vb_mem, 0, 16u, 0, &zp) == VK_SUCCESS && zp) {
         std::memset(zp, 0, 16u);
         g_ctx.vk.UnmapMemory(g_ctx.device, g_zero_vb_mem);
+    }
+    if (g_ctx.caps.exp_desc_buf_env) {
+        init_e09_desc_buf_templates();
     }
     return true;
 }
@@ -4427,7 +4754,7 @@ static bool begin_fused_gbuf_pass(VkSurfObj *gbr_surfs[4], VkSurfObj *hdr_surf, 
     auto &f = g_ctx.frames[g_ctx.cur_frame_idx];
     VkCommandBuffer cmd = f.cmd_buf;
 
-    /* Reuse persistent per-slice Set 2 input attachments; update descriptors ONLY when views change */
+    /* Reuse persistent per-slice legacy Set 2 input attachments; update descriptors ONLY when views change */
     const uint32_t sidx = g_ctx.cur_frame_idx;
     VkDescriptorSet ds2 = g_cached_ia_set2[sidx];
     if (!ds2) return false;
@@ -4640,6 +4967,7 @@ static bool begin_fused_gbuf_pass(VkSurfObj *gbr_surfs[4], VkSurfObj *hdr_surf, 
     g_fused_ds_dirty_since_barrier = true;
     g_fused_ia_read_since_barrier = false;
     g_fused_set2 = ds2;
+    g_fused_set2_ready = true;
     g_active_fused_hdr_surf = hdr_surf;
     g_active_fused_ds_surf = ds_surf;
     g_active_fused_alt_ds_surf = nullptr;
@@ -4666,8 +4994,7 @@ static bool begin_fused_gbuf_pass(VkSurfObj *gbr_surfs[4], VkSurfObj *hdr_surf, 
     g_diag_pass_4500_w = w; g_diag_pass_4500_h = h;
 
     g_cmd_shadow.reset();
-    g_ctx.vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ctx.pipeline_layout,
-                                   2u, 1u, &g_fused_set2, 0u, nullptr);
+    bind_fused_set2_cmd(cmd, true);
     g_cmd_shadow.valid_set2 = true;
     set_fused_subphase(cmd, 1u, false);
     return true;
@@ -4765,8 +5092,7 @@ static void emit_gbr1_to_copy_draw(VkCommandBuffer cmd) {
         g_ctx.vk.CmdSetDepthBias(cmd, 0.0f, 0.0f, 0.0f);
         const float z4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         g_ctx.vk.CmdSetBlendConstants(cmd, z4);
-        g_ctx.vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ctx.pipeline_layout,
-                                       2u, 1u, &g_fused_set2, 0u, nullptr);
+        bind_fused_set2_cmd(cmd, false);
         g_ctx.vk.CmdDraw(cmd, 3u, 1u, 0u, 0u);
         if (use_pt_draw) {
             VkPerTileEndInfoQCOM pte{VK_STRUCTURE_TYPE_PER_TILE_END_INFO_QCOM, nullptr};
@@ -4843,6 +5169,7 @@ static void end_render_pass() {
         g_fused_ds_dirty_since_barrier = false;
         g_fused_ia_read_since_barrier = false;
         g_fused_set2 = VK_NULL_HANDLE;
+        g_fused_set2_ready = false;
         g_active_fused_hdr_surf = nullptr;
         g_active_fused_ds_surf = nullptr;
         g_active_fused_alt_ds_surf = nullptr;
@@ -5589,16 +5916,29 @@ static void ensure_frame_recording() {
      * (after fence wait + flush_retired_slot) or table nears capacity. Set 0/Set 2 live in g_static_desc_pool! */
     const uint32_t sidx = g_ctx.cur_frame_idx;
     const uint64_t cur_ep = g_view_destroy_epoch.load(std::memory_order_acquire);
-    if (g_set1_slot_epoch[sidx] != cur_ep || g_set1_slot_count[sidx] >= 6144u) {
+    const uint32_t set1_reset_cap = g_ctx.caps.exp_desc_buf_env
+        ? std::min<uint32_t>(6144u, g_ctx.caps.db_plan.set1_max_slots) : 6144u;
+    if (g_set1_slot_epoch[sidx] != cur_ep || g_set1_slot_count[sidx] >= set1_reset_cap) {
         g_ctx.vk.ResetDescriptorPool(g_ctx.device, f.desc_pool, 0u);
+        if (g_ctx.caps.exp_desc_buf_env) {
+            f.desc_set1_used = 0u;
+        }
         std::memset(g_flat_set1[sidx], 0, sizeof(g_flat_set1[sidx]));
         g_set1_slot_count[sidx] = 0u;
         g_set1_slot_epoch[sidx] = cur_ep;
         g_cached_set1_ds = VK_NULL_HANDLE;
+        g_cached_set1_db_off = UINT64_MAX;
         g_set1_force_rebind = true;
     }
     f.frame_ring.reset();
     f.const_ring.reset();
+    if (g_ctx.caps.exp_desc_buf_env) {
+        f.desc_set0_head = g_ctx.caps.db_plan.set0_base;
+        if (++g_db_set0_epoch[sidx] == 0u) {
+            std::memset(g_db_set0_cache[sidx], 0, sizeof(g_db_set0_cache[sidx]));
+            g_db_set0_epoch[sidx] = 1u;
+        }
+    }
 
     VkCommandBufferBeginInfo cbbi{};
     cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -5630,6 +5970,10 @@ static void ensure_frame_recording() {
     g_last_vs_ubo_clip_en = false;
     g_last_vs_ubo_i_used = false;
     g_last_ps_ubo_i_used = false;
+    g_e09_vs_bank.reset_frame();
+    g_e09_ps_bank.reset_frame();
+    g_e09_vs_dedup.reset_frame();
+    g_e09_ps_dedup.reset_frame();
     drain_dma_to_pre_cmd();
 }
 
@@ -6479,13 +6823,19 @@ static VkDescriptorSet get_or_create_set1(const Set1Key &k, uint32_t cube_mask =
     FlatSet1Slot *tbl = g_flat_set1[sidx];
     uint32_t slot = static_cast<uint32_t>(h) & kFlatSet1Mask;
     uint32_t insert_slot = kFlatSet1Cap;
+    bool reusing_existing = false;
     for (uint32_t probes = 0u; probes < kFlatSet1Cap; ++probes) {
         FlatSet1Slot &e = tbl[slot];
-        if (!e.occupied) {
+        if ((e.occupied & 1u) == 0u) {
             insert_slot = slot;
             break;
         }
-        if (e.hash == h && e.key == k) return e.ds;
+        if (e.hash == h && e.key == k) {
+            if ((e.occupied & 4u) != 0u && e.ds != VK_NULL_HANDLE) return e.ds;
+            insert_slot = slot;
+            reusing_existing = true;
+            break;
+        }
         slot = (slot + 1u) & kFlatSet1Mask;
     }
     VkDescriptorSet ds = VK_NULL_HANDLE;
@@ -6493,7 +6843,7 @@ static VkDescriptorSet get_or_create_set1(const Set1Key &k, uint32_t cube_mask =
     ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
     ai.descriptorPool = g_ctx.frames[sidx].desc_pool;
     ai.descriptorSetCount = 1u;
-    ai.pSetLayouts = &g_ctx.dsl_samp_set1;
+    ai.pSetLayouts = &g_ctx.dsl_samp_set1_legacy;
     if (g_ctx.vk.AllocateDescriptorSets(g_ctx.device, &ai, &ds) != VK_SUCCESS) {
         ++g_stat_set1_alloc_fails;
         if (g_stat_set1_alloc_fails <= 8u) {
@@ -6527,13 +6877,87 @@ static VkDescriptorSet get_or_create_set1(const Set1Key &k, uint32_t cube_mask =
     }
     g_ctx.vk.UpdateDescriptorSets(g_ctx.device, 20u, wr, 0u, nullptr);
     if (insert_slot < kFlatSet1Cap) {
-        tbl[insert_slot].key = k;
+        if (!reusing_existing) {
+            tbl[insert_slot].key = k;
+            tbl[insert_slot].hash = h;
+            g_set1_slot_count[sidx]++;
+        }
         tbl[insert_slot].ds = ds;
-        tbl[insert_slot].hash = h;
-        tbl[insert_slot].occupied = 1u;
-        g_set1_slot_count[sidx]++;
+        tbl[insert_slot].occupied |= (1u | 4u);
     }
     return ds;
+}
+
+static VkDeviceSize get_or_create_set1_db(const Set1Key &k, uint32_t cube_mask = 0u, uint32_t vol_mask = 0u) {
+    const uint32_t sidx = g_ctx.cur_frame_idx;
+    const size_t h = Set1KeyHash{}(k);
+    FlatSet1Slot *tbl = g_flat_set1[sidx];
+    uint32_t slot = static_cast<uint32_t>(h) & kFlatSet1Mask;
+    uint32_t insert_slot = kFlatSet1Cap;
+    bool reusing_existing = false;
+    for (uint32_t probes = 0u; probes < kFlatSet1Cap; ++probes) {
+        FlatSet1Slot &e = tbl[slot];
+        if ((e.occupied & 1u) == 0u) {
+            insert_slot = slot;
+            break;
+        }
+        if (e.hash == h && e.key == k) {
+            if ((e.occupied & 2u) != 0u) return e.db_off;
+            insert_slot = slot;
+            reusing_existing = true;
+            break;
+        }
+        slot = (slot + 1u) & kFlatSet1Mask;
+    }
+
+    auto &f = g_ctx.frames[sidx];
+    const auto &plan = g_ctx.caps.db_plan;
+    if (!g_db_templates_ready || f.desc_set1_used >= plan.set1_max_slots) {
+        ++g_stat_set1_alloc_fails;
+        if (g_stat_set1_alloc_fails <= 8u) {
+            VKO_LOGW("[E09_SET1_DB_EXHAUST] used=%u max=%u sidx=%u",
+                     f.desc_set1_used, plan.set1_max_slots, sidx);
+        }
+        return UINT64_MAX;
+    }
+    const uint32_t db_slot = f.desc_set1_used++;
+    const VkDeviceSize db_off = plan.set1_base + static_cast<VkDeviceSize>(db_slot) * plan.set1_stride;
+    uint8_t *dst_base = (plan.use_two_buffers ? f.desc_set1_ring.mapped : f.desc_res_ring.mapped) + db_off;
+
+    const size_t s1_stride = static_cast<size_t>(plan.set1_stride);
+    const size_t cis_sz    = static_cast<size_t>(g_ctx.caps.db_comb_img_samp_size);
+    uint8_t tmp[8192];
+    std::memcpy(tmp, g_db_set1_dummy_2d, s1_stride);
+
+    uint32_t patch_mask = (k.pop_mask | cube_mask | vol_mask) & 0xFFFFFu;
+    while (patch_mask) {
+        const uint32_t i = static_cast<uint32_t>(__builtin_ctz(patch_mask));
+        patch_mask &= patch_mask - 1u;
+        uint8_t *dst = tmp + g_ctx.caps.db_set1_off[i];
+        if (k.views[i]) {
+            const VkSampler samp = k.samps[i] ? k.samps[i] : g_sgsr_samp;
+            const VkImageLayout lay = ((k.gen_ds_mask >> i) & 1u) ? VK_IMAGE_LAYOUT_GENERAL
+                                    : ((k.ro_ds_mask >> i) & 1u)  ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                                                                  : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            e09_fetch_cis_desc(k.views[i], samp, lay, dst);
+        } else if ((cube_mask >> i) & 1u) {
+            std::memcpy(dst, g_db_dummy_cube_desc, cis_sz);
+        } else if ((vol_mask >> i) & 1u) {
+            std::memcpy(dst, g_db_dummy_3d_desc, cis_sz);
+        }
+    }
+    std::memcpy(dst_base, tmp, s1_stride);
+    ++g_stat_e09_db_set1_misses;
+    if (insert_slot < kFlatSet1Cap) {
+        if (!reusing_existing) {
+            tbl[insert_slot].key = k;
+            tbl[insert_slot].hash = h;
+            g_set1_slot_count[sidx]++;
+        }
+        tbl[insert_slot].db_off = db_off;
+        tbl[insert_slot].occupied |= (1u | 2u);
+    }
+    return db_off;
 }
 
 static VkImageView get_surf_att_view(VkSurfObj *s, bool want_srgb = false) {
@@ -7411,12 +7835,10 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
         setup_fs_dyn_state_cmd(tcmd, ext);
         VkDeviceSize ubo_off = 0, ubo_alloc = 0; uint8_t *uptr = nullptr;
         const VkDeviceSize want_fs_bytes = std::max<VkDeviceSize>(256u, static_cast<VkDeviceSize>(ubo_bytes));
-        if (alloc_const_ubo(g_ctx.frames[g_ctx.cur_frame_idx].const_ring, want_fs_bytes, &ubo_off, &uptr, &ubo_alloc)) {
+        const bool has_ubo = alloc_const_ubo(g_ctx.frames[g_ctx.cur_frame_idx].const_ring, want_fs_bytes, &ubo_off, &uptr, &ubo_alloc);
+        if (has_ubo) {
             std::memset(uptr, 0, static_cast<size_t>(ubo_alloc));
             if (ubo_floats && ubo_bytes > 0u) std::memcpy(uptr, ubo_floats, std::min<size_t>(ubo_bytes, static_cast<size_t>(ubo_alloc)));
-            uint32_t offs[2] = {static_cast<uint32_t>(ubo_off), static_cast<uint32_t>(ubo_off)};
-            g_ctx.vk.CmdBindDescriptorSets(tcmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ctx.pipeline_layout,
-                                           0u, 1u, &g_frame_set0[g_ctx.cur_frame_idx], 2u, offs);
         }
         Set1Key sk_norm = sk;
         if (sk_norm.pop_mask == 0u) {
@@ -7426,10 +7848,20 @@ static void transition_to_ui_phase(const char *caller = "unknown") {
                 }
             }
         }
-        VkDescriptorSet ds1 = get_or_create_set1(sk_norm);
-        if (ds1) {
-            g_ctx.vk.CmdBindDescriptorSets(tcmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ctx.pipeline_layout,
-                                           1u, 1u, &ds1, 0u, nullptr);
+        if (g_ctx.caps.exp_desc_buf_env) {
+            VkDeviceSize db_s1_off = get_or_create_set1_db(sk_norm);
+            bind_fs_pass_db_raw(tcmd, static_cast<uint32_t>(ubo_off), static_cast<uint32_t>(ubo_off), db_s1_off);
+        } else {
+            if (has_ubo) {
+                uint32_t offs[2] = {static_cast<uint32_t>(ubo_off), static_cast<uint32_t>(ubo_off)};
+                g_ctx.vk.CmdBindDescriptorSets(tcmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ctx.pipeline_layout_legacy,
+                                               0u, 1u, &g_frame_set0[g_ctx.cur_frame_idx], 2u, offs);
+            }
+            VkDescriptorSet ds1 = get_or_create_set1(sk_norm);
+            if (ds1) {
+                g_ctx.vk.CmdBindDescriptorSets(tcmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ctx.pipeline_layout_legacy,
+                                               1u, 1u, &ds1, 0u, nullptr);
+            }
         }
         g_ctx.vk.CmdDraw(tcmd, 3u, 1u, 0u, 0u);
         ++g_diag_pass_4500_draws;
@@ -9511,68 +9943,155 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
     }
 
     /* Upload dirty VS/PS float + integer constants into ConstRing (zero WC memset).
-     * Also re-upload if the active shader requires more vec4 registers, clip planes, or int4
-     * constants than the previously uploaded slot contained — preventing truncated UBO reads! */
+     * E09 (GTA4_EXP_DIRTY_UBO=1): exact per-register dirty-range check + WB-RAM dedup cache! */
     auto &f = g_ctx.frames[g_ctx.cur_frame_idx];
     const bool clip_en = (g_rs[RS_CLIPPLANEENABLE] & 0x3Fu) != 0u;
     const uint32_t want_vs_n = std::min<uint32_t>(256u, vs_var ? std::max(1u, vs_var->ubo_vec4_count) : 256u);
-    if (!is_rhw &&
-        (g_vs_c_dirty || want_vs_n > g_last_vs_ubo_count ||
-         (clip_en && !g_last_vs_ubo_clip_en) ||
-         (g_vs_i_used && !g_last_vs_ubo_i_used))) {
-        uint8_t *p = nullptr;
-        const VkDeviceSize vs_need_bytes = clip_en
-            ? (272ull * 16ull + sizeof(g_clip_planes))
-            : (g_vs_i_used ? (272ull * 16ull) : (static_cast<VkDeviceSize>(want_vs_n) * 16ull));
-        if (alloc_const_ubo(f.const_ring, vs_need_bytes, &g_last_vs_ubo_off, &p)) {
-            const uint32_t copy_n = std::min<uint32_t>(g_vs_f_hi, want_vs_n);
-            std::memcpy(p, g_vs_f, static_cast<size_t>(copy_n) * 16u);
-            if (copy_n < want_vs_n) {
-                std::memset(p + static_cast<size_t>(copy_n) * 16u, 0,
-                            static_cast<size_t>(want_vs_n - copy_n) * 16u);
-            }
-            if (__builtin_expect(g_vs_i_used, 0)) {
-                std::memcpy(p + 256u * 16u, g_vs_i, 16u * 16u);
-            }
-            if (__builtin_expect(clip_en, 0)) {
-                std::memcpy(p + 272u * 16u, g_clip_planes, sizeof(g_clip_planes)); /* 96 B @ offset 4352 */
-            }
-            g_last_vs_ubo_count = want_vs_n;
-            g_last_vs_ubo_clip_en = clip_en;
-            g_last_vs_ubo_i_used = g_vs_i_used;
-            g_vs_c_dirty = false;
-        }
-    }
     const uint32_t want_ps_n = std::min<uint32_t>(224u, ps_var ? std::max(1u, ps_var->ubo_vec4_count) : 224u);
-    if (ps_var != nullptr &&
-        (g_ps_c_dirty || want_ps_n > g_last_ps_ubo_count ||
-         (g_ps_i_used && !g_last_ps_ubo_i_used))) {
-        uint8_t *p = nullptr;
-        const VkDeviceSize ps_need_bytes = g_ps_i_used
-            ? (272ull * 16ull)
-            : (static_cast<VkDeviceSize>(want_ps_n) * 16ull);
-        if (alloc_const_ubo(f.const_ring, ps_need_bytes, &g_last_ps_ubo_off, &p)) {
-            const uint32_t copy_n = std::min<uint32_t>(g_ps_f_hi, want_ps_n);
-            std::memcpy(p, g_ps_f, static_cast<size_t>(copy_n) * 16u);
-            if (copy_n < want_ps_n) {
-                std::memset(p + static_cast<size_t>(copy_n) * 16u, 0,
-                            static_cast<size_t>(want_ps_n - copy_n) * 16u);
+    if (is_e09_dirty_ubo_enabled()) {
+        if (!is_rhw) {
+            if (g_e09_vs_bank.need_upload(want_vs_n, clip_en, g_vs_i_used)) {
+                const uint32_t copy_n = std::min<uint32_t>(g_vs_f_hi, want_vs_n);
+                const uint32_t copy_bytes = copy_n * 16u;
+                const bool can_dedup = !clip_en && !g_vs_i_used && (want_vs_n * 16u) <= E09UboDedupCache::kMaxBytes;
+                uint64_t dh = 0ull;
+                uint32_t hit_off = 0u, ins_slot = 0u;
+                if (can_dedup && g_e09_vs_dedup.lookup(g_vs_f, copy_bytes, want_vs_n, &dh, &hit_off, &ins_slot)) {
+                    g_last_vs_ubo_off = hit_off;
+                    g_e09_vs_bank.record_uploaded(want_vs_n, hit_off, false, false);
+                    g_last_vs_ubo_count = want_vs_n;
+                    g_last_vs_ubo_clip_en = false;
+                    g_last_vs_ubo_i_used = false;
+                    ++g_stat_e09_vs_dedup_hits;
+                } else {
+                    uint8_t *p = nullptr;
+                    const VkDeviceSize vs_need_bytes = clip_en
+                        ? (272ull * 16ull + sizeof(g_clip_planes))
+                        : (g_vs_i_used ? (272ull * 16ull) : (static_cast<VkDeviceSize>(want_vs_n) * 16ull));
+                    if (alloc_const_ubo(f.const_ring, vs_need_bytes, &g_last_vs_ubo_off, &p)) {
+                        if (copy_bytes > 0u) std::memcpy(p, g_vs_f, copy_bytes);
+                        if (copy_n < want_vs_n) {
+                            std::memset(p + copy_bytes, 0, static_cast<size_t>(want_vs_n - copy_n) * 16u);
+                        }
+                        if (__builtin_expect(g_vs_i_used, 0)) std::memcpy(p + 256u * 16u, g_vs_i, 16u * 16u);
+                        if (__builtin_expect(clip_en, 0))     std::memcpy(p + 272u * 16u, g_clip_planes, sizeof(g_clip_planes));
+                        if (can_dedup) {
+                            g_e09_vs_dedup.insert(ins_slot, dh, want_vs_n, g_vs_f, copy_bytes,
+                                                  static_cast<uint32_t>(g_last_vs_ubo_off));
+                        }
+                        g_e09_vs_bank.record_uploaded(want_vs_n, static_cast<uint32_t>(g_last_vs_ubo_off), clip_en, g_vs_i_used);
+                        g_last_vs_ubo_count = want_vs_n;
+                        g_last_vs_ubo_clip_en = clip_en;
+                        g_last_vs_ubo_i_used = g_vs_i_used;
+                        ++g_stat_e09_vs_uploads;
+                    }
+                }
+            } else {
+                ++g_stat_e09_vs_skipped;
             }
-            if (__builtin_expect(g_ps_i_used, 0)) {
-                std::memcpy(p + 256u * 16u, g_ps_i, 16u * 16u);
+        }
+        if (ps_var != nullptr) {
+            if (g_e09_ps_bank.need_upload(want_ps_n, false, g_ps_i_used)) {
+                const uint32_t copy_n = std::min<uint32_t>(g_ps_f_hi, want_ps_n);
+                const uint32_t copy_bytes = copy_n * 16u;
+                const bool can_dedup = !g_ps_i_used && (want_ps_n * 16u) <= E09UboDedupCache::kMaxBytes;
+                uint64_t dh = 0ull;
+                uint32_t hit_off = 0u, ins_slot = 0u;
+                if (can_dedup && g_e09_ps_dedup.lookup(g_ps_f, copy_bytes, want_ps_n, &dh, &hit_off, &ins_slot)) {
+                    g_last_ps_ubo_off = hit_off;
+                    g_e09_ps_bank.record_uploaded(want_ps_n, hit_off, false, false);
+                    g_last_ps_ubo_count = want_ps_n;
+                    g_last_ps_ubo_i_used = false;
+                    ++g_stat_e09_ps_dedup_hits;
+                } else {
+                    uint8_t *p = nullptr;
+                    const VkDeviceSize ps_need_bytes = g_ps_i_used
+                        ? (272ull * 16ull)
+                        : (static_cast<VkDeviceSize>(want_ps_n) * 16ull);
+                    if (alloc_const_ubo(f.const_ring, ps_need_bytes, &g_last_ps_ubo_off, &p)) {
+                        if (copy_bytes > 0u) std::memcpy(p, g_ps_f, copy_bytes);
+                        if (copy_n < want_ps_n) {
+                            std::memset(p + copy_bytes, 0, static_cast<size_t>(want_ps_n - copy_n) * 16u);
+                        }
+                        if (__builtin_expect(g_ps_i_used, 0)) std::memcpy(p + 256u * 16u, g_ps_i, 16u * 16u);
+                        if (can_dedup) {
+                            g_e09_ps_dedup.insert(ins_slot, dh, want_ps_n, g_ps_f, copy_bytes,
+                                                  static_cast<uint32_t>(g_last_ps_ubo_off));
+                        }
+                        g_e09_ps_bank.record_uploaded(want_ps_n, static_cast<uint32_t>(g_last_ps_ubo_off), false, g_ps_i_used);
+                        g_last_ps_ubo_count = want_ps_n;
+                        g_last_ps_ubo_i_used = g_ps_i_used;
+                        ++g_stat_e09_ps_uploads;
+                    }
+                }
+            } else {
+                ++g_stat_e09_ps_skipped;
             }
-            g_last_ps_ubo_count = want_ps_n;
-            g_last_ps_ubo_i_used = g_ps_i_used;
-            g_ps_c_dirty = false;
+        }
+    } else {
+        if (!is_rhw &&
+            (g_vs_c_dirty || want_vs_n > g_last_vs_ubo_count ||
+             (clip_en && !g_last_vs_ubo_clip_en) ||
+             (g_vs_i_used && !g_last_vs_ubo_i_used))) {
+            uint8_t *p = nullptr;
+            const VkDeviceSize vs_need_bytes = clip_en
+                ? (272ull * 16ull + sizeof(g_clip_planes))
+                : (g_vs_i_used ? (272ull * 16ull) : (static_cast<VkDeviceSize>(want_vs_n) * 16ull));
+            if (alloc_const_ubo(f.const_ring, vs_need_bytes, &g_last_vs_ubo_off, &p)) {
+                const uint32_t copy_n = std::min<uint32_t>(g_vs_f_hi, want_vs_n);
+                std::memcpy(p, g_vs_f, static_cast<size_t>(copy_n) * 16u);
+                if (copy_n < want_vs_n) {
+                    std::memset(p + static_cast<size_t>(copy_n) * 16u, 0,
+                                static_cast<size_t>(want_vs_n - copy_n) * 16u);
+                }
+                if (__builtin_expect(g_vs_i_used, 0)) {
+                    std::memcpy(p + 256u * 16u, g_vs_i, 16u * 16u);
+                }
+                if (__builtin_expect(clip_en, 0)) {
+                    std::memcpy(p + 272u * 16u, g_clip_planes, sizeof(g_clip_planes)); /* 96 B @ offset 4352 */
+                }
+                g_last_vs_ubo_count = want_vs_n;
+                g_last_vs_ubo_clip_en = clip_en;
+                g_last_vs_ubo_i_used = g_vs_i_used;
+                g_vs_c_dirty = false;
+            }
+        }
+        if (ps_var != nullptr &&
+            (g_ps_c_dirty || want_ps_n > g_last_ps_ubo_count ||
+             (g_ps_i_used && !g_last_ps_ubo_i_used))) {
+            uint8_t *p = nullptr;
+            const VkDeviceSize ps_need_bytes = g_ps_i_used
+                ? (272ull * 16ull)
+                : (static_cast<VkDeviceSize>(want_ps_n) * 16ull);
+            if (alloc_const_ubo(f.const_ring, ps_need_bytes, &g_last_ps_ubo_off, &p)) {
+                const uint32_t copy_n = std::min<uint32_t>(g_ps_f_hi, want_ps_n);
+                std::memcpy(p, g_ps_f, static_cast<size_t>(copy_n) * 16u);
+                if (copy_n < want_ps_n) {
+                    std::memset(p + static_cast<size_t>(copy_n) * 16u, 0,
+                                static_cast<size_t>(want_ps_n - copy_n) * 16u);
+                }
+                if (__builtin_expect(g_ps_i_used, 0)) {
+                    std::memcpy(p + 256u * 16u, g_ps_i, 16u * 16u);
+                }
+                g_last_ps_ubo_count = want_ps_n;
+                g_last_ps_ubo_i_used = g_ps_i_used;
+                g_ps_c_dirty = false;
+            }
         }
     }
+    const bool use_db_draw = g_ctx.caps.exp_desc_buf_env && !g_in_fused_tile_pass;
+    const VkPipelineLayout active_draw_pl = use_db_draw ? g_ctx.pipeline_layout : g_ctx.pipeline_layout_legacy;
     uint32_t dyn_offs[2] = {static_cast<uint32_t>(g_last_vs_ubo_off), static_cast<uint32_t>(g_last_ps_ubo_off)};
     if (!g_cmd_shadow.valid_set0 || g_cmd_shadow.set0_off0 != dyn_offs[0] || g_cmd_shadow.set0_off1 != dyn_offs[1]) {
-        g_ctx.vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ctx.pipeline_layout,
-                                       0u, 1u, &g_frame_set0[g_ctx.cur_frame_idx], 2u, dyn_offs);
-        if (__builtin_expect(fg_cmd != VK_NULL_HANDLE, 0)) {
-            g_ctx.vk.CmdBindDescriptorSets(fg_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ctx.pipeline_layout,
+        if (use_db_draw) {
+            bind_set0_db_cmd(cmd, fg_cmd, dyn_offs[0], dyn_offs[1]);
+        } else {
+            g_ctx.vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, active_draw_pl,
                                            0u, 1u, &g_frame_set0[g_ctx.cur_frame_idx], 2u, dyn_offs);
+            if (__builtin_expect(fg_cmd != VK_NULL_HANDLE, 0)) {
+                g_ctx.vk.CmdBindDescriptorSets(fg_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, active_draw_pl,
+                                               0u, 1u, &g_frame_set0[g_ctx.cur_frame_idx], 2u, dyn_offs);
+            }
         }
         g_cmd_shadow.set0_off0 = dyn_offs[0]; g_cmd_shadow.set0_off1 = dyn_offs[1]; g_cmd_shadow.valid_set0 = true;
     }
@@ -9584,24 +10103,35 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
     if (__builtin_expect(eff_set1_mask == 0u, 0)) {
         if (!g_cmd_shadow.valid_set1) {
             static const Set1Key kEmptySet1{};
-            VkDescriptorSet ds1 = get_or_create_set1(kEmptySet1, 0u, 0u);
-            if (ds1) {
-                g_ctx.vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ctx.pipeline_layout,
-                                               1u, 1u, &ds1, 0u, nullptr);
-                if (__builtin_expect(fg_cmd != VK_NULL_HANDLE, 0)) {
-                    g_ctx.vk.CmdBindDescriptorSets(fg_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ctx.pipeline_layout,
-                                                   1u, 1u, &ds1, 0u, nullptr);
+            if (use_db_draw) {
+                VkDeviceSize db_s1_off = get_or_create_set1_db(kEmptySet1, 0u, 0u);
+                if (db_s1_off != UINT64_MAX) {
+                    bind_set1_db_cmd(cmd, fg_cmd, db_s1_off);
+                    g_cmd_shadow.db_set1_off = db_s1_off; g_cmd_shadow.valid_set1 = true;
+                    g_set1_force_rebind = true;
                 }
-                g_cmd_shadow.set1 = ds1; g_cmd_shadow.valid_set1 = true;
-                g_set1_force_rebind = true;
+            } else {
+                VkDescriptorSet ds1 = get_or_create_set1(kEmptySet1, 0u, 0u);
+                if (ds1) {
+                    g_ctx.vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, active_draw_pl,
+                                                   1u, 1u, &ds1, 0u, nullptr);
+                    if (__builtin_expect(fg_cmd != VK_NULL_HANDLE, 0)) {
+                        g_ctx.vk.CmdBindDescriptorSets(fg_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, active_draw_pl,
+                                                       1u, 1u, &ds1, 0u, nullptr);
+                    }
+                    g_cmd_shadow.set1 = ds1; g_cmd_shadow.valid_set1 = true;
+                    g_set1_force_rebind = true;
+                }
             }
         }
     } else {
         bool any_use_dummy_slot = false;
+        const bool set1_cache_match = use_db_draw
+            ? (g_cmd_shadow.db_set1_off == g_cached_set1_db_off && g_cached_set1_db_off != UINT64_MAX)
+            : (g_cmd_shadow.set1 == g_cached_set1_ds && g_cached_set1_ds != VK_NULL_HANDLE);
         if ((g_tex_samp_dirty_mask & eff_set1_mask) == 0u &&
             !g_set1_force_rebind && !any_feedback_copy && !need_tex_barrier &&
-            g_cmd_shadow.valid_set1 && g_cmd_shadow.set1 == g_cached_set1_ds &&
-            g_cached_set1_ds != VK_NULL_HANDLE &&
+            g_cmd_shadow.valid_set1 && set1_cache_match &&
             g_cached_set1_key.pop_mask == eff_set1_mask &&
             g_cached_set1_ps_var == ps_var &&
             g_cached_set1_vs_var == vs_var &&
@@ -9683,33 +10213,52 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
                     if (use_dummy_slot[i]) built_any_dummy = true;
                 }
             }
-            VkDescriptorSet ds1 = get_or_create_set1(sk, expect_cube_mask, expect_vol_mask);
-            if (ds1 && (!g_cmd_shadow.valid_set1 || g_cmd_shadow.set1 != ds1)) {
-                g_ctx.vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ctx.pipeline_layout,
-                                               1u, 1u, &ds1, 0u, nullptr);
-                if (__builtin_expect(fg_cmd != VK_NULL_HANDLE, 0)) {
-                    g_ctx.vk.CmdBindDescriptorSets(fg_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ctx.pipeline_layout,
-                                                   1u, 1u, &ds1, 0u, nullptr);
+            if (use_db_draw) {
+                VkDeviceSize db_s1_off = get_or_create_set1_db(sk, expect_cube_mask, expect_vol_mask);
+                if (db_s1_off != UINT64_MAX && (!g_cmd_shadow.valid_set1 || g_cmd_shadow.db_set1_off != db_s1_off)) {
+                    bind_set1_db_cmd(cmd, fg_cmd, db_s1_off);
+                    g_cmd_shadow.db_set1_off = db_s1_off; g_cmd_shadow.valid_set1 = true;
                 }
-                g_cmd_shadow.set1 = ds1; g_cmd_shadow.valid_set1 = true;
-            }
-            if (ds1 && !any_feedback_copy && !built_any_dummy) {
-                g_cached_set1_key         = sk;
-                g_cached_set1_ds          = ds1;
-                g_cached_set1_dref_mask   = dref_mask;
-                g_cached_set1_proj_mask   = proj_mask;
-                g_cached_set1_ps_var      = ps_var;
-                g_cached_set1_vs_var      = vs_var;
-                g_cached_set1_lr_mask     = lr_opts.local_read_mask;
-                g_cached_set1_hw_pcf_mask = eff_hw_pcf_mask;
-                g_tex_samp_dirty_mask    &= ~eff_set1_mask;
-                g_set1_force_rebind       = false;
+                if (db_s1_off != UINT64_MAX && !any_feedback_copy && !built_any_dummy) {
+                    g_cached_set1_key         = sk;
+                    g_cached_set1_db_off      = db_s1_off;
+                    g_cached_set1_dref_mask   = dref_mask;
+                    g_cached_set1_proj_mask   = proj_mask;
+                    g_cached_set1_ps_var      = ps_var;
+                    g_cached_set1_vs_var      = vs_var;
+                    g_cached_set1_lr_mask     = lr_opts.local_read_mask;
+                    g_cached_set1_hw_pcf_mask = eff_hw_pcf_mask;
+                    g_tex_samp_dirty_mask    &= ~eff_set1_mask;
+                    g_set1_force_rebind       = false;
+                }
+            } else {
+                VkDescriptorSet ds1 = get_or_create_set1(sk, expect_cube_mask, expect_vol_mask);
+                if (ds1 && (!g_cmd_shadow.valid_set1 || g_cmd_shadow.set1 != ds1)) {
+                    g_ctx.vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, active_draw_pl,
+                                                   1u, 1u, &ds1, 0u, nullptr);
+                    if (__builtin_expect(fg_cmd != VK_NULL_HANDLE, 0)) {
+                        g_ctx.vk.CmdBindDescriptorSets(fg_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, active_draw_pl,
+                                                       1u, 1u, &ds1, 0u, nullptr);
+                    }
+                    g_cmd_shadow.set1 = ds1; g_cmd_shadow.valid_set1 = true;
+                }
+                if (ds1 && !any_feedback_copy && !built_any_dummy) {
+                    g_cached_set1_key         = sk;
+                    g_cached_set1_ds          = ds1;
+                    g_cached_set1_dref_mask   = dref_mask;
+                    g_cached_set1_proj_mask   = proj_mask;
+                    g_cached_set1_ps_var      = ps_var;
+                    g_cached_set1_vs_var      = vs_var;
+                    g_cached_set1_lr_mask     = lr_opts.local_read_mask;
+                    g_cached_set1_hw_pcf_mask = eff_hw_pcf_mask;
+                    g_tex_samp_dirty_mask    &= ~eff_set1_mask;
+                    g_set1_force_rebind       = false;
+                }
             }
         }
     }
-    if (g_in_fused_tile_pass && g_fused_set2 && !g_cmd_shadow.valid_set2) {
-        g_ctx.vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ctx.pipeline_layout,
-                                       2u, 1u, &g_fused_set2, 0u, nullptr);
+    if (g_in_fused_tile_pass && g_fused_set2_ready && !g_cmd_shadow.valid_set2) {
+        bind_fused_set2_cmd(cmd, true);
         g_cmd_shadow.valid_set2 = true;
     }
 
@@ -9832,11 +10381,11 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
         ++g_diag_pass_4500_draws;
     }
     if (!g_cmd_shadow.valid_pc || std::memcmp(&g_cmd_shadow.pc, &pc, sizeof(pc)) != 0) {
-        g_ctx.vk.CmdPushConstants(cmd, g_ctx.pipeline_layout,
+        g_ctx.vk.CmdPushConstants(cmd, active_draw_pl,
                                   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                   0u, sizeof(pc), &pc);
         if (__builtin_expect(fg_cmd != VK_NULL_HANDLE, 0)) {
-            g_ctx.vk.CmdPushConstants(fg_cmd, g_ctx.pipeline_layout,
+            g_ctx.vk.CmdPushConstants(fg_cmd, active_draw_pl,
                                       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                       0u, sizeof(pc), &pc);
         }
@@ -10113,6 +10662,10 @@ static void vk_shutdown(void) {
         g_tex_samp_dirty_mask = 0xFFFFFu;
         g_set1_force_rebind = true;
         g_cached_set1_ds = VK_NULL_HANDLE;
+        g_cached_set1_db_off = UINT64_MAX;
+        g_fused_set2 = VK_NULL_HANDLE;
+        g_fused_set2_ready = false;
+        g_db_templates_ready = false;
         {
             std::lock_guard<std::mutex> ulk(g_upload_mtx);
             g_pending_img_uploads.clear();
@@ -11666,6 +12219,23 @@ static uint32_t vk_dev_present_impl(uint32_t, uint32_t, uint32_t, uint32_t, uint
                      g_tile_pool.storage_ok[1] ? 1 : 0,
                      g_tile_pool.storage_ok[4] ? 1 : 0);
         }
+        if (is_e09_dirty_ubo_enabled() || g_ctx.caps.exp_desc_buf_env) {
+            VKO_LOGI("[E09_CPU_REC] dirty_ubo=%d desc_buf=%d vs[up=%llu skip=%llu dedup=%llu] ps[up=%llu skip=%llu dedup=%llu] db[s0_wr=%llu s0_hit=%llu s0_fail=%llu s1_miss=%llu cis_hit=%llu cis_miss=%llu]",
+                     is_e09_dirty_ubo_enabled() ? 1 : 0,
+                     g_ctx.caps.exp_desc_buf_env ? 1 : 0,
+                     static_cast<unsigned long long>(g_stat_e09_vs_uploads),
+                     static_cast<unsigned long long>(g_stat_e09_vs_skipped),
+                     static_cast<unsigned long long>(g_stat_e09_vs_dedup_hits),
+                     static_cast<unsigned long long>(g_stat_e09_ps_uploads),
+                     static_cast<unsigned long long>(g_stat_e09_ps_skipped),
+                     static_cast<unsigned long long>(g_stat_e09_ps_dedup_hits),
+                     static_cast<unsigned long long>(g_stat_e09_db_set0_writes),
+                     static_cast<unsigned long long>(g_stat_e09_db_set0_hits),
+                     static_cast<unsigned long long>(g_stat_e09_db_set0_fails),
+                     static_cast<unsigned long long>(g_stat_e09_db_set1_misses),
+                     static_cast<unsigned long long>(g_stat_e09_db_cis_hits),
+                     static_cast<unsigned long long>(g_stat_e09_db_cis_misses));
+        }
         g_stat_submit_cpu_ns_sum = 0ull;
         g_stat_submit_wall_ns_sum = 0ull;
         g_stat_submit_wall_ns_max = 0ull;
@@ -12128,10 +12698,10 @@ static void apply_sb_snapshot_to_consumer(const gta4_vk_sb_snapshot_t *snap) {
     g_tex_samp_dirty_mask |= dirty.tex_samp_dirty_mask;
     if (dirty.vs_f_hi > g_vs_f_hi) g_vs_f_hi = dirty.vs_f_hi;
     if (dirty.ps_f_hi > g_ps_f_hi) g_ps_f_hi = dirty.ps_f_hi;
-    if (dirty.vs_c_dirty) g_vs_c_dirty = true;
-    if (dirty.ps_c_dirty) g_ps_c_dirty = true;
-    if (dirty.vs_i_used)  g_vs_i_used = true;
-    if (dirty.ps_i_used)  g_ps_i_used = true;
+    if (dirty.vs_c_dirty) { g_vs_c_dirty = true; g_e09_vs_bank.mark_all_dirty(); }
+    if (dirty.ps_c_dirty) { g_ps_c_dirty = true; g_e09_ps_bank.mark_all_dirty(); }
+    if (dirty.vs_i_used)  { g_vs_i_used = true; g_e09_vs_bank.i_dirty = true; }
+    if (dirty.ps_i_used)  { g_ps_i_used = true; g_e09_ps_bank.i_dirty = true; }
 }
 
 static uint32_t vk_create_sb(uint32_t, uint32_t t, uint32_t *o) {
@@ -13303,8 +13873,11 @@ static uint32_t vk_set_clip_h(uint32_t, uint32_t i, const void *p) {
         if (g_recording_sb) {
             gta4_vk_sb_record_clip(&g_rec_sb, i, static_cast<const float *>(p));
         } else {
-            std::memcpy(g_clip_planes[i], p, 16);
-            g_vs_c_dirty = true;
+            if (!is_e09_dirty_ubo_enabled() || !e09_vec4_eq16(g_clip_planes[i], p)) {
+                std::memcpy(g_clip_planes[i], p, 16);
+                g_vs_c_dirty = true;
+                g_e09_vs_bank.clip_dirty = true;
+            }
         }
     }
     return HR_OK;
@@ -13543,6 +14116,18 @@ static void vk_set_const_f(int is_ps, uint32_t start, const float *data, uint32_
         gta4_vk_sb_record_const_f(&g_rec_sb, is_ps, start, data, cnt);
         return;
     }
+    if (is_e09_dirty_ubo_enabled()) {
+        if (is_ps) {
+            if (g_e09_ps_bank.write_range_if_changed(g_ps_f, start, data, cnt, 224u, &g_ps_f_hi)) {
+                g_ps_c_dirty = true;
+            }
+        } else {
+            if (g_e09_vs_bank.write_range_if_changed(g_vs_f, start, data, cnt, 256u, &g_vs_f_hi)) {
+                g_vs_c_dirty = true;
+            }
+        }
+        return;
+    }
     if (is_ps) {
         if (start < 224u) {
             uint32_t n = std::min(cnt, 224u - start);
@@ -13564,9 +14149,15 @@ static void vk_set_const_i(int is_ps, uint32_t start, const int32_t *data, uint3
         return;
     }
     uint32_t n = std::min(cnt, 16u - start);
-    std::memcpy(is_ps ? &g_ps_i[start][0] : &g_vs_i[start][0], data, n * 16u);
-    if (is_ps) { g_ps_i_used = true; g_ps_c_dirty = true; }
-    else       { g_vs_i_used = true; g_vs_c_dirty = true; }
+    int32_t *dst = is_ps ? &g_ps_i[start][0] : &g_vs_i[start][0];
+    if (!is_e09_dirty_ubo_enabled() || std::memcmp(dst, data, n * 16u) != 0) {
+        std::memcpy(dst, data, n * 16u);
+        if (is_ps) { g_ps_i_used = true; g_ps_c_dirty = true; g_e09_ps_bank.i_dirty = true; }
+        else       { g_vs_i_used = true; g_vs_c_dirty = true; g_e09_vs_bank.i_dirty = true; }
+    } else {
+        if (is_ps) g_ps_i_used = true;
+        else       g_vs_i_used = true;
+    }
 }
 static void vk_set_const_b(int is_ps, uint32_t start, const uint32_t *data, uint32_t cnt) {
     if (!data || start >= 16u || cnt == 0u) return;
@@ -13590,6 +14181,9 @@ static void vk_sync_consts(float *vs_f, int32_t *vs_i, uint32_t *vs_b,
 static void vk_sync_dirty_consts_f(int is_ps, const float regs[][4], const uint64_t dirty[4], uint32_t max_regs) {
     uint32_t cap = is_ps ? 224u : 256u;
     float (*dst)[4] = is_ps ? g_ps_f : g_vs_f;
+    const bool e09_dirty = is_e09_dirty_ubo_enabled();
+    E09DirtyConstBank &bank = is_ps ? g_e09_ps_bank : g_e09_vs_bank;
+    uint32_t *hi_p = is_ps ? &g_ps_f_hi : &g_vs_f_hi;
     bool any = false;
     for (int w = 0; w < 4; ++w) {
         uint64_t m = dirty[w];
@@ -13600,10 +14194,11 @@ static void vk_sync_dirty_consts_f(int is_ps, const float regs[][4], const uint6
             if (r < cap && r < max_regs) {
                 if (g_recording_sb) {
                     gta4_vk_sb_record_const_f(&g_rec_sb, is_ps, r, regs[r], 1u);
+                } else if (e09_dirty) {
+                    if (bank.write_reg_if_changed(dst, r, regs[r], hi_p)) any = true;
                 } else {
                     std::memcpy(dst[r], regs[r], 16u);
-                    if (is_ps) { if (r + 1u > g_ps_f_hi) g_ps_f_hi = r + 1u; }
-                    else       { if (r + 1u > g_vs_f_hi) g_vs_f_hi = r + 1u; }
+                    if (r + 1u > *hi_p) *hi_p = r + 1u;
                     any = true;
                 }
             }
@@ -15280,16 +15875,26 @@ static void spsc_exec_packet(const VkSpscHdr &hdr, const uint8_t *p) {
             const bool is_ps = (hdr.aux != 0u);
             float (*dst)[4] = is_ps ? g_ps_f : g_vs_f;
             uint32_t cap = is_ps ? 224u : 256u;
+            const bool e09_dirty = is_e09_dirty_ubo_enabled();
+            E09DirtyConstBank &bank = is_ps ? g_e09_ps_bank : g_e09_vs_bank;
+            uint32_t *hi_p = is_ps ? &g_ps_f_hi : &g_vs_f_hi;
+            bool any = false;
             for (uint32_t i = 0u; i < cnt; ++i) {
                 uint32_t reg = 0u; std::memcpy(&reg, cur, 4u);
                 if (reg < cap) {
-                    std::memcpy(dst[reg], cur + 4u, 16u);
-                    if (is_ps) { if (reg + 1u > g_ps_f_hi) g_ps_f_hi = reg + 1u; }
-                    else       { if (reg + 1u > g_vs_f_hi) g_vs_f_hi = reg + 1u; }
+                    if (e09_dirty) {
+                        if (bank.write_reg_if_changed(dst, reg, reinterpret_cast<const float *>(cur + 4u), hi_p)) {
+                            any = true;
+                        }
+                    } else {
+                        std::memcpy(dst[reg], cur + 4u, 16u);
+                        if (reg + 1u > *hi_p) *hi_p = reg + 1u;
+                        any = true;
+                    }
                 }
                 cur += 20u;
             }
-            if (cnt > 0u) { if (is_ps) g_ps_c_dirty = true; else g_vs_c_dirty = true; }
+            if (any) { if (is_ps) g_ps_c_dirty = true; else g_vs_c_dirty = true; }
             break;
         }
         case VKS_SET_STREAM: {

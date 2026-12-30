@@ -22,6 +22,7 @@
 
 #include "d3d9_backend.h"
 #include "vulkan_shader_spv.h"
+#include "e09_cpu_recording.h"
 
 #ifndef VK_NO_PROTOTYPES
 #define VK_NO_PROTOTYPES 1
@@ -522,11 +523,12 @@ struct VkMemSlab {
 };
 
 struct VkLinearRing {
-    VkBuffer       buffer = VK_NULL_HANDLE;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
-    uint8_t       *mapped = nullptr;
-    VkDeviceSize   size   = 0;
-    VkDeviceSize   head   = 0;
+    VkBuffer        buffer = VK_NULL_HANDLE;
+    VkDeviceMemory  memory = VK_NULL_HANDLE;
+    uint8_t        *mapped = nullptr;
+    VkDeviceSize    size   = 0;
+    VkDeviceSize    head   = 0;
+    VkDeviceAddress bda    = 0ull;
 
     void reset() { head = 0; }
     bool alloc(VkDeviceSize bytes, VkDeviceSize align, VkDeviceSize *out_off, uint8_t **out_ptr);
@@ -557,6 +559,10 @@ struct VkAdrenoFrameSlice {
     uint64_t         occ_epoch       = 0ull;
     VkLinearRing     frame_ring;
     VkLinearRing     const_ring;
+    VkLinearRing     desc_res_ring;
+    VkLinearRing     desc_set1_ring;
+    VkDeviceSize     desc_set0_head  = 0ull;
+    uint32_t         desc_set1_used  = 0u;
     bool             submitted       = false;
     bool             ts_valid        = false;
     bool             ts_gbuf_valid   = false;
@@ -740,6 +746,24 @@ struct VkAdrenoCaps {
     bool     has_fifo_latest_ready_ext = false;
     /* E05 FSR4 / E09 Descriptor Buffer optional capabilities */
     bool     has_desc_buf              = false;
+    bool     has_pipeline_binary       = false;
+    bool     exp_desc_buf_env          = false;
+    uint64_t db_offset_align           = 64ull;
+    uint64_t db_ubo_size               = 0ull;
+    uint64_t db_comb_img_samp_size     = 0ull;
+    uint64_t db_input_att_size         = 0ull;
+    uint32_t db_max_bindings           = 0u;
+    uint32_t db_max_resource_bindings  = 0u;
+    uint32_t db_max_sampler_bindings   = 0u;
+    uint64_t db_res_addr_space         = 0ull;
+    uint64_t db_samp_addr_space        = 0ull;
+    uint64_t db_max_res_range          = 0ull;
+    uint64_t db_max_samp_range         = 0ull;
+    bool     db_img_layout_ignored     = false;
+    uint64_t db_set0_off[2]{};
+    uint64_t db_set1_off[20]{};
+    uint64_t db_set2_off[6]{};
+    E09DescBufPlan db_plan{};
     bool     has_mut_desc              = false;
     bool     has_ext_ahb               = false;
     bool     has_qf_foreign            = false;
@@ -819,10 +843,13 @@ public:
     VkLinearRing      dma_ring;
 
     /* Shared pipeline & descriptor layouts */
-    VkDescriptorSetLayout dsl_ubo_set0     = VK_NULL_HANDLE;
-    VkDescriptorSetLayout dsl_samp_set1    = VK_NULL_HANDLE;
-    VkDescriptorSetLayout dsl_input_att_set2 = VK_NULL_HANDLE;
-    VkPipelineLayout      pipeline_layout  = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dsl_ubo_set0          = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dsl_samp_set1         = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dsl_input_att_set2    = VK_NULL_HANDLE;
+    VkPipelineLayout      pipeline_layout       = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dsl_ubo_set0_legacy   = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dsl_samp_set1_legacy  = VK_NULL_HANDLE;
+    VkPipelineLayout      pipeline_layout_legacy = VK_NULL_HANDLE;
     VkPipelineCache       pipeline_cache   = VK_NULL_HANDLE;
     std::string           pso_cache_path;
     size_t                loaded_pso_cache_bytes = 0u;
@@ -904,7 +931,7 @@ public:
 
     bool alloc_memory(const VkMemoryRequirements &reqs, uint32_t preferred_type,
                       VkMemoryPropertyFlags fallback_flags, VkDeviceMemory *out_mem,
-                      uint32_t *out_type_idx = nullptr);
+                      uint32_t *out_type_idx = nullptr, bool need_bda = false);
     bool suballoc(uint32_t pool_id, const VkMemoryRequirements &reqs,
                   VkMemoryPropertyFlags fallback_flags, VkSubAlloc *out);
     bool suballoc_buffer(uint32_t pool_id, VkDeviceSize byte_size,

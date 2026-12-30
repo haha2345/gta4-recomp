@@ -710,6 +710,7 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
     const bool avail_flr_khr = has_ext(avail_exts, VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
     const bool avail_flr_ext = !avail_flr_khr && has_ext(avail_exts, VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
     const bool avail_db      = has_ext(avail_exts, "VK_EXT_descriptor_buffer");
+    const bool avail_pb      = has_ext(avail_exts, "VK_KHR_pipeline_binary");
     const bool avail_mut     = has_ext(avail_exts, "VK_EXT_mutable_descriptor_type");
     const bool avail_deriv_k = has_ext(avail_exts, "VK_KHR_compute_shader_derivatives");
     const bool avail_deriv_n = !avail_deriv_k && has_ext(avail_exts, "VK_NV_compute_shader_derivatives");
@@ -902,8 +903,9 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
             caps.has_fifo_latest_ready ? 1 : 0);
 
     /* E05 FSR4 / E09 Descriptor Buffer optional extensions (sanitized for VVL cleanliness) */
-    caps.has_desc_buf       = avail_db && (fdb.descriptorBuffer != VK_FALSE);
-    caps.has_mut_desc       = avail_mut && (fmut.mutableDescriptorType != VK_FALSE);
+    caps.has_desc_buf        = avail_db && (fdb.descriptorBuffer != VK_FALSE);
+    caps.has_pipeline_binary = avail_pb;
+    caps.has_mut_desc        = avail_mut && (fmut.mutableDescriptorType != VK_FALSE);
     caps.has_compute_derivs = (avail_deriv_k || avail_deriv_n) &&
                               (fderiv.computeDerivativeGroupQuads != VK_FALSE ||
                                fderiv.computeDerivativeGroupLinear != VK_FALSE);
@@ -922,7 +924,41 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
         fdb = fdb_clean;
         *qcom_ts_tail = &fdb;
         qcom_ts_tail = &fdb.pNext;
+        if (vk.GetPhysicalDeviceProperties2) {
+            VkPhysicalDeviceDescriptorBufferPropertiesEXT dbp{};
+            dbp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT;
+            VkPhysicalDeviceProperties2 p2_db{};
+            p2_db.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            p2_db.pNext = &dbp;
+            vk.GetPhysicalDeviceProperties2(phys_dev, &p2_db);
+            caps.db_offset_align          = std::max<uint64_t>(1ull, dbp.descriptorBufferOffsetAlignment);
+            caps.db_ubo_size              = dbp.uniformBufferDescriptorSize;
+            caps.db_comb_img_samp_size    = dbp.combinedImageSamplerDescriptorSize;
+            caps.db_input_att_size        = dbp.inputAttachmentDescriptorSize;
+            caps.db_max_bindings          = dbp.maxDescriptorBufferBindings;
+            caps.db_max_resource_bindings = dbp.maxResourceDescriptorBufferBindings;
+            caps.db_max_sampler_bindings  = dbp.maxSamplerDescriptorBufferBindings;
+            caps.db_res_addr_space        = dbp.resourceDescriptorBufferAddressSpaceSize;
+            caps.db_samp_addr_space       = dbp.samplerDescriptorBufferAddressSpaceSize;
+            caps.db_max_res_range         = dbp.maxResourceDescriptorBufferRange;
+            caps.db_max_samp_range        = dbp.maxSamplerDescriptorBufferRange;
+            caps.db_img_layout_ignored    = (dbp.combinedImageSamplerDescriptorSingleArray != VK_FALSE);
+        }
     }
+    caps.exp_desc_buf_env = caps.has_desc_buf && caps.has_bda && env_flag("GTA4_EXP_DESC_BUF");
+    VK_LOGI("[E09_CAPS] desc_buf=%d exp_desc_buf=%d pipeline_binary=%d align=%llu ubo=%llu cis=%llu ia=%llu max_bind=%u(res=%u,samp=%u) res_mb=%.1f samp_mb=%.1f range[res=%llu samp=%llu] single_arr=%d",
+            caps.has_desc_buf ? 1 : 0, caps.exp_desc_buf_env ? 1 : 0,
+            caps.has_pipeline_binary ? 1 : 0,
+            static_cast<unsigned long long>(caps.db_offset_align),
+            static_cast<unsigned long long>(caps.db_ubo_size),
+            static_cast<unsigned long long>(caps.db_comb_img_samp_size),
+            static_cast<unsigned long long>(caps.db_input_att_size),
+            caps.db_max_bindings, caps.db_max_resource_bindings, caps.db_max_sampler_bindings,
+            static_cast<double>(caps.db_res_addr_space) / 1048576.0,
+            static_cast<double>(caps.db_samp_addr_space) / 1048576.0,
+            static_cast<unsigned long long>(caps.db_max_res_range),
+            static_cast<unsigned long long>(caps.db_max_samp_range),
+            caps.db_img_layout_ignored ? 1 : 0);
     if (caps.has_mut_desc) {
         en_exts.push_back("VK_EXT_mutable_descriptor_type");
         VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT fmut_clean{};
@@ -1307,6 +1343,13 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
         vk.CmdBindDescriptorBufferEmbeddedSamplersEXT = reinterpret_cast<PFN_vkCmdBindDescriptorBufferEmbeddedSamplersEXT>(
             vk.gdpa(device, "vkCmdBindDescriptorBufferEmbeddedSamplersEXT"));
     }
+    if (caps.exp_desc_buf_env &&
+        (!vk.GetDescriptorSetLayoutSizeEXT || !vk.GetDescriptorSetLayoutBindingOffsetEXT ||
+         !vk.GetDescriptorEXT || !vk.CmdBindDescriptorBuffersEXT ||
+         !vk.CmdSetDescriptorBufferOffsetsEXT || !vk.GetBufferDeviceAddress)) {
+        VK_LOGW("[E09_DESC_BUF] Missing required device entry points; falling back to descriptor sets");
+        caps.exp_desc_buf_env = false;
+    }
 #ifdef __ANDROID__
     if (caps.has_ext_ahb) {
         vk.GetAndroidHardwareBufferPropertiesANDROID = reinterpret_cast<PFN_vkGetAndroidHardwareBufferPropertiesANDROID>(
@@ -1344,7 +1387,7 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
 
 bool VkAdrenoContext::alloc_memory(const VkMemoryRequirements &reqs, uint32_t preferred_type,
                                    VkMemoryPropertyFlags fallback_flags, VkDeviceMemory *out_mem,
-                                   uint32_t *out_type_idx) {
+                                   uint32_t *out_type_idx, bool need_bda) {
     uint32_t chosen = UINT32_MAX;
     if (preferred_type != UINT32_MAX && ((reqs.memoryTypeBits >> preferred_type) & 1u)) {
         chosen = preferred_type;
@@ -1360,8 +1403,12 @@ bool VkAdrenoContext::alloc_memory(const VkMemoryRequirements &reqs, uint32_t pr
         }
     }
     if (chosen == UINT32_MAX) return false;
+    VkMemoryAllocateFlagsInfo afi{};
+    afi.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+    afi.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
     VkMemoryAllocateInfo ai{};
     ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.pNext = need_bda ? &afi : nullptr;
     ai.allocationSize = reqs.size;
     ai.memoryTypeIndex = chosen;
     VkResult avr = vk.AllocateMemory(device, &ai, nullptr, out_mem);
@@ -1744,6 +1791,7 @@ void VkAdrenoContext::free_suballoc(const VkSubAlloc &sa) {
 
 bool VkAdrenoContext::create_linear_ring(VkDeviceSize bytes, VkBufferUsageFlags usage,
                                          uint32_t mem_type, VkLinearRing *out_ring) {
+    const bool need_bda = (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0u;
     VkBufferCreateInfo bci{};
     bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bci.size = bytes;
@@ -1754,7 +1802,7 @@ bool VkAdrenoContext::create_linear_ring(VkDeviceSize bytes, VkBufferUsageFlags 
     vk.GetBufferMemoryRequirements(device, out_ring->buffer, &req);
     if (!alloc_memory(req, mem_type,
                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                      &out_ring->memory)) {
+                      &out_ring->memory, nullptr, need_bda)) {
         vk.DestroyBuffer(device, out_ring->buffer, nullptr);
         out_ring->buffer = VK_NULL_HANDLE;
         return false;
@@ -1768,6 +1816,13 @@ bool VkAdrenoContext::create_linear_ring(VkDeviceSize bytes, VkBufferUsageFlags 
     out_ring->mapped = static_cast<uint8_t *>(ptr);
     out_ring->size = bytes;
     out_ring->head = 0;
+    out_ring->bda = 0ull;
+    if (need_bda && vk.GetBufferDeviceAddress) {
+        VkBufferDeviceAddressInfo bdai{};
+        bdai.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+        bdai.buffer = out_ring->buffer;
+        out_ring->bda = vk.GetBufferDeviceAddress(device, &bdai);
+    }
     return true;
 }
 
@@ -2020,16 +2075,20 @@ static VkShaderModule make_builtin_mod(VkAdrenoContext *ctx, gta4_vk_builtin_spv
 }
 
 bool VkAdrenoContext::init_layouts_and_helpers() {
-    /* Set 0: dynamic UBOs (binding 0 = VS c#, binding 1 = PS c#) */
-    VkDescriptorSetLayoutBinding ubos[2]{};
-    ubos[0] = {0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1u, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
-    ubos[1] = {1u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-    VkDescriptorSetLayoutCreateInfo dl0{};
-    dl0.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dl0.bindingCount = 2u; dl0.pBindings = ubos;
-    if (vk.CreateDescriptorSetLayout(device, &dl0, nullptr, &dsl_ubo_set0) != VK_SUCCESS) return false;
+    if (caps.exp_desc_buf_env && !pso_cache_path.empty()) {
+        pso_cache_path += ".db";
+    }
+    /* Always create legacy 3-set layouts (used by B0, and by fused local_read passes under E09
+     * DESC_BUF to work around Adreno 0x8034A01F NULL+0xf0 deref when combining descriptor_buffer
+     * with VK_KHR_dynamic_rendering_local_read Set 2 INPUT_ATTACHMENT). */
+    VkDescriptorSetLayoutBinding ubos_leg[2]{};
+    ubos_leg[0] = {0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1u, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
+    ubos_leg[1] = {1u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo dl0_leg{};
+    dl0_leg.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dl0_leg.bindingCount = 2u; dl0_leg.pBindings = ubos_leg;
+    if (vk.CreateDescriptorSetLayout(device, &dl0_leg, nullptr, &dsl_ubo_set0_legacy) != VK_SUCCESS) return false;
 
-    /* Set 1: combined image samplers (0..15 PS, 16..19 VS VTF) */
     VkDescriptorSetLayoutBinding samps[20]{};
     for (uint32_t i = 0; i < 16u; ++i) {
         samps[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
@@ -2037,12 +2096,11 @@ bool VkAdrenoContext::init_layouts_and_helpers() {
     for (uint32_t i = 0; i < 4u; ++i) {
         samps[16u + i] = {16u + i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
     }
-    VkDescriptorSetLayoutCreateInfo dl1{};
-    dl1.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dl1.bindingCount = 20u; dl1.pBindings = samps;
-    if (vk.CreateDescriptorSetLayout(device, &dl1, nullptr, &dsl_samp_set1) != VK_SUCCESS) return false;
+    VkDescriptorSetLayoutCreateInfo dl1_leg{};
+    dl1_leg.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dl1_leg.bindingCount = 20u; dl1_leg.pBindings = samps;
+    if (vk.CreateDescriptorSetLayout(device, &dl1_leg, nullptr, &dsl_samp_set1_legacy) != VK_SUCCESS) return false;
 
-    /* Set 2: input attachments (0..3 GBR0..3, 4 INTZ, 5 GBR1_copy) for local_read fusion */
     VkDescriptorSetLayoutBinding ias[6]{};
     for (uint32_t i = 0; i < 6u; ++i) {
         ias[i] = {i, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
@@ -2052,14 +2110,84 @@ bool VkAdrenoContext::init_layouts_and_helpers() {
     dl2.bindingCount = 6u; dl2.pBindings = ias;
     if (vk.CreateDescriptorSetLayout(device, &dl2, nullptr, &dsl_input_att_set2) != VK_SUCCESS) return false;
 
-    VkDescriptorSetLayout sets[3] = {dsl_ubo_set0, dsl_samp_set1, dsl_input_att_set2};
     VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u,
                             sizeof(gta4_vk_push_constants_t)};
-    VkPipelineLayoutCreateInfo plci{};
-    plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    plci.setLayoutCount = 3u; plci.pSetLayouts = sets;
-    plci.pushConstantRangeCount = 1u; plci.pPushConstantRanges = &pcr;
-    if (vk.CreatePipelineLayout(device, &plci, nullptr, &pipeline_layout) != VK_SUCCESS) return false;
+    VkDescriptorSetLayout sets_leg[3] = {dsl_ubo_set0_legacy, dsl_samp_set1_legacy, dsl_input_att_set2};
+    VkPipelineLayoutCreateInfo plci_leg{};
+    plci_leg.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    plci_leg.setLayoutCount = 3u; plci_leg.pSetLayouts = sets_leg;
+    plci_leg.pushConstantRangeCount = 1u; plci_leg.pPushConstantRanges = &pcr;
+    if (vk.CreatePipelineLayout(device, &plci_leg, nullptr, &pipeline_layout_legacy) != VK_SUCCESS) return false;
+
+    if (caps.exp_desc_buf_env) {
+        /* Descriptor-buffer 2-set pipeline layout for all non-fused (phase == 0) draws */
+        VkDescriptorSetLayoutBinding ubos_db[2]{};
+        ubos_db[0] = {0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
+        ubos_db[1] = {1u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo dl0_db{};
+        dl0_db.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        dl0_db.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+        dl0_db.bindingCount = 2u; dl0_db.pBindings = ubos_db;
+        if (vk.CreateDescriptorSetLayout(device, &dl0_db, nullptr, &dsl_ubo_set0) != VK_SUCCESS) return false;
+
+        VkDescriptorSetLayoutCreateInfo dl1_db = dl1_leg;
+        dl1_db.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+        if (vk.CreateDescriptorSetLayout(device, &dl1_db, nullptr, &dsl_samp_set1) != VK_SUCCESS) return false;
+
+        VkDescriptorSetLayout sets_db[2] = {dsl_ubo_set0, dsl_samp_set1};
+        VkPipelineLayoutCreateInfo plci_db{};
+        plci_db.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        plci_db.setLayoutCount = 2u; plci_db.pSetLayouts = sets_db;
+        plci_db.pushConstantRangeCount = 1u; plci_db.pPushConstantRanges = &pcr;
+        if (vk.CreatePipelineLayout(device, &plci_db, nullptr, &pipeline_layout) != VK_SUCCESS) return false;
+
+        VkDeviceSize s0_sz = 0ull, s1_sz = 0ull;
+        vk.GetDescriptorSetLayoutSizeEXT(device, dsl_ubo_set0, &s0_sz);
+        vk.GetDescriptorSetLayoutSizeEXT(device, dsl_samp_set1, &s1_sz);
+        for (uint32_t b = 0u; b < 2u; ++b) {
+            VkDeviceSize off = 0ull;
+            vk.GetDescriptorSetLayoutBindingOffsetEXT(device, dsl_ubo_set0, b, &off);
+            caps.db_set0_off[b] = off;
+        }
+        for (uint32_t b = 0u; b < 20u; ++b) {
+            VkDeviceSize off = 0ull;
+            vk.GetDescriptorSetLayoutBindingOffsetEXT(device, dsl_samp_set1, b, &off);
+            caps.db_set1_off[b] = off;
+        }
+        E09DescBufPlanInput pin{};
+        pin.has_desc_buf          = caps.has_desc_buf;
+        pin.has_bda               = caps.has_bda;
+        pin.offset_align          = caps.db_offset_align;
+        pin.ubo_desc_size         = caps.db_ubo_size;
+        pin.cis_desc_size         = caps.db_comb_img_samp_size;
+        pin.ia_desc_size          = caps.db_input_att_size ? caps.db_input_att_size : 64ull;
+        pin.set0_layout_size      = s0_sz;
+        pin.set1_layout_size      = s1_sz;
+        pin.set2_layout_size      = caps.db_offset_align;
+        pin.max_bindings          = caps.db_max_bindings;
+        pin.max_resource_bindings = caps.db_max_resource_bindings;
+        pin.max_sampler_bindings  = caps.db_max_sampler_bindings;
+        pin.res_addr_space_bytes  = caps.db_res_addr_space;
+        pin.samp_addr_space_bytes = caps.db_samp_addr_space;
+        pin.frame_slots           = kFrameSlots;
+        caps.db_plan = compute_e09_desc_buf_plan(pin);
+        VK_LOGI("[E09_DESC_BUF_PLAN] valid=%d two_buf=%d stride[s0=%llu s1=%llu s2=%llu] slots[s0=%u s1=%u] res_kb=%llu s1_kb=%llu",
+                caps.db_plan.valid ? 1 : 0, caps.db_plan.use_two_buffers ? 1 : 0,
+                static_cast<unsigned long long>(caps.db_plan.set0_stride),
+                static_cast<unsigned long long>(caps.db_plan.set1_stride),
+                static_cast<unsigned long long>(caps.db_plan.set2_stride),
+                caps.db_plan.set0_max_slots, caps.db_plan.set1_max_slots,
+                static_cast<unsigned long long>(caps.db_plan.res_buf_bytes / 1024ull),
+                static_cast<unsigned long long>(caps.db_plan.set1_buf_bytes / 1024ull));
+        if (!caps.db_plan.valid) {
+            VK_LOGE("[E09_DESC_BUF_PLAN] Invalid descriptor buffer plan; aborting init");
+            return false;
+        }
+    } else {
+        dsl_ubo_set0    = dsl_ubo_set0_legacy;
+        dsl_samp_set1   = dsl_samp_set1_legacy;
+        pipeline_layout = pipeline_layout_legacy;
+    }
 
     /* Load & validate persistent VkPipelineCache (32-byte HeaderVersionOne UUID/vendor/device guard) */
     uint8_t want_pso_uuid[16];
@@ -2210,13 +2338,42 @@ bool VkAdrenoContext::init_frame_slices() {
         f.occ_used = 0u;
         f.occ_epoch = 0ull;
 
+        const VkBufferUsageFlags const_usage =
+            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+            (caps.exp_desc_buf_env ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0u);
         if (!create_linear_ring(kFrameRingSz,
                                 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                 caps.mem_type_wc_upload, &f.frame_ring) ||
-            !create_linear_ring(kConstRingSz, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+            !create_linear_ring(kConstRingSz, const_usage,
                                 caps.mem_type_wc_upload, &f.const_ring)) {
             return false;
+        }
+        if (caps.exp_desc_buf_env) {
+            const VkBufferUsageFlags res_usage =
+                VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+                VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                (caps.db_plan.use_two_buffers ? 0u : VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT);
+            if (!create_linear_ring(caps.db_plan.res_buf_bytes, res_usage,
+                                    caps.mem_type_wc_upload, &f.desc_res_ring) ||
+                f.desc_res_ring.bda == 0ull || f.const_ring.bda == 0ull) {
+                VK_LOGE("[E09_DESC_BUF] Failed to allocate desc_res_ring slice=%u", i);
+                return false;
+            }
+            if (caps.db_plan.use_two_buffers) {
+                const VkBufferUsageFlags s1_usage =
+                    VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+                    VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |
+                    VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+                if (!create_linear_ring(caps.db_plan.set1_buf_bytes, s1_usage,
+                                        caps.mem_type_wc_upload, &f.desc_set1_ring) ||
+                    f.desc_set1_ring.bda == 0ull) {
+                    VK_LOGE("[E09_DESC_BUF] Failed to allocate desc_set1_ring slice=%u", i);
+                    return false;
+                }
+            }
+            f.desc_set0_head = caps.db_plan.set0_base;
+            f.desc_set1_used = 0u;
         }
     }
     VkSemaphoreCreateInfo asci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, nullptr, 0};
@@ -2917,7 +3074,8 @@ void VkAdrenoContext::load_pso_recipes() {
     G4VkHeader hdr{};
     std::memcpy(&hdr, raw.data(), sizeof(hdr));
     const uint32_t want_flags = (caps.enable_tile_fusion_env ? 1u : 0u) |
-                                ((caps.has_fdm && caps.enable_fdm_env) ? 2u : 0u);
+                                ((caps.has_fdm && caps.enable_fdm_env) ? 2u : 0u) |
+                                (caps.exp_desc_buf_env ? 4u : 0u);
     uint8_t want_g4vk_uuid[16];
     gta4::vk_cache_guard::effective_validation_uuid(caps.pipeline_cache_uuid, sim_uuid_mismatch_active, want_g4vk_uuid);
     if (hdr.magic != kG4VkMagic || hdr.version != kG4VkVer ||
@@ -2971,7 +3129,8 @@ void VkAdrenoContext::save_pso_recipes() {
     hdr.device_id = caps.device_id;
     hdr.driver_version = caps.driver_version;
     hdr.flags = (caps.enable_tile_fusion_env ? 1u : 0u) |
-                ((caps.has_fdm && caps.enable_fdm_env) ? 2u : 0u);
+                ((caps.has_fdm && caps.enable_fdm_env) ? 2u : 0u) |
+                (caps.exp_desc_buf_env ? 4u : 0u);
     std::memcpy(hdr.cache_uuid, caps.pipeline_cache_uuid, 16u);
     hdr.num_recipes = count;
     hdr.payload_fnv1a64 = fnv1a64(raw.data() + sizeof(hdr), raw.size() - sizeof(hdr));
@@ -3495,6 +3654,10 @@ VkPipeline VkAdrenoContext::build_pipeline_internal(const VkAdrenoPsoJob &job, b
     if ((job.key.flags & 8u) != 0u) {
         gpci.flags |= VK_PIPELINE_CREATE_RENDERING_FRAGMENT_DENSITY_MAP_ATTACHMENT_BIT_EXT;
     }
+    const bool pso_use_db = caps.exp_desc_buf_env && (fused_phase == 0u);
+    if (pso_use_db) {
+        gpci.flags |= VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+    }
     gpci.stageCount = 2u; gpci.pStages = stages;
     gpci.pVertexInputState = &vi;
     gpci.pInputAssemblyState = &ia;
@@ -3504,7 +3667,7 @@ VkPipeline VkAdrenoContext::build_pipeline_internal(const VkAdrenoPsoJob &job, b
     gpci.pDepthStencilState = &ds;
     gpci.pColorBlendState = &cb;
     gpci.pDynamicState = &dyn;
-    gpci.layout = pipeline_layout;
+    gpci.layout = pso_use_db ? pipeline_layout : pipeline_layout_legacy;
 
     VkPipeline pipe = VK_NULL_HANDLE;
     const auto pso_t0 = std::chrono::steady_clock::now();
@@ -4382,6 +4545,8 @@ void VkAdrenoContext::shutdown() {
         for (auto &f : frames) {
             destroy_linear_ring(&f.frame_ring);
             destroy_linear_ring(&f.const_ring);
+            destroy_linear_ring(&f.desc_res_ring);
+            destroy_linear_ring(&f.desc_set1_ring);
             if (f.occ_pool) vk.DestroyQueryPool(device, f.occ_pool, nullptr);
             if (f.ts_pool) vk.DestroyQueryPool(device, f.ts_pool, nullptr);
             if (f.desc_pool) vk.DestroyDescriptorPool(device, f.desc_pool, nullptr);
@@ -4424,9 +4589,18 @@ void VkAdrenoContext::shutdown() {
             }
         }
         if (pipeline_cache) vk.DestroyPipelineCache(device, pipeline_cache, nullptr);
+        if (pipeline_layout_legacy && pipeline_layout_legacy != pipeline_layout) {
+            vk.DestroyPipelineLayout(device, pipeline_layout_legacy, nullptr);
+        }
         if (pipeline_layout) vk.DestroyPipelineLayout(device, pipeline_layout, nullptr);
         if (dsl_input_att_set2) vk.DestroyDescriptorSetLayout(device, dsl_input_att_set2, nullptr);
+        if (dsl_samp_set1_legacy && dsl_samp_set1_legacy != dsl_samp_set1) {
+            vk.DestroyDescriptorSetLayout(device, dsl_samp_set1_legacy, nullptr);
+        }
         if (dsl_samp_set1) vk.DestroyDescriptorSetLayout(device, dsl_samp_set1, nullptr);
+        if (dsl_ubo_set0_legacy && dsl_ubo_set0_legacy != dsl_ubo_set0) {
+            vk.DestroyDescriptorSetLayout(device, dsl_ubo_set0_legacy, nullptr);
+        }
         if (dsl_ubo_set0) vk.DestroyDescriptorSetLayout(device, dsl_ubo_set0, nullptr);
         vk.DestroyDevice(device, nullptr);
         device = VK_NULL_HANDLE;
