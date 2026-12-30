@@ -46,6 +46,13 @@
             android:name="android.game_mode_config"
             android:resource="@xml/game_mode_config" />
 
+        <uses-native-library
+            android:name="libcdsprpc.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libadsprpc.so"
+            android:required="false" />
+
         <profileable
             android:shell="true"
             tools:targetApi="29" />

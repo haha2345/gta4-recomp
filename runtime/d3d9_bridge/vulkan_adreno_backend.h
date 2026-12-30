@@ -36,6 +36,9 @@ extern "C" __attribute__((weak)) ANativeWindow *gta4_android_acquire_native_wind
 struct ANativeWindow;
 #endif
 #include <vulkan/vulkan.h>
+#ifdef __ANDROID__
+#include <vulkan/vulkan_android.h>
+#endif
 
 #include <atomic>
 #include <condition_variable>
@@ -314,6 +317,7 @@ struct VkAdrenoDispatch {
     PFN_vkDestroyBuffer                  DestroyBuffer = nullptr;
     PFN_vkGetBufferMemoryRequirements    GetBufferMemoryRequirements = nullptr;
     PFN_vkBindBufferMemory               BindBufferMemory = nullptr;
+    PFN_vkGetBufferDeviceAddress         GetBufferDeviceAddress = nullptr;
     PFN_vkCreateImage                    CreateImage = nullptr;
     PFN_vkDestroyImage                   DestroyImage = nullptr;
     PFN_vkGetImageMemoryRequirements     GetImageMemoryRequirements = nullptr;
@@ -354,6 +358,11 @@ struct VkAdrenoDispatch {
     PFN_vkDestroySemaphore               DestroySemaphore = nullptr;
     PFN_vkWaitSemaphores                 WaitSemaphores = nullptr;
     PFN_vkGetSemaphoreCounterValue       GetSemaphoreCounterValue = nullptr;
+    PFN_vkCreateEvent                    CreateEvent = nullptr;
+    PFN_vkDestroyEvent                   DestroyEvent = nullptr;
+    PFN_vkSetEvent                       SetEvent = nullptr;
+    PFN_vkResetEvent                     ResetEvent = nullptr;
+    PFN_vkGetEventStatus                 GetEventStatus = nullptr;
     PFN_vkCreateQueryPool                CreateQueryPool = nullptr;
     PFN_vkDestroyQueryPool               DestroyQueryPool = nullptr;
     PFN_vkResetQueryPool                 ResetQueryPool = nullptr;
@@ -391,6 +400,7 @@ struct VkAdrenoDispatch {
     PFN_vkCmdDraw                        CmdDraw = nullptr;
     PFN_vkCmdDrawIndexed                 CmdDrawIndexed = nullptr;
     PFN_vkCmdCopyBuffer                  CmdCopyBuffer = nullptr;
+    PFN_vkCmdFillBuffer                  CmdFillBuffer = nullptr;
     PFN_vkCmdCopyImage                   CmdCopyImage = nullptr;
     PFN_vkCmdCopyBufferToImage           CmdCopyBufferToImage = nullptr;
     PFN_vkCmdCopyImageToBuffer           CmdCopyImageToBuffer = nullptr;
@@ -402,14 +412,27 @@ struct VkAdrenoDispatch {
     PFN_vkCmdBeginQuery                  CmdBeginQuery = nullptr;
     PFN_vkCmdEndQuery                    CmdEndQuery = nullptr;
     PFN_vkCmdResetQueryPool              CmdResetQueryPool = nullptr;
+    PFN_vkCmdWriteTimestamp              CmdWriteTimestamp = nullptr;
     PFN_vkCmdWriteTimestamp2             CmdWriteTimestamp2 = nullptr;
+    PFN_vkCmdSetEvent                    CmdSetEvent = nullptr;
+    PFN_vkCmdResetEvent                  CmdResetEvent = nullptr;
+    PFN_vkCmdWaitEvents                  CmdWaitEvents = nullptr;
 
-    /* Optional Vulkan 1.4 / QCOM / GOOGLE extensions */
+    /* Optional Vulkan 1.4 / QCOM / GOOGLE / E05 FSR4 extensions */
     PFN_vkCmdSetRenderingAttachmentLocationsKHR    CmdSetRenderingAttachmentLocations = nullptr;
     PFN_vkCmdSetRenderingInputAttachmentIndicesKHR CmdSetRenderingInputAttachmentIndices = nullptr;
     PFN_vkCmdBindTileMemoryQCOM                    CmdBindTileMemoryQCOM = nullptr;
     PFN_vkGetRefreshCycleDurationGOOGLE            GetRefreshCycleDurationGOOGLE = nullptr;
     PFN_vkGetPastPresentationTimingGOOGLE          GetPastPresentationTimingGOOGLE = nullptr;
+    PFN_vkGetDescriptorSetLayoutSizeEXT            GetDescriptorSetLayoutSizeEXT = nullptr;
+    PFN_vkGetDescriptorSetLayoutBindingOffsetEXT   GetDescriptorSetLayoutBindingOffsetEXT = nullptr;
+    PFN_vkGetDescriptorEXT                         GetDescriptorEXT = nullptr;
+    PFN_vkCmdBindDescriptorBuffersEXT              CmdBindDescriptorBuffersEXT = nullptr;
+    PFN_vkCmdSetDescriptorBufferOffsetsEXT         CmdSetDescriptorBufferOffsetsEXT = nullptr;
+    PFN_vkCmdBindDescriptorBufferEmbeddedSamplersEXT CmdBindDescriptorBufferEmbeddedSamplersEXT = nullptr;
+#ifdef __ANDROID__
+    PFN_vkGetAndroidHardwareBufferPropertiesANDROID GetAndroidHardwareBufferPropertiesANDROID = nullptr;
+#endif
 };
 
 struct VkFormatInfo {
@@ -662,6 +685,20 @@ struct VkAdrenoCaps {
     bool     has_fifo_latest_ready     = false;
     bool     has_fifo_latest_ready_khr = false;
     bool     has_fifo_latest_ready_ext = false;
+    /* E05 FSR4 / E09 Descriptor Buffer optional capabilities */
+    bool     has_desc_buf              = false;
+    bool     has_mut_desc              = false;
+    bool     has_ext_ahb               = false;
+    bool     has_qf_foreign            = false;
+    bool     has_bda                   = false;
+    bool     has_int8                  = false;
+    bool     has_int_dot               = false;
+    bool     has_compute_derivs        = false;
+    bool     has_8bit_storage          = false;
+    bool     has_16bit_storage         = false;
+    uint32_t subgroup_req_stages       = 0u;
+    uint32_t subgroup_min              = 0u;
+    uint32_t subgroup_max              = 0u;
     float    point_size_min          = 1.0f;
     float    point_size_max          = 64.0f;
     bool     disable_fp16_env        = false;

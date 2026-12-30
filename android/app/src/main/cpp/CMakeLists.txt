@@ -251,6 +251,16 @@ if(GTA4_LINK_RUNTIME)
             "${GTA4_RUNTIME_DIR}/d3d9_bridge/vulkan_adreno_core.cpp"
             "${GTA4_RUNTIME_DIR}/d3d9_bridge/vulkan_adreno_ops.cpp"
             "${GTA4_RUNTIME_DIR}/d3d9_bridge/upscalers/e04_compute_upscalers.cpp"
+            "${GTA4_RUNTIME_DIR}/d3d9_bridge/upscalers/e05_fsr4_npu_bridge.cpp"
+            "${GTA4_RUNTIME_DIR}/d3d9_bridge/upscalers/fsr4npu/fsr4_qnn.c"
+            "${GTA4_RUNTIME_DIR}/d3d9_bridge/upscalers/fsr4npu/fsr412_lite.c"
+            "${GTA4_RUNTIME_DIR}/d3d9_bridge/upscalers/fsr4npu/fsr411_full_gpu.c"
+        )
+        set_source_files_properties(
+            "${GTA4_RUNTIME_DIR}/d3d9_bridge/upscalers/fsr4npu/fsr4_qnn.c"
+            "${GTA4_RUNTIME_DIR}/d3d9_bridge/upscalers/fsr4npu/fsr412_lite.c"
+            "${GTA4_RUNTIME_DIR}/d3d9_bridge/upscalers/fsr4npu/fsr411_full_gpu.c"
+            PROPERTIES COMPILE_DEFINITIONS "WL_FSR4_DIAG=1"
         )
     endif()
     if(EXISTS "${GTA4_RUNTIME_DIR}/qa/qa_autopilot.c")

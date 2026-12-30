@@ -708,6 +708,17 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
     const bool ext_rcc  = has_ext(avail_exts, VK_QCOM_ROTATED_COPY_COMMANDS_EXTENSION_NAME);
     const bool avail_flr_khr = has_ext(avail_exts, VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
     const bool avail_flr_ext = !avail_flr_khr && has_ext(avail_exts, VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
+    const bool avail_db      = has_ext(avail_exts, "VK_EXT_descriptor_buffer");
+    const bool avail_mut     = has_ext(avail_exts, "VK_EXT_mutable_descriptor_type");
+    const bool avail_deriv_k = has_ext(avail_exts, "VK_KHR_compute_shader_derivatives");
+    const bool avail_deriv_n = !avail_deriv_k && has_ext(avail_exts, "VK_NV_compute_shader_derivatives");
+#ifdef __ANDROID__
+    const bool avail_ahb     = has_ext(avail_exts, "VK_ANDROID_external_memory_android_hardware_buffer");
+    const bool avail_qff     = has_ext(avail_exts, "VK_EXT_queue_family_foreign");
+#else
+    const bool avail_ahb     = false;
+    const bool avail_qff     = false;
+#endif
     if (ext_lr)   en_exts.push_back(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME);
     if (ext_tmh)  en_exts.push_back(VK_QCOM_TILE_MEMORY_HEAP_EXTENSION_NAME);
     if (ext_fdm)  en_exts.push_back(VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME);
@@ -715,10 +726,13 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
     if (ext_m5)   en_exts.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
     if (ext_dt)   en_exts.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
     if (ext_rcc)  en_exts.push_back(VK_QCOM_ROTATED_COPY_COMMANDS_EXTENSION_NAME);
+    if (avail_ahb) en_exts.push_back("VK_ANDROID_external_memory_android_hardware_buffer");
+    if (avail_qff) en_exts.push_back("VK_EXT_queue_family_foreign");
 
     /* Feature chain (supports both Vulkan 1.3+ core and Vulkan 1.2 KHR/EXT fallback) */
     VkPhysicalDeviceVulkan13Features f13{}; f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
     VkPhysicalDeviceVulkan12Features f12{}; f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    VkPhysicalDeviceVulkan11Features f11{}; f11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
     VkPhysicalDeviceDynamicRenderingFeatures fdr_khr{};
     fdr_khr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
     VkPhysicalDeviceSynchronization2Features fs2_khr{};
@@ -739,6 +753,17 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
     ffdm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT;
     VkPhysicalDevicePresentModeFifoLatestReadyFeaturesKHR fflr{};
     fflr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_MODE_FIFO_LATEST_READY_FEATURES_KHR;
+    VkPhysicalDeviceDescriptorBufferFeaturesEXT fdb{};
+    fdb.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT;
+    VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT fmut{};
+    fmut.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT;
+    struct E05ComputeDerivsFeat {
+        VkStructureType sType;
+        void           *pNext;
+        VkBool32        computeDerivativeGroupQuads;
+        VkBool32        computeDerivativeGroupLinear;
+    } fderiv{};
+    fderiv.sType = static_cast<VkStructureType>(1000201000); /* KHR/NV compute_shader_derivatives */
 
     VkPhysicalDeviceFeatures2 f2{};
     f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
@@ -751,6 +776,7 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
         if (ext_eds_ext) { *tail = &feds_ext; tail = &feds_ext.pNext; }
     }
     *tail = &f12; tail = &f12.pNext;
+    *tail = &f11; tail = &f11.pNext;
     if (ext_lr)   { *tail = &flr;  tail = &flr.pNext; }
     if (ext_tmh)  { *tail = &ftmh; tail = &ftmh.pNext; }
     if (ext_m5)   { *tail = &fm5;  tail = &fm5.pNext; }
@@ -759,12 +785,18 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
     if (avail_tp) { *tail = &ftp; tail = &ftp.pNext; }
     if (avail_ts) { *tail = &fts; tail = &fts.pNext; }
     if (avail_flr_khr || avail_flr_ext) { *tail = &fflr; tail = &fflr.pNext; }
+    if (avail_db) { *tail = &fdb; tail = &fdb.pNext; }
+    if (avail_mut) { *tail = &fmut; tail = &fmut.pNext; }
+    if (avail_deriv_k || avail_deriv_n) { *tail = &fderiv; tail = &fderiv.pNext; }
 
     vk.GetPhysicalDeviceFeatures2(phys_dev, &f2);
     *qcom_ts_tail = nullptr;
     ftp.pNext = nullptr;
     fts.pNext = nullptr;
     fflr.pNext = nullptr;
+    fdb.pNext = nullptr;
+    fmut.pNext = nullptr;
+    fderiv.pNext = nullptr;
 
     caps.has_local_read       = ext_lr  && flr.dynamicRenderingLocalRead;
     caps.has_tile_memory_heap = ext_tmh && ftmh.tileMemoryHeap;
@@ -830,6 +862,61 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
             avail_flr_khr ? 1 : 0, avail_flr_ext ? 1 : 0,
             fflr.presentModeFifoLatestReady ? 1 : 0,
             caps.has_fifo_latest_ready ? 1 : 0);
+
+    /* E05 FSR4 / E09 Descriptor Buffer optional extensions (sanitized for VVL cleanliness) */
+    caps.has_desc_buf       = avail_db && (fdb.descriptorBuffer != VK_FALSE);
+    caps.has_mut_desc       = avail_mut && (fmut.mutableDescriptorType != VK_FALSE);
+    caps.has_compute_derivs = (avail_deriv_k || avail_deriv_n) &&
+                              (fderiv.computeDerivativeGroupQuads != VK_FALSE ||
+                               fderiv.computeDerivativeGroupLinear != VK_FALSE);
+    caps.has_ext_ahb        = avail_ahb;
+    caps.has_qf_foreign     = avail_qff;
+    caps.has_bda            = (f12.bufferDeviceAddress != VK_FALSE);
+    caps.has_int8           = (f12.shaderInt8 != VK_FALSE);
+    caps.has_int_dot        = is_vk13_core && (f13.shaderIntegerDotProduct != VK_FALSE);
+    caps.has_8bit_storage   = (f12.storageBuffer8BitAccess != VK_FALSE);
+    caps.has_16bit_storage  = (f11.storageBuffer16BitAccess != VK_FALSE);
+    if (caps.has_desc_buf) {
+        en_exts.push_back("VK_EXT_descriptor_buffer");
+        VkPhysicalDeviceDescriptorBufferFeaturesEXT fdb_clean{};
+        fdb_clean.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT;
+        fdb_clean.descriptorBuffer = VK_TRUE;
+        fdb = fdb_clean;
+        *qcom_ts_tail = &fdb;
+        qcom_ts_tail = &fdb.pNext;
+    }
+    if (caps.has_mut_desc) {
+        en_exts.push_back("VK_EXT_mutable_descriptor_type");
+        VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT fmut_clean{};
+        fmut_clean.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT;
+        fmut_clean.mutableDescriptorType = VK_TRUE;
+        fmut = fmut_clean;
+        *qcom_ts_tail = &fmut;
+        qcom_ts_tail = &fmut.pNext;
+    }
+    if (caps.has_compute_derivs) {
+        en_exts.push_back(avail_deriv_k ? "VK_KHR_compute_shader_derivatives" : "VK_NV_compute_shader_derivatives");
+        *qcom_ts_tail = &fderiv;
+        qcom_ts_tail = &fderiv.pNext;
+    }
+    if (is_vk13_core && vk.GetPhysicalDeviceProperties2) {
+        VkPhysicalDeviceVulkan13Properties p13{};
+        p13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES;
+        VkPhysicalDeviceProperties2 p2{};
+        p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        p2.pNext = &p13;
+        vk.GetPhysicalDeviceProperties2(phys_dev, &p2);
+        caps.subgroup_min        = p13.minSubgroupSize;
+        caps.subgroup_max        = p13.maxSubgroupSize;
+        caps.subgroup_req_stages = p13.requiredSubgroupSizeStages;
+    }
+    VK_LOGI("[E05_CAPS] db=%d mut=%d ahb=%d qff=%d bda=%d i8=%d dot=%d deriv=%d(q=%u,l=%u) s8=%d s16=%d sg=%u..%u",
+            caps.has_desc_buf ? 1 : 0, caps.has_mut_desc ? 1 : 0,
+            caps.has_ext_ahb ? 1 : 0, caps.has_qf_foreign ? 1 : 0,
+            caps.has_bda ? 1 : 0, caps.has_int8 ? 1 : 0, caps.has_int_dot ? 1 : 0,
+            caps.has_compute_derivs ? 1 : 0, fderiv.computeDerivativeGroupQuads, fderiv.computeDerivativeGroupLinear,
+            caps.has_8bit_storage ? 1 : 0, caps.has_16bit_storage ? 1 : 0,
+            caps.subgroup_min, caps.subgroup_max);
 
 #if !defined(__ANDROID__) && defined(GTA4_HAVE_Y700_SIM_KIT)
     if (y700_sim_is_enabled()) {
@@ -969,6 +1056,7 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
     LOAD_D(DestroyBuffer);
     LOAD_D(GetBufferMemoryRequirements);
     LOAD_D(BindBufferMemory);
+    LOAD_D(GetBufferDeviceAddress);
     LOAD_D(CreateImage);
     LOAD_D(DestroyImage);
     LOAD_D(GetImageMemoryRequirements);
@@ -1009,6 +1097,11 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
     LOAD_D(DestroySemaphore);
     LOAD_D(WaitSemaphores);
     LOAD_D(GetSemaphoreCounterValue);
+    LOAD_D(CreateEvent);
+    LOAD_D(DestroyEvent);
+    LOAD_D(SetEvent);
+    LOAD_D(ResetEvent);
+    LOAD_D(GetEventStatus);
     LOAD_D(CreateQueryPool);
     LOAD_D(DestroyQueryPool);
     LOAD_D(ResetQueryPool);
@@ -1044,6 +1137,7 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
     LOAD_D(CmdDraw);
     LOAD_D(CmdDrawIndexed);
     LOAD_D(CmdCopyBuffer);
+    LOAD_D(CmdFillBuffer);
     LOAD_D(CmdCopyImage);
     LOAD_D(CmdCopyBufferToImage);
     LOAD_D(CmdCopyImageToBuffer);
@@ -1055,7 +1149,11 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
     LOAD_D(CmdBeginQuery);
     LOAD_D(CmdEndQuery);
     LOAD_D(CmdResetQueryPool);
+    LOAD_D(CmdWriteTimestamp);
     LOAD_D(CmdWriteTimestamp2);
+    LOAD_D(CmdSetEvent);
+    LOAD_D(CmdResetEvent);
+    LOAD_D(CmdWaitEvents);
 #undef LOAD_D
     /* Vulkan 1.2 KHR/EXT entry-point fallbacks for WSL2 Mesa Dozen (RTX 4090 / RTX 4080) */
 #define LOAD_D_FALLBACK(field, alt_name) \
@@ -1091,6 +1189,26 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
         caps.has_display_timing = (vk.GetRefreshCycleDurationGOOGLE != nullptr &&
                                    vk.GetPastPresentationTimingGOOGLE != nullptr);
     }
+    if (caps.has_desc_buf) {
+        vk.GetDescriptorSetLayoutSizeEXT = reinterpret_cast<PFN_vkGetDescriptorSetLayoutSizeEXT>(
+            vk.gdpa(device, "vkGetDescriptorSetLayoutSizeEXT"));
+        vk.GetDescriptorSetLayoutBindingOffsetEXT = reinterpret_cast<PFN_vkGetDescriptorSetLayoutBindingOffsetEXT>(
+            vk.gdpa(device, "vkGetDescriptorSetLayoutBindingOffsetEXT"));
+        vk.GetDescriptorEXT = reinterpret_cast<PFN_vkGetDescriptorEXT>(
+            vk.gdpa(device, "vkGetDescriptorEXT"));
+        vk.CmdBindDescriptorBuffersEXT = reinterpret_cast<PFN_vkCmdBindDescriptorBuffersEXT>(
+            vk.gdpa(device, "vkCmdBindDescriptorBuffersEXT"));
+        vk.CmdSetDescriptorBufferOffsetsEXT = reinterpret_cast<PFN_vkCmdSetDescriptorBufferOffsetsEXT>(
+            vk.gdpa(device, "vkCmdSetDescriptorBufferOffsetsEXT"));
+        vk.CmdBindDescriptorBufferEmbeddedSamplersEXT = reinterpret_cast<PFN_vkCmdBindDescriptorBufferEmbeddedSamplersEXT>(
+            vk.gdpa(device, "vkCmdBindDescriptorBufferEmbeddedSamplersEXT"));
+    }
+#ifdef __ANDROID__
+    if (caps.has_ext_ahb) {
+        vk.GetAndroidHardwareBufferPropertiesANDROID = reinterpret_cast<PFN_vkGetAndroidHardwareBufferPropertiesANDROID>(
+            vk.gdpa(device, "vkGetAndroidHardwareBufferPropertiesANDROID"));
+    }
+#endif
 
     vk.GetDeviceQueue(device, caps.qf_graphics, 0u, &gfx_queue);
     if (caps.qf_async_dma != UINT32_MAX) {

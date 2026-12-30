@@ -965,6 +965,42 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
         }
     }
 
+    private fun syncExpNpuAssetsIfNeeded(dxvkEnv: String) {
+        if (!dxvkEnv.contains("fsr41", ignoreCase = true) && !dxvkEnv.contains("fsr4_", ignoreCase = true)) {
+            return
+        }
+        val srcRoot = File(currentGameDir, "_y700_userdata/exp_npu")
+        if (!srcRoot.isDirectory) return
+        val dstRoot = File(filesDir, "exp_npu").apply { mkdirs() }
+        fun copyTree(src: File, dst: File) {
+            if (src.isDirectory) {
+                dst.mkdirs()
+                src.listFiles()?.forEach { child ->
+                    if (child.name != "v81") {
+                        copyTree(child, File(dst, child.name))
+                    }
+                }
+            } else if (src.isFile) {
+                if (!dst.exists() || dst.length() != src.length()) {
+                    dst.parentFile?.mkdirs()
+                    val tmp = File(dst.parentFile, "${dst.name}.tmp")
+                    src.inputStream().use { inp -> tmp.outputStream().use { out -> inp.copyTo(out) } }
+                    tmp.renameTo(dst)
+                }
+                if (dst.name.endsWith(".so")) {
+                    dst.setReadable(true, false)
+                    dst.setExecutable(true, false)
+                }
+            }
+        }
+        try {
+            copyTree(srcRoot, dstRoot)
+            File(dstRoot, "v81").mkdirs()
+        } catch (t: Throwable) {
+            android.util.Log.w("GTA4Launcher", "syncExpNpuAssetsIfNeeded failed: ${t.message}")
+        }
+    }
+
     private fun extractAssetIfMissing(assetName: String, dst: File) {
         if (dst.exists() && dst.length() > 0L) return
         val tmp = File(dst.parentFile, "${dst.name}.tmp")
@@ -4273,6 +4309,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDevic
             effectiveEnvParts.add("GTA4_LOAD_SAVE=$loadSaveEnvVal")
         }
         val effectiveDxvkEnv = effectiveEnvParts.joinToString(";")
+        syncExpNpuAssetsIfNeeded(effectiveDxvkEnv)
 
         nativeSetQualityTier(presetSpinner.selectedItemPosition.coerceIn(0, 2))
         nativeSetGpuPowerMode(activeTier)

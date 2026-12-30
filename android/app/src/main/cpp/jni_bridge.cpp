@@ -3063,6 +3063,16 @@ Java_com_gta4recomp_MainActivity_nativeInitDriver(
         std::lock_guard<std::mutex> lk(g_state_mutex);
         g_internal_data_dir = cfg.internal_data_dir;
     }
+    if (!cfg.hook_lib_dir.empty()) {
+        setenv("WINLATOR_FSR4_NATIVELIB_DIR", cfg.hook_lib_dir.c_str(), 1);
+    }
+    if (!cfg.internal_data_dir.empty()) {
+        setenv("GTA4_EXP_INTERNAL_DATA_DIR", cfg.internal_data_dir.c_str(), 1);
+        if (!std::getenv("WINLATOR_FSR4_DIR")) {
+            const std::string npu_dir = cfg.internal_data_dir + "/exp_npu";
+            setenv("WINLATOR_FSR4_DIR", npu_dir.c_str(), 0);
+        }
+    }
 
     gta4::android::AdrenoDriverState st;
     const bool ok = gta4::android::LoadAdrenoVulkanDriver(cfg, &st);
@@ -4032,6 +4042,9 @@ Java_com_gta4recomp_MainActivity_nativeStartGame(
         else if (final_upscaler == "sgsr2_qcom3p" || final_upscaler == "sgsr2_3p") be_upscaler = GTA4_UPSCALER_SGSR2_QCOM3P;
         else if (final_upscaler == "fsr31_gpu" || final_upscaler == "fsr3") be_upscaler = GTA4_UPSCALER_FSR31_GPU;
         else if (final_upscaler == "arm_asr" || final_upscaler == "asr") be_upscaler = GTA4_UPSCALER_ARM_ASR;
+        else if (final_upscaler == "fsr411_full_npu" || final_upscaler == "fsr4_full_npu") be_upscaler = GTA4_UPSCALER_FSR411_FULL_NPU;
+        else if (final_upscaler == "fsr412_lite_npu" || final_upscaler == "fsr4_lite_npu") be_upscaler = GTA4_UPSCALER_FSR412_LITE_NPU;
+        else if (final_upscaler == "fsr412_lite_gpu" || final_upscaler == "fsr4_lite_gpu") be_upscaler = GTA4_UPSCALER_FSR412_LITE_GPU;
         gta4_d3d9_set_upscale_config(be_upscaler, 1, disp_w, disp_h);
     }
     gta4_d3d9_refresh_env_config();
@@ -4890,6 +4903,9 @@ Java_com_gta4recomp_MainActivity_nativeSetDisplayConfig(
         else if (up_s == "sgsr2_qcom3p" || up_s == "sgsr2_3p") be_upscaler = GTA4_UPSCALER_SGSR2_QCOM3P;
         else if (up_s == "fsr31_gpu" || up_s == "fsr3") be_upscaler = GTA4_UPSCALER_FSR31_GPU;
         else if (up_s == "arm_asr" || up_s == "asr") be_upscaler = GTA4_UPSCALER_ARM_ASR;
+        else if (up_s == "fsr411_full_npu" || up_s == "fsr4_full_npu") be_upscaler = GTA4_UPSCALER_FSR411_FULL_NPU;
+        else if (up_s == "fsr412_lite_npu" || up_s == "fsr4_lite_npu") be_upscaler = GTA4_UPSCALER_FSR412_LITE_NPU;
+        else if (up_s == "fsr412_lite_gpu" || up_s == "fsr4_lite_gpu") be_upscaler = GTA4_UPSCALER_FSR412_LITE_GPU;
     }
     const int mapped_drs_tier = std::clamp(clamped_scale, 0, 2);
     gta4_d3d9_set_drs_tier(mapped_drs_tier);

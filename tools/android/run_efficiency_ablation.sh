@@ -370,6 +370,7 @@ start_filtered_logcat() {
     : > "$log_out"
     "$ADB" logcat -v monotonic -s \
         GTA4JNI:I GTA4Native:I GTA4Adreno:I GTA4Sched:I GTA4VkAdreno:I GTA4VkOps:I \
+        GTA4E05FSR4:I WinlatorFSR4NPU:I WinlatorFSR412Lite:I WinlatorFSR411Full:I \
         vulkan:W Validation:E AndroidRuntime:E DEBUG:F ActivityManager:W > "$log_out" 2>/dev/null &
     ACTIVE_LOGCAT_PID=$!
 }
@@ -497,14 +498,15 @@ run_one_scene() {
             break
         fi
         if [[ "$is_bench" -eq 1 ]]; then
-            # Wait for real 3D benchmark frames (fdraws > 200 and is_loading == 0 in live JSONL)
+            # Wait for real 3D benchmark frames actively presenting (fdraws > 500, is_loading == 0, fps >= 10)
             local last_j
             last_j="$("$ADB" shell "tail -n 1 '$remote_jsonl' 2>/dev/null" | tr -d '\r' || true)"
-            local cur_fd cur_load
+            local cur_fd cur_load cur_fps_int
             cur_fd="$(printf '%s\n' "$last_j" | sed -n 's/.*"fdraws":\([0-9][0-9]*\).*/\1/p')"
             cur_load="$(printf '%s\n' "$last_j" | sed -n 's/.*"is_loading":\([0-9][0-9]*\).*/\1/p')"
-            if [[ "${cur_fd:-0}" -gt 500 && "${cur_load:-1}" -eq 0 ]]; then
-                echo "[EXP:$EXP_ID:$sid] Benchmark 3D active at t=${wait_s}s (fdraws=${cur_fd})"
+            cur_fps_int="$(printf '%s\n' "$last_j" | sed -n 's/.*"fps":\([0-9][0-9]*\).*/\1/p')"
+            if [[ "${cur_fd:-0}" -gt 500 && "${cur_load:-1}" -eq 0 && "${cur_fps_int:-0}" -ge 10 ]]; then
+                echo "[EXP:$EXP_ID:$sid] Benchmark 3D active at t=${wait_s}s (fdraws=${cur_fd}, fps=${cur_fps_int})"
                 steady_ready=1
                 break
             fi

@@ -11,6 +11,8 @@ android {
     ndkVersion = "28.2.13676358"
 
     val prebuiltJniLibsDir = providers.gradleProperty("gta4PrebuiltJniLibs").orNull
+    val expQnnJniDir = providers.gradleProperty("gta4ExpQnnJniDir").orNull
+        ?: System.getenv("GTA4_EXP_QNN_JNI_DIR")?.takeIf { it.isNotBlank() }
     val cpuIcSizeProp = providers.gradleProperty("gta4CpuIcSize").orNull
         ?: System.getenv("GTA4_CPU_IC_SIZE")?.takeIf { it.isNotBlank() }
     val pgoModeProp = providers.gradleProperty("gta4PgoMode").orNull
@@ -159,6 +161,11 @@ android {
         if (prebuiltJniLibsDir != null) {
             getByName("main") {
                 jniLibs.srcDirs(file(prebuiltJniLibsDir))
+            }
+        }
+        if (expQnnJniDir != null && file(expQnnJniDir).isDirectory) {
+            getByName("main") {
+                jniLibs.srcDirs(file(expQnnJniDir))
             }
         }
     }

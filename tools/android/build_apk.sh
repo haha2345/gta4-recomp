@@ -795,6 +795,15 @@ else
     cp -f "$ABI_DIR/libgta4recomp.so" "$PRIMARY_SYMBOLS_SO"
 fi
 
+if [[ -n "${GTA4_EXP_QNN_JNI_DIR:-}" && -d "${GTA4_EXP_QNN_JNI_DIR}/arm64-v8a" ]]; then
+    echo "    Staging opt-in E05 QNN HTP v81 runtime libs from ${GTA4_EXP_QNN_JNI_DIR}/arm64-v8a..."
+    for qso in "${GTA4_EXP_QNN_JNI_DIR}/arm64-v8a"/libQnn*.so; do
+        if [[ -f "$qso" ]]; then
+            cp -f "$qso" "$ABI_DIR/$(basename "$qso")"
+        fi
+    done
+fi
+
 echo "--- Verifying ELF64 AArch64 headers, DT_NEEDED, and Y700 ISA (SVE/MOPS/CSSC) on all staged lib/arm64-v8a/*.so ---"
 DXVK_NEEDED_CNT="$("$READELF_BIN" -d "$ABI_DIR/libgta4recomp.so" | grep -c "libdxvk_d3d9.so" || true)"
 echo "  libgta4recomp.so DT_NEEDED libdxvk_d3d9.so count=$DXVK_NEEDED_CNT"
