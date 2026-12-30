@@ -855,11 +855,16 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
         fts_clean.tileShadingSampledAttachments    = fts.tileShadingSampledAttachments ? VK_TRUE : VK_FALSE;
         fts_clean.tileShadingPerTileDraw           = fts.tileShadingPerTileDraw ? VK_TRUE : VK_FALSE;
         fts_clean.tileShadingPerTileDispatch       = fts.tileShadingPerTileDispatch ? VK_TRUE : VK_FALSE;
-        fts_clean.tileShadingDispatchTile          = VK_FALSE;
+        fts_clean.tileShadingDispatchTile          = fts.tileShadingDispatchTile ? VK_TRUE : VK_FALSE;
+        /* Strict TB323FU 0-apron invariant: never enable Apron/AnisotropicApron. */
         fts_clean.tileShadingApron                 = VK_FALSE;
         fts_clean.tileShadingAnisotropicApron      = VK_FALSE;
         fts_clean.tileShadingAtomicOps             = VK_FALSE;
         fts_clean.tileShadingImageProcessing       = VK_FALSE;
+        caps.has_tile_shading_per_tile_draw        = (fts_clean.tileShadingPerTileDraw != VK_FALSE);
+        caps.has_tile_shading_per_tile_dispatch    = (fts_clean.tileShadingPerTileDispatch != VK_FALSE);
+        caps.has_tile_shading_dispatch_tile        = (fts_clean.tileShadingDispatchTile != VK_FALSE);
+        caps.has_tile_shading_apron                = (fts.tileShadingApron != VK_FALSE);
         fts = fts_clean;
         *qcom_ts_tail = &fts;
         qcom_ts_tail = &fts.pNext;
@@ -873,10 +878,12 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
             caps.tile_shading_gran_w = tsp.tileGranularity.width;
             caps.tile_shading_gran_h = tsp.tileGranularity.height;
         }
-        VK_LOGI("[VK_TILE_SHADING] enabled=1 tile_properties=1 gran=%ux%u frag=%u color=%u depth=%u input=%u",
+        VK_LOGI("[VK_TILE_SHADING] enabled=1 tile_properties=1 gran=%ux%u frag=%u color=%u depth=%u input=%u pt_draw=%u pt_disp=%u disp_tile=%u hw_apron=%u",
                 caps.tile_shading_gran_w, caps.tile_shading_gran_h,
                 fts.tileShadingFragmentStage, fts.tileShadingColorAttachments,
-                fts.tileShadingDepthAttachments, fts.tileShadingInputAttachments);
+                fts.tileShadingDepthAttachments, fts.tileShadingInputAttachments,
+                fts.tileShadingPerTileDraw, fts.tileShadingPerTileDispatch,
+                fts.tileShadingDispatchTile, caps.has_tile_shading_apron ? 1u : 0u);
     }
     caps.has_fifo_latest_ready_khr = avail_flr_khr && (fflr.presentModeFifoLatestReady != VK_FALSE);
     caps.has_fifo_latest_ready_ext = avail_flr_ext && (fflr.presentModeFifoLatestReady != VK_FALSE);
@@ -1269,6 +1276,14 @@ bool VkAdrenoContext::pick_physical_device_and_create_device() {
     if (caps.has_tile_memory_heap) {
         vk.CmdBindTileMemoryQCOM = reinterpret_cast<PFN_vkCmdBindTileMemoryQCOM>(
             vk.gdpa(device, "vkCmdBindTileMemoryQCOM"));
+    }
+    if (caps.has_tile_shading) {
+        vk.CmdBeginPerTileExecutionQCOM = reinterpret_cast<PFN_vkCmdBeginPerTileExecutionQCOM>(
+            vk.gdpa(device, "vkCmdBeginPerTileExecutionQCOM"));
+        vk.CmdEndPerTileExecutionQCOM = reinterpret_cast<PFN_vkCmdEndPerTileExecutionQCOM>(
+            vk.gdpa(device, "vkCmdEndPerTileExecutionQCOM"));
+        vk.CmdDispatchTileQCOM = reinterpret_cast<PFN_vkCmdDispatchTileQCOM>(
+            vk.gdpa(device, "vkCmdDispatchTileQCOM"));
     }
     if (caps.has_display_timing) {
         vk.GetRefreshCycleDurationGOOGLE = reinterpret_cast<PFN_vkGetRefreshCycleDurationGOOGLE>(

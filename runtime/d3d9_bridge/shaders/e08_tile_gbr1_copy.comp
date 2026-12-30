@@ -1,0 +1,24 @@
+#version 460
+#extension GL_QCOM_tile_shading : require
+/*
+ * E08 VK_QCOM_tile_shading (v1) strict 0-apron per-tile compute shader:
+ * Copies GBR1 (slot 1) -> GBR1_copy (slot 4) entirely inside on-die Adreno GMEM
+ * via vkCmdDispatchTileQCOM (zero visibility pass, zero apron, zero DDR round-trip).
+ */
+layout(shading_rate_xQCOM = 1, shading_rate_yQCOM = 1, shading_rate_zQCOM = 1) in;
+
+layout(set = 0, binding = 0, tile_attachmentQCOM, rgb10_a2) readonly uniform image2D attGb1;
+layout(set = 0, binding = 1, tile_attachmentQCOM, rgb10_a2) writeonly uniform image2D attCopy;
+
+layout(push_constant) uniform Push {
+    uint ra_w;
+    uint ra_h;
+} pc;
+
+void main() {
+    uvec2 local = gl_GlobalInvocationID.xy;
+    if (local.x >= gl_TileDimensionQCOM.x || local.y >= gl_TileDimensionQCOM.y) return;
+    ivec2 coord = ivec2(gl_TileOffsetQCOM.xy + local);
+    if (coord.x >= int(pc.ra_w) || coord.y >= int(pc.ra_h)) return;
+    imageStore(attCopy, coord, imageLoad(attGb1, coord));
+}

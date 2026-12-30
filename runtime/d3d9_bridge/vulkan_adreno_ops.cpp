@@ -21,6 +21,8 @@
 #include "upscalers/e04_compute_upscalers.h"
 #include "upscalers/e05_fsr4_npu_bridge.h"
 #include "fg/e06_fg_engine.h"
+#include "e08_tile_shading.h"
+#include "e08_tile_shading_spv.h"
 #include "d3d9_api_telem.h"
 #include "dxvk_backend.h"
 #include "rp6_glyphs.h"
@@ -891,9 +893,93 @@ struct TileGbufPool {
     VkImage        imgs[5]{};   /* 0..2 GBR0..2, 3 GBR3 (R16F), 4 GBR1_copy */
     VkImageView    views[5]{};
     VkFormat       fmts[5]{};
+    bool           storage_ok[5]{}; /* true ONLY when Heap[2] image carries STORAGE_BIT */
 };
 static TileGbufPool    g_tile_pool;
 static bool            g_in_fused_tile_pass          = false;
+static bool            g_rp_tile_shading_active      = false;
+static uint64_t        g_stat_e08_ts_passes          = 0ull;
+static uint64_t        g_stat_e08_ts_per_tile_draws  = 0ull;
+static uint64_t        g_stat_e08_ts_dispatch_tiles  = 0ull;
+
+struct E08TileCopyState {
+    VkDescriptorPool      pool = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dsl  = VK_NULL_HANDLE;
+    VkPipelineLayout      pl   = VK_NULL_HANDLE;
+    VkPipeline            pipe = VK_NULL_HANDLE;
+    VkDescriptorSet       ds[4]{};
+    uint32_t              cursor = 0u;
+    bool                  failed = false;
+};
+static E08TileCopyState g_e08_tile_copy{};
+
+static bool is_e08_tile_shading_enabled() {
+    static int s_en = -1;
+    if (__builtin_expect(s_en < 0, 0)) {
+        s_en = gta4::vk::parse_e08_tile_shading_env(std::getenv("GTA4_EXP_TILE_SHADING")) ? 1 : 0;
+    }
+    return s_en != 0;
+}
+
+static void destroy_e08_tile_copy() {
+    if (g_ctx.device) {
+        if (g_e08_tile_copy.pipe) g_ctx.vk.DestroyPipeline(g_ctx.device, g_e08_tile_copy.pipe, nullptr);
+        if (g_e08_tile_copy.pl)   g_ctx.vk.DestroyPipelineLayout(g_ctx.device, g_e08_tile_copy.pl, nullptr);
+        if (g_e08_tile_copy.pool) g_ctx.vk.DestroyDescriptorPool(g_ctx.device, g_e08_tile_copy.pool, nullptr);
+        if (g_e08_tile_copy.dsl)  g_ctx.vk.DestroyDescriptorSetLayout(g_ctx.device, g_e08_tile_copy.dsl, nullptr);
+    }
+    g_e08_tile_copy = E08TileCopyState{};
+}
+
+static bool ensure_e08_tile_copy_pipe() {
+    if (g_e08_tile_copy.pipe) return true;
+    if (g_e08_tile_copy.failed || !g_ctx.device || !g_ctx.caps.has_tile_shading_dispatch_tile) return false;
+    auto &vk = g_ctx.vk;
+    VkDevice dev = g_ctx.device;
+    VkDescriptorSetLayoutBinding b[2] = {
+        {0u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    };
+    VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0u, 2u, b};
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8u};
+    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0u, 4u, 1u, &ps};
+    VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0u, 8u};
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0u, 1u, &g_e08_tile_copy.dsl, 1u, &pcr};
+    VkShaderModule mod = VK_NULL_HANDLE;
+    VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0u,
+                                  sizeof(gta4::vk::kSpvE08TileGbr1Copy), gta4::vk::kSpvE08TileGbr1Copy};
+    if (vk.CreateDescriptorSetLayout(dev, &dslci, nullptr, &g_e08_tile_copy.dsl) != VK_SUCCESS ||
+        vk.CreateDescriptorPool(dev, &dpci, nullptr, &g_e08_tile_copy.pool) != VK_SUCCESS ||
+        vk.CreatePipelineLayout(dev, &plci, nullptr, &g_e08_tile_copy.pl) != VK_SUCCESS ||
+        vk.CreateShaderModule(dev, &smci, nullptr, &mod) != VK_SUCCESS) {
+        if (mod) vk.DestroyShaderModule(dev, mod, nullptr);
+        destroy_e08_tile_copy();
+        g_e08_tile_copy.failed = true;
+        return false;
+    }
+    VkComputePipelineCreateInfo cpci{};
+    cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0u,
+                  VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", nullptr};
+    cpci.layout = g_e08_tile_copy.pl;
+    VkResult vr = vk.CreateComputePipelines(dev, g_ctx.pipeline_cache, 1u, &cpci, nullptr, &g_e08_tile_copy.pipe);
+    vk.DestroyShaderModule(dev, mod, nullptr);
+    if (vr != VK_SUCCESS) {
+        destroy_e08_tile_copy();
+        g_e08_tile_copy.failed = true;
+        return false;
+    }
+    for (uint32_t i = 0; i < 4u; ++i) {
+        VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr,
+                                         g_e08_tile_copy.pool, 1u, &g_e08_tile_copy.dsl};
+        if (vk.AllocateDescriptorSets(dev, &dsai, &g_e08_tile_copy.ds[i]) != VK_SUCCESS) {
+            destroy_e08_tile_copy();
+            g_e08_tile_copy.failed = true;
+            return false;
+        }
+    }
+    return true;
+}
 static bool            g_fused_pass_started_this_frame = false;
 static uint32_t        g_fused_subphase              = 0u;
 static bool            g_fused_depth_in              = false;
@@ -1949,6 +2035,7 @@ static void destroy_fg_ui_ds2() {
 }
 
 static void destroy_upscaler_targets() {
+    destroy_e08_tile_copy();
     g_fg_pres2_worker.shutdown();
     g_e06_fg.shutdown();
     destroy_fg_ui_ds2();
@@ -3878,7 +3965,17 @@ static bool ensure_tile_pool(uint32_t w, uint32_t h) {
     };
     g_tile_pool.w = w;
     g_tile_pool.h = h;
-    for (int i = 0; i < 5; ++i) g_tile_pool.fmts[i] = kFmts[i];
+    for (int i = 0; i < 5; ++i) {
+        g_tile_pool.fmts[i] = kFmts[i];
+        g_tile_pool.storage_ok[i] = false;
+    }
+    bool fmt_a2r10_storage_ok = false;
+    if (is_e08_tile_shading_enabled() && g_ctx.caps.has_tile_shading_dispatch_tile &&
+        g_ctx.vk.GetPhysicalDeviceFormatProperties) {
+        VkFormatProperties fp{};
+        g_ctx.vk.GetPhysicalDeviceFormatProperties(g_ctx.phys_dev, VK_FORMAT_A2R10G10B10_UNORM_PACK32, &fp);
+        fmt_a2r10_storage_ok = ((fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0u);
+    }
 
     /* 1. Hybrid Heap[2] (Type[10]) + Type[9] (LAZILY_ALLOCATED) packing
      *    Only GBR0 (slot 0), GBR1 (slot 1), and GBR1_copy (slot 4) are transient;
@@ -3911,7 +4008,18 @@ static bool ensure_tile_pool(uint32_t w, uint32_t h) {
             ici.usage = VK_IMAGE_USAGE_TILE_MEMORY_BIT_QCOM |
                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                         VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+            bool slot_with_storage = false;
+            if (fmt_a2r10_storage_ok && (i == 1 || i == 4)) {
+                ici.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+                slot_with_storage = true;
+            }
             VkResult cr = g_ctx.vk.CreateImage(g_ctx.device, &ici, nullptr, &probe_imgs[i]);
+            if (cr != VK_SUCCESS && slot_with_storage) {
+                ici.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
+                slot_with_storage = false;
+                cr = g_ctx.vk.CreateImage(g_ctx.device, &ici, nullptr, &probe_imgs[i]);
+            }
+            g_tile_pool.storage_ok[i] = (cr == VK_SUCCESS && slot_with_storage);
             if (cr != VK_SUCCESS) {
                 g_stat_create_image_fail.fetch_add(1ull, std::memory_order_relaxed);
                 VKO_LOGW("[VK_TILE_PROBE] QCOM CreateImage[%d] failed vr=%d (%ux%u fmt=%d)",
@@ -4496,9 +4604,20 @@ static bool begin_fused_gbuf_pass(VkSurfObj *gbr_surfs[4], VkSurfObj *hdr_surf, 
     fdm_ai.imageLayout = VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT;
 
     g_frame_3d_drs_active = true;
+    const gta4::vk::E08TileShadingRpPolicy e08_rp = gta4::vk::evaluate_e08_tile_shading_rp_policy(
+        is_e08_tile_shading_enabled(),
+        g_ctx.caps.has_tile_shading,
+        (g_ctx.vk.CmdBeginPerTileExecutionQCOM != nullptr && g_ctx.vk.CmdEndPerTileExecutionQCOM != nullptr),
+        want_fdm);
+    VkRenderPassTileShadingCreateInfoQCOM ts_rp_ci{};
+    ts_rp_ci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_TILE_SHADING_CREATE_INFO_QCOM;
+    ts_rp_ci.pNext = nullptr;
+    ts_rp_ci.flags = VK_TILE_SHADING_RENDER_PASS_ENABLE_BIT_QCOM;
+    ts_rp_ci.tileApronSize = {e08_rp.apron_w, e08_rp.apron_h}; /* Strict 0-apron */
     VkRenderingInfo ri{};
     ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-    ri.pNext = want_fdm ? static_cast<const void *>(&fdm_ai) : nullptr;
+    ri.pNext = want_fdm ? static_cast<const void *>(&fdm_ai)
+                        : (e08_rp.enable_tile_shading_rp ? static_cast<const void *>(&ts_rp_ci) : nullptr);
     ri.renderArea = {{0, 0}, {ra_w, ra_h}};
     ri.layerCount = 1u;
     ri.colorAttachmentCount = 6u;
@@ -4512,6 +4631,8 @@ static bool begin_fused_gbuf_pass(VkSurfObj *gbr_surfs[4], VkSurfObj *hdr_surf, 
 
     g_in_render_pass = true;
     g_in_fused_tile_pass = true;
+    g_rp_tile_shading_active = e08_rp.enable_tile_shading_rp;
+    if (g_rp_tile_shading_active) ++g_stat_e08_ts_passes;
     g_fused_pass_started_this_frame = true;
     g_rp_has_fdm = want_fdm;
     g_rp_ra_w = ra_w; g_rp_ra_h = ra_h;
@@ -4554,6 +4675,50 @@ static bool begin_fused_gbuf_pass(VkSurfObj *gbr_surfs[4], VkSurfObj *hdr_surf, 
 
 static void emit_gbr1_to_copy_draw(VkCommandBuffer cmd) {
     pause_active_hw_occ_query(cmd);
+    const gta4::vk::E08Gbr1CopyMode ts_mode = gta4::vk::evaluate_e08_gbr1_copy_mode(
+        g_rp_tile_shading_active,
+        g_ctx.caps.has_tile_shading_dispatch_tile && g_ctx.vk.CmdDispatchTileQCOM != nullptr,
+        g_ctx.caps.has_tile_shading_per_tile_draw && g_ctx.vk.CmdBeginPerTileExecutionQCOM != nullptr,
+        g_tile_pool.storage_ok[1] && ((g_tile_pool.qcom_mask & (1u << 1)) != 0u),
+        g_tile_pool.storage_ok[4] && ((g_tile_pool.qcom_mask & (1u << 4)) != 0u),
+        g_active_occ_query != nullptr || g_occ_hw_active);
+
+    if (ts_mode == gta4::vk::E08Gbr1CopyMode::DispatchTile && ensure_e08_tile_copy_pipe()) {
+        mem_barrier_by_region(cmd,
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        set_fused_subphase(cmd, 3u, false);
+        const uint32_t dslot = (g_e08_tile_copy.cursor++) & 3u;
+        VkDescriptorImageInfo ii[2] = {
+            {VK_NULL_HANDLE, g_tile_pool.views[1], VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ},
+            {VK_NULL_HANDLE, g_tile_pool.views[4], VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ},
+        };
+        VkWriteDescriptorSet wr[2]{};
+        for (uint32_t i = 0; i < 2u; ++i) {
+            wr[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_e08_tile_copy.ds[dslot], i, 0u, 1u,
+                     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii[i], nullptr, nullptr};
+        }
+        g_ctx.vk.UpdateDescriptorSets(g_ctx.device, 2u, wr, 0u, nullptr);
+        const uint32_t pc[2] = {g_rp_ra_w ? g_rp_ra_w : g_rp_w, g_rp_ra_h ? g_rp_ra_h : g_rp_h};
+        VkPerTileBeginInfoQCOM ptb{VK_STRUCTURE_TYPE_PER_TILE_BEGIN_INFO_QCOM, nullptr};
+        VkDispatchTileInfoQCOM dti{VK_STRUCTURE_TYPE_DISPATCH_TILE_INFO_QCOM, nullptr};
+        VkPerTileEndInfoQCOM   pte{VK_STRUCTURE_TYPE_PER_TILE_END_INFO_QCOM, nullptr};
+        g_ctx.vk.CmdBeginPerTileExecutionQCOM(cmd, &ptb);
+        g_ctx.vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_e08_tile_copy.pipe);
+        g_ctx.vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_e08_tile_copy.pl,
+                                       0u, 1u, &g_e08_tile_copy.ds[dslot], 0u, nullptr);
+        g_ctx.vk.CmdPushConstants(cmd, g_e08_tile_copy.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc), pc);
+        g_ctx.vk.CmdDispatchTileQCOM(cmd, &dti);
+        g_ctx.vk.CmdEndPerTileExecutionQCOM(cmd, &pte);
+        mem_barrier_by_region(cmd,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT);
+        ++g_stat_e08_ts_dispatch_tiles;
+        g_fused_gbr1_copied = true;
+        g_cmd_shadow.reset();
+        return;
+    }
+
     mem_barrier_by_region(cmd,
         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT);
@@ -4573,6 +4738,11 @@ static void emit_gbr1_to_copy_draw(VkCommandBuffer cmd) {
     job.blend_atts[5].colorWriteMask = 0xFu;
     VkPipeline pipe = g_ctx.get_or_queue_pso(job, true);
     if (pipe) {
+        const bool use_pt_draw = (ts_mode == gta4::vk::E08Gbr1CopyMode::PerTileDraw);
+        if (use_pt_draw) {
+            VkPerTileBeginInfoQCOM ptb{VK_STRUCTURE_TYPE_PER_TILE_BEGIN_INFO_QCOM, nullptr};
+            g_ctx.vk.CmdBeginPerTileExecutionQCOM(cmd, &ptb);
+        }
         g_ctx.vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
         const uint32_t cp_w = g_rp_ra_w ? g_rp_ra_w : g_rp_w;
         const uint32_t cp_h = g_rp_ra_h ? g_rp_ra_h : g_rp_h;
@@ -4598,6 +4768,11 @@ static void emit_gbr1_to_copy_draw(VkCommandBuffer cmd) {
         g_ctx.vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ctx.pipeline_layout,
                                        2u, 1u, &g_fused_set2, 0u, nullptr);
         g_ctx.vk.CmdDraw(cmd, 3u, 1u, 0u, 0u);
+        if (use_pt_draw) {
+            VkPerTileEndInfoQCOM pte{VK_STRUCTURE_TYPE_PER_TILE_END_INFO_QCOM, nullptr};
+            g_ctx.vk.CmdEndPerTileExecutionQCOM(cmd, &pte);
+            ++g_stat_e08_ts_per_tile_draws;
+        }
     }
     mem_barrier_by_region(cmd,
         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
@@ -4661,6 +4836,7 @@ static void end_render_pass() {
             f.ts_gbuf_valid = true;
         }
         g_in_fused_tile_pass = false;
+        g_rp_tile_shading_active = false;
         g_fused_subphase = 0u;
         g_fused_depth_in = false;
         g_fused_gbr1_copied = false;
@@ -9720,6 +9896,39 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
         }
     };
 
+    const bool e08_pt_draw = gta4::vk::evaluate_e08_deferred_per_tile_draw(
+        g_in_fused_tile_pass, g_rp_tile_shading_active,
+        g_ctx.caps.has_tile_shading_per_tile_draw &&
+            g_ctx.vk.CmdBeginPerTileExecutionQCOM != nullptr &&
+            g_ctx.vk.CmdEndPerTileExecutionQCOM != nullptr,
+        g_fused_subphase, prim_count, instance_count,
+        (g_active_occ_query != nullptr || g_occ_hw_active),
+        (fg_cmd != VK_NULL_HANDLE));
+    auto emit_draw_indexed_maybe_pt = [&](uint32_t idx_cnt, uint32_t inst_cnt, uint32_t first_idx, int32_t vtx_off) {
+        if (__builtin_expect(e08_pt_draw, 0)) {
+            VkPerTileBeginInfoQCOM ptb{VK_STRUCTURE_TYPE_PER_TILE_BEGIN_INFO_QCOM, nullptr};
+            VkPerTileEndInfoQCOM   pte{VK_STRUCTURE_TYPE_PER_TILE_END_INFO_QCOM, nullptr};
+            g_ctx.vk.CmdBeginPerTileExecutionQCOM(cmd, &ptb);
+            g_ctx.vk.CmdDrawIndexed(cmd, idx_cnt, inst_cnt, first_idx, vtx_off, 0u);
+            g_ctx.vk.CmdEndPerTileExecutionQCOM(cmd, &pte);
+            ++g_stat_e08_ts_per_tile_draws;
+        } else {
+            g_ctx.vk.CmdDrawIndexed(cmd, idx_cnt, inst_cnt, first_idx, vtx_off, 0u);
+        }
+    };
+    auto emit_draw_maybe_pt = [&](uint32_t vtx_cnt, uint32_t inst_cnt, uint32_t first_vtx) {
+        if (__builtin_expect(e08_pt_draw, 0)) {
+            VkPerTileBeginInfoQCOM ptb{VK_STRUCTURE_TYPE_PER_TILE_BEGIN_INFO_QCOM, nullptr};
+            VkPerTileEndInfoQCOM   pte{VK_STRUCTURE_TYPE_PER_TILE_END_INFO_QCOM, nullptr};
+            g_ctx.vk.CmdBeginPerTileExecutionQCOM(cmd, &ptb);
+            g_ctx.vk.CmdDraw(cmd, vtx_cnt, inst_cnt, first_vtx, 0u);
+            g_ctx.vk.CmdEndPerTileExecutionQCOM(cmd, &pte);
+            ++g_stat_e08_ts_per_tile_draws;
+        } else {
+            g_ctx.vk.CmdDraw(cmd, vtx_cnt, inst_cnt, first_vtx, 0u);
+        }
+    };
+
     uint32_t count = prim_vtx_count(prim_type, prim_count);
     if (prim_type == 6u /* TRIANGLEFAN */) {
         /* Expand triangle fan to triangle list in FrameRing */
@@ -9748,7 +9957,7 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
         }
         g_cmd_shadow.valid_ib = false;
         begin_occ_if_needed();
-        g_ctx.vk.CmdDrawIndexed(cmd, out_cnt, instance_count, 0u, indexed ? base_vtx : 0, 0u);
+        emit_draw_indexed_maybe_pt(out_cnt, instance_count, 0u, indexed ? base_vtx : 0);
         if (__builtin_expect(fg_cmd != VK_NULL_HANDLE, 0)) {
             g_ctx.vk.CmdDrawIndexed(fg_cmd, out_cnt, instance_count, 0u, indexed ? base_vtx : 0, 0u);
         }
@@ -9772,7 +9981,7 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
             }
             g_cmd_shadow.valid_ib = false;
             begin_occ_if_needed();
-            g_ctx.vk.CmdDrawIndexed(cmd, count, instance_count, 0u, base_vtx, 0u);
+            emit_draw_indexed_maybe_pt(count, instance_count, 0u, base_vtx);
             if (__builtin_expect(fg_cmd != VK_NULL_HANDLE, 0)) {
                 g_ctx.vk.CmdDrawIndexed(fg_cmd, count, instance_count, 0u, base_vtx, 0u);
             }
@@ -9795,7 +10004,7 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
                     g_cmd_shadow.valid_ib = true;
                 }
                 begin_occ_if_needed();
-                g_ctx.vk.CmdDrawIndexed(cmd, count, instance_count, start_idx_or_vtx, base_vtx, 0u);
+                emit_draw_indexed_maybe_pt(count, instance_count, start_idx_or_vtx, base_vtx);
                 if (__builtin_expect(fg_cmd != VK_NULL_HANDLE, 0)) {
                     g_ctx.vk.CmdDrawIndexed(fg_cmd, count, instance_count, start_idx_or_vtx, base_vtx, 0u);
                 }
@@ -9811,7 +10020,7 @@ static bool exec_draw(bool indexed, uint32_t prim_type, int32_t base_vtx,
         }
     } else {
         begin_occ_if_needed();
-        g_ctx.vk.CmdDraw(cmd, count, instance_count, start_idx_or_vtx, 0u);
+        emit_draw_maybe_pt(count, instance_count, start_idx_or_vtx);
         if (__builtin_expect(fg_cmd != VK_NULL_HANDLE, 0)) {
             g_ctx.vk.CmdDraw(fg_cmd, count, instance_count, start_idx_or_vtx, 0u);
         }
@@ -11448,6 +11657,15 @@ static uint32_t vk_dev_present_impl(uint32_t, uint32_t, uint32_t, uint32_t, uint
                  static_cast<unsigned long long>(g_stat_const_ring_fails),
                  static_cast<unsigned long long>(g_stat_set1_alloc_fails),
                  static_cast<unsigned long long>(g_stat_precmd_tex_uploads));
+        if (is_e08_tile_shading_enabled()) {
+            VKO_LOGI("[E08_TILE_SHADING] passes=%llu per_tile_draws=%llu dispatch_tiles=%llu qcom_mask=0x%x s1_st=%d s4_st=%d",
+                     static_cast<unsigned long long>(g_stat_e08_ts_passes),
+                     static_cast<unsigned long long>(g_stat_e08_ts_per_tile_draws),
+                     static_cast<unsigned long long>(g_stat_e08_ts_dispatch_tiles),
+                     g_tile_pool.qcom_mask,
+                     g_tile_pool.storage_ok[1] ? 1 : 0,
+                     g_tile_pool.storage_ok[4] ? 1 : 0);
+        }
         g_stat_submit_cpu_ns_sum = 0ull;
         g_stat_submit_wall_ns_sum = 0ull;
         g_stat_submit_wall_ns_max = 0ull;

@@ -193,6 +193,39 @@ typedef struct VkPhysicalDeviceTileShadingPropertiesQCOM {
     VkExtent2D      maxTileShadingRate;
 } VkPhysicalDeviceTileShadingPropertiesQCOM;
 #endif
+#ifndef VK_STRUCTURE_TYPE_RENDER_PASS_TILE_SHADING_CREATE_INFO_QCOM
+#define VK_STRUCTURE_TYPE_RENDER_PASS_TILE_SHADING_CREATE_INFO_QCOM    (static_cast<VkStructureType>(1000309002))
+#define VK_STRUCTURE_TYPE_PER_TILE_BEGIN_INFO_QCOM                     (static_cast<VkStructureType>(1000309003))
+#define VK_STRUCTURE_TYPE_PER_TILE_END_INFO_QCOM                       (static_cast<VkStructureType>(1000309004))
+#define VK_STRUCTURE_TYPE_DISPATCH_TILE_INFO_QCOM                      (static_cast<VkStructureType>(1000309005))
+typedef VkFlags VkTileShadingRenderPassFlagsQCOM;
+static constexpr VkTileShadingRenderPassFlagsQCOM VK_TILE_SHADING_RENDER_PASS_ENABLE_BIT_QCOM = 0x00000001u;
+static constexpr VkTileShadingRenderPassFlagsQCOM VK_TILE_SHADING_RENDER_PASS_PER_TILE_EXECUTION_BIT_QCOM = 0x00000002u;
+typedef struct VkRenderPassTileShadingCreateInfoQCOM {
+    VkStructureType                  sType;
+    const void                      *pNext;
+    VkTileShadingRenderPassFlagsQCOM flags;
+    VkExtent2D                       tileApronSize;
+} VkRenderPassTileShadingCreateInfoQCOM;
+typedef struct VkPerTileBeginInfoQCOM {
+    VkStructureType sType;
+    const void     *pNext;
+} VkPerTileBeginInfoQCOM;
+typedef struct VkPerTileEndInfoQCOM {
+    VkStructureType sType;
+    const void     *pNext;
+} VkPerTileEndInfoQCOM;
+typedef struct VkDispatchTileInfoQCOM {
+    VkStructureType sType;
+    const void     *pNext;
+} VkDispatchTileInfoQCOM;
+typedef void (VKAPI_PTR *PFN_vkCmdBeginPerTileExecutionQCOM)(
+    VkCommandBuffer, const VkPerTileBeginInfoQCOM *);
+typedef void (VKAPI_PTR *PFN_vkCmdEndPerTileExecutionQCOM)(
+    VkCommandBuffer, const VkPerTileEndInfoQCOM *);
+typedef void (VKAPI_PTR *PFN_vkCmdDispatchTileQCOM)(
+    VkCommandBuffer, const VkDispatchTileInfoQCOM *);
+#endif
 
 #ifndef VK_KHR_maintenance5
 #define VK_KHR_maintenance5 1
@@ -423,6 +456,9 @@ struct VkAdrenoDispatch {
     PFN_vkCmdSetRenderingAttachmentLocationsKHR    CmdSetRenderingAttachmentLocations = nullptr;
     PFN_vkCmdSetRenderingInputAttachmentIndicesKHR CmdSetRenderingInputAttachmentIndices = nullptr;
     PFN_vkCmdBindTileMemoryQCOM                    CmdBindTileMemoryQCOM = nullptr;
+    PFN_vkCmdBeginPerTileExecutionQCOM             CmdBeginPerTileExecutionQCOM = nullptr;
+    PFN_vkCmdEndPerTileExecutionQCOM               CmdEndPerTileExecutionQCOM = nullptr;
+    PFN_vkCmdDispatchTileQCOM                      CmdDispatchTileQCOM = nullptr;
     PFN_vkGetRefreshCycleDurationGOOGLE            GetRefreshCycleDurationGOOGLE = nullptr;
     PFN_vkGetPastPresentationTimingGOOGLE          GetPastPresentationTimingGOOGLE = nullptr;
     PFN_vkGetDescriptorSetLayoutSizeEXT            GetDescriptorSetLayoutSizeEXT = nullptr;
@@ -672,6 +708,10 @@ struct VkAdrenoCaps {
     bool     has_tile_memory_heap    = false;
     bool     has_tile_properties     = false;
     bool     has_tile_shading        = false;
+    bool     has_tile_shading_per_tile_draw     = false;
+    bool     has_tile_shading_per_tile_dispatch = false;
+    bool     has_tile_shading_dispatch_tile     = false;
+    bool     has_tile_shading_apron             = false;
     uint32_t tile_shading_gran_w     = 0u;
     uint32_t tile_shading_gran_h     = 0u;
     /* E07 QCOM hardware image processing / windowed block matching */
