@@ -10,6 +10,7 @@
 #if defined(GTA4_ENABLE_DXVK_NATIVE) || defined(DW8_ENABLE_DXVK_NATIVE)
 
 #include "dxvk_backend.h"
+#include "pixel_compat.h"
 #include "rp6_glyphs.h"
 #include "../core/mem.h"
 
@@ -3704,7 +3705,27 @@ uint32_t gta4_dxvk_dev_create_pixel_shader(uint32_t dev_va, uint32_t func_va, ui
     if (!dev || !func_va || !out_ps_va) return hr_u32(D3DERR_INVALIDCALL);
     IDirect3DPixelShader9 *ps = nullptr;
     const DWORD *tokens = static_cast<const DWORD *>(GTA4_PTR(func_va));
-    HRESULT hr = dev->CreatePixelShader(tokens, &ps);
+    const char *clouds = std::getenv("GTA4_DXVK_CLOUD_PRECISION");
+    const char *trees = std::getenv("GTA4_DXVK_TREE_COVERAGE");
+    const bool cloud = clouds && std::strcmp(clouds, "1") == 0;
+    const bool tree = trees && std::strcmp(trees, "1") == 0;
+    std::vector<DWORD> copy;
+    if ((cloud || tree) && !(func_va & 3u) && func_va >= GTA4_HEAP_BASE &&
+        func_va < GTA4_STREAM_POOL_END) {
+        uint32_t base = 0, size = 0;
+        int prot = 0;
+        if (gta4_mem_query(func_va, &base, &size, &prot) == 1 &&
+            (prot & GTA4_PROT_READ) && func_va >= base && func_va - base < size) {
+            const size_t words = (size - (func_va - base)) / sizeof(DWORD);
+            gta4_pixel::adapt(tokens, words, cloud, tree, copy);
+        }
+    }
+    HRESULT hr = dev->CreatePixelShader(copy.empty() ? tokens : copy.data(), &ps);
+    if (!copy.empty() && (FAILED(hr) || !ps)) {
+        if (ps) ps->Release();
+        ps = nullptr;
+        hr = dev->CreatePixelShader(tokens, &ps);
+    }
     if (SUCCEEDED(hr) && ps) {
         *out_ps_va = wrap_new_obj(ps, GTA4_D3D9_KIND_PSHADER);
     } else {
