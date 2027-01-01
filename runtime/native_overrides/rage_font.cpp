@@ -14,6 +14,7 @@
 #include "../core/dispatch.h"
 #include "../core/gta4_symbols.h"
 #include "../core/mem.h"
+#include "ru_font_map.h"
 
 #include <algorithm>
 #include <atomic>
@@ -149,7 +150,9 @@ static void apply_cp1252_aliases() {
     }
 }
 
+static std::atomic<bool> g_ru_pc_font{false};
 static bool is_kinsoku_no_line_start(uint16_t ch) {
+    if (ch == 0xB7 && g_ru_pc_font.load(std::memory_order_relaxed)) return false;
     switch (ch) {
         case ',': case '.': case '!': case '?': case ':': case ';':
         case ')': case ']': case '}': case '%':
@@ -922,7 +925,7 @@ static inline void wr_f32(uint32_t va, float f) {
 }
 
 static bool is_cjk_codepoint_u16(uint16_t ch) {
-    if (ch == 0x00B7u) return true;                  /* Middle dot */
+    if (ch == 0x00B7u) return !g_ru_pc_font.load(std::memory_order_relaxed); // 1C: й
     if (ch >= 0x2010u && ch <= 0x2027u) return true; /* General Punctuation (‘ ’ “ ” — … etc.) */
     if (ch >= 0x2030u && ch <= 0x203Au) return true; /* Per mille, primes, guillemets */
     if (ch >= 0x4E00u && ch <= 0x9FFFu) return true; /* CJK Unified Ideographs */
@@ -937,7 +940,8 @@ static bool is_font_chs_renderable_u16(uint16_t ch) {
     /* Protect the 256 native fonts.dat [MAP] slots (arg_ch = 0x00..0xFF -> +0x20 = 0x20..0x11F)
      * such as 0xFD keycap padding (ch=0x11D), accented chars, and button glyphs. */
     if (ch < 0x0120u) {
-        return (ch == 0x00B7u && gta4_font_lookup_utf16(ch) != GTA4_FONT_INVALID_SLOT);
+        return (ch == 0x00B7u && !g_ru_pc_font.load(std::memory_order_relaxed) &&
+                gta4_font_lookup_utf16(ch) != GTA4_FONT_INVALID_SLOT);
     }
     return (ch == 0x3000u ||
             gta4_font_lookup_utf16(ch) != GTA4_FONT_INVALID_SLOT ||
@@ -1287,12 +1291,27 @@ const char *gta4_font_lookup_custom_utf8(const char *english_key) {
     return (it != g_custom_translations.end()) ? it->second.c_str() : nullptr;
 }
 
+static void fix_russian_font_map() {
+    const uint32_t va = GVA(0x01B23C78u);
+    constexpr size_t count = 12*256;
+    int prot = 0;
+    uint32_t base = 0, size = 0;
+    g_ru_pc_font.store(false, std::memory_order_relaxed);
+    if (!g_gta4_mem_base || gta4_mem_query(va, &base, &size, &prot) != 1 ||
+        (prot & GTA4_PROT_RW) != GTA4_PROT_RW || va < base ||
+        uint64_t(va) + count * sizeof(uint16_t) > uint64_t(base) + size) return;
+    auto *map = static_cast<uint16_t *>(GTA4_PTR(va));
+    int n = gta4_ru::fix_maps(map,count);
+    g_ru_pc_font.store(n>=0, std::memory_order_relaxed);
+}
+
 void gta4_native_CFont_Initialise(CPU *c) {
     if (L_012AF0F0_orig) {
         L_012AF0F0_orig(c);
     } else {
         c->esp += 4u;
     }
+    fix_russian_font_map();
     refresh_font_chs_tex(c);
 }
 
@@ -1302,6 +1321,7 @@ void gta4_native_CFont_ReloadFonts(CPU *c) {
     } else {
         c->esp += 4u;
     }
+    fix_russian_font_map();
     refresh_font_chs_tex(c);
 }
 
@@ -1452,6 +1472,8 @@ static inline bool is_ascii_closing_punct_u16(uint16_t ch) {
 }
 
 static inline bool is_ascii_word_char_u16(uint16_t ch) {
+    if (((ch >= 0x8E && ch <= 0xCD) || ch == 0xF7 || ch == 0xF8) &&
+        g_ru_pc_font.load(std::memory_order_relaxed)) return true;
     return (ch >= '0' && ch <= '9') ||
            (ch >= 'A' && ch <= 'Z') ||
            (ch >= 'a' && ch <= 'z') ||
