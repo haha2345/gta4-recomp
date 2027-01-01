@@ -893,10 +893,11 @@ static bool test_05_bt_sap_sweep_insert(TestEnv &env, uint32_t &worst_ulp) {
 
 /* 6. ph_bucket_weight_norm (0x014E58E0, ret 0x10) */
 static bool test_06_ph_bucket_weight_norm(TestEnv &env, uint32_t &worst_ulp) {
-    for (int t = 0; t < kTrials; ++t) {
+    for (int t = 0; t < kTrials + 27; ++t) {
         ArenaCursor ac{env.arena_va};
         uint32_t this_va    = ac.alloc(32u);
-        uint32_t count      = (t == 0) ? 0u : static_cast<uint32_t>(env.ri(1, 32));
+        const bool sparse = t >= kTrials;
+        uint32_t count = sparse ? 3u : (t == 0 ? 0u : static_cast<uint32_t>(env.ri(1, 32)));
         uint32_t buckets_va = ac.alloc(std::max(1u, count) * 4u);
         uint32_t weights_va = ac.alloc(std::max(1u, count) * 4u);
         wr32(this_va + 8u, buckets_va);
@@ -908,6 +909,15 @@ static bool test_06_ph_bucket_weight_norm(TestEnv &env, uint32_t &worst_ulp) {
         }
         static constexpr uint8_t kModes[4] = { 0u, 1u, 2u, 0x15u };
         uint8_t mode = kModes[t % 4];
+        if (sparse) {
+            unsigned layout = t - kTrials;
+            mode = 0;
+            for (unsigned i = 0; i < 3; ++i) {
+                wr32(buckets_va + 4u * i, (layout % 3u) * 4u);
+                wr_f32(weights_va + 4u * i, 0.625f);
+                layout /= 3u;
+            }
+        }
 
         uint32_t esp0 = env.stack_top - 0x400u;
         wr32(esp0 + 0u,  0x014E5900u);
@@ -922,6 +932,10 @@ static bool test_06_ph_bucket_weight_norm(TestEnv &env, uint32_t &worst_ulp) {
         if (!env.run_pair("ph_bucket_weight_norm", t, L_014E58E0_orig, gta4_native_ph_bucket_weight_norm,
                           c0, 20u, ac.off, c_orig, c_opt)) return false;
 
+        if (sparse && !env.bytes_equal_region(weights_va - env.arena_va, 12u)) {
+            std::fprintf(stderr, "[ph_bucket_weight_norm trial %d] sparse mismatch\n", t);
+            return false;
+        }
         if (count > 0) {
             uint32_t u = env.max_ulp_region(weights_va - env.arena_va, count);
             worst_ulp = std::max(worst_ulp, u);
