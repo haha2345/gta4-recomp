@@ -2230,7 +2230,8 @@ void gta4_sdl_get_keyboard_state(uint8_t out_dik[256]) {
 
 static void read_raw_pad_inputs(int pad_idx, int16_t *lx, int16_t *ly,
                                 int16_t *rx, int16_t *ry, int16_t *lt, int16_t *rt,
-                                uint32_t *pov, uint8_t btns[32], int *out_connected) {
+                                uint32_t *pov, uint8_t btns[32], int *out_connected,
+                                uint32_t *out_packet, gta4_touch_state_t *touch) {
     *lx = *ly = *rx = *ry = *lt = *rt = 0;
     *pov = 0xFFFFFFFFu;
     memset(btns, 0, 32);
@@ -2277,6 +2278,9 @@ static void read_raw_pad_inputs(int pad_idx, int16_t *lx, int16_t *ly,
     if (pad_idx >= 0 && pad_idx < GTA4_INPUT_MAX_PADS) {
         pthread_mutex_lock(&g_inj_lock);
         const gta4_inj_pad_t *ip = &g_inj_pads[pad_idx];
+        /* Touch updates also advance the sequence for pad zero. */
+        if (pad_idx == 0) *touch = g_touch_state;
+        if (out_packet) *out_packet = g_xinput_packet_seq[pad_idx];
         if (ip->connected || ip->ever) {
             if (ip->connected) conn = 1;
             for (int i = 0; i < 32; ++i) {
@@ -2565,7 +2569,8 @@ void gta4_sdl_get_keyboard_state(uint8_t out_dik[256]) {
 
 static void read_raw_pad_inputs(int pad_idx, int16_t *lx, int16_t *ly,
                                 int16_t *rx, int16_t *ry, int16_t *lt, int16_t *rt,
-                                uint32_t *pov, uint8_t btns[32], int *out_connected) {
+                                uint32_t *pov, uint8_t btns[32], int *out_connected,
+                                uint32_t *out_packet, gta4_touch_state_t *touch) {
     *lx = *ly = *rx = *ry = *lt = *rt = 0;
     *pov = 0xFFFFFFFFu;
     memset(btns, 0, 32);
@@ -2573,6 +2578,9 @@ static void read_raw_pad_inputs(int pad_idx, int16_t *lx, int16_t *ly,
     if (pad_idx >= 0 && pad_idx < GTA4_INPUT_MAX_PADS) {
         pthread_mutex_lock(&g_inj_lock);
         const gta4_inj_pad_t *ip = &g_inj_pads[pad_idx];
+        /* Touch updates also advance the sequence for pad zero. */
+        if (pad_idx == 0) *touch = g_touch_state;
+        if (out_packet) *out_packet = g_xinput_packet_seq[pad_idx];
         if (ip->connected) {
             conn = 1;
             for (int i = 0; i < 32; ++i) {
@@ -2703,14 +2711,6 @@ static int16_t apply_trigger_deadzone_s16(int16_t raw_t) {
     return (int16_t)llround(scaled * 32767.0);
 }
 
-static void snapshot_touch_lane(int pad_idx, gta4_touch_state_t *out) {
-    memset(out, 0, sizeof(*out));
-    if (pad_idx != 0) return;
-    pthread_mutex_lock(&g_inj_lock);
-    *out = g_touch_state;
-    pthread_mutex_unlock(&g_inj_lock);
-}
-
 static int16_t clamp_add_s16(int32_t a, int32_t b) {
     int32_t s = a + b;
     if (s < -32768) s = -32768;
@@ -2755,15 +2755,13 @@ void gta4_sdl_get_gamepad_state(int pad_idx, const int32_t axis_min[6], const in
     uint32_t pov;
     uint8_t btns[32];
     int conn = 0;
-    read_raw_pad_inputs(pad_idx, &lx, &ly, &rx, &ry, &lt, &rt, &pov, btns, &conn);
+    gta4_touch_state_t touch = {0};
+    read_raw_pad_inputs(pad_idx, &lx, &ly, &rx, &ry, &lt, &rt, &pov, btns, &conn, NULL, &touch);
     if (conn && raw_phys_pad_has_active_input(lx, ly, rx, ry, lt, rt, pov, btns)) {
         clear_kbm_mode_on_phys_pad();
     }
     lt = apply_trigger_deadzone_s16(lt);
     rt = apply_trigger_deadzone_s16(rt);
-
-    gta4_touch_state_t touch;
-    snapshot_touch_lane(pad_idx, &touch);
 
     int driving = gta4_input_get_aim_mode();
     int16_t lx_s = 0, ly_s = 0, rx_s = 0, ry_s = 0;
@@ -2835,15 +2833,15 @@ int gta4_sdl_get_xinput_state(int pad_idx, gta4_xinput_state_t *out_state) {
     uint32_t pov;
     uint8_t btns[32];
     int conn = 0;
-    read_raw_pad_inputs(pad_idx, &lx, &ly, &rx, &ry, &lt, &rt, &pov, btns, &conn);
+    uint32_t packet = 0;
+    gta4_touch_state_t touch = {0};
+    read_raw_pad_inputs(pad_idx, &lx, &ly, &rx, &ry, &lt, &rt, &pov, btns, &conn, &packet, &touch);
     if (conn && raw_phys_pad_has_active_input(lx, ly, rx, ry, lt, rt, pov, btns)) {
         clear_kbm_mode_on_phys_pad();
     }
     lt = apply_trigger_deadzone_s16(lt);
     rt = apply_trigger_deadzone_s16(rt);
 
-    gta4_touch_state_t touch;
-    snapshot_touch_lane(pad_idx, &touch);
     if (!conn && !touch.active) return 0;
 
     int driving = gta4_input_get_aim_mode();
@@ -2895,7 +2893,7 @@ int gta4_sdl_get_xinput_state(int pad_idx, gta4_xinput_state_t *out_state) {
     uint8_t xlt = (lt <= 0) ? 0u : (uint8_t)((lt >= 32767) ? 255 : ((lt * 255) / 32767));
     uint8_t xrt = (rt <= 0) ? 0u : (uint8_t)((rt >= 32767) ? 255 : ((rt * 255) / 32767));
 
-    out_state->packet_number = g_xinput_packet_seq[pad_idx];
+    out_state->packet_number = packet;
     out_state->buttons       = xbtns;
     out_state->left_trigger  = xlt;
     out_state->right_trigger = xrt;
